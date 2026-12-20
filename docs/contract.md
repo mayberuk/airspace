@@ -536,6 +536,13 @@ note     = "A parallel-only failure may be a real race in product code, not only
 | `global-env-mutation` | warning | `os.Setenv` in Go tests (use `t.Setenv`), assignment to `process.env.X` in JS or TS tests. |
 | `global-chdir` | warning | `os.Chdir` or `process.chdir` in tests. |
 | `sleep-sync` | warning | A sleep of one second or more used for synchronisation (`time.Sleep`, `setTimeout`, `Bun.sleep`). |
+
+These six ids are a declared subset of dp test-policy's canonical catalog. `sleep-sync` is the
+airspace id for dp's `real-delay`. A test keeps `crates/airspace-lint/rule-ids.txt` in sync with the
+rule code. Add new rules to dp's catalog first. Run
+`sh crates/airspace-lint/catalog-drift.sh <path to catalog.json>` to compare the list with the catalog.
+Exit 0 means a match, 1 means drift, and 2 means the check could not run.
+
 - Test files by default: `**/*_test.go`, `**/*.{test,spec}.{ts,tsx,js,jsx,mjs,cjs}`,
   `**/test_*.py`, `**/*_test.py`, `**/tests/**/*.rs`, `**/tests/**/*.sh`.
 - A line is exempt when it, or the line above it, carries `airspace-lint: allow <rule> <reason>`.
