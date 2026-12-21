@@ -720,7 +720,8 @@ fn hello_accepts_current_protocol_and_rejects_both_sides_of_the_range() {
     assert_eq!(
         serde_json::to_value(hello).unwrap(),
         json!({
-            "type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"submission_fingerprints":true,"server_version":"0.1.0","pid":1234
+            "type":"hello","proto":1,"min_proto":1,"submission_tokens":true,
+            "submission_fingerprints":true,"repro_env_guard":true,"server_version":"0.1.0","pid":1234
         })
     );
     for proto in [0, 2, u32::MAX] {
@@ -732,6 +733,34 @@ fn hello_accepts_current_protocol_and_rejects_both_sides_of_the_range() {
                 .as_str()
                 .unwrap()
                 .contains(&proto.to_string())
+        );
+    }
+}
+
+#[test]
+fn hello_reads_an_absent_repro_env_guard_as_false_and_omits_false_on_write() {
+    let older_hello = json!({
+        "type":"hello","proto":1,"min_proto":1,"submission_tokens":true,
+        "submission_fingerprints":true,"server_version":"0.1.0","pid":1234
+    });
+    let mut explicit_false = older_hello.clone();
+    explicit_false["repro_env_guard"] = json!(false);
+    for input in [older_hello.clone(), explicit_false] {
+        let message: Message = serde_json::from_value(input.clone()).unwrap();
+        assert!(
+            matches!(
+                &message,
+                Message::Response(Response::Hello {
+                    repro_env_guard: false,
+                    ..
+                })
+            ),
+            "{input}"
+        );
+        assert_eq!(
+            serde_json::to_value(message).unwrap(),
+            older_hello,
+            "{input}"
         );
     }
 }

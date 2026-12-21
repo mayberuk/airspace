@@ -159,6 +159,7 @@ pub struct Conn {
     accepted: bool,
     pub server_version: String,
     pub pid: u32,
+    pub repro_env_guard: bool,
 }
 
 pub enum Connect {
@@ -201,6 +202,7 @@ fn connect_until(path: &Path, deadline: Instant, interruptible: bool) -> Result<
         accepted: false,
         server_version: String::new(),
         pid: 0,
+        repro_env_guard: false,
     };
     let hello = Message::Request(Request::Hello {
         proto: PROTOCOL,
@@ -214,6 +216,7 @@ fn connect_until(path: &Path, deadline: Instant, interruptible: bool) -> Result<
             min_proto,
             submission_tokens,
             submission_fingerprints,
+            repro_env_guard,
             server_version,
             pid,
         }))) => {
@@ -228,6 +231,7 @@ fn connect_until(path: &Path, deadline: Instant, interruptible: bool) -> Result<
             conn.reader.get_mut().deadline = None;
             conn.server_version = server_version;
             conn.pid = pid;
+            conn.repro_env_guard = repro_env_guard;
             Ok(Connect::Ready(conn))
         }
         Ok(Some(Message::Response(Response::Error { code, message })))

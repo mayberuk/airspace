@@ -733,12 +733,25 @@ fn doctor_without_a_daemon_fails_the_socket_check() {
 #[test]
 fn version_without_a_daemon_reports_the_client_and_protocol() {
     let env = Env::new("");
-    let output = env.aspc(&["--json", "version"]);
+    let output = env.aspc(&["version", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(doc["client_version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(doc["proto"], 1);
-    assert_eq!(doc["server_version"], Value::Null);
+    assert_eq!(
+        doc,
+        serde_json::json!({"type": "version", "client_version": env!("CARGO_PKG_VERSION"), "proto": 1,
+            "server_version": null, "server_pid": null, "repro_env_guard": null})
+    );
+
+    let output = env.aspc(&["version"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "aspc {} · protocol 1\ndaemon unreachable at {}\n",
+            env!("CARGO_PKG_VERSION"),
+            env.path("missing.sock").display()
+        )
+    );
 }
 
 #[test]

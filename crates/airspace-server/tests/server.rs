@@ -376,7 +376,7 @@ fn hello_with_protocol_one_answers_the_protocol_range_version_and_pid() {
         client.hello(),
         json!({
             "type": "hello", "proto": 1, "min_proto": 1, "submission_tokens": true, "submission_fingerprints": true,
-            "server_version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
+            "repro_env_guard": true, "server_version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
         })
     );
 }
