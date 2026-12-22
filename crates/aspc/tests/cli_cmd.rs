@@ -487,6 +487,29 @@ fn run_hands_its_stdio_to_the_daemon_and_exits_with_the_commands_status() {
 }
 
 #[test]
+fn run_caps_the_default_threads_but_not_an_explicit_count() {
+    let available = std::thread::available_parallelism().unwrap().get();
+    let capped = available.min(8);
+    for (flags, threads) in [
+        (&[][..], json!({"min": 1, "max": capped})),
+        (&["--threads", "16"][..], json!({"min": 16, "max": 16})),
+    ] {
+        let daemon = Daemon::start(vec![script(move |peer| {
+            let (request, _) = peer.request();
+            assert_eq!(request["threads"], threads);
+            peer.send(&json!({"type": "accepted", "id": "r-1", "state": "queued"}));
+            peer.send(
+                &json!({"type": "run_finished", "id": "r-1", "outcome": "passed",
+                "exit_code": 0, "waited_ms": 0, "wall_ms": 1, "peak_bytes": 1}),
+            );
+        })]);
+        let args = [&["run"][..], flags, &["--", "true"]].concat();
+        let output = daemon.command(daemon.dir.path(), &args).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    }
+}
+
+#[test]
 fn run_outcomes_map_to_airspace_codes() {
     for (outcome, exit_code, expected, slug, out) in [
         ("passed", 0, 0, None, ""),
