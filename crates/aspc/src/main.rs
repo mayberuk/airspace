@@ -1040,16 +1040,26 @@ pub fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// A quarter of a 32-thread host, so `hold-heavy` still counts an unsized job as heavy, while one
+/// such job cannot reserve the whole machine.
+const DEFAULT_RUN_MAX_THREADS: u32 = 8;
+
+fn default_run_threads(available: u32) -> ThreadRange {
+    ThreadRange {
+        min: 1,
+        max: available.min(DEFAULT_RUN_MAX_THREADS),
+    }
+}
+
 fn run(ctx: &Ctx, args: RunArgs) -> Done {
     let threads = match &args.threads {
         Some(text) => text
             .parse::<ThreadRange>()
             .map_err(|error| Failure::usage(format!("--threads {text}: {error}")))?,
-        None => ThreadRange {
-            min: 1,
-            max: std::thread::available_parallelism()
+        None => default_run_threads(
+            std::thread::available_parallelism()
                 .map_or(1, |count| u32::try_from(count.get()).unwrap_or(u32::MAX)),
-        },
+        ),
     };
     let mem_bytes = args
         .mem
@@ -1242,4 +1252,17 @@ fn attach(ctx: &Ctx, args: cli::AttachArgs) -> Done {
         ..Follow::plain(PrintLogs::Failed, args.report)
     };
     follow_daemon(ctx, conn, request, &options, stdio)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsized_run_asks_for_at_most_eight_threads() {
+        for (available, max) in [(32, 8), (8, 8), (4, 4)] {
+            let threads = default_run_threads(available);
+            assert_eq!((threads.min, threads.max), (1, max), "{available} CPUs");
+        }
+    }
 }
