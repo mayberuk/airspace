@@ -14,7 +14,7 @@ use airspace_gate::{InterruptKind, Program, ShardEnv, ShardKind, ShardOutcome, S
 use airspace_host::{
     CgroupUsage, ExitRecord, JobStdio, LeafSettings, MemoryLimits, Signal, SpawnRequest, StartToken,
 };
-use airspace_memory::{Estimate, Growth, Usage, estimate, retry_allowed, retry_estimate};
+use airspace_memory::{Estimate, Growth, Usage, cap_for, estimate, retry_allowed, retry_estimate};
 use airspace_model::{
     JobId, JobKind, JobSpec, MemoryMode, class_key_for, fingerprint, format_size,
 };
@@ -31,8 +31,10 @@ use crate::engine::{elapsed, millis};
 use crate::requests::{MISSING_ENV, safe_component};
 use crate::{Engine, EngineError, Stdio};
 
-/// Opens the reason of a run stopped by the limit its stated size set.
+/// Opens the reason of a run with a stated limit that was killed for memory.
 const STATED_LIMIT_REASON: &str = "memory_cap:";
+/// Opens the reason of such a run that ended unseen while the daemon was down.
+const STATED_LOST_REASON: &str = "lost:";
 
 pub(crate) struct Job {
     pub(crate) spec: JobSpec,
@@ -127,6 +129,15 @@ pub(crate) struct Running {
     pub(crate) stop: Option<Stop>,
     pub(crate) adopted: bool,
     pub(crate) oom_kills: u64,
+    /// Times the group reached its own limit; `oom_kills` also counts kills caused above it.
+    pub(crate) limit_ooms: u64,
+}
+
+impl Running {
+    fn count_ooms(&mut self, usage: &CgroupUsage) {
+        self.oom_kills = self.oom_kills.max(usage.events_oom_kill);
+        self.limit_ooms = self.limit_ooms.max(usage.events_oom);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -227,6 +238,21 @@ pub(crate) struct SetupRecord {
 /// A gate step's `mem_bytes` is its declared scheduling prior, so only a run's is a limit.
 fn stated_limit_size(spec: &JobSpec) -> Option<u64> {
     spec.mem_bytes.filter(|_| spec.kind == JobKind::Run)
+}
+
+/// The stated size and the limit it set, for a job launched with one.
+fn stated_limit(job: &Job) -> Option<(u64, u64)> {
+    stated_limit_size(&job.spec).zip(job.cap)
+}
+
+/// `format_size` prints raw bytes for a size that is not round.
+fn readable_size(bytes: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    format_size(if bytes < MIB {
+        bytes
+    } else {
+        bytes - bytes % MIB
+    })
 }
 
 impl Engine {
@@ -638,6 +664,7 @@ impl Engine {
             stop: None,
             adopted: false,
             oom_kills: 0,
+            limit_ooms: 0,
         });
         job.started = Some(self.time.wall);
         job.estimate_ms = launch.record.estimate_ms;
@@ -1030,17 +1057,17 @@ impl Engine {
     ) -> Result<ProcessState, EngineError> {
         if let Some((usage, sample)) = self.observe_process(running)? {
             self.memory.observe(id, sample, self.time.ms);
-            running.oom_kills = running.oom_kills.max(usage.events_oom_kill);
+            running.count_ooms(&usage);
         }
         if let Some(exit) = self.deps.spawner.read_exit(&running.exit)? {
             return Ok(ProcessState::Finished(Some(exit)));
         }
         if !self.same_process(running)? {
             // The OOM killer takes the shim with its group, possibly after the reading above.
-            if stated_limit_size(&self.jobs[id].spec).is_some()
+            if stated_limit(&self.jobs[id]).is_some()
                 && let Some((usage, _)) = self.observe_process(running)?
             {
-                running.oom_kills = running.oom_kills.max(usage.events_oom_kill);
+                running.count_ooms(&usage);
             }
             return Ok(ProcessState::Finished(
                 self.deps.spawner.read_exit(&running.exit)?,
@@ -1055,6 +1082,55 @@ impl Engine {
         }
         self.escalate(running)?;
         Ok(ProcessState::Running)
+    }
+
+    /// Reads what the group of a run with a stated limit counted while no daemon polled it. Returns
+    /// the result to report when the group cannot be read.
+    pub(crate) fn read_unwatched_group(&mut self, id: &JobId) -> Option<(Outcome, i32, String)> {
+        let (stated, cap) = stated_limit(&self.jobs[id])?;
+        let running = self.jobs.get_mut(id)?.running.as_mut()?;
+        let usage = running
+            .leaf
+            .as_ref()
+            .zip(self.deps.cgroups.as_ref())
+            .and_then(|(leaf, groups)| groups.usage(leaf).ok());
+        if let Some(usage) = usage {
+            running.count_ooms(&usage);
+            return None;
+        }
+        let detail = format!(
+            "{STATED_LOST_REASON} the daemon was down when this run ended and its cgroup cannot be \
+             read; its memory limit was {} (stated --mem {})",
+            readable_size(cap),
+            readable_size(stated)
+        );
+        Some((Outcome::Error, 70, detail))
+    }
+
+    fn stated_kill_reason(&self, job: &Job, stated: u64, cap: u64) -> String {
+        let sizes = format!(
+            "{} (stated --mem {})",
+            readable_size(cap),
+            readable_size(stated)
+        );
+        if job.running.as_ref().is_some_and(|run| run.limit_ooms == 0) {
+            return format!(
+                "{STATED_LIMIT_REASON} the kernel killed this run because the machine, or a cgroup \
+                 above the run, ran out of memory; the run had not reached its limit of {sizes}"
+            );
+        }
+        let mut estimate = self.job_estimate(job);
+        estimate.bytes = stated;
+        let with_full_margin = cap_for(&estimate, &self.deps.config.memory, u64::MAX, 0);
+        let advice = if cap < with_full_margin {
+            ", the most this machine allows"
+        } else {
+            "; to allow more, run it again with a larger --mem SIZE"
+        };
+        format!(
+            "{STATED_LIMIT_REASON} the kernel killed this run for memory; its limit was \
+             {sizes}{advice}"
+        )
     }
 
     pub(crate) fn retire_leaf(&mut self, leaf: String) {
@@ -1238,7 +1314,11 @@ impl Engine {
         let (outcome, code, shard_outcome, reason) = self.classify_job(job, stop, exit, failure);
         let told = reason
             .as_deref()
-            .filter(|r| *r == MISSING_ENV || r.starts_with(STATED_LIMIT_REASON))
+            .filter(|r| {
+                *r == MISSING_ENV
+                    || r.starts_with(STATED_LIMIT_REASON)
+                    || r.starts_with(STATED_LOST_REASON)
+            })
             .map(str::to_owned);
         self.append(LedgerRecord::JobFinished {
             reason: told.clone(),
@@ -1415,11 +1495,11 @@ impl Engine {
             };
             return (outcome, code, shard, Some(detail));
         }
-        if job
-            .running
-            .as_ref()
-            .is_some_and(|running| running.oom_kills > 0)
-        {
+        // A stated limit kills the whole group, shim included, so with an exit record the command
+        // had already ended.
+        if job.running.as_ref().is_some_and(|running| {
+            running.oom_kills > 0 && (exit.is_none() || stated_limit(job).is_none())
+        }) {
             let detail = "shard hit its memory cap".to_owned();
             let retry = retry_allowed(
                 u32::from(job.shard.as_ref().is_some_and(|shard| shard.raise_memory)),
@@ -1431,14 +1511,9 @@ impl Engine {
                 InterruptKind::Setup
             };
             let shard = ShardOutcome::Interrupted { kind, detail };
-            let reason = match (stated_limit_size(&job.spec), job.cap) {
-                (Some(stated), Some(cap)) => format!(
-                    "{STATED_LIMIT_REASON} the kernel killed this run for memory; its limit was \
-                     {} (stated --mem {}); to allow more, run it again with a larger --mem SIZE",
-                    format_size(cap),
-                    format_size(stated)
-                ),
-                _ => "memory_cap".into(),
+            let reason = match stated_limit(job) {
+                Some((stated, cap)) => self.stated_kill_reason(job, stated, cap),
+                None => "memory_cap".into(),
             };
             return (Outcome::ResourceInterrupted, 71, shard, Some(reason));
         }
@@ -1548,6 +1623,7 @@ impl Engine {
                     stop: None,
                     adopted: false,
                     oom_kills: 0,
+                    limit_ooms: 0,
                 },
                 action,
                 output,

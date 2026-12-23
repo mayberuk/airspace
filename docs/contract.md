@@ -501,9 +501,14 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
 - Memory limit of a run: under cgroup enforcement, `aspc run --mem SIZE` gives the job's leaf
   `memory.max` = SIZE plus `cap_margin` (at least `cap_margin_min`), never above RAM minus the active
   profile's `margin`, with `memory.swap.max = 0` and `memory.oom.group = 1`. This holds in shadow and
-  enforce mode alike, and past peaks do not change it. A run stopped for memory exits 71, is not
-  started again, and reports a `reason` beginning `memory_cap:` that names the limit and SIZE. A run
-  without `--mem` gets a limit only in enforce mode, from its estimate. `--mem` limits nothing when
+  enforce mode alike, and past peaks do not change it. A run with `--mem` that is killed for memory
+  exits 71, is not started again, and reports a `reason` beginning `memory_cap:` that names the limit
+  and SIZE. That reason advises a larger `--mem` only when the run reached its own limit and RAM did
+  not cut that limit short; a kill because the machine or a parent group ran out of memory says so.
+  A command that had already ended when the kill came keeps its own exit status. When the daemon was
+  down as the run ended and its cgroup cannot be read at restart, the run exits 70 with a `reason`
+  beginning `lost:` that names the limit and SIZE. A run without `--mem` gets a limit only in enforce
+  mode, from its estimate. `--mem` limits nothing when
   enforcement is `advisory` (see `status`; no warning is printed), when no daemon answers, or in a
   `run` nested inside an airspace job; the last two warn on stderr. Processes CMD moves to another
   cgroup (`systemd-run --scope`) leave the limit.

@@ -12,8 +12,8 @@ pub use pressure::{PressureGate, PressureState, PressureUpdate, Stop, Victim};
 
 use airspace_model::JobId;
 
-/// One `decisions.jsonl` row: what memory model D would do. `enforced` mirrors `memory.mode`, so a
-/// shadow-mode caller records the row and changes nothing.
+/// One `decisions.jsonl` row: what memory model D would do. `enforced` mirrors `memory.mode`; a
+/// shadow-mode caller acts on none of them but the `cap` of a run that states a size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decision {
     pub ts_ms: u64,

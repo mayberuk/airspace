@@ -577,6 +577,25 @@ fn run_caps_the_default_threads_but_not_an_explicit_count() {
 }
 
 #[test]
+fn run_finished_with_a_reason_tells_the_caller() {
+    let daemon = Daemon::start(vec![script(|peer| {
+        peer.request();
+        peer.send(
+            &json!({"type": "run_finished", "id": "r-3", "outcome": "resource_interrupted",
+            "exit_code": 71, "waited_ms": 0, "wall_ms": 1, "peak_bytes": 1,
+            "reason": "memory_cap: the kernel killed this run for memory"}),
+        );
+    })]);
+    let output = daemon.aspc(&["run", "--mem", "64MiB", "--", "true"]);
+    assert_eq!(output.status.code(), Some(71), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("aspc: memory_cap: the kernel killed this run for memory\n"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn run_outcomes_map_to_airspace_codes() {
     for (outcome, exit_code, expected, slug, out) in [
         ("passed", 0, 0, None, ""),

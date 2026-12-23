@@ -3,7 +3,10 @@ mod sim_support;
 use std::sync::mpsc::Receiver;
 
 use airspace_engine::Engine;
-use airspace_host::{CgroupSupport, CgroupUsage, Controllers, LeafSettings, MemoryLimits};
+use airspace_host::{
+    CgroupSupport, CgroupUsage, Cgroups as _, Controllers, LeafSettings, MemoryLimits,
+};
+use airspace_model::RequestId;
 use airspace_proto::{Guard, Message, Outcome, Request, Response};
 use sim_support::{GIB, Sim, outcome};
 
@@ -23,7 +26,7 @@ fn sim(mode: &str) -> Sim {
     )
 }
 
-fn start_run(sim: &Sim, engine: &mut Engine, size: Option<u64>) -> Receiver<Message> {
+fn start_run(sim: &Sim, engine: &mut Engine, size: Option<u64>) -> (RequestId, Receiver<Message>) {
     let mut request = sim.run(1, 1, false, true);
     let Request::SubmitRun { mem_bytes, .. } = &mut request else {
         unreachable!();
@@ -31,9 +34,9 @@ fn start_run(sim: &Sim, engine: &mut Engine, size: Option<u64>) -> Receiver<Mess
     *mem_bytes = size;
     sim.tick(engine, 1);
     let id = engine.submit_run(request, sim.stdio()).unwrap();
-    let events = engine.attach(id, None).unwrap();
+    let events = engine.attach(id.clone(), None).unwrap();
     sim.tick(engine, 1);
-    events
+    (id, events)
 }
 
 fn memory_limits(sim: &Sim) -> Vec<Option<MemoryLimits>> {
@@ -41,16 +44,44 @@ fn memory_limits(sim: &Sim) -> Vec<Option<MemoryLimits>> {
     leaves.values().map(|leaf| leaf.memory).collect()
 }
 
-fn script_oom_kills(sim: &Sim, readings: &[u64]) {
+/// `memory.events` counts `oom` when the group reaches its own limit and `oom_kill` on any kill.
+const NO_KILL: (u64, u64) = (0, 0);
+const OWN_LIMIT_KILL: (u64, u64) = (1, 1);
+const OUTSIDE_KILL: (u64, u64) = (0, 1);
+
+fn leaf(sim: &Sim) -> String {
     let groups = sim.groups.as_ref().unwrap();
-    let leaf = groups.leaves().into_keys().next().unwrap();
-    groups.script_usage(
-        &leaf,
-        readings.iter().map(|&events_oom_kill| CgroupUsage {
-            events_oom_kill,
-            ..Default::default()
-        }),
+    groups.leaves().into_keys().next().unwrap()
+}
+
+fn script_events(sim: &Sim, readings: &[(u64, u64)]) {
+    sim.groups.as_ref().unwrap().script_usage(
+        &leaf(sim),
+        readings
+            .iter()
+            .map(|&(events_oom, events_oom_kill)| CgroupUsage {
+                events_oom,
+                events_oom_kill,
+                ..Default::default()
+            }),
     );
+}
+
+/// Ends a run the way a group kill while no daemon runs does, then starts a daemon again.
+fn kill_while_down(sim: &Sim, before_restart: impl FnOnce()) -> (Outcome, i32, Option<String>) {
+    let mut engine = sim.open();
+    let (id, _) = start_run(sim, &mut engine, Some(64 * MIB));
+    drop(engine);
+    sim.host.set_start_token(1000, None);
+    before_restart();
+    let mut engine = sim.open();
+    let result = finished(&engine.attach(id, None).unwrap());
+    assert_eq!(sim.spawner.spawns().len(), 1);
+    result
+}
+
+fn stopped(reason: &str) -> (Outcome, i32, Option<String>) {
+    (Outcome::ResourceInterrupted, 71, Some(reason.into()))
 }
 
 /// The limit kills the whole group, so the shim leaves no exit record.
@@ -88,18 +119,11 @@ const STOPPED_AT_576: &str = "memory_cap: the kernel killed this run for memory;
 fn a_run_over_its_stated_size_is_stopped_told_why_and_not_restarted() {
     let sim = sim("shadow");
     let mut engine = sim.open();
-    let events = start_run(&sim, &mut engine, Some(64 * MIB));
+    let (_, events) = start_run(&sim, &mut engine, Some(64 * MIB));
     assert_eq!(memory_limits(&sim), [Some(limit(576 * MIB))]);
-    script_oom_kills(&sim, &[1]);
+    script_events(&sim, &[OWN_LIMIT_KILL]);
     kill_group(&sim, &mut engine);
-    assert_eq!(
-        finished(&events),
-        (
-            Outcome::ResourceInterrupted,
-            71,
-            Some(STOPPED_AT_576.into())
-        )
-    );
+    assert_eq!(finished(&events), stopped(STOPPED_AT_576));
     for _ in 0..3 {
         sim.tick(&mut engine, 60_000);
     }
@@ -110,15 +134,98 @@ fn a_run_over_its_stated_size_is_stopped_told_why_and_not_restarted() {
 fn an_oom_kill_counted_after_the_reading_still_stops_a_run_as_over_its_size() {
     let sim = sim("shadow");
     let mut engine = sim.open();
-    let events = start_run(&sim, &mut engine, Some(64 * MIB));
-    script_oom_kills(&sim, &[0, 1]);
+    let (_, events) = start_run(&sim, &mut engine, Some(64 * MIB));
+    script_events(&sim, &[NO_KILL, OWN_LIMIT_KILL]);
+    kill_group(&sim, &mut engine);
+    assert_eq!(finished(&events), stopped(STOPPED_AT_576));
+}
+
+#[test]
+fn a_kill_from_outside_the_run_does_not_blame_its_limit() {
+    let sim = sim("shadow");
+    let mut engine = sim.open();
+    let (_, events) = start_run(&sim, &mut engine, Some(64 * MIB));
+    script_events(&sim, &[OUTSIDE_KILL]);
     kill_group(&sim, &mut engine);
     assert_eq!(
         finished(&events),
+        stopped(
+            "memory_cap: the kernel killed this run because the machine, or a cgroup above the \
+             run, ran out of memory; the run had not reached its limit of 576MiB (stated --mem \
+             64MiB)"
+        )
+    );
+}
+
+#[test]
+fn a_limit_cut_short_by_the_machine_advises_no_larger_size() {
+    let sim = sim("shadow");
+    let mut engine = sim.open();
+    let (_, events) = start_run(&sim, &mut engine, Some(64 * GIB));
+    // 16 GiB of RAM less the default profile's margin, max(2 GiB, 7% of RAM).
+    assert_eq!(memory_limits(&sim), [Some(limit(14 * GIB))]);
+    script_events(&sim, &[OWN_LIMIT_KILL]);
+    kill_group(&sim, &mut engine);
+    assert_eq!(
+        finished(&events),
+        stopped(
+            "memory_cap: the kernel killed this run for memory; its limit was 14GiB (stated \
+             --mem 64GiB), the most this machine allows"
+        )
+    );
+}
+
+#[test]
+fn a_size_that_is_not_round_is_told_in_whole_mebibytes() {
+    let sim = sim("shadow");
+    let mut engine = sim.open();
+    let (_, events) = start_run(&sim, &mut engine, Some(100_000_000));
+    assert_eq!(memory_limits(&sim), [Some(limit(636_870_912))]);
+    script_events(&sim, &[OWN_LIMIT_KILL]);
+    kill_group(&sim, &mut engine);
+    assert_eq!(
+        finished(&events),
+        stopped(
+            "memory_cap: the kernel killed this run for memory; its limit was 607MiB (stated \
+             --mem 95MiB); to allow more, run it again with a larger --mem SIZE"
+        )
+    );
+}
+
+#[test]
+fn a_command_that_ended_before_the_kill_keeps_its_status() {
+    let sim = sim("shadow");
+    let mut engine = sim.open();
+    let (_, events) = start_run(&sim, &mut engine, Some(64 * MIB));
+    script_events(&sim, &[OWN_LIMIT_KILL]);
+    sim.finish(1000, 0);
+    sim.tick(&mut engine, 100);
+    assert_eq!(finished(&events), (Outcome::Passed, 0, None));
+}
+
+#[test]
+fn a_run_killed_by_its_limit_while_the_daemon_was_down_is_told_why() {
+    let sim = sim("shadow");
+    let result = kill_while_down(&sim, || script_events(&sim, &[OWN_LIMIT_KILL]));
+    assert_eq!(result, stopped(STOPPED_AT_576));
+}
+
+#[test]
+fn a_run_whose_group_is_gone_at_restart_is_lost_with_its_limit_named() {
+    let sim = sim("shadow");
+    let result = kill_while_down(&sim, || {
+        sim.groups.as_ref().unwrap().remove(&leaf(&sim)).unwrap();
+    });
+    assert_eq!(
+        result,
         (
-            Outcome::ResourceInterrupted,
-            71,
-            Some(STOPPED_AT_576.into())
+            Outcome::Error,
+            70,
+            Some(
+                "lost: the daemon was down when this run ended and its cgroup cannot be read; its \
+                 memory limit was 576MiB (stated --mem 64MiB)"
+                    .into()
+            )
         )
     );
 }
@@ -127,7 +234,7 @@ fn an_oom_kill_counted_after_the_reading_still_stops_a_run_as_over_its_size() {
 fn a_run_under_its_stated_size_passes() {
     let sim = sim("shadow");
     let mut engine = sim.open();
-    let events = start_run(&sim, &mut engine, Some(4 * GIB));
+    let (_, events) = start_run(&sim, &mut engine, Some(4 * GIB));
     assert_eq!(memory_limits(&sim), [Some(limit(5 * GIB))]);
     sim.finish(1000, 0);
     sim.tick(&mut engine, 100);

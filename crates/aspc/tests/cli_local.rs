@@ -598,6 +598,33 @@ fn run_inside_a_job_executes_directly_without_a_note() {
 }
 
 #[test]
+fn run_inside_a_job_says_a_stated_size_sets_no_limit() {
+    let env = Env::new("");
+    let output = env
+        .command(&["run", "--mem", "64MiB", "--", "sh", "-c", "exit 0"])
+        .env("AIRSPACE_JOB_ID", "j-1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stderr(&output),
+        "aspc: nested in an airspace job, so --mem sets no limit of its own\n"
+    );
+}
+
+#[test]
+fn run_without_a_daemon_says_a_stated_size_is_not_applied() {
+    let env = Env::new("");
+    let output = env.aspc(&["run", "--mem", "64MiB", "--", "sh", "-c", "exit 0"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        stderr(&output).contains("unmanaged and without the --mem limit\n"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn run_fallback_with_report_records_the_status() {
     let env = Env::new("");
     let report = env.path("run.json");
