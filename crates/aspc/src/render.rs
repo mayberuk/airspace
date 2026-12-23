@@ -701,11 +701,12 @@ struct VersionDoc {
     proto: u32,
     server_version: Option<String>,
     server_pid: Option<u32>,
+    repro_env_guard: Option<bool>,
 }
 
 pub fn version(ctx: &Ctx) -> Done {
     let daemon = match client::connect(&ctx.socket)? {
-        Connect::Ready(conn) => Some((conn.server_version, conn.pid)),
+        Connect::Ready(conn) => Some((conn.server_version, conn.pid, conn.repro_env_guard)),
         Connect::Absent if ctx.no_local => return Err(ctx.local_refused()),
         Connect::Absent => None,
     };
@@ -714,13 +715,22 @@ pub fn version(ctx: &Ctx) -> Done {
             kind: "version",
             client_version: CLIENT_VERSION,
             proto: PROTOCOL,
-            server_version: daemon.as_ref().map(|(version, _)| version.clone()),
-            server_pid: daemon.as_ref().map(|(_, pid)| *pid),
+            server_version: daemon.as_ref().map(|(version, _, _)| version.clone()),
+            server_pid: daemon.as_ref().map(|(_, pid, _)| *pid),
+            repro_env_guard: daemon.as_ref().map(|(_, _, guard)| *guard),
         })?;
     } else {
         println!("aspc {CLIENT_VERSION} · protocol {PROTOCOL}");
         match daemon {
-            Some((version, pid)) => println!("daemon {version} · pid {pid}"),
+            Some((version, pid, repro_env_guard)) => {
+                println!("daemon {version} · pid {pid}");
+                let guard = if repro_env_guard {
+                    "yes"
+                } else {
+                    "not advertised"
+                };
+                println!("repro refuses a missing environment: {guard}");
+            }
             None => println!("daemon unreachable at {}", ctx.socket.display()),
         }
     }

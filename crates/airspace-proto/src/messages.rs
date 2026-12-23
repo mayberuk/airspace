@@ -360,6 +360,8 @@ pub enum Response {
         submission_tokens: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         submission_fingerprints: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        repro_env_guard: bool,
         server_version: String,
         pid: u32,
     },

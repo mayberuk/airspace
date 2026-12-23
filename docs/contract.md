@@ -109,7 +109,7 @@ running a command directly. The state directory stays unchanged. Local-only comm
 | report | `aspc report [--days N]` | Summary of the last N days (7): gates, hourly thread use, held windows, waiting added per day, slowest units, memory-model decisions. Reads the state directory directly, so it works with no daemon. |
 | doctor | `aspc doctor` | Runs the checks listed under Doctor and exits 1 if any check fails. |
 | hook | `aspc hook pre-tool-use` | Claude Code PreToolUse hook body (see Plugin). |
-| version | `aspc version` | Client version, protocol version, and the daemon's when reachable. |
+| version | `aspc version` | Client version, protocol version, and the daemon's when reachable. With `--json`, also reports `repro_env_guard` (`null` without a daemon). |
 | state purge-legacy | `aspc state purge-legacy --yes` | Permanently deletes the legacy log quarantine in the configured state directory. The command can run without a daemon and succeeds when the quarantine is already absent. |
 
 `aspc gate` with no NAME uses the gate named `default`, else the only declared gate, else exits 64.
@@ -265,12 +265,15 @@ the current attempt. A prior attempt with the same token could still be running.
   `"type"`. A connection carries one hello exchange and then exactly one request; the server
   answers, streams events for streaming requests until a terminal event, then closes.
 - Hello: client sends `{"type":"hello","proto":1,"client":"aspc","client_version":"0.1.0"}`; server
-  answers `{"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"submission_fingerprints":true,"server_version":"0.1.0","pid":1234}`. If the
+  answers `{"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"submission_fingerprints":true,"repro_env_guard":true,"server_version":"0.1.0","pid":1234}`. If the
   client's `proto` is outside `[min_proto, proto]` the server sends
   `{"type":"error","code":"version_skew","message":"…"}` and closes; `aspc` exits 78. Equal protocols
   with different versions are allowed. The CLI requires both `submission_tokens: true` and
   `submission_fingerprints: true` before sending an operation. Older protocol 1 clients
   ignore these fields and may omit tokens.
+  A true `repro_env_guard` advertises that the daemon refuses a repro whose original environment it
+  no longer holds. A false or omitted flag does not mean the daemon lacks that refusal, and the CLI
+  accepts replies from older daemons that omit the flag.
 - Requests:
   - Each of `submit_run`, `submit_gate`, `submit_repro` and `serial_prove` takes a
     `submission_token` string. The ledger stores it alongside the request id and a fingerprint.
@@ -536,6 +539,13 @@ note     = "A parallel-only failure may be a real race in product code, not only
 | `global-env-mutation` | warning | `os.Setenv` in Go tests (use `t.Setenv`), assignment to `process.env.X` in JS or TS tests. |
 | `global-chdir` | warning | `os.Chdir` or `process.chdir` in tests. |
 | `sleep-sync` | warning | A sleep of one second or more used for synchronisation (`time.Sleep`, `setTimeout`, `Bun.sleep`). |
+
+These six ids are a declared subset of dp test-policy's canonical catalog. `sleep-sync` is the
+airspace id for dp's `real-delay`. A test keeps `crates/airspace-lint/rule-ids.txt` in sync with the
+rule code. Add new rules to dp's catalog first. Run
+`sh crates/airspace-lint/catalog-drift.sh <path to catalog.json>` to compare the list with the catalog.
+Exit 0 means a match, 1 means drift, and 2 means the check could not run.
+
 - Test files by default: `**/*_test.go`, `**/*.{test,spec}.{ts,tsx,js,jsx,mjs,cjs}`,
   `**/test_*.py`, `**/*_test.py`, `**/tests/**/*.rs`, `**/tests/**/*.sh`.
 - A line is exempt when it, or the line above it, carries `airspace-lint: allow <rule> <reason>`.

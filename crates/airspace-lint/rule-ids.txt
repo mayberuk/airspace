@@ -1,0 +1,9 @@
+# These aspc lint rule ids are a declared subset of dp test-policy's canonical catalog
+# (plugins/dispatch/dp/internal/testpolicy/rules/catalog.json in cc-plugins).
+# Add an id only once it is a catalog entry's airspace value. catalog-drift.sh checks both files.
+fixed-port
+fixed-tmp-path
+shared-db-name
+global-env-mutation
+global-chdir
+sleep-sync

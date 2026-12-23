@@ -1,3 +1,6 @@
+//! These rules are a declared subset of dp test-policy's catalog, listed in `rule-ids.txt`.
+//! A new rule enters dp's catalog first.
+
 #![deny(unsafe_code)]
 
 mod rules;

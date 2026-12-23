@@ -72,14 +72,27 @@ mod fake_daemon {
         }
 
         pub fn hello(&mut self, server_version: &str) {
-            let (hello, _) = self.line();
-            assert_eq!(hello["type"], "hello");
-            assert_eq!(hello["proto"], 1);
-            assert_eq!(hello["client"], "aspc");
-            self.send(
-                &json!({"type": "hello", "proto": 1, "min_proto": 1, "submission_tokens": true, "submission_fingerprints": true,
-                "server_version": server_version, "pid": 4242}),
+            self.hello_with_repro_env_guard(server_version, None);
+        }
+
+        pub fn hello_with_repro_env_guard(
+            &mut self,
+            server_version: &str,
+            repro_env_guard: Option<bool>,
+        ) {
+            let (hello, fds) = self.line();
+            assert_eq!(
+                hello,
+                json!({"type": "hello", "proto": 1, "client": "aspc", "client_version": env!("CARGO_PKG_VERSION")})
             );
+            assert!(fds.is_empty());
+            let mut reply = json!({"type": "hello", "proto": 1, "min_proto": 1,
+                "submission_tokens": true, "submission_fingerprints": true,
+                "server_version": server_version, "pid": 4242});
+            if let Some(flag) = repro_env_guard {
+                reply["repro_env_guard"] = json!(flag);
+            }
+            self.send(&reply);
         }
 
         /// Completes the hello exchange and returns the single request that follows it.
@@ -236,6 +249,60 @@ fn hello_range_excluding_the_client_exits_78() {
     assert_eq!(output.status.code(), Some(78), "{}", stderr(&output));
     assert_eq!(error_codes(&output), ["version_skew"]);
     assert_eq!(stdout(&output), "");
+}
+
+#[test]
+fn version_json_reports_the_daemons_repro_env_guard() {
+    let same = env!("CARGO_PKG_VERSION");
+    // A daemon built before the flag can report the client's own version.
+    for (version, hello_flag, expected) in [
+        ("0.0.9", Some(true), true),
+        ("0.0.9", None, false),
+        (same, Some(true), true),
+        (same, None, false),
+    ] {
+        let daemon = Daemon::start(vec![script(move |peer| {
+            peer.hello_with_repro_env_guard(version, hello_flag);
+        })]);
+        let output = daemon.aspc(&["version", "--json", "--no-local"]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{version} {hello_flag:?}: {}",
+            stderr(&output)
+        );
+        let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            printed,
+            json!({"type": "version", "client_version": env!("CARGO_PKG_VERSION"), "proto": 1,
+                "server_version": version, "server_pid": 4242, "repro_env_guard": expected}),
+            "daemon {version}, hello flag: {hello_flag:?}"
+        );
+    }
+}
+
+#[test]
+fn version_human_reports_the_daemons_repro_env_guard() {
+    for (hello_flag, expected) in [(Some(true), "yes"), (None, "not advertised")] {
+        let daemon = Daemon::start(vec![script(move |peer| {
+            peer.hello_with_repro_env_guard("0.0.9", hello_flag);
+        })]);
+        let output = daemon.aspc(&["version", "--no-local"]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{hello_flag:?}: {}",
+            stderr(&output)
+        );
+        assert_eq!(
+            stdout(&output),
+            format!(
+                "aspc {} · protocol 1\ndaemon 0.0.9 · pid 4242\nrepro refuses a missing environment: {expected}\n",
+                env!("CARGO_PKG_VERSION")
+            ),
+            "hello flag: {hello_flag:?}"
+        );
+    }
 }
 
 #[test]

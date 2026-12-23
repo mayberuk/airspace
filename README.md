@@ -19,6 +19,7 @@ just lint     # format check, clippy, cargo-deny, cargo-machete, comments gate
 just check    # lint and test
 ```
 
+`just test` needs `jq` on `PATH`.
 `just lint` needs `cargo-deny` and `cargo-machete` on `PATH`.
 
 ## Binaries
