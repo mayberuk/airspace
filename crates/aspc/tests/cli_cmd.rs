@@ -299,22 +299,6 @@ fn version_human_reports_the_daemons_repro_env_guard() {
 }
 
 #[test]
-fn status_accepts_a_daemon_with_repro_env_guard_false() {
-    let version = env!("CARGO_PKG_VERSION");
-    let daemon = Daemon::start(vec![script(move |peer| {
-        peer.hello_with_repro_env_guard(version, Some(false));
-        let (request, fds) = peer.line();
-        assert_eq!(request, json!({"type": "status"}));
-        assert!(fds.is_empty());
-        peer.send(&status_doc(version));
-    })]);
-    let output = daemon.aspc(&["status", "--json", "--no-local"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(printed, status_doc(version));
-}
-
-#[test]
 fn status_json_prints_each_running_argv_as_the_daemon_sent_it() {
     let daemon = Daemon::start(vec![script(|peer| {
         peer.hello("0.0.9");

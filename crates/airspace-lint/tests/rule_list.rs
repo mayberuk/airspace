@@ -14,14 +14,21 @@ fn ids_in_rule_source(source: &str) -> Result<Vec<String>, String> {
         .filter(|line| !line.starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
-    let ids: Vec<_> = body
+    let ids = body
         .split("=>")
         .skip(1)
-        .filter_map(|value| {
-            let (id, _) = value.trim_start().strip_prefix('"')?.split_once('"')?;
-            Some(id.to_owned())
+        .map(|value| {
+            let value = value.trim_start();
+            value
+                .strip_prefix('"')
+                .and_then(|rest| rest.split_once('"'))
+                .map(|(id, _)| id.to_owned())
+                .ok_or_else(|| {
+                    let arm = value.lines().next().unwrap_or_default();
+                    format!("rules.rs fn id(self) has an arm that is not a string literal: {arm}")
+                })
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     if ids.is_empty() {
         return Err("rules.rs fn id(self) has no string literal arms".to_owned());
     }
@@ -96,6 +103,22 @@ fn a_new_rule_arm_requires_a_list_entry() {
                 "new-rule is missing from rule-ids.txt. Add the rule to dp's catalog and to rule-ids.txt."
             ],
             "{new_arm}"
+        );
+    }
+}
+
+#[test]
+fn an_arm_that_is_not_a_string_literal_is_an_error() {
+    let last_arm = "Self::SleepSync => \"sleep-sync\",";
+    for new_arm in [
+        "Self::NewRule => NEW_RULE_ID,",
+        "Self::NewRule => { \"new-rule\" }",
+    ] {
+        let source = RULE_SOURCE.replace(last_arm, &format!("{last_arm}\n            {new_arm}"));
+        let error = ids_in_rule_source(&source).unwrap_err();
+        assert!(
+            error.starts_with("rules.rs fn id(self) has an arm that is not a string literal"),
+            "{new_arm}: {error}"
         );
     }
 }
