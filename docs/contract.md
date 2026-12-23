@@ -88,7 +88,7 @@ running a command directly. The state directory stays unchanged. Local-only comm
 
 | Verb | Synopsis | Does |
 |---|---|---|
-| run | `aspc run [--threads N or A..B] [--mem SIZE] [--label TEXT] [--fail-fast] [--id ID] [--no-preempt] [--no-fallback] [--report FILE] -- CMD ARGS...` | Queues CMD as one job, runs it with the caller's cwd, environment and stdio when admitted, exits with its status. Without `--threads` it asks for `1..8`, or `1..N` on a host with N < 8 available CPUs. |
+| run | `aspc run [--threads N or A..B] [--mem SIZE] [--label TEXT] [--fail-fast] [--id ID] [--no-preempt] [--no-fallback] [--report FILE] -- CMD ARGS...` | Queues CMD as one job, runs it with the caller's cwd, environment and stdio when admitted, exits with its status. Without `--threads` it asks for `1..8`, or `1..N` on a host with N < 8 available CPUs. `--mem` states the memory CMD needs and, under cgroup enforcement, limits it (see Memory limit of a run). |
 | gate | `aspc gate [NAME] [--repo DIR] [--step ID]... [--base REV] [--env K=V]... [--env-file FILE] [--fail-fast] [--deadline DUR] [--guard write or report or off] [--print-logs failed or all or none] [--label TEXT] [--client NAME] [--no-local] [--report FILE] [-- CMD ARGS...]` | Runs gate NAME of the repo's `airspace.toml`. CMD is the fallback single step used when the repo has no `airspace.toml` or does not declare NAME. |
 | attach | `aspc attach (ID or --submission-token TOKEN) [--report FILE]` | Re-attaches to a queued, running or finished request; same output and exit codes as the original verb. A `run` request re-attaches with the new caller's stdio. |
 | cancel | `aspc cancel ID` | Cancels a request; running jobs are stopped. |
@@ -188,7 +188,7 @@ exit 69 because they need a running daemon. With no daemon, `aspc status --line`
 | 70 | `internal` | An airspace bug, an unreadable state directory, or a daemon error code with no explicit CLI mapping, including `forbidden` and `token_required` (see the note below). |
 | 70 | `lint_unknown` | A test file could not be checked, or an older plan lacks the untracked lint verdict needed to confirm a pass. |
 | 70 | `result_truncated` | A reply exceeded the socket frame limit. For a gate with `--guard write`, the proposals remain in the ledger and the serial lane was not updated. For a read-only query such as `gate_detail` or `history`, nothing changed; narrow the query. |
-| 71 | `resource_interrupted` | The gate failed only through resource interruptions (a memory cap hit twice, a setup hook failure), never through a test failure. |
+| 71 | `resource_interrupted` | The gate failed only through resource interruptions (a memory cap hit twice, a setup hook failure), never through a test failure; or a `run` was stopped for memory. |
 | 72 | `outcome_unknown` | The operation may have taken effect and its outcome could not be confirmed. |
 | 75 | `queued` | `--fail-fast` and the request could not start; the id is on stdout. |
 | 76 | `preempted` | A `run` job was stopped for host pressure; it is not re-run. |
@@ -417,6 +417,7 @@ still unobserved), `age_limit` (held so an older entry past `backfill_age_limit`
   `{"ts","threads","busy_avg","busy_max","mem_total","mem_available_min","psi_mem_some_avg60","running","queued","mode","enforcement"}`.
 - `decisions.jsonl` (memory model D trace):
   `{"ts","kind":"admit|pause|resume|stop|cap","job","would":"admit|wait|pause|resume|stop","enforced":false,"mem_available","cushion","growth_sum","estimate","psi_some","psi_full","detail"}`.
+  `enforced` repeats `memory.mode`; the `cap` row of a `run` with `--mem` is applied in either mode.
 - In `waits.jsonl` and `utilisation.jsonl` the `mode` value is the active profile's name.
 
 ## airspace.toml (schema version 1)
@@ -496,7 +497,16 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   `cpu.weight = 100 × granted threads` (capped at 10000); when the active profile keeps CPUs, a CPU
   affinity excluding them; stdout and stderr to the shard log; stdin `/dev/null`. Under cgroup
   enforcement with `memory.mode = "enforce"`, the leaf also gets a `memory.max` cap; in shadow mode
-  no memory limit is written.
+  a shard gets no memory limit, whatever size its step states.
+- Memory limit of a run: under cgroup enforcement, `aspc run --mem SIZE` gives the job's leaf
+  `memory.max` = SIZE plus `cap_margin` (at least `cap_margin_min`), never above RAM minus the active
+  profile's `margin`, with `memory.swap.max = 0` and `memory.oom.group = 1`. This holds in shadow and
+  enforce mode alike, and past peaks do not change it. A run stopped for memory exits 71, is not
+  started again, and reports a `reason` beginning `memory_cap:` that names the limit and SIZE. A run
+  without `--mem` gets a limit only in enforce mode, from its estimate. `--mem` limits nothing when
+  enforcement is `advisory` (see `status`; no warning is printed), when no daemon answers, or in a
+  `run` nested inside an airspace job; the last two warn on stderr. Processes CMD moves to another
+  cgroup (`systemd-run --scope`) leave the limit.
 - Setup hooks run once per instance, before the first shard leasing it, with `{name}` set to the
   instance name; a pooled instance is reused by later shards of any gate of the same repo with the
   same gate environment (`--env`, `--env-file`), since its setup ran with that environment. An idle

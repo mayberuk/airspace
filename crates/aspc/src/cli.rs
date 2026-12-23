@@ -121,6 +121,7 @@ pub struct RunArgs {
     /// Threads as N or A..B.
     #[arg(long, value_name = "N|A..B")]
     pub threads: Option<String>,
+    /// Memory CMD needs, such as 8GiB; above it plus a margin the daemon's cgroup limit kills CMD.
     #[arg(long, value_name = "SIZE")]
     pub mem: Option<String>,
     #[arg(long, value_name = "TEXT")]

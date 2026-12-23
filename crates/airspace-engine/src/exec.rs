@@ -15,7 +15,9 @@ use airspace_host::{
     CgroupUsage, ExitRecord, JobStdio, LeafSettings, MemoryLimits, Signal, SpawnRequest, StartToken,
 };
 use airspace_memory::{Estimate, Growth, Usage, estimate, retry_allowed, retry_estimate};
-use airspace_model::{JobId, JobKind, JobSpec, MemoryMode, class_key_for, fingerprint};
+use airspace_model::{
+    JobId, JobKind, JobSpec, MemoryMode, class_key_for, fingerprint, format_size,
+};
 use airspace_proto::{EnforcementState, Outcome, ShardState};
 use airspace_provision::{Acquire, Hook, HookOutput, InstanceRecord, SetupResult, Teardown};
 use airspace_sched::{Candidate, Grant, Lease, ResourceUse};
@@ -28,6 +30,9 @@ use serde::{Deserialize, Serialize};
 use crate::engine::{elapsed, millis};
 use crate::requests::{MISSING_ENV, safe_component};
 use crate::{Engine, EngineError, Stdio};
+
+/// Opens the reason of a run stopped by the limit its stated size set.
+const STATED_LIMIT_REASON: &str = "memory_cap:";
 
 pub(crate) struct Job {
     pub(crate) spec: JobSpec,
@@ -217,6 +222,11 @@ pub(crate) struct SetupRecord {
     pub(crate) leaf: Option<String>,
     pub(crate) exit: PathBuf,
     pub(crate) started: Timestamp,
+}
+
+/// A gate step's `mem_bytes` is its declared scheduling prior, so only a run's is a limit.
+fn stated_limit_size(spec: &JobSpec) -> Option<u64> {
+    spec.mem_bytes.filter(|_| spec.kind == JobKind::Run)
 }
 
 impl Engine {
@@ -466,13 +476,15 @@ impl Engine {
             .map(|shard| self.duration_estimate(job, shard));
         let mut cap = None;
         let leaf_settings = if self.enforcement.doc.state == EnforcementState::Cgroup {
-            let memory = if self.deps.config.memory.mode == MemoryMode::Enforce {
-                let verdict = self.memory.cap(
-                    id,
-                    &self.job_estimate(job),
-                    self.snapshot.mem_total,
-                    self.time.ms,
-                );
+            let stated = stated_limit_size(&job.spec);
+            let memory = if stated.is_some() || self.deps.config.memory.mode == MemoryMode::Enforce
+            {
+                let mut estimate = self.job_estimate(job);
+                // The caller's limit follows the size they gave, not what earlier runs peaked at.
+                estimate.bytes = stated.unwrap_or(estimate.bytes);
+                let verdict = self
+                    .memory
+                    .cap(id, &estimate, self.snapshot.mem_total, self.time.ms);
                 cap = Some(verdict.bytes);
                 Some((
                     MemoryLimits {
@@ -1024,6 +1036,12 @@ impl Engine {
             return Ok(ProcessState::Finished(Some(exit)));
         }
         if !self.same_process(running)? {
+            // The OOM killer takes the shim with its group, possibly after the reading above.
+            if stated_limit_size(&self.jobs[id].spec).is_some()
+                && let Some((usage, _)) = self.observe_process(running)?
+            {
+                running.oom_kills = running.oom_kills.max(usage.events_oom_kill);
+            }
             return Ok(ProcessState::Finished(
                 self.deps.spawner.read_exit(&running.exit)?,
             ));
@@ -1218,12 +1236,12 @@ impl Engine {
             peak = peak.max(exit.max_rss_kib.saturating_mul(1024));
         }
         let (outcome, code, shard_outcome, reason) = self.classify_job(job, stop, exit, failure);
-        let missing = reason
+        let told = reason
             .as_deref()
-            .filter(|r| *r == MISSING_ENV)
+            .filter(|r| *r == MISSING_ENV || r.starts_with(STATED_LIMIT_REASON))
             .map(str::to_owned);
         self.append(LedgerRecord::JobFinished {
-            reason: missing.clone(),
+            reason: told.clone(),
             ts: finished_at,
             job: id.clone(),
             outcome,
@@ -1264,7 +1282,7 @@ impl Engine {
         job.running = None;
         job.reservation = None;
         job.finished = Some(Finished {
-            reason: missing,
+            reason: told,
             at: finished_at,
             code,
             outcome,
@@ -1413,12 +1431,16 @@ impl Engine {
                 InterruptKind::Setup
             };
             let shard = ShardOutcome::Interrupted { kind, detail };
-            return (
-                Outcome::ResourceInterrupted,
-                71,
-                shard,
-                Some("memory_cap".into()),
-            );
+            let reason = match (stated_limit_size(&job.spec), job.cap) {
+                (Some(stated), Some(cap)) => format!(
+                    "{STATED_LIMIT_REASON} the kernel killed this run for memory; its limit was \
+                     {} (stated --mem {}); to allow more, run it again with a larger --mem SIZE",
+                    format_size(cap),
+                    format_size(stated)
+                ),
+                _ => "memory_cap".into(),
+            };
+            return (Outcome::ResourceInterrupted, 71, shard, Some(reason));
         }
         let Some(exit) = exit else {
             let detail = "shim disappeared without an exit record".to_owned();
