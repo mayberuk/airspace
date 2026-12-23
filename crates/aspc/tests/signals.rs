@@ -1282,7 +1282,8 @@ fn a_different_daemon_uid_is_refused_before_hello() {
     {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    // The namespaced uid must traverse every parent, and an airspace job's TMPDIR is 0700.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let path = dir.path();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     let socket = UnixListener::bind(path.join("sock")).unwrap();
