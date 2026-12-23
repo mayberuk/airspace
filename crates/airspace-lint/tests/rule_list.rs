@@ -22,6 +22,10 @@ fn ids_in_rule_source(source: &str) -> Result<Vec<String>, String> {
             value
                 .strip_prefix('"')
                 .and_then(|rest| rest.split_once('"'))
+                .filter(|(_, after)| {
+                    let after = after.trim_start();
+                    after.is_empty() || after.starts_with([',', '}'])
+                })
                 .map(|(id, _)| id.to_owned())
                 .ok_or_else(|| {
                     let arm = value.lines().next().unwrap_or_default();
@@ -113,6 +117,7 @@ fn an_arm_that_is_not_a_string_literal_is_an_error() {
     for new_arm in [
         "Self::NewRule => NEW_RULE_ID,",
         "Self::NewRule => { \"new-rule\" }",
+        "Self::NewRule => \"sleep-sync\".trim_end_matches(\"-sync\"),",
     ] {
         let source = RULE_SOURCE.replace(last_arm, &format!("{last_arm}\n            {new_arm}"));
         let error = ids_in_rule_source(&source).unwrap_err();
