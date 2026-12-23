@@ -271,8 +271,9 @@ the current attempt. A prior attempt with the same token could still be running.
   with different versions are allowed. The CLI requires both `submission_tokens: true` and
   `submission_fingerprints: true` before sending an operation. Older protocol 1 clients
   ignore these fields and may omit tokens.
-  `repro_env_guard` is true when the daemon refuses a repro whose original environment it no longer
-  holds, and the CLI accepts replies from older daemons that omit the flag.
+  A true `repro_env_guard` advertises that the daemon refuses a repro whose original environment it
+  no longer holds. A false or omitted flag does not mean the daemon lacks that refusal, and the CLI
+  accepts replies from older daemons that omit the flag.
 - Requests:
   - Each of `submit_run`, `submit_gate`, `submit_repro` and `serial_prove` takes a
     `submission_token` string. The ledger stores it alongside the request id and a fingerprint.

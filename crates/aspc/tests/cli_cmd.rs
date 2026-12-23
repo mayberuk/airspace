@@ -283,7 +283,7 @@ fn version_json_reports_the_daemons_repro_env_guard() {
 
 #[test]
 fn version_human_reports_the_daemons_repro_env_guard() {
-    for (hello_flag, expected) in [(Some(true), "yes"), (None, "no")] {
+    for (hello_flag, expected) in [(Some(true), "yes"), (None, "not advertised")] {
         let daemon = Daemon::start(vec![script(move |peer| {
             peer.hello_with_repro_env_guard("0.0.9", hello_flag);
         })]);

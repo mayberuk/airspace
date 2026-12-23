@@ -724,7 +724,11 @@ pub fn version(ctx: &Ctx) -> Done {
         match daemon {
             Some((version, pid, repro_env_guard)) => {
                 println!("daemon {version} · pid {pid}");
-                let guard = if repro_env_guard { "yes" } else { "no" };
+                let guard = if repro_env_guard {
+                    "yes"
+                } else {
+                    "not advertised"
+                };
                 println!("repro refuses a missing environment: {guard}");
             }
             None => println!("daemon unreachable at {}", ctx.socket.display()),
