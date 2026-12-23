@@ -253,23 +253,30 @@ fn hello_range_excluding_the_client_exits_78() {
 
 #[test]
 fn version_json_reports_the_daemons_repro_env_guard() {
-    for (hello_flag, expected) in [(Some(true), true), (None, false)] {
+    let same = env!("CARGO_PKG_VERSION");
+    // A daemon built before the flag can report the client's own version.
+    for (version, hello_flag, expected) in [
+        ("0.0.9", Some(true), true),
+        ("0.0.9", None, false),
+        (same, Some(true), true),
+        (same, None, false),
+    ] {
         let daemon = Daemon::start(vec![script(move |peer| {
-            peer.hello_with_repro_env_guard("0.0.9", hello_flag);
+            peer.hello_with_repro_env_guard(version, hello_flag);
         })]);
         let output = daemon.aspc(&["version", "--json", "--no-local"]);
         assert_eq!(
             output.status.code(),
             Some(0),
-            "{hello_flag:?}: {}",
+            "{version} {hello_flag:?}: {}",
             stderr(&output)
         );
         let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(
             printed,
             json!({"type": "version", "client_version": env!("CARGO_PKG_VERSION"), "proto": 1,
-                "server_version": "0.0.9", "server_pid": 4242, "repro_env_guard": expected}),
-            "hello flag: {hello_flag:?}"
+                "server_version": version, "server_pid": 4242, "repro_env_guard": expected}),
+            "daemon {version}, hello flag: {hello_flag:?}"
         );
     }
 }
