@@ -193,6 +193,17 @@ fn a_size_that_is_not_round_is_told_in_whole_mebibytes() {
 }
 
 #[test]
+fn without_a_stated_size_a_counted_kill_outranks_the_exit_record() {
+    let sim = sim("enforce");
+    let mut engine = sim.open();
+    let (_, events) = start_run(&sim, &mut engine, None);
+    script_events(&sim, &[OWN_LIMIT_KILL]);
+    sim.finish(1000, 0);
+    sim.tick(&mut engine, 100);
+    assert_eq!(finished(&events), (Outcome::ResourceInterrupted, 71, None));
+}
+
+#[test]
 fn a_command_that_ended_before_the_kill_keeps_its_status() {
     let sim = sim("shadow");
     let mut engine = sim.open();
