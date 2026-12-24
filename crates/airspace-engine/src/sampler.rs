@@ -1,12 +1,16 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use airspace_host::{CpuTimes, Pressure};
-use airspace_model::HostSnapshot;
+use airspace_model::{HostSnapshot, WaitReason};
 
 use crate::engine::{Time, millis};
 use crate::{Engine, EngineDeps, EngineError};
 
 type CpuReading = (u64, BTreeMap<u32, CpuTimes>);
+
+/// The most one sample may add to the idle-while-waiting time, so that a suspended machine or a
+/// stalled daemon cannot claim hours of it.
+const MAX_SAMPLE_GAP_MS: u64 = 5_000;
 
 #[derive(Default)]
 pub(crate) struct Sampler {
@@ -16,6 +20,9 @@ pub(crate) struct Sampler {
     busy_sum: f64,
     busy_max: f64,
     mem_min: Option<u64>,
+    previous_sample_ms: Option<u64>,
+    idle_waiting_ms: u64,
+    idle_waiting_thread_ms: u64,
 }
 
 impl Sampler {
@@ -61,7 +68,32 @@ impl Sampler {
 }
 
 impl Engine {
+    fn record_idle_waiting(&mut self) {
+        let gap = self
+            .sampler
+            .previous_sample_ms
+            .replace(self.time.ms)
+            .map_or(0, |previous| {
+                self.time.ms.saturating_sub(previous).min(MAX_SAMPLE_GAP_MS)
+            });
+        let idle = self
+            .scheduler
+            .available(&self.snapshot, &self.controls, &self.sched_running())
+            .free_threads;
+        let for_a_thread = WaitReason::Cpu.code();
+        if idle > 0
+            && self
+                .queue()
+                .iter()
+                .any(|entry| entry.reason == for_a_thread)
+        {
+            self.sampler.idle_waiting_ms += gap;
+            self.sampler.idle_waiting_thread_ms += gap * u64::from(idle);
+        }
+    }
+
     pub(crate) fn record_utilisation(&mut self) -> Result<(), EngineError> {
+        self.record_idle_waiting();
         let sampler = &mut self.sampler;
         let busy: f64 = self.snapshot.cpu_busy.values().sum();
         sampler.busy_max = sampler.busy_max.max(busy);
@@ -78,13 +110,17 @@ impl Engine {
         {
             return Ok(());
         }
+        let queued = self.queue().len();
+        let sampler = &mut self.sampler;
         self.utilisation_log.append(&serde_json::json!({
             "ts": self.time.wall, "threads": self.facts.threads,
             "busy_avg": sampler.busy_sum / f64::from(sampler.samples), "busy_max": sampler.busy_max,
             "mem_total": self.snapshot.mem_total, "mem_available_min": sampler.mem_min,
             "psi_mem_some_avg60": self.pressure.memory.some.map(|line| line.avg60),
             "running": self.jobs.values().filter(|job| job.running.is_some()).count(),
-            "queued": self.jobs.values().filter(|job| job.reservation.is_none()).count(),
+            "queued": queued,
+            "idle_waiting_ms": sampler.idle_waiting_ms,
+            "idle_waiting_thread_ms": sampler.idle_waiting_thread_ms,
             "mode": self.controls.active.name, "enforcement": self.enforcement.doc.state,
         }))?;
         sampler.elapsed = self.time.ms;
@@ -92,6 +128,8 @@ impl Engine {
         sampler.busy_sum = 0.0;
         sampler.busy_max = 0.0;
         sampler.mem_min = None;
+        sampler.idle_waiting_ms = 0;
+        sampler.idle_waiting_thread_ms = 0;
         Ok(())
     }
 }

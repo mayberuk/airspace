@@ -385,6 +385,8 @@ struct Utilisation {
     ts: Timestamp,
     threads: u32,
     busy_avg: f64,
+    idle_waiting_ms: Option<u64>,
+    idle_waiting_thread_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -392,6 +394,8 @@ struct Hour {
     last: Option<(Timestamp, u32)>,
     busy_sum: f64,
     samples: f64,
+    /// Milliseconds and thread-milliseconds.
+    idle_waiting: Option<(u64, u64)>,
 }
 
 impl Hour {
@@ -401,6 +405,11 @@ impl Hour {
         }
         self.busy_sum += row.busy_avg;
         self.samples += 1.0;
+        if let Some((ms, thread_ms)) = row.idle_waiting_ms.zip(row.idle_waiting_thread_ms) {
+            let total = self.idle_waiting.get_or_insert_default();
+            total.0 = total.0.saturating_add(ms);
+            total.1 = total.1.saturating_add(thread_ms);
+        }
     }
 
     fn finish(self, bucket: i128, holds: &[Hold], period: &Period) -> HourlyUse {
@@ -420,6 +429,8 @@ impl Hour {
             threads,
             busy_avg: self.busy_sum / self.samples,
             held_avg: held_seconds / seconds(to - from),
+            idle_waiting_ms: self.idle_waiting.map(|(ms, _)| ms),
+            idle_waiting_thread_ms: self.idle_waiting.map(|(_, thread_ms)| thread_ms),
         }
     }
 }
@@ -454,6 +465,11 @@ fn memory_history(scan: Scan, state: &Path, period: &Period) -> Result<HistoryMe
     let mut waited_starts = 0;
     let mut paused_starts = 0;
     let mut stops = Vec::new();
+    let mut shadow_paused_starts = 0;
+    // A job that shadow mode leaves alone is decided again on later samples, so jobs are counted
+    // rather than rows.
+    let mut shadow_waited = BTreeSet::new();
+    let mut shadow_stopped = BTreeSet::new();
     let mut latest = None;
     visit_logs::<Decision>(scan, state, "decisions.jsonl", |row| {
         if !period.contains(&row.ts) {
@@ -464,6 +480,9 @@ fn memory_history(scan: Scan, state: &Path, period: &Period) -> Result<HistoryMe
             latest = Some((row.ts, row.enforced));
         }
         match row.would.as_str() {
+            "wait" if !row.enforced => shadow_waited.extend(row.job),
+            "pause" if !row.enforced => shadow_paused_starts += 1,
+            "stop" if !row.enforced => shadow_stopped.extend(row.job),
             "wait" => waited_starts += 1,
             "pause" => paused_starts += 1,
             "stop" => {
@@ -495,5 +514,8 @@ fn memory_history(scan: Scan, state: &Path, period: &Period) -> Result<HistoryMe
         paused_starts,
         waited_starts,
         stops: stops.into_iter().map(|(_, stop)| stop).collect(),
+        shadow_paused_starts: Some(shadow_paused_starts),
+        shadow_waited_starts: Some(shadow_waited.len() as u64),
+        shadow_stops: Some(shadow_stopped.len() as u64),
     })
 }

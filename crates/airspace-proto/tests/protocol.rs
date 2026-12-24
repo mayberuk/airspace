@@ -683,6 +683,36 @@ fn history_preserves_summary_and_series() {
         Message::Response(Response::History(_))
     ));
     assert_extensions(&history, &["", "/gates", "/hourly/0", "/memory/stops/0"]);
+
+    let mut counted = history.clone();
+    counted["hourly"][0]["idle_waiting_ms"] = json!(0);
+    counted["hourly"][0]["idle_waiting_thread_ms"] = json!(4_294_967_296_u64);
+    counted["memory"]["shadow_paused_starts"] = json!(2);
+    counted["memory"]["shadow_waited_starts"] = json!(0);
+    counted["memory"]["shadow_stops"] = json!(3);
+    assert_extensions(&counted, &["", "/hourly/0", "/memory"]);
+    for (document, hour, shadow) in [
+        (&history, [None, None], [None, None, None]),
+        (
+            &counted,
+            [Some(0), Some(4_294_967_296)],
+            [Some(2), Some(0), Some(3)],
+        ),
+    ] {
+        let Message::Response(Response::History(doc)) = round_trip(document) else {
+            panic!("expected a history response");
+        };
+        let row = &doc.hourly[0];
+        assert_eq!([row.idle_waiting_ms, row.idle_waiting_thread_ms], hour);
+        assert_eq!(
+            [
+                doc.memory.shadow_paused_starts,
+                doc.memory.shadow_waited_starts,
+                doc.memory.shadow_stops
+            ],
+            shadow
+        );
+    }
 }
 
 #[test]

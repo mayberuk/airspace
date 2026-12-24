@@ -577,7 +577,7 @@ fn history_fixture(fixture: &Fixture) -> (Timestamp, Timestamp, PathBuf) {
     write_rows(
         &fixture.path("state/utilisation.jsonl"),
         &[
-            json!({"ts":ts,"threads":4,"busy_avg":2.0}),
+            json!({"ts":ts,"threads":4,"busy_avg":2.0,"idle_waiting_ms":1_800_000,"idle_waiting_thread_ms":5_400_000}),
             json!({"ts":old,"threads":4,"busy_avg":4.0}),
         ],
     );
@@ -588,6 +588,8 @@ fn history_fixture(fixture: &Fixture) -> (Timestamp, Timestamp, PathBuf) {
     write_rows(
         &fixture.path("state/decisions.jsonl"),
         &[
+            json!({"ts":ts,"would":"stop","enforced":false,"job":"j-8"}),
+            json!({"ts":ts,"would":"stop","enforced":false,"job":"j-8"}),
             json!({"ts":ts,"would":"pause","enforced":true}),
             json!({"ts":ts,"would":"wait","enforced":true}),
             json!({"ts":ts,"would":"stop","enforced":true,"job":"j-7","repo":repo,"step":"test","bytes":2_147_483_648_u64}),
@@ -606,13 +608,17 @@ fn report_uses_the_requested_window_and_all_history_sections_without_a_daemon() 
     let wants = format!(
         concat!(
             "gates  1 · 2s with airspace · 1s one at a time\n",
-            "hourly use (UTC)\nheld windows  1\n  build  2 thr  {} → {}\n",
+            "hourly use (UTC)\n",
+            "idle while waiting  0.50 h · 1.50 thread-hours · data for 1 hour of 7 days\n",
+            "  {}  0.50 h · 1.50 thread-hours\n",
+            "held windows  1\n  build  2 thr  {} → {}\n",
             "waiting per day (UTC)\n  {}  5s · hold 5s\n",
             "slowest units\n  project  test  alpha  1s median · 1 runs\n",
             "memory model  enforce · 1/7 days recorded · 1 paused · 1 waited · 1 stopped\n",
-            "  {}  j-7  project  test  2.0G\n"
+            "  {}  j-7  project  test  2.0G\n",
+            "  would have stopped 1 job (shadow)\n"
         ),
-        ts, finish, day, ts
+        hour, ts, finish, day, ts
     );
     let state = format!("state  {}", fixture.path("state").display());
     let listener = fixture.listen();
@@ -669,11 +675,13 @@ fn report_uses_the_requested_window_and_all_history_sections_without_a_daemon() 
     assert_eq!(
         doc,
         json!({"type":"history","days":7,"gates":{"count":1,"wall_ms":2000,"one_at_a_time_ms":1000},
-        "hourly":[{"hour":hour,"threads":4,"busy_avg":2.0,"held_avg":2.0 / 60.0}],
+        "hourly":[{"hour":hour,"threads":4,"busy_avg":2.0,"held_avg":2.0 / 60.0,
+            "idle_waiting_ms":1_800_000,"idle_waiting_thread_ms":5_400_000}],
         "held_windows":[{"purpose":"build","threads":2,"from":ts,"to":finish}],
         "waiting_per_day":[{"day":day,"waited_ms":5000,"by_reason":{"hold":5000}}],
         "slowest_units":[{"repo":repo,"step":"test","unit":"alpha","median_ms":1000,"runs":1}],
         "memory":{"mode":"enforce","days_recorded":1,"days_required":7,"paused_starts":1,"waited_starts":1,
+            "shadow_paused_starts":0,"shadow_waited_starts":0,"shadow_stops":1,
             "stops":[{"ts":ts,"repo":repo,"step":"test","job":"j-7","bytes":2_147_483_648_u64}]}})
     );
     let output = fixture.output(&["report", "--days", "0", "--json"]);
@@ -684,7 +692,15 @@ fn report_uses_the_requested_window_and_all_history_sections_without_a_daemon() 
         json!({"type":"history","from":doc["to"],"to":doc["to"],"days":0,
         "gates":{"count":0,"wall_ms":0,"one_at_a_time_ms":0},
         "hourly":[],"held_windows":[],"waiting_per_day":[],"slowest_units":[],
-        "memory":{"mode":"shadow","days_recorded":0,"days_required":7,"paused_starts":0,"waited_starts":0,"stops":[]}})
+        "memory":{"mode":"shadow","days_recorded":0,"days_required":7,"paused_starts":0,"waited_starts":0,"stops":[],
+            "shadow_paused_starts":0,"shadow_waited_starts":0,"shadow_stops":0}})
+    );
+    let output = fixture.output(&["report", "--days", "0"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("\nidle while waiting  no samples\nheld windows  0\n"),
+        "{text}"
     );
 }
 
@@ -798,7 +814,8 @@ fn report_json_accepts_the_largest_day_count() {
         json!({"type":"history","from":Timestamp::MIN,"to":doc["to"],"days":4_294_967_295_u32,
         "gates":{"count":0,"wall_ms":0,"one_at_a_time_ms":0},
         "hourly":[],"held_windows":[],"waiting_per_day":[],"slowest_units":[],
-        "memory":{"mode":"shadow","days_recorded":0,"days_required":7,"paused_starts":0,"waited_starts":0,"stops":[]}})
+        "memory":{"mode":"shadow","days_recorded":0,"days_required":7,"paused_starts":0,"waited_starts":0,"stops":[],
+            "shadow_paused_starts":0,"shadow_waited_starts":0,"shadow_stops":0}})
     );
 }
 

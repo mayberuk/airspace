@@ -1079,6 +1079,13 @@ pub struct HourlyUse {
     pub threads: u32,
     pub busy_avg: f64,
     pub held_avg: f64,
+    /// Time a thread was idle and allowed while a request waited only for a thread. Absent when
+    /// no row in the hour recorded it, which is not the same as zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_waiting_ms: Option<u64>,
+    /// The same time summed over each idle thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_waiting_thread_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1110,9 +1117,19 @@ pub struct HistoryMemory {
     pub mode: MemoryMode,
     pub days_recorded: u32,
     pub days_required: u32,
+    /// Carried out, as are `waited_starts` and `stops`.
     pub paused_starts: u64,
     pub waited_starts: u64,
     pub stops: Vec<MemoryStop>,
+    /// Pauses that shadow mode recorded and did not carry out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_paused_starts: Option<u64>,
+    /// Jobs that shadow mode would have made wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_waited_starts: Option<u64>,
+    /// Jobs that shadow mode would have stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_stops: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
