@@ -326,8 +326,10 @@ struct State {
     holder: HolderState,
     /// One sentence on `holder`, for the reason shown to people.
     detail: String,
-    /// The holder's folder, once one was opened. Reading it is always safe; writing needs `lock`.
+    /// The holder's folder, once one was opened. Only for reading: it may have failed a check.
     groups: Option<CgroupFs>,
+    /// The last folder that passed every check, the only one of the two to write through.
+    verified: Option<CgroupFs>,
     /// What the last answer said about the holder's group.
     group: Group,
     /// Held from the first moment this process is known to be the service's daemon.
@@ -397,6 +399,7 @@ impl HolderGroups {
                 holder: HolderState::Unknown,
                 detail: format!("systemd has not answered about {holder_unit} yet"),
                 groups: None,
+                verified: None,
                 group: Group::Unknown,
                 lock: None,
                 adopted: BTreeMap::new(),
@@ -445,10 +448,13 @@ impl HolderGroups {
             Some(Adopted::Open(groups)) => Ok(groups.clone()),
             Some(Adopted::Gone) => Err(HostError::io(name, io::ErrorKind::NotFound.into())),
             Some(Adopted::Refused(reason)) => Err(HostError::NoHolder(reason.clone())),
-            None => state
-                .groups
-                .clone()
-                .ok_or_else(|| HostError::NoHolder(state.detail.clone())),
+            None => if write {
+                &state.verified
+            } else {
+                &state.groups
+            }
+            .clone()
+            .ok_or_else(|| HostError::NoHolder(state.detail.clone())),
         }
     }
 }
@@ -614,6 +620,9 @@ impl Shared {
                 state.detail = seen.detail;
                 state.group = seen.group;
                 state.limits = seen.limits;
+                if matches!(state.holder, HolderState::Ready(_)) {
+                    state.verified.clone_from(&seen.groups);
+                }
                 if seen.groups.is_some() {
                     state.groups = seen.groups;
                 }

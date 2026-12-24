@@ -1739,10 +1739,11 @@ impl Engine {
             };
             return (outcome, code, shard, Some(detail));
         }
-        // A stated limit or a ceiling kills the whole group with SIGKILL, so a command that ended any
-        // other way had already ended, or outlived a kill in a group nested inside its own.
-        let ended_itself =
-            exit.is_some_and(|exit| exit.signal != Some(Signal::KILL.as_raw())) && limited(job);
+        // A group without a cap counts kills the job did not ask for. A stated limit or a ceiling
+        // kills the whole group with SIGKILL, so a command that ended otherwise outlived that kill.
+        let ended_itself = exit.is_some_and(|exit| {
+            job.cap.is_none() || limited(job) && exit.signal != Some(Signal::KILL.as_raw())
+        });
         if let Some(running) = job
             .running
             .as_ref()
