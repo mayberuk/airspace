@@ -342,6 +342,7 @@ impl Engine {
             stop: None,
             adopted: true,
             oom_kills: 0,
+            limit_ooms: 0,
         };
         if self.deps.spawner.read_exit(&process.exit)?.is_none() && self.same_process(&process)? {
             self.recovered_setups.insert(instance.to_owned(), process);
@@ -406,7 +407,11 @@ impl Engine {
                     Some(exit) => Some(exit),
                     None => self.deps.spawner.read_exit(&process.exit)?,
                 };
-                self.finish_process(&id, exit.as_ref(), None)?;
+                let failure = match exit {
+                    Some(_) => None,
+                    None => self.read_unwatched_group(&id),
+                };
+                self.finish_process(&id, exit.as_ref(), failure)?;
             }
         }
         Ok(())
@@ -580,6 +585,7 @@ impl Engine {
             stop: None,
             adopted: true,
             oom_kills: 0,
+            limit_ooms: 0,
         });
         job.reservation = Some(Candidate {
             job: id.clone(),

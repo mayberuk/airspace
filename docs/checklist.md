@@ -189,7 +189,7 @@ decision for this rule is listed below.
 | Learned peaks | `crates/airspace-memory/src/estimate.rs` | `tail_is_the_ninety_fifth_percentile_with_percent_margin` | met |
 | Durable ledger and reconcile | `crates/airspace-store/src/ledger.rs`, `crates/airspace-engine/src/reconcile.rs` | `reopen_preserves_order_and_duplicates`; `reconcile_releases_admission_after_thirty_seconds` | met |
 | Process identity by start token | `crates/airspace-host/src/procfs.rs` | `foreign_boot_or_recycled_token_reports_lost_and_never_signals` | met |
-| Hard memory ceiling with systemd-oomd, for jobs | `crates/airspace-host/src/cgroup.rs` (writes `memory.max` only in enforce mode, from `crates/airspace-engine/src/exec.rs`) | `a_leaf_with_memory_limits_also_gets_max_swap_max_and_oom_group` (`crates/airspace-host/tests/cgroupfs.rs`); `model_cap_decision_is_enforced_in_enforce_mode` (`crates/airspace-memory/tests/caps.rs`) | **deferred**: see below |
+| Hard memory ceiling with systemd-oomd, for jobs | `crates/airspace-host/src/cgroup.rs` (writes `memory.max` for a run with `--mem`, and for every job in enforce mode, from `crates/airspace-engine/src/exec.rs`) | `a_leaf_with_memory_limits_also_gets_max_swap_max_and_oom_group` (`crates/airspace-host/tests/cgroupfs.rs`); `model_cap_decision_is_enforced_in_enforce_mode` (`crates/airspace-memory/tests/caps.rs`) | **deferred**: see below |
 | Agents never stopped | by construction (see rule 3) | none | by design |
 | CPU-history sampler | `crates/airspace-engine/src/sampler.rs` (`record_utilisation` writes `utilisation.jsonl`, log opened in `engine.rs`); `crates/airspace-store/src/history.rs` (reads it) | `seven_days_roll_up_utc_thread_use_and_hold_windows` covers the read side | **partial**: no test checks the write cadence |
 | Status and queue commands | `crates/airspace-engine/src/views.rs`, `crates/aspc/src/render.rs` | `status_json_prints_each_running_argv_as_the_daemon_sent_it`; `queue_and_why_answer_from_the_in_process_engine`; `status_and_queue_answer_their_documents_with_the_queued_request` (`crates/airspace-server/tests/server.rs`) | met |
@@ -217,7 +217,8 @@ covered by `a_lease_adopted_after_restart_survives_orphan_cleanup_and_is_torn_do
 Unmet: items the code does not meet, or meets only in part, for a decision.
 
 1. **Deferred: hard per-job memory ceiling with systemd-oomd.** The cgroup `memory.max` cap is
-   written only when `memory.mode = "enforce"` (`crates/airspace-engine/src/exec.rs`). The unit file
+   written for a `run` with `--mem`, and for other jobs only when `memory.mode = "enforce"`
+   (`crates/airspace-engine/src/exec.rs`; `crates/airspace-engine/tests/sim_limits.rs`). The unit file
    sets no `ManagedOOM*` option, which `packaging/tests/install-dry-run.sh` asserts. `aspc doctor`
    has a `systemd-oomd` row (`crates/aspc/src/render.rs:680`). Proposed: waive until memory
    enforcement is switched on.

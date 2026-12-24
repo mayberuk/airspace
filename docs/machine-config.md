@@ -124,7 +124,7 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `start_charge`: how long a started job's threads count against idle before its usage is measured.
 
 ### `[memory]`
-- `mode`: `shadow` records memory decisions only; `enforce` makes them and adds per-shard `memory.max` caps.
+- `mode`: `shadow` records memory decisions only; `enforce` makes them and adds `memory.max` caps to every job. In both modes `aspc run --mem SIZE` limits that run under cgroup enforcement.
 - `desktop_cushion`: memory kept free for the desktop; `auto` is `max(2 GiB, 7% of RAM)`.
 - `growth_horizon`: how far ahead memory growth is forecast when deciding a start.
 - `sample_interval`: memory sampling period while jobs start or run.
@@ -137,7 +137,7 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `estimate_margin_min`: smallest margin added on top of the estimate.
 - `history_runs`: how many past runs of a unit the estimate looks at.
 - `min_runs_for_tail`: runs needed before the percentile is used instead of the largest observed peak.
-- `cap_margin`: percentage added to a memory cap above the estimate.
+- `cap_margin`: percentage added to a memory cap above the estimate, or above a run's `--mem` size.
 - `cap_margin_min`: smallest margin added to a memory cap.
 - `retry_factor`: multiplier applied to a cap when a shard is retried after hitting it.
 - `cap_retries`: how many times a shard may be retried after hitting its memory cap.

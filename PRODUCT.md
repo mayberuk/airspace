@@ -55,7 +55,8 @@ a reason for every wait. Agents and people use the same commands.
   by hand (`aspc profile use <name> [--for <duration>]`) or from the dashboard; a timer reverts to
   `desk`. No automatic switching, no game or idle detection.
 - Memory enforcement starts in shadow mode: it records what it would pause or stop and acts on
-  nothing until real traces confirm the thresholds.
+  none of that until real traces confirm the thresholds. The one limit it does apply is the size a
+  run states with `aspc run --mem`.
 - The dashboard is reachable on localhost, through `tailscale serve`, on a LAN address, or through
   an SSH tunnel. Viewing is open where it is served; every change needs a token.
 - Every dashboard control maps to an `aspc` command.

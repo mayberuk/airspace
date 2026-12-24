@@ -1072,6 +1072,9 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
         if ctx.no_local {
             ctx.connect()?;
         }
+        if mem_bytes.is_some() {
+            eprintln!("aspc: nested in an airspace job, so --mem sets no limit of its own");
+        }
         return run_direct(ctx, &args.command, args.report.as_deref());
     }
     let conn = match ctx.connect()? {
@@ -1080,8 +1083,13 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
             return Err(ctx.unreachable("--no-fallback refuses to run the command unmanaged"));
         }
         Connect::Absent => {
+            let unlimited = if mem_bytes.is_some() {
+                " and without the --mem limit"
+            } else {
+                ""
+            };
             eprintln!(
-                "aspc: no daemon at {}; running the command directly, unmanaged",
+                "aspc: no daemon at {}; running the command directly, unmanaged{unlimited}",
                 ctx.socket.display()
             );
             return run_direct(ctx, &args.command, args.report.as_deref());
