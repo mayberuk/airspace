@@ -112,7 +112,7 @@ fn real_advisory_runs_two_steps_and_preserves_both_logs() {
 }
 
 #[test]
-fn conflicting_socket_delays_upgrade_until_last_advisory_job_exits() {
+fn enforcement_starts_when_the_conflicting_socket_closes_beside_a_running_advisory_job() {
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("conflict.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -141,17 +141,13 @@ fn conflicting_socket_delays_upgrade_until_last_advisory_job_exits() {
     sim.tick(&mut engine, 1);
     drop(listener);
     sim.tick(&mut engine, 4);
-    assert_eq!(
-        engine.status().enforcement.reason,
-        "waiting for running advisory jobs to finish"
-    );
-    assert!(!sim.groups.as_ref().unwrap().prepared());
-    sim.finish(1000, 0);
-    sim.tick(&mut engine, 1);
-    assert_eq!(outcome(&events), (Outcome::Passed, 0));
     assert_eq!(engine.status().enforcement.state, EnforcementState::Cgroup);
     sim.submit_run(&mut engine, 1, 1);
     sim.tick(&mut engine, 1);
+    assert_eq!(engine.status().running.len(), 2);
     assert!(sim.spawner.spawns()[0].cgroup_procs.is_none());
     assert!(sim.spawner.spawns()[1].cgroup_procs.is_some());
+    sim.finish(1000, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Passed, 0));
 }

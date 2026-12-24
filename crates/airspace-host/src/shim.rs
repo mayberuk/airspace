@@ -21,6 +21,9 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const EXIT_SPAWN_FAILED: i32 = 125;
 const EXIT_USAGE: i32 = 64;
 const EXIT_INTERNAL: i32 = 70;
+/// Added to the error number of a failed move into the command's group. `spawn` passes the number on
+/// from the child, and without this it could not be told from a failure to start `/bin/sh`.
+const REFUSED_BY_GROUP: i32 = 1 << 16;
 const GROUP_ARG: &str = "--group-fd=";
 const USAGE: &str = "usage: __shim [--group-fd=N] EXIT_FILE COMMAND";
 
@@ -64,7 +67,7 @@ where
         }
         Some(Some(number)) => match inherited(number) {
             Ok(procs) => Some(procs),
-            Err(err) => return not_started(&exit_file, "cannot use the command's group", &err),
+            Err(err) => return not_launched(&exit_file, "cannot use the command's group", &err),
         },
     };
 
@@ -72,9 +75,8 @@ where
     // spares the shim, which must outlive the command to record how it ended.
     let mut shell = Command::new("/bin/sh");
     shell.arg("-c").arg(&command).process_group(0);
-    let placed = group.is_some();
     if let Some(procs) = group {
-        place_in_group(&mut shell, procs);
+        place(&mut shell, procs, REFUSED_BY_GROUP);
     }
     let spawned = shell.spawn();
     // Holds the shim's last copy of the group's descriptor.
@@ -82,12 +84,13 @@ where
     let mut child = match spawned {
         Ok(child) => child,
         Err(err) => {
-            let what = if placed {
-                "cannot start /bin/sh in the command's group"
-            } else {
-                "cannot start /bin/sh"
-            };
-            return not_started(&exit_file, what, &err);
+            let refusal = err.raw_os_error().unwrap_or_default() - REFUSED_BY_GROUP;
+            if refusal > 0 {
+                let err = io::Error::from_raw_os_error(refusal);
+                let what = "cannot start /bin/sh in the command's group";
+                return not_launched(&exit_file, what, &err);
+            }
+            return not_started(&exit_file, "cannot start /bin/sh", &err);
         }
     };
 
@@ -117,6 +120,7 @@ where
         },
         ended_at: Timestamp::now(),
         max_rss_kib,
+        not_launched: false,
     };
     let code = record
         .exit_code
@@ -135,25 +139,40 @@ fn inherited(number: RawFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(number) })
 }
 
-#[allow(unsafe_code)]
 pub(crate) fn place_in_group(command: &mut Command, procs: OwnedFd) {
+    place(command, procs, 0);
+}
+
+/// Moves the child into the group before it becomes `command`. A refusal fails the spawn with the
+/// kernel's error number plus `mark`.
+#[allow(unsafe_code)]
+fn place(command: &mut Command, procs: OwnedFd, mark: i32) {
     // SAFETY: the closure runs in the forked child before exec and makes one raw write to a
     // descriptor opened before the fork; it never allocates.
     unsafe {
-        command.pre_exec(move || {
-            rustix::io::write(&procs, b"0")?;
-            Ok(())
+        command.pre_exec(move || match rustix::io::write(&procs, b"0") {
+            Ok(_) => Ok(()),
+            Err(err) => Err(io::Error::from_raw_os_error(err.raw_os_error() + mark)),
         });
     }
 }
 
 fn not_started(exit_file: &Path, what: &str, err: &io::Error) -> i32 {
+    record_failure(exit_file, what, err, false)
+}
+
+fn not_launched(exit_file: &Path, what: &str, err: &io::Error) -> i32 {
+    record_failure(exit_file, what, err, true)
+}
+
+fn record_failure(exit_file: &Path, what: &str, err: &io::Error, not_launched: bool) -> i32 {
     eprintln!("airspace shim: {what}: {err}");
     let record = ExitRecord {
-        exit_code: Some(EXIT_SPAWN_FAILED),
+        exit_code: (!not_launched).then_some(EXIT_SPAWN_FAILED),
         signal: None,
         ended_at: Timestamp::now(),
         max_rss_kib: 0,
+        not_launched,
     };
     finish(exit_file, &record, EXIT_SPAWN_FAILED)
 }

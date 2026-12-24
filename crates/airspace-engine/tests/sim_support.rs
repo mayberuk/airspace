@@ -161,6 +161,7 @@ impl Sim {
                 signal: None,
                 ended_at: Timestamp::try_from(self.clock.wall()).unwrap(),
                 max_rss_kib,
+                not_launched: false,
             }
         ));
         self.host.set_start_token(pid, None);

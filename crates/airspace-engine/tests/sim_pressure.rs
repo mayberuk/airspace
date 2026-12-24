@@ -164,6 +164,41 @@ fn reused_session_is_never_signalled() {
 }
 
 #[test]
+fn a_job_whose_group_is_missing_is_still_sampled_and_stopped_under_pressure() {
+    use airspace_host::{CgroupSupport, CgroupUsage, Controllers};
+
+    let sim = Sim::new(
+        &format!("{}\n[enforcement]\nconflicts = []\n", machine("enforce")),
+        Some(CgroupSupport {
+            controllers: Controllers {
+                cpu: true,
+                memory: true,
+                pids: true,
+            },
+            can_create_child: true,
+        }),
+    );
+    let mut engine = sim.open();
+    sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    let groups = sim.groups.as_ref().unwrap();
+    let leaf = groups.leaves().into_keys().next().unwrap();
+    let reading = CgroupUsage {
+        memory_current: 32_768,
+        anon: 32_768,
+        ..Default::default()
+    };
+    groups.script_usage(&leaf, [reading]);
+    pressure(&sim, &mut engine, 0, 100);
+    groups.lose_leaf(&leaf);
+    pressure(&sim, &mut engine, 50_000, 100);
+    assert_eq!(engine.status().running[0].mem_current, 32_768);
+    pressure(&sim, &mut engine, 100_000, 100);
+    assert_eq!(groups.kills(), [] as [String; 0]);
+    assert_eq!(sim.spawner.signals(), [(1000, Signal::TERM)]);
+}
+
+#[test]
 fn cgroup_pressure_kills_one_rerunnable_shard_and_requeues_it() {
     use airspace_host::{CgroupSupport, CgroupUsage, Controllers};
     use airspace_proto::Guard;
@@ -212,6 +247,7 @@ fn cgroup_pressure_kills_one_rerunnable_shard_and_requeues_it() {
             signal: Some(Signal::KILL.as_raw()),
             ended_at: sim_support::EPOCH.parse().unwrap(),
             max_rss_kib: 128,
+            not_launched: false,
         }
     ));
     sim.host.set_start_token(1000, None);

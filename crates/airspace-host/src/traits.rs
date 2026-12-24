@@ -9,6 +9,7 @@ use std::time::{Instant, SystemTime};
 
 use airspace_model::{CpuList, HostFacts, PressureLine, PressureSample};
 use jiff::Timestamp;
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
 use crate::holder::{HolderId, HolderState};
@@ -129,7 +130,13 @@ pub struct ExitRecord {
     pub signal: Option<i32>,
     pub ended_at: Timestamp,
     pub max_rss_kib: u64,
+    /// The command could not enter its group, so nothing of it ran and it can be started again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_launched: bool,
 }
+
+/// The ledger's reason for queueing a job again whose command never ran.
+pub const NOT_LAUNCHED: &str = "not_launched";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CpuTimes {
@@ -353,6 +360,17 @@ pub enum HostError {
 }
 
 impl HostError {
+    /// Whether a spawn failed because the kernel refused to move the shim into its group. The
+    /// numbers are those that writing to `cgroup.procs` gives and starting a program does not.
+    pub fn is_group_refusal(&self) -> bool {
+        matches!(self, Self::Io { source, .. }
+        if source.raw_os_error().is_some_and(|code| {
+            [Errno::NODEV, Errno::BUSY, Errno::OPNOTSUPP, Errno::NOSPC]
+                .iter()
+                .any(|refusal| refusal.raw_os_error() == code)
+        }))
+    }
+
     pub(crate) fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
         Self::Io {
             path: path.into(),

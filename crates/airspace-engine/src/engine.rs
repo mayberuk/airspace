@@ -16,7 +16,7 @@ use airspace_store::{
 use jiff::{SignedDuration, Timestamp};
 
 use crate::enforce::Enforcement;
-use crate::exec::{HookProcess, Job, Running, StopReason};
+use crate::exec::{HookProcess, Job, Running, StopReason, stated_limit_size};
 use crate::reconcile::{WAIT_LOG, load_waits};
 use crate::requests::RequestState;
 use crate::sampler::Sampler;
@@ -237,7 +237,7 @@ impl Engine {
         self.poll_jobs()?;
         self.poll_relays()?;
         self.poll_hooks()?;
-        self.collect_retired_leaves()?;
+        self.collect_retired_leaves();
         self.dispose_orphans()?;
         self.expire_requests()?;
         self.recheck_enforcement();
@@ -425,6 +425,18 @@ impl Engine {
             )));
         }
         let id = &candidate.job;
+        if let Some(wait) = self.launch_wait(id) {
+            return Ok(Some(wait));
+        }
+        // Before the memory assessment, which would log a decision at every tick of the wait.
+        if stated_limit_size(&self.jobs[id].spec).is_some()
+            && let Some(cause) = self.no_limit_cause()
+        {
+            return Ok(Some((
+                WaitReason::Memory,
+                format!("no limit can be set for its --mem: {cause}"),
+            )));
+        }
         let estimate = self.job_estimate(&self.jobs[id]);
         let assessment = self.memory.assess(
             id,

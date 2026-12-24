@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::IoSliceMut;
 use std::mem::MaybeUninit;
 use std::net::TcpListener;
-use std::os::fd::OwnedFd;
+use std::os::fd::{IntoRawFd as _, OwnedFd};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -418,7 +418,7 @@ fn neither_the_running_command_nor_its_shim_keeps_a_group_open() {
 }
 
 #[test]
-fn a_command_that_cannot_enter_its_group_does_not_run_and_is_recorded_as_125() {
+fn a_command_that_cannot_enter_its_group_does_not_run_and_is_recorded_as_not_launched() {
     let (host, job) = (host(), Job::new());
     let shims = Group::new();
     let mut request = job.request("echo ran; touch ran");
@@ -426,7 +426,10 @@ fn a_command_that_cannot_enter_its_group_does_not_run_and_is_recorded_as_125() {
     request.shim_procs = Some(Arc::clone(&shims.procs));
     host.spawn(request).unwrap();
     let record = wait_exit(&host, &job.exit_file());
-    assert_eq!((record.exit_code, record.signal), (Some(125), None));
+    assert_eq!(
+        (record.exit_code, record.signal, record.not_launched),
+        (None, None, true)
+    );
     assert!(!job.dir.path().join("ran").exists());
     let lines = job.log_lines();
     assert!(!lines.contains(&"ran".to_owned()), "{lines:?}");
@@ -447,10 +450,49 @@ fn a_shim_that_cannot_enter_its_group_fails_the_spawn() {
     let mut request = job.request("touch ran");
     request.cgroup_procs = Some(Arc::clone(&leaf.procs));
     request.shim_procs = Some(broken_group());
-    assert!(matches!(host().spawn(request), Err(HostError::Io { .. })));
+    let error = host().spawn(request).unwrap_err();
+    assert!(error.is_group_refusal(), "{error:?}");
     assert!(leaf.is_unused());
     assert!(!job.dir.path().join("ran").exists());
     assert!(!job.exit_file().exists());
+}
+
+#[test]
+fn a_job_that_can_never_start_is_not_taken_for_a_refusal_by_its_group() {
+    let job = Job::new();
+    let (shims, leaf) = (Group::new(), Group::new());
+    let mut request = job.request("touch ran");
+    request.cwd = job.dir.path().join("missing");
+    request.cgroup_procs = Some(Arc::clone(&leaf.procs));
+    request.shim_procs = Some(Arc::clone(&shims.procs));
+    let error = host().spawn(request).unwrap_err();
+    assert!(matches!(error, HostError::Io { .. }), "{error:?}");
+    assert!(!error.is_group_refusal());
+
+    // The kernel takes at most 128 KiB in one argument, so the shell cannot be started.
+    let procs = leaf.procs.try_clone().unwrap().into_raw_fd();
+    let status = airspace_host::shim_main([
+        OsString::from(format!("--group-fd={procs}")),
+        job.exit_file().into(),
+        "x".repeat(200 << 10).into(),
+    ]);
+    assert_eq!(status, 125);
+    let record = host().read_exit(&job.exit_file()).unwrap().unwrap();
+    assert_eq!(
+        (record.exit_code, record.signal, record.not_launched),
+        (Some(125), None, false)
+    );
+}
+
+#[test]
+fn an_exit_record_names_only_a_launch_that_did_not_happen() {
+    let old = r#"{"exit_code":0,"signal":null,"ended_at":"2026-01-02T03:04:05Z","max_rss_kib":7}"#;
+    let mut record: ExitRecord = serde_json::from_str(old).unwrap();
+    assert!(!record.not_launched);
+    assert_eq!(serde_json::to_string(&record).unwrap(), old);
+    record.not_launched = true;
+    let written = serde_json::to_value(&record).unwrap();
+    assert_eq!(written["not_launched"], true);
 }
 
 #[test]
@@ -488,7 +530,10 @@ fn a_shim_handed_an_unusable_descriptor_number_never_runs_the_command() {
     // Above any descriptor this process can have open.
     assert_eq!(shim("--group-fd=2000000000"), 125);
     let record = host().read_exit(&job.exit_file()).unwrap().unwrap();
-    assert_eq!((record.exit_code, record.signal), (Some(125), None));
+    assert_eq!(
+        (record.exit_code, record.signal, record.not_launched),
+        (None, None, true)
+    );
     assert!(!ran.exists());
 }
 

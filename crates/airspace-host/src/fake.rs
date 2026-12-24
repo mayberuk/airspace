@@ -238,6 +238,10 @@ struct FakeCgroupState {
     prepared: bool,
     holder: Option<HolderState>,
     leaves: BTreeMap<String, LeafSettings>,
+    /// The inode of the holder each leaf was made under.
+    made_under: BTreeMap<String, u64>,
+    adopted: BTreeMap<String, u64>,
+    leaf_refusals: usize,
     procs: BTreeMap<String, FakeProcs>,
     shims: FakeProcs,
     usage: BTreeMap<String, VecDeque<CgroupUsage>>,
@@ -268,11 +272,26 @@ impl FakeCgroupState {
         })
     }
 
-    fn ready(&self) -> Result<(), HostError> {
+    fn ready(&self) -> Result<HolderId, HostError> {
         match self.holder() {
-            HolderState::Ready(_) => Ok(()),
+            HolderState::Ready(id) => Ok(id),
             state => Err(HostError::NoHolder(format!("fake holder: {state:?}"))),
         }
+    }
+
+    /// Whether `name` is still the leaf it was: not removed, nor another one under a later holder.
+    fn reaches(&self, name: &str) -> bool {
+        let made = self.made_under.get(name);
+        let current = match self.holder() {
+            HolderState::Ready(id) => Some(id.inode),
+            _ => None,
+        };
+        self.leaves.contains_key(name)
+            && self
+                .adopted
+                .get(name)
+                .is_none_or(|inode| made == Some(inode))
+            && current.is_none_or(|inode| made == Some(&inode))
     }
 }
 
@@ -294,6 +313,9 @@ impl FakeCgroups {
                 prepared: false,
                 holder: None,
                 leaves: BTreeMap::new(),
+                made_under: BTreeMap::new(),
+                adopted: BTreeMap::new(),
+                leaf_refusals: 0,
                 procs: BTreeMap::new(),
                 shims: FakeProcs::open(),
                 usage: BTreeMap::new(),
@@ -331,6 +353,23 @@ impl FakeCgroups {
         locked(&self.state)
             .leaf_populated
             .insert(name.to_owned(), answer);
+    }
+
+    /// Takes a leaf away as systemd would, without the engine asking for it.
+    pub fn lose_leaf(&self, name: &str) {
+        locked(&self.state).leaves.remove(name);
+    }
+
+    /// Puts another leaf of the same name under the holder that is ready now.
+    pub fn replace_leaf(&self, name: &str) {
+        let mut state = locked(&self.state);
+        let holder = state.ready().expect("a ready holder").inode;
+        state.made_under.insert(name.to_owned(), holder);
+    }
+
+    /// Makes the next `count` calls of `create_leaf` fail.
+    pub fn refuse_leaves(&self, count: usize) {
+        locked(&self.state).leaf_refusals = count;
     }
 
     pub fn set_leftovers(&self, leftovers: Vec<(u32, String)>) {
@@ -407,8 +446,14 @@ impl Cgroups for FakeCgroups {
     fn create_leaf(&self, leaf: &LeafId, settings: &LeafSettings) -> Result<CgroupLeaf, HostError> {
         let name = LeafName::of(leaf)?.to_string();
         let mut state = locked(&self.state);
-        state.ready()?;
+        let holder = state.ready()?.inode;
+        if state.leaf_refusals > 0 {
+            state.leaf_refusals -= 1;
+            return Err(missing_leaf(&name));
+        }
         state.leaves.insert(name.clone(), *settings);
+        state.made_under.insert(name.clone(), holder);
+        state.adopted.remove(&name);
         let procs = FakeProcs::open();
         state.procs.insert(name.clone(), procs.clone());
         Ok(CgroupLeaf {
@@ -420,7 +465,7 @@ impl Cgroups for FakeCgroups {
     fn usage(&self, name: &str) -> Result<CgroupUsage, HostError> {
         LeafName::parse(name)?;
         let mut state = locked(&self.state);
-        if !state.leaves.contains_key(name) {
+        if !state.reaches(name) {
             return Err(missing_leaf(name));
         }
         let Some(script) = state.usage.get_mut(name) else {
@@ -437,7 +482,7 @@ impl Cgroups for FakeCgroups {
     fn kill(&self, name: &str) -> Result<(), HostError> {
         LeafName::parse(name)?;
         let mut state = locked(&self.state);
-        if !state.leaves.contains_key(name) {
+        if !state.reaches(name) {
             return Err(missing_leaf(name));
         }
         state.kills.push(name.to_owned());
@@ -447,6 +492,9 @@ impl Cgroups for FakeCgroups {
     fn remove(&self, name: &str) -> Result<(), HostError> {
         LeafName::parse(name)?;
         let mut state = locked(&self.state);
+        if state.leaves.contains_key(name) && !state.reaches(name) {
+            return Err(missing_leaf(name));
+        }
         if state.leaves.remove(name).is_some() {
             state.removed.push(name.to_owned());
         }
@@ -480,15 +528,19 @@ impl Cgroups for FakeCgroups {
             .leaf_populated
             .get(name)
             .copied()
-            .unwrap_or(Some(state.leaves.contains_key(name)))
+            .unwrap_or(Some(state.reaches(name)))
     }
 
     fn adopt(&self, name: &str, group: &HolderId) -> bool {
-        LeafName::parse(name).is_ok()
-            && match locked(&self.state).holder() {
-                HolderState::Ready(id) => id.inode == group.inode,
-                _ => true,
-            }
+        if LeafName::parse(name).is_err() {
+            return false;
+        }
+        let mut state = locked(&self.state);
+        state.adopted.insert(name.to_owned(), group.inode);
+        match state.holder() {
+            HolderState::Ready(id) => id.inode == group.inode,
+            _ => true,
+        }
     }
 
     fn sweep(&self, keep: &BTreeSet<String>) -> Result<Vec<String>, HostError> {
@@ -511,7 +563,7 @@ impl Cgroups for FakeCgroups {
 
     fn shim_procs(&self) -> Option<Arc<OwnedFd>> {
         let state = locked(&self.state);
-        state.ready().ok().map(|()| Arc::clone(&state.shims.0))
+        state.ready().ok().map(|_| Arc::clone(&state.shims.0))
     }
 
     fn leftovers(&self) -> Vec<(u32, String)> {
@@ -549,7 +601,7 @@ struct FakeSpawnState {
     running: BTreeSet<u32>,
     exits: BTreeMap<PathBuf, ExitRecord>,
     signals: Vec<(u32, Signal)>,
-    fail_next: Option<String>,
+    fail_next: Option<HostError>,
     next_stdout: Option<String>,
 }
 
@@ -593,7 +645,18 @@ impl FakeSpawner {
     }
 
     pub fn fail_next_spawn(&self, message: impl Into<String>) {
-        locked(&self.state).fail_next = Some(message.into());
+        locked(&self.state).fail_next = Some(HostError::InvalidRequest(message.into()));
+    }
+
+    /// Makes the next spawn fail as when the shims' group was removed.
+    pub fn refuse_next_shim(&self) {
+        locked(&self.state).fail_next =
+            Some(HostError::io("/fake-shim", rustix::io::Errno::NODEV.into()));
+    }
+
+    /// Ends the shim of job `pid` without an exit record.
+    pub fn lose_shim(&self, pid: u32) -> bool {
+        locked(&self.state).running.remove(&pid)
     }
 
     /// Ends job `pid` with `record`; false when `pid` is not a running fake job.
@@ -625,9 +688,10 @@ impl FakeSpawner {
 impl Spawner for FakeSpawner {
     fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError> {
         let mut state = locked(&self.state);
-        if let Some(message) = state.fail_next.take() {
-            return Err(HostError::InvalidRequest(message));
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
         }
+        state.exits.remove(&request.exit_file);
         if let Some(output) = state.next_stdout.take()
             && let crate::JobStdio::Handed { stdout, .. } = request.stdio
         {

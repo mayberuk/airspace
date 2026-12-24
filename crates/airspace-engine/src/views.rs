@@ -16,7 +16,7 @@ use airspace_store::RequestResult;
 
 use crate::control::profile_source;
 use crate::engine::{count, elapsed};
-use crate::exec::Job;
+use crate::exec::{HookAction, Job};
 use crate::requests::{Gate, RequestState, proto_outcome};
 use crate::{Engine, EngineError};
 
@@ -112,8 +112,44 @@ impl Engine {
             },
             gates,
             serial,
-            facts: StatusFacts::default(),
+            facts: StatusFacts {
+                notes: self.notes(),
+            },
         }
+    }
+
+    fn notes(&self) -> Vec<String> {
+        let jobs = self.jobs.values().filter_map(|job| {
+            let running = job.running.as_ref()?;
+            Some((job.spec.id.to_string(), running))
+        });
+        let hooks = self.hooks.iter().map(|hook| {
+            let name = match &hook.action {
+                HookAction::Setup { instance, .. } => format!("setup of {instance}"),
+                HookAction::Teardown(teardown) => format!("teardown of {}", teardown.instance),
+            };
+            (name, &hook.running)
+        });
+        let recovered = self
+            .recovered_setups
+            .iter()
+            .map(|(instance, running)| (format!("setup of {instance}"), running));
+        let followed = jobs.chain(hooks).chain(recovered);
+        let lost = followed.filter_map(|(name, running)| {
+            if running.watch.shim_lost {
+                Some(format!(
+                    "{name}: shim lost; it counts as running until its command ends, and its exit \
+                     code will be unknown"
+                ))
+            } else if running.watch.stale {
+                Some(format!(
+                    "{name}: its memory cannot be read; the last figure is shown"
+                ))
+            } else {
+                None
+            }
+        });
+        self.holder_note().into_iter().chain(lost).collect()
     }
 
     pub fn queue(&self) -> Vec<QueueEntry> {
@@ -187,6 +223,15 @@ impl Engine {
                 &self.deps.config_path.display().to_string(),
             ),
         ];
+        checks.extend(
+            self.holder_note()
+                .map(|note| check("job-group", false, &note)),
+        );
+        checks.extend(
+            self.unit_limit_notes()
+                .iter()
+                .map(|note| check("unit-limits", false, note)),
+        );
         checks.extend(self.enforcement.conflicts.iter().map(|conflict| {
             check(
                 "conflicts",

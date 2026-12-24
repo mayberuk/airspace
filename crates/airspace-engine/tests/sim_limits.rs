@@ -105,6 +105,7 @@ fn kill_command(sim: &Sim, pid: u32) {
             signal: Some(Signal::KILL.as_raw()),
             ended_at: sim_support::EPOCH.parse().unwrap(),
             max_rss_kib: 128,
+            not_launched: false,
         }
     ));
     sim.host.set_start_token(pid, None);
@@ -171,9 +172,59 @@ fn a_limit_kill_that_left_no_exit_record_is_still_told_why() {
     let mut engine = sim.open();
     let (_, events) = start_run(&sim, &mut engine, Some(64 * MIB));
     script_events(&sim, &[OWN_LIMIT_KILL]);
+    let groups = sim.groups.as_ref().unwrap();
+    groups.set_leaf_populated(&leaf(&sim), Some(false));
     sim.host.set_start_token(1000, None);
     sim.tick(&mut engine, 100);
     assert_eq!(finished(&events), stopped(STOPPED_AT_576));
+}
+
+#[test]
+fn a_group_that_disappears_leaves_the_result_to_the_exit_record() {
+    for (code, expected) in [
+        (Some(0), (Outcome::Passed, 0, None)),
+        (Some(3), (Outcome::Failed, 3, None)),
+        (None, (Outcome::Error, 70, None)),
+    ] {
+        let sim = sim("shadow");
+        let mut engine = sim.open();
+        let (_, events) = start_run(&sim, &mut engine, Some(64 * MIB));
+        let reading = CgroupUsage {
+            anon: 48 * MIB,
+            memory_current: 50 * MIB,
+            memory_peak: Some(56 * MIB),
+            ..Default::default()
+        };
+        let groups = sim.groups.as_ref().unwrap();
+        groups.script_usage(&leaf(&sim), [reading]);
+        sim.tick(&mut engine, 100);
+        assert_eq!(engine.status().running[0].mem_current, 48 * MIB);
+
+        groups.lose_leaf(&leaf(&sim));
+        sim.tick(&mut engine, 100);
+        let status = engine.status();
+        assert_eq!(status.running[0].mem_current, 48 * MIB);
+        let job = &status.running[0].job;
+        assert_eq!(
+            status.facts.notes,
+            [format!(
+                "{job}: its memory cannot be read; the last figure is shown"
+            )]
+        );
+
+        if let Some(code) = code {
+            sim.finish(1000, code);
+        } else {
+            assert!(sim.spawner.lose_shim(1000));
+            sim.host.set_start_token(1000, None);
+        }
+        sim.tick(&mut engine, 100);
+        assert_eq!(finished(&events), expected);
+        assert_eq!(engine.status().facts.notes, [] as [String; 0]);
+        let rows = sim.rows("ledger.jsonl");
+        let row = rows.iter().find(|row| row["rec"]["type"] == "job_finished");
+        assert_eq!(row.unwrap()["rec"]["peak_bytes"], 56 * MIB);
+    }
 }
 
 #[test]

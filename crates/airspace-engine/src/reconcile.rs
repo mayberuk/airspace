@@ -4,7 +4,7 @@ use std::io::{self, BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 
 use airspace_gate::{InterruptKind, ShardOutcome, ShardSpec};
-use airspace_host::StartToken;
+use airspace_host::{NOT_LAUNCHED, StartToken};
 use airspace_model::{JobId, JobSpec, RequestId, StartsHold, ThreadsHold};
 use airspace_proto::{Outcome, WaitRecord};
 use airspace_provision::InstanceRecord;
@@ -15,7 +15,10 @@ use jiff::Timestamp;
 
 use crate::control::STARTS;
 use crate::engine::{elapsed, millis};
-use crate::exec::{Finished, Job, LIMIT_REASON, LaunchRecord, Running, SetupRecord};
+use crate::exec::{
+    Finished, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, LaunchRecord, ProcessState, Running,
+    SetupRecord, Watch, lost,
+};
 use crate::requests::{MISSING_ENV, safe_component};
 use crate::{Engine, EngineError};
 
@@ -103,7 +106,7 @@ impl Engine {
                 LedgerRecord::RequestFinished { ts, result } => {
                     replay.completed.insert(result_id(result), *ts);
                 }
-                LedgerRecord::JobRequeued { job, reason, .. } => {
+                LedgerRecord::JobRequeued { job, reason, .. } if reason != NOT_LAUNCHED => {
                     replay.finishes.insert(job.clone(), reason.clone());
                 }
                 _ => {}
@@ -208,6 +211,11 @@ impl Engine {
                         finish,
                         replay.finishes.get(&job).map(String::as_str),
                     )?;
+                }
+            }
+            LedgerRecord::JobRequeued { job, reason, .. } if reason == NOT_LAUNCHED => {
+                if self.jobs.get(&job).is_some_and(|job| job.running.is_some()) {
+                    self.clear_start(&job);
                 }
             }
             LedgerRecord::RequestFinished { ts, result } => {
@@ -348,23 +356,15 @@ impl Engine {
             adopted: true,
             oom_kills: 0,
             limit_ooms: 0,
+            watch: Watch::default(),
         };
         self.adopt_group(&mut process);
-        if self.deps.spawner.read_exit(&process.exit)?.is_none() && self.same_process(&process)? {
+        if matches!(self.process_state(&mut process)?, ProcessState::Running) {
             self.recovered_setups.insert(instance.to_owned(), process);
         } else if let Some(leaf) = process.leaf {
             self.retire_leaf(leaf);
         }
         Ok(())
-    }
-
-    /// A leaf whose group is gone counts as no leaf, so the job is followed by its session instead.
-    fn adopt_group(&self, process: &mut Running) {
-        if let Some(leaf) = process.leaf.take()
-            && self.adopt_leaf(&leaf, process.group.as_ref())
-        {
-            process.leaf = Some(leaf);
-        }
     }
 
     /// After the whole replay, so that finished jobs from the ledger open no group.
@@ -421,19 +421,23 @@ impl Engine {
             .map(|(id, _)| id.clone())
             .collect();
         for id in running {
-            let process = self.jobs[&id].running.as_ref().unwrap();
-            let exit = self.deps.spawner.read_exit(&process.exit)?;
-            if exit.is_none() && self.same_process(process)? {
-                let estimate = self.job_estimate(&self.jobs[&id]);
-                self.memory.charge(&id, &estimate, self.time.ms);
-            } else {
-                let exit = match exit {
-                    Some(exit) => Some(exit),
-                    None => self.deps.spawner.read_exit(&process.exit)?,
-                };
-                let unreadable = self.read_unwatched_group(&id);
-                let failure = unreadable.filter(|_| exit.is_none());
-                self.finish_process(&id, exit.as_ref(), failure)?;
+            let job = self.jobs.get_mut(&id).unwrap();
+            let mut process = job.running.take().unwrap();
+            let state = self.process_state(&mut process);
+            self.jobs.get_mut(&id).unwrap().running = Some(process);
+            match state? {
+                ProcessState::Running => {
+                    let estimate = self.job_estimate(&self.jobs[&id]);
+                    self.memory.charge(&id, &estimate, self.time.ms);
+                }
+                ProcessState::Finished(Some(exit)) if self.never_ran(&id, &exit) => {
+                    self.requeue_unplaced(&id)?;
+                }
+                ProcessState::Finished(exit) => {
+                    let unreadable = self.read_unwatched_group(&id);
+                    let failure = unreadable.filter(|_| exit.is_none());
+                    self.finish_process(&id, exit.as_ref(), failure)?;
+                }
             }
         }
         Ok(())
@@ -608,6 +612,7 @@ impl Engine {
             adopted: true,
             oom_kills: 0,
             limit_ooms: 0,
+            watch: Watch::default(),
         });
         job.reservation = Some(Candidate {
             job: id.clone(),
@@ -641,6 +646,8 @@ impl Engine {
             .reason
             .clone()
             .filter(|told| told.starts_with(LIMIT_REASON));
+        let unproven = finish.reason.as_deref() == Some(LOST_UNPROVEN);
+        let was_lost = unproven || [finish.reason.as_deref(), reason].contains(&Some(LOST));
         job.finished = Some(finish);
         job.running = None;
         job.reservation = None;
@@ -665,10 +672,8 @@ impl Engine {
                     });
                     ShardOutcome::Cancelled
                 }
-                (Outcome::Error, Some("lost")) => ShardOutcome::Interrupted {
-                    kind: InterruptKind::Lost,
-                    detail: "shim disappeared without an exit record".into(),
-                },
+                (Outcome::Error, _) if unproven => lost(InterruptKind::LostUnproven),
+                (Outcome::Error, _) if was_lost => lost(InterruptKind::Lost),
                 (Outcome::ResourceInterrupted, _) if missing => ShardOutcome::Interrupted {
                     kind: InterruptKind::Environment,
                     detail: MISSING_ENV.into(),

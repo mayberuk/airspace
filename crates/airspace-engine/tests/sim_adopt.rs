@@ -95,7 +95,7 @@ default = ["unit"]
 }
 
 #[test]
-fn enforcement_upgrade_waits_for_readopted_advisory_setup() {
+fn a_readopted_advisory_setup_does_not_delay_enforcement() {
     let sim = Sim::new(
         "[enforcement]\nmode = 'advisory'\nconflicts = []\n",
         Some(CgroupSupport {
@@ -129,22 +129,9 @@ default = ["unit"]
 
     fs::write(&sim.config, "[enforcement]\nconflicts = []\n").unwrap();
     let mut engine = sim.open();
-    let enforcement = engine.status().enforcement;
-    assert_eq!(
-        (enforcement.state, enforcement.reason.as_str()),
-        (
-            EnforcementState::Advisory,
-            "waiting for running advisory jobs to finish"
-        )
-    );
-    let groups = sim.groups.as_ref().unwrap();
-    assert!(!groups.prepared());
-    sim.tick(&mut engine, 1);
-    assert_eq!(sim.spawner.spawns().len(), 1);
-    assert!(!groups.prepared());
-
-    sim.finish(setup.pid, 0);
-    sim.tick(&mut engine, 1);
     assert_eq!(engine.status().enforcement.state, EnforcementState::Cgroup);
-    assert!(groups.prepared());
+    assert!(sim.groups.as_ref().unwrap().prepared());
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.running(), [setup.pid]);
+    assert_eq!(sim.spawner.signals(), []);
 }

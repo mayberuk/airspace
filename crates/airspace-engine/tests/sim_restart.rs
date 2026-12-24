@@ -10,9 +10,9 @@ use airspace_engine::{Engine, EngineDeps};
 use airspace_host::fake::{FakeCgroups, FakeSpawn, fake_holder_id};
 use airspace_host::{
     CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Controllers, HolderId, HolderState, HostError,
-    LeafId, LeafSettings, Signal, StartToken,
+    LeafId, LeafSettings, MemoryLimits, Signal, StartToken,
 };
-use airspace_proto::{EnforcementState, Guard, Outcome};
+use airspace_proto::{EnforcementState, Guard, Message, Outcome, Request, Response};
 use serde_json::json;
 use sim_support::{Sim, outcome};
 
@@ -300,7 +300,7 @@ fn lost_shard_is_never_relaunched_from_disk() {
 
 #[test]
 fn the_rerun_of_a_lost_shard_survives_a_restart() {
-    let sim = Sim::new("", None);
+    let sim = Sim::new(ENFORCED, Some(DELEGATED));
     sim.declaration(
         "version = 1\n[steps.unit]\nrun = 'unit'\nrerunnable = true\n[gates]\ndefault = ['unit']\n",
     );
@@ -309,7 +309,14 @@ fn the_rerun_of_a_lost_shard_survives_a_restart() {
         .submit_gate(sim.gate(airspace_proto::Guard::Off))
         .unwrap();
     sim.tick(&mut engine, 1);
+    let leaf = placed(&sim, &sim.spawner.spawns()[0]);
+    assert!(sim.spawner.lose_shim(1000));
     sim.host.set_start_token(1000, None);
+    sim.tick(&mut engine, 100);
+    sim.tick(&mut engine, 100);
+    assert_eq!(sim.spawner.spawns().len(), 1);
+    let groups = sim.groups.as_ref().unwrap();
+    groups.set_leaf_populated(&leaf, Some(false));
     sim.tick(&mut engine, 100);
     sim.tick(&mut engine, 100);
     assert_eq!(sim.spawner.spawns().len(), 2);
@@ -466,7 +473,7 @@ fn with_a_ready_holder_a_job_beside_another_scheduler_has_a_leaf_without_limits(
 }
 
 #[test]
-fn with_a_ready_holder_a_job_beside_older_advisory_jobs_has_a_leaf_without_limits() {
+fn once_the_holder_is_ready_a_job_beside_an_older_advisory_one_has_limits() {
     let config = "[enforcement]\nrecheck = '1ms'\nconflicts = []\n";
     let sim = Sim::new(config, Some(DELEGATED));
     let groups = sim.groups.as_ref().unwrap();
@@ -478,7 +485,23 @@ fn with_a_ready_holder_a_job_beside_older_advisory_jobs_has_a_leaf_without_limit
     assert_eq!(sim.spawner.spawns()[0].cgroup_procs, None);
     groups.set_holder(HolderState::Ready(fake_holder_id()));
     sim.tick(&mut engine, 1);
-    assert_advisory_leaves(&sim, &mut engine, "waiting for running advisory jobs");
+    let mut request = sim.run(2, 2, false, true);
+    let Request::SubmitRun { mem_bytes, .. } = &mut request else {
+        unreachable!()
+    };
+    *mem_bytes = Some(64 << 20);
+    engine.submit_run(request, sim.stdio()).unwrap();
+    sim.tick(&mut engine, 1);
+    assert_eq!(engine.status().running.len(), 2);
+    let leaf = placed(&sim, &sim.spawner.spawns()[1]);
+    let memory = Some(MemoryLimits {
+        max_bytes: 576 << 20,
+        swap_max_bytes: 0,
+    });
+    assert_eq!(
+        groups.leaves().get(&leaf),
+        Some(&LeafSettings { threads: 2, memory })
+    );
 }
 
 #[test]
@@ -653,7 +676,7 @@ impl Cgroups for Unplaceable {
 }
 
 #[test]
-fn a_command_that_cannot_be_placed_is_not_run() {
+fn a_command_that_cannot_be_placed_is_not_run_and_waits_for_another_try() {
     for fail_create in [true, false] {
         let sim = Sim::new(ENFORCED, Some(DELEGATED));
         let groups = Arc::new(Unplaceable {
@@ -671,7 +694,21 @@ fn a_command_that_cannot_be_placed_is_not_run() {
         sim.tick(&mut engine, 1);
         let (_, events) = sim.submit_run(&mut engine, 1, 1);
         sim.tick(&mut engine, 1);
-        assert_eq!(outcome(&events), (Outcome::Error, 125), "{fail_create}");
+        let queue = engine.queue();
+        assert_eq!(queue.len(), 1, "{fail_create}");
+        let why = if fail_create {
+            "no leaf"
+        } else {
+            "the job group changed while the job was placed"
+        };
+        assert!(queue[0].detail.ends_with(why), "{}", queue[0].detail);
+        let finished = |message| {
+            matches!(
+                message,
+                Message::Response(Response::RunFinished { .. } | Response::Started { .. })
+            )
+        };
+        assert!(!events.try_iter().any(finished), "{fail_create}");
         assert!(sim.spawner.spawns().is_empty(), "{fail_create}");
         assert!(groups.groups.leaves().is_empty(), "{fail_create}");
     }

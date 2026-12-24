@@ -14,7 +14,7 @@ use airspace_decl::{render, shell_quote};
 use airspace_gate::{InterruptKind, Program, ShardEnv, ShardKind, ShardOutcome, ShardSpec};
 use airspace_host::{
     CgroupLeaf, CgroupUsage, Cgroups, ExitRecord, HolderId, HolderState, HostError, JobStdio,
-    LeafId, LeafSettings, MemoryLimits, Signal, SpawnRequest, StartToken,
+    LeafId, LeafSettings, MemoryLimits, NOT_LAUNCHED, Signal, SpawnRequest, StartToken,
 };
 use airspace_memory::{
     CapVerdict, Estimate, Growth, Usage, cap_for, estimate, retry_allowed, retry_estimate,
@@ -40,6 +40,12 @@ use crate::{Engine, EngineError, Stdio};
 pub(crate) const LIMIT_REASON: &str = "memory_cap:";
 /// Opens the reason of such a run that ended unseen while the daemon was down.
 const LOST_REASON: &str = "lost:";
+/// The finish reasons of a lost shard, by which a replay knows whether it may run again.
+pub(crate) const LOST: &str = "lost";
+pub(crate) const LOST_UNPROVEN: &str = "lost_unproven";
+/// The pause after a launch that did not happen, doubled each time up to the second one.
+const RELAUNCH_MS: u64 = 100;
+const RELAUNCH_MAX_MS: u64 = 30_000;
 /// Swap for a job under the ceiling. With none, its memory cannot be swapped out and the pressure
 /// lands on everything else.
 const CEILING_SWAP: u64 = 8 << 30;
@@ -66,6 +72,7 @@ pub(crate) struct Job {
     /// The configured ceiling, when it is what set `cap`.
     pub(crate) ceiling: Option<u64>,
     pub(crate) retry_prior: Option<u64>,
+    relaunch: Option<Relaunch>,
     instances: Vec<String>,
     hook_env: BTreeMap<String, String>,
     next_resource: usize,
@@ -108,11 +115,19 @@ impl Job {
             cap: None,
             ceiling: None,
             retry_prior: None,
+            relaunch: None,
             instances: Vec::new(),
             hook_env: BTreeMap::new(),
             next_resource: 0,
         }
     }
+}
+
+/// When to try a job again that could not enter its group.
+struct Relaunch {
+    at: u64,
+    pause: u64,
+    why: String,
 }
 
 pub(crate) struct Finished {
@@ -124,7 +139,7 @@ pub(crate) struct Finished {
     pub(crate) peak: u64,
 }
 
-enum ProcessState {
+pub(crate) enum ProcessState {
     Running,
     Finished(Option<ExitRecord>),
 }
@@ -146,6 +161,18 @@ pub(crate) struct Running {
     pub(crate) oom_kills: u64,
     /// Times the group reached its own limit; `oom_kills` also counts kills caused above it.
     pub(crate) limit_ooms: u64,
+    pub(crate) watch: Watch,
+}
+
+/// What following a process has shown so far.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Watch {
+    /// The memory figures are from an earlier reading.
+    pub(crate) stale: bool,
+    /// The shim is gone without an exit record, and its command may still run.
+    pub(crate) shim_lost: bool,
+    /// Nothing of the command can be left: its group was seen empty, or the machine restarted.
+    pub(crate) emptied: bool,
 }
 
 impl Running {
@@ -175,6 +202,8 @@ pub(crate) struct HookProcess {
     pub(crate) running: Running,
     pub(crate) action: HookAction,
     output: Option<SetupCapture>,
+    cwd: PathBuf,
+    command: String,
 }
 
 const MAX_SETUP_STDOUT: usize = 64 * 1024;
@@ -266,7 +295,7 @@ struct Placement {
 }
 
 /// A gate step's `mem_bytes` is its declared scheduling prior, so only a run's is a limit.
-fn stated_limit_size(spec: &JobSpec) -> Option<u64> {
+pub(crate) fn stated_limit_size(spec: &JobSpec) -> Option<u64> {
     spec.mem_bytes.filter(|_| spec.kind == JobKind::Run)
 }
 
@@ -322,7 +351,10 @@ impl Engine {
     ) -> Result<Option<(airspace_model::WaitReason, String)>, EngineError> {
         let id = candidate.job.clone();
         let request = &self.requests[&self.jobs[&id].spec.request];
-        if self.jobs[&id].spec.kind == JobKind::Run && request.stdio.is_none() {
+        if self.jobs[&id].spec.kind == JobKind::Run
+            && request.stdio.is_none()
+            && self.jobs[&id].relay.is_none()
+        {
             if request.fail_fast && !request.fail_fast_pending {
                 self.jobs
                     .get_mut(&id)
@@ -348,7 +380,29 @@ impl Engine {
         job.granted_threads = Some(candidate.threads);
         job.reservation = Some(candidate);
         self.provision(&id)?;
-        Ok(None)
+        Ok(self.launch_wait(&id))
+    }
+
+    /// Why a job that did not enter its group is not started right now.
+    pub(crate) fn launch_wait(&self, id: &JobId) -> Option<(airspace_model::WaitReason, String)> {
+        let relaunch = self.jobs[id].relaunch.as_ref()?;
+        (self.time.ms < relaunch.at).then(|| {
+            let detail = format!(
+                "it could not enter its group and is tried again: {}",
+                relaunch.why
+            );
+            (airspace_model::WaitReason::Reconciling, detail)
+        })
+    }
+
+    /// Why no memory limit can be set on a job started now, or `None` when one can.
+    pub(crate) fn no_limit_cause(&self) -> Option<String> {
+        if self.enforcement.doc.state != EnforcementState::Cgroup {
+            return Some(self.enforcement.doc.reason.clone());
+        }
+        self.ready_holder()
+            .is_none()
+            .then(|| "the job group is not ready".into())
     }
 
     fn pool_wait(&self, job: &Job) -> Option<String> {
@@ -420,29 +474,7 @@ impl Engine {
                     job.instances.push(instance.clone());
                     let path = job.spec.repo.clone().unwrap();
                     self.record_instance(&instance)?;
-                    match self.spawn_hook(
-                        HookAction::Setup {
-                            job: id.clone(),
-                            instance: instance.clone(),
-                        },
-                        &path,
-                        setup,
-                    ) {
-                        Ok(hook) => {
-                            let saved = self.record_setup(&instance, &hook.running);
-                            self.hooks.push(hook);
-                            saved?;
-                            self.shard_event(id, ShardState::Provisioning, None, None, None);
-                        }
-                        Err(error) => {
-                            let output = HookOutput {
-                                exit_code: Some(125),
-                                stdout: String::new(),
-                            };
-                            self.finish_setup(id, &instance, output, Some(error.to_string()))?;
-                        }
-                    }
-                    return Ok(());
+                    return self.start_setup(id, &instance, &path, setup, true);
                 }
                 Some(Ok(Acquire::Full)) => {
                     return self.setup_failed(id, format!("resource {resource} pool is full"));
@@ -509,7 +541,8 @@ impl Engine {
             .and_then(|launch| self.spawn_job(id, launch))
         {
             Ok(()) => Ok(()),
-            Err(error) => {
+            Err(LaunchError::NotLaunched(why)) => self.requeue_launch(id, why),
+            Err(LaunchError::Failed(error)) => {
                 if self.jobs[id].running.is_some() {
                     return Err(error);
                 }
@@ -519,7 +552,68 @@ impl Engine {
         }
     }
 
-    fn prepare_launch(&mut self, id: &JobId) -> Result<Launch, EngineError> {
+    /// Queues a job again whose command never ran.
+    pub(crate) fn requeue_launch(&mut self, id: &JobId, why: String) -> Result<(), EngineError> {
+        self.refresh_holder();
+        self.append(LedgerRecord::JobRequeued {
+            ts: self.time.wall,
+            job: id.clone(),
+            reason: NOT_LAUNCHED.into(),
+        })?;
+        let mut job = self.jobs.remove(id).unwrap();
+        if let Some(leaf) = job
+            .running
+            .as_ref()
+            .and_then(|running| running.leaf.clone())
+        {
+            self.retire_leaf(leaf);
+        }
+        self.release_instances(&mut job)?;
+        let pause = job.relaunch.as_ref().map_or(RELAUNCH_MS, |last| {
+            last.pause.saturating_mul(2).min(RELAUNCH_MAX_MS)
+        });
+        job.relaunch = Some(Relaunch {
+            at: self.time.ms.saturating_add(pause),
+            pause,
+            why,
+        });
+        self.jobs.insert(id.clone(), job);
+        self.memory.release(id);
+        self.remove_job_tmpdir(id);
+        self.clear_start(id);
+        self.shard_event(id, ShardState::Queued, None, None, None);
+        Ok(())
+    }
+
+    /// Puts a job back in the queue as if it had not been started.
+    pub(crate) fn clear_start(&mut self, id: &JobId) {
+        self.scheduler.remove(id);
+        self.scheduler.on_finished(id);
+        let job = self.jobs.get_mut(id).unwrap();
+        job.running = None;
+        job.reservation = None;
+        job.started = None;
+        job.estimate_ms = None;
+        job.granted_threads = None;
+        job.log = None;
+        job.cap = None;
+        job.ceiling = None;
+        job.instances.clear();
+        job.hook_env.clear();
+        job.next_resource = 0;
+        self.scheduler
+            .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
+        let request = job.spec.request.clone();
+        let started = self
+            .jobs
+            .values()
+            .filter(|job| job.spec.request == request)
+            .filter_map(|job| job.started)
+            .min();
+        self.requests.get_mut(&request).unwrap().started = started;
+    }
+
+    fn prepare_launch(&mut self, id: &JobId) -> Result<Launch, LaunchError> {
         let job = &self.jobs[id];
         let candidate = job.reservation.as_ref().unwrap();
         let dir = self.run_dir(&job.spec.request);
@@ -543,7 +637,13 @@ impl Engine {
             .map(|shard| self.duration_estimate(job, shard));
         let mut cap = None;
         let mut ceiling = None;
-        let advisory = self.enforcement.doc.state != EnforcementState::Cgroup;
+        let no_limit = self.no_limit_cause();
+        let advisory = no_limit.is_some();
+        if stated_limit_size(&job.spec).is_some()
+            && let Some(cause) = no_limit
+        {
+            return Err(LaunchError::NotLaunched(cause));
+        }
         let leaf_settings = if self.ready_holder().is_none() {
             None
         } else if advisory {
@@ -603,13 +703,23 @@ impl Engine {
                 threads,
                 memory: memory.map(|(limits, _)| limits),
             };
-            let placement = self.place(request.as_str(), id, &settings)?;
+            let placement = self
+                .place(request.as_str(), id, &settings)
+                .map_err(|error| LaunchError::NotLaunched(error.to_string()))?;
+            // An earlier try can have left the same name to remove.
+            self.retired_leaves.remove(&placement.leaf.name);
             launch.spawn.cgroup_procs = Some(placement.leaf.procs);
             launch.spawn.shim_procs = Some(placement.shims);
             launch.leaf = Some(placement.leaf.name);
             launch.group = Some(placement.group);
         }
         Ok(launch)
+    }
+
+    fn refresh_holder(&self) {
+        if let Some(groups) = &self.deps.cgroups {
+            groups.refresh();
+        }
     }
 
     fn ready_holder(&self) -> Option<(&dyn Cgroups, HolderId)> {
@@ -627,18 +737,24 @@ impl Engine {
         request: &str,
         job: &JobId,
         settings: &LeafSettings,
-    ) -> Result<Placement, EngineError> {
+    ) -> Result<Placement, HostError> {
         let Some((groups, holder)) = self.ready_holder() else {
-            return Err(HostError::NoHolder("the job group is not ready any more".into()).into());
+            return Err(HostError::NoHolder(
+                "the job group is not ready any more".into(),
+            ));
         };
         let id = LeafId {
             request: request.into(),
             job: job.to_string(),
         };
         let leaf = groups.create_leaf(&id, settings)?;
-        let Some(shims) = groups.shim_procs() else {
+        let shims = groups.shim_procs();
+        // Without the tie, a later holder's group of the same name would answer for this one.
+        let Some(shims) = shims.filter(|_| groups.adopt(&leaf.name, &holder)) else {
             let _ = groups.remove(&leaf.name);
-            return Err(HostError::NoHolder("the group for shims cannot be opened".into()).into());
+            return Err(HostError::NoHolder(
+                "the job group changed while the job was placed".into(),
+            ));
         };
         Ok(Placement {
             leaf,
@@ -651,22 +767,24 @@ impl Engine {
         })
     }
 
-    /// Whether a leaf from before a restart can still be used, which its name alone cannot tell.
-    pub(crate) fn adopt_leaf(&self, leaf: &str, group: Option<&JobGroup>) -> bool {
-        self.deps
-            .cgroups
-            .as_ref()
-            .zip(group)
-            .is_some_and(|(groups, group)| {
-                groups.adopt(
-                    leaf,
-                    &HolderId {
-                        control_group: group.path.clone(),
-                        inode: group.inode,
-                        invocation: group.invocation.clone(),
-                    },
-                )
-            })
+    /// Finds the leaf of a process from before a restart, which its name alone cannot do. Without
+    /// one the process is followed by its session.
+    pub(crate) fn adopt_group(&self, process: &mut Running) {
+        let leaf = process.leaf.take();
+        let known = leaf.zip(process.group.as_ref());
+        let Some(((leaf, group), groups)) = known.zip(self.deps.cgroups.as_ref()) else {
+            return;
+        };
+        let holder = HolderId {
+            control_group: group.path.clone(),
+            inode: group.inode,
+            invocation: group.invocation.clone(),
+        };
+        if !groups.adopt(&leaf, &holder) && groups.leaf_populated(&leaf) == Some(false) {
+            process.watch.emptied = true;
+        } else {
+            process.leaf = Some(leaf);
+        }
     }
 
     /// The memory limit to launch a job with, and the configured ceiling when that is what set it.
@@ -728,14 +846,14 @@ impl Engine {
         Ok(())
     }
 
-    fn spawn_job(&mut self, id: &JobId, mut launch: Launch) -> Result<(), EngineError> {
+    fn spawn_job(&mut self, id: &JobId, mut launch: Launch) -> Result<(), LaunchError> {
         let request_id = self.jobs[id].spec.request.clone();
         let result = self.spawn_job_inner(id, &request_id, &mut launch);
         if result.is_err()
             && self.jobs[id].running.is_none()
-            && let Some(leaf) = &launch.leaf
+            && let Some(leaf) = launch.leaf
         {
-            let _ = self.deps.cgroups.as_ref().unwrap().remove(leaf);
+            self.discard_leaf(leaf);
         }
         result
     }
@@ -745,7 +863,7 @@ impl Engine {
         id: &JobId,
         request_id: &airspace_model::RequestId,
         launch: &mut Launch,
-    ) -> Result<(), EngineError> {
+    ) -> Result<(), LaunchError> {
         let log = &launch.record.log;
         OpenOptions::new()
             .create(true)
@@ -753,19 +871,32 @@ impl Engine {
             .mode(0o600)
             .open(log)?;
         let stdio = self.requests.get_mut(request_id).unwrap().stdio.take();
-        let relay = if let Some(stdio) = stdio {
-            let (relay, descriptors) = Relay::new(log, stdio)?;
-            launch.spawn.stdio = JobStdio::Handed {
-                stdin: descriptors[0].try_clone()?,
-                stdout: descriptors[1].try_clone()?,
-                stderr: descriptors[2].try_clone()?,
-            };
-            Some(relay)
-        } else {
-            None
+        let mut relay = self.jobs.get_mut(id).unwrap().relay.take();
+        let descriptors = match (&mut relay, stdio) {
+            (Some(kept), stdio) => {
+                if let Some(stdio) = stdio {
+                    kept.attach(stdio);
+                }
+                Some(kept.relaunch()?)
+            }
+            (None, Some(stdio)) => {
+                let (new, descriptors) = Relay::new(log, stdio)?;
+                relay = Some(new);
+                Some(descriptors)
+            }
+            (None, None) => None,
         };
+        if let Some([stdin, stdout, stderr]) = descriptors {
+            launch.spawn.stdio = JobStdio::Handed {
+                stdin,
+                stdout,
+                stderr,
+            };
+        }
         let spawn = std::mem::replace(&mut launch.spawn.stdio, JobStdio::Log(log.clone()));
         let exit = launch.spawn.exit_file.clone();
+        // A record left by a launch that did not happen would end this one at once.
+        remove_if_present(&exit)?;
         let spawned = self.deps.spawner.spawn(SpawnRequest {
             command: std::mem::take(&mut launch.spawn.command),
             cwd: std::mem::take(&mut launch.spawn.cwd),
@@ -775,7 +906,15 @@ impl Engine {
             affinity: launch.spawn.affinity.take(),
             cgroup_procs: launch.spawn.cgroup_procs.take(),
             shim_procs: launch.spawn.shim_procs.take(),
-        })?;
+        });
+        let spawned = match spawned {
+            Ok(spawned) => spawned,
+            Err(error) if launch.leaf.is_some() && error.is_group_refusal() => {
+                self.jobs.get_mut(id).unwrap().relay = relay;
+                return Err(LaunchError::NotLaunched(error.to_string()));
+            }
+            Err(error) => return Err(error.into()),
+        };
         let boot_id = spawned.start_token.boot_id.clone();
         let starttime = spawned.start_token.starttime;
         let job = self.jobs.get_mut(id).unwrap();
@@ -793,6 +932,7 @@ impl Engine {
             adopted: false,
             oom_kills: 0,
             limit_ooms: 0,
+            watch: Watch::default(),
         });
         job.started = Some(self.time.wall);
         job.estimate_ms = launch.record.estimate_ms;
@@ -911,6 +1051,18 @@ impl Engine {
             _ => format!("{}.log", job.spec.id),
         };
         self.run_dir(&job.spec.request).join(name)
+    }
+}
+
+enum LaunchError {
+    /// The command could not enter its group and did not run; the text says why.
+    NotLaunched(String),
+    Failed(EngineError),
+}
+
+impl<E: Into<EngineError>> From<E> for LaunchError {
+    fn from(error: E) -> Self {
+        Self::Failed(error.into())
     }
 }
 
@@ -1105,6 +1257,13 @@ fn fnv1a(bytes: &[u8]) -> u32 {
     })
 }
 
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -1175,10 +1334,68 @@ impl Engine {
         let mut running = self.jobs.get_mut(id).unwrap().running.take().unwrap();
         let poll = self.poll_process(id, &mut running);
         self.jobs.get_mut(id).unwrap().running = Some(running);
-        if let ProcessState::Finished(exit) = poll? {
-            self.finish_process(id, exit.as_ref(), None)?;
+        match poll? {
+            ProcessState::Running => Ok(()),
+            ProcessState::Finished(Some(exit)) if self.never_ran(id, &exit) => {
+                self.requeue_unplaced(id)
+            }
+            ProcessState::Finished(exit) => self.finish_process(id, exit.as_ref(), None),
+        }
+    }
+
+    /// Whether this record means the job has to be started again rather than finished.
+    pub(crate) fn never_ran(&self, id: &JobId, exit: &ExitRecord) -> bool {
+        let job = &self.jobs[id];
+        exit.not_launched
+            && job.running.as_ref().is_some_and(|run| run.stop.is_none())
+            && self.requests[&job.spec.request].cancellation.is_none()
+    }
+
+    pub(crate) fn requeue_unplaced(&mut self, id: &JobId) -> Result<(), EngineError> {
+        let job = &self.jobs[id];
+        let adopted = job.running.as_ref().is_some_and(|run| run.adopted);
+        let request = job.spec.request.clone();
+        self.requeue_launch(id, "its group refused the command".into())?;
+        if adopted {
+            // The environment to start it with was only in the daemon that queued it.
+            self.fail_pending_jobs(&request)?;
         }
         Ok(())
+    }
+
+    /// Follows a process by its exit record, then its shim, then its group.
+    pub(crate) fn process_state(&self, running: &mut Running) -> Result<ProcessState, EngineError> {
+        if let Some(exit) = self.deps.spawner.read_exit(&running.exit)? {
+            return Ok(ProcessState::Finished(Some(exit)));
+        }
+        if self.same_process(running)? {
+            return Ok(ProcessState::Running);
+        }
+        // The shim can write its record and end between the two checks above.
+        if let Some(exit) = self.deps.spawner.read_exit(&running.exit)? {
+            return Ok(ProcessState::Finished(Some(exit)));
+        }
+        if running.token.boot_id != self.boot_id {
+            running.watch.emptied = true;
+        }
+        if running.watch.emptied {
+            return Ok(ProcessState::Finished(None));
+        }
+        let Some((leaf, groups)) = running.leaf.as_ref().zip(self.deps.cgroups.as_ref()) else {
+            return Ok(ProcessState::Finished(None));
+        };
+        if groups.leaf_populated(leaf) == Some(false) {
+            running.watch.emptied = true;
+            return Ok(ProcessState::Finished(None));
+        }
+        if !running.watch.shim_lost {
+            running.watch.shim_lost = true;
+            // An earlier stop went to the session, which cannot be verified without its shim.
+            if let Some(stop) = &mut running.stop {
+                stop.killed = false;
+            }
+        }
+        Ok(ProcessState::Running)
     }
 
     fn poll_process(
@@ -1190,15 +1407,10 @@ impl Engine {
             self.memory.observe(id, sample, self.time.ms);
             running.count_ooms(&usage);
         }
-        if let Some(exit) = self.deps.spawner.read_exit(&running.exit)? {
+        let state = self.process_state(running)?;
+        if matches!(state, ProcessState::Finished(_)) {
             self.recount_ooms(running)?;
-            return Ok(ProcessState::Finished(Some(exit)));
-        }
-        if !self.same_process(running)? {
-            self.recount_ooms(running)?;
-            return Ok(ProcessState::Finished(
-                self.deps.spawner.read_exit(&running.exit)?,
-            ));
+            return Ok(state);
         }
         let timeout = self.jobs[id]
             .shard
@@ -1357,18 +1569,23 @@ impl Engine {
         self.retired_leaves.insert(leaf);
     }
 
-    pub(crate) fn collect_retired_leaves(&mut self) -> Result<(), EngineError> {
+    /// Removes a leaf that no command entered.
+    fn discard_leaf(&mut self, leaf: String) {
+        if let Some(groups) = &self.deps.cgroups
+            && groups.remove(&leaf).is_err()
+        {
+            self.retire_leaf(leaf);
+        }
+    }
+
+    pub(crate) fn collect_retired_leaves(&mut self) {
         let Some(groups) = &self.deps.cgroups else {
-            return Ok(());
+            return;
         };
-        let mut failure = None;
         self.retired_leaves
             .retain(|leaf| match groups.remove(leaf) {
                 Ok(()) => false,
                 Err(HostError::NoHolder(_)) => true,
-                Err(HostError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-                    false
-                }
                 Err(HostError::Io { source, .. })
                     if matches!(
                         source.kind(),
@@ -1377,46 +1594,46 @@ impl Engine {
                 {
                     true
                 }
+                Err(HostError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                    false
+                }
                 Err(error) => {
-                    failure = Some(error);
-                    true
+                    eprintln!("airspace: warning: a finished job's group stays: {error}");
+                    false
                 }
             });
-        failure.map_or(Ok(()), |error| Err(error.into()))
     }
 
     fn observe_process(
         &self,
         running: &mut Running,
     ) -> Result<Option<(CgroupUsage, Usage)>, EngineError> {
-        let (group, usage) = if let Some(leaf) = &running.leaf {
-            let Some(groups) = self.deps.cgroups.as_ref() else {
-                return Ok(None);
-            };
-            let usage = groups.usage(leaf)?;
-            running.peak = running
-                .peak
-                .max(usage.memory_peak.unwrap_or(usage.memory_current));
-            (
-                usage,
-                Usage::Leaf {
-                    anon: usage.anon,
-                    shmem: usage.shmem,
-                },
-            )
+        let reading = if let Some(leaf) = &running.leaf {
+            let groups = self.deps.cgroups.as_ref();
+            groups
+                .and_then(|groups| groups.usage(leaf).ok())
+                .map(|usage| {
+                    let peak = usage.memory_peak.unwrap_or(usage.memory_current);
+                    let sample = Usage::Leaf {
+                        anon: usage.anon,
+                        shmem: usage.shmem,
+                    };
+                    (usage, sample, peak)
+                })
+        } else if self.same_process(running)? {
+            let usage = self.deps.host.session_usage(running.pid).ok();
+            usage.map(|usage| {
+                let rss = usage.rss_bytes;
+                (CgroupUsage::default(), Usage::Session { rss }, rss)
+            })
         } else {
-            if !self.same_process(running)? {
-                return Ok(None);
-            }
-            let usage = self.deps.host.session_usage(running.pid)?;
-            running.peak = running.peak.max(usage.rss_bytes);
-            (
-                CgroupUsage::default(),
-                Usage::Session {
-                    rss: usage.rss_bytes,
-                },
-            )
+            None
         };
+        running.watch.stale = reading.is_none();
+        let Some((group, usage, peak)) = reading else {
+            return Ok(None);
+        };
+        running.peak = running.peak.max(peak);
         running.resident = usage.resident();
         Ok(Some((group, usage)))
     }
@@ -1463,8 +1680,9 @@ impl Engine {
         if running.stop.is_some() {
             return Ok(());
         }
-        let killed = !running.advisory && self.kill_leaf(running)?;
-        if !killed {
+        let shim_lost = running.watch.shim_lost;
+        let killed = (shim_lost || !running.advisory) && self.kill_leaf(running);
+        if !killed && !shim_lost {
             // A shell can trap TERM and exit successfully while its children ignore the signal.
             let _ = File::create_new(airspace_host::stop_marker(&running.exit));
             self.signal_owned_session(running, Signal::TERM)?;
@@ -1477,36 +1695,35 @@ impl Engine {
         Ok(())
     }
 
-    /// False when the job has no group that this daemon may write to.
-    fn kill_leaf(&self, running: &Running) -> Result<bool, EngineError> {
-        let Some((leaf, groups)) = running.leaf.as_ref().zip(self.deps.cgroups.as_ref()) else {
-            return Ok(false);
-        };
-        match groups.kill(leaf) {
-            Ok(()) => Ok(true),
-            Err(HostError::NoHolder(_)) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
+    /// False when the job has no group that this daemon can write to.
+    fn kill_leaf(&self, running: &Running) -> bool {
+        let group = running.leaf.as_ref().zip(self.deps.cgroups.as_ref());
+        group.is_some_and(|(leaf, groups)| groups.kill(leaf).is_ok())
     }
 
     fn escalate(&self, running: &mut Running) -> Result<(), EngineError> {
-        if let Some(stop) = running.stop
-            && !stop.killed
-            && self.time.ms.saturating_sub(stop.since) >= millis(self.deps.config.stop.grace)
-        {
+        let Some(stop) = running.stop.filter(|stop| !stop.killed) else {
+            return Ok(());
+        };
+        let grace = millis(self.deps.config.stop.grace);
+        let killed = if running.watch.shim_lost {
+            self.kill_leaf(running)
+        } else if self.time.ms.saturating_sub(stop.since) >= grace {
             self.signal_owned_session(running, Signal::KILL)?;
-            running.stop = Some(Stop {
-                killed: true,
-                ..stop
-            });
-        }
+            true
+        } else {
+            false
+        };
+        running.stop = Some(Stop { killed, ..stop });
         Ok(())
     }
 
     fn signal_owned_session(&self, running: &Running, signal: Signal) -> Result<(), EngineError> {
         if self.same_process(running)? {
             // Advisory enforcement accepts the brief risk of group ID reuse between the host's session listing and signal.
-            self.deps.spawner.signal_session(running.pid, signal)?;
+            if let Err(error) = self.deps.spawner.signal_session(running.pid, signal) {
+                eprintln!("airspace: warning: could not stop a job: {error}");
+            }
         }
         Ok(())
     }
@@ -1539,10 +1756,12 @@ impl Engine {
             peak = peak.max(exit.max_rss_kib.saturating_mul(1024));
         }
         let (outcome, code, shard_outcome, reason) = self.classify_job(job, stop, exit, failure);
-        let told = reason
-            .as_deref()
-            .filter(|r| {
-                *r == MISSING_ENV || r.starts_with(LIMIT_REASON) || r.starts_with(LOST_REASON)
+        let told = lost_mark(&shard_outcome)
+            .filter(|_| job.shard.is_some())
+            .or_else(|| {
+                reason.as_deref().filter(|r| {
+                    *r == MISSING_ENV || r.starts_with(LIMIT_REASON) || r.starts_with(LOST_REASON)
+                })
             })
             .map(str::to_owned);
         self.append(LedgerRecord::JobFinished {
@@ -1616,11 +1835,12 @@ impl Engine {
             return Ok(());
         }
         let reason = match outcome {
-            ShardOutcome::Stopped
-            | ShardOutcome::Interrupted {
-                kind: InterruptKind::Lost,
+            ShardOutcome::Stopped => reason.unwrap_or_default(),
+            // Programs from before the finish reason told the two apart know only this word.
+            ShardOutcome::Interrupted {
+                kind: InterruptKind::Lost | InterruptKind::LostUnproven,
                 ..
-            } => reason.unwrap_or_default(),
+            } => LOST,
             // Programs from before the ceiling replay only this exact word as a step to run again.
             ShardOutcome::Interrupted {
                 kind: InterruptKind::MemoryCap,
@@ -1715,7 +1935,18 @@ impl Engine {
         exit: Option<&ExitRecord>,
         failure: Option<(Outcome, i32, String)>,
     ) -> (Outcome, i32, ShardOutcome, Option<String>) {
-        if let Some(reason) = stop.or(self.requests[&job.spec.request].cancellation) {
+        // Killing the session is as much proof as an exit record. Without either, or an empty
+        // group, a stopped shard would run a second time beside what is left of the first.
+        let unproven = job.shard.is_some()
+            && exit.is_none()
+            && job
+                .running
+                .as_ref()
+                .is_some_and(|run| !run.watch.emptied && !run.stop.is_some_and(|stop| stop.killed));
+        let stop = stop.or(self.requests[&job.spec.request].cancellation);
+        if let Some(reason) = stop.filter(|reason| {
+            !unproven || !matches!(reason, StopReason::Pressure | StopReason::Timeout)
+        }) {
             let (outcome, code) = stop_outcome(reason);
             let shard = match reason {
                 StopReason::Pressure => ShardOutcome::Stopped,
@@ -1747,7 +1978,7 @@ impl Engine {
         if let Some(running) = job
             .running
             .as_ref()
-            .filter(|running| running.oom_kills > 0 && !ended_itself)
+            .filter(|running| running.oom_kills > 0 && !ended_itself && !unproven)
         {
             let reason = self.kill_reason(job);
             let detail = reason
@@ -1769,16 +2000,12 @@ impl Engine {
             return (Outcome::ResourceInterrupted, 71, shard, Some(reason));
         }
         let Some(exit) = exit else {
-            let detail = "shim disappeared without an exit record".to_owned();
-            return (
-                Outcome::Error,
-                70,
-                ShardOutcome::Interrupted {
-                    kind: InterruptKind::Lost,
-                    detail,
-                },
-                Some("lost".into()),
-            );
+            let kind = if unproven {
+                InterruptKind::LostUnproven
+            } else {
+                InterruptKind::Lost
+            };
+            return (Outcome::Error, 70, lost(kind), Some(LOST.into()));
         };
         let code = exit
             .exit_code
@@ -1810,11 +2037,14 @@ impl Engine {
         Ok(())
     }
 
+    /// `grouped` is false for a hook that was refused by its group: it has no limit to lose, and its
+    /// job or instance waits for it.
     fn spawn_hook(
         &mut self,
         action: HookAction,
         cwd: &Path,
         command: String,
+        grouped: bool,
     ) -> Result<HookProcess, EngineError> {
         let id = self.deps.ids.job_id(JobKind::Shard);
         if !safe_component(id.as_str()) {
@@ -1846,16 +2076,21 @@ impl Engine {
             threads: 1,
             memory: None,
         };
-        let placement = match self.ready_holder() {
-            Some(_) => Some(self.place(&request, &id, &settings)?),
-            None => None,
+        let placement = if grouped && self.ready_holder().is_some() {
+            let placement = self.place(&request, &id, &settings).ok();
+            if placement.is_none() {
+                self.refresh_holder();
+            }
+            placement
+        } else {
+            None
         };
         let env = match &action {
             HookAction::Setup { job, .. } => self.jobs[job].spec.env.clone(),
             HookAction::Teardown(_) => BTreeMap::new(),
         };
         let request = SpawnRequest {
-            command,
+            command: command.clone(),
             cwd: cwd.to_path_buf(),
             env,
             stdio,
@@ -1887,15 +2122,53 @@ impl Engine {
                     adopted: false,
                     oom_kills: 0,
                     limit_ooms: 0,
+                    watch: Watch::default(),
                 },
                 action,
                 output,
+                cwd: cwd.to_path_buf(),
+                command,
             }),
             Err(error) => {
+                let refused = leaf.is_some() && error.is_group_refusal();
                 if let Some(leaf) = leaf {
-                    self.deps.cgroups.as_ref().unwrap().remove(&leaf)?;
+                    self.discard_leaf(leaf);
+                }
+                if refused {
+                    self.refresh_holder();
+                    return self.spawn_hook(action, cwd, command, false);
                 }
                 Err(error.into())
+            }
+        }
+    }
+
+    fn start_setup(
+        &mut self,
+        job: &JobId,
+        instance: &str,
+        cwd: &Path,
+        command: String,
+        grouped: bool,
+    ) -> Result<(), EngineError> {
+        let action = HookAction::Setup {
+            job: job.clone(),
+            instance: instance.to_owned(),
+        };
+        match self.spawn_hook(action, cwd, command, grouped) {
+            Ok(hook) => {
+                let saved = self.record_setup(instance, &hook.running);
+                self.hooks.push(hook);
+                saved?;
+                self.shard_event(job, ShardState::Provisioning, None, None, None);
+                Ok(())
+            }
+            Err(error) => {
+                let output = HookOutput {
+                    exit_code: Some(125),
+                    stdout: String::new(),
+                };
+                self.finish_setup(job, instance, output, Some(error.to_string()))
             }
         }
     }
@@ -1931,6 +2204,15 @@ impl Engine {
             if let Some(leaf) = &process.leaf {
                 self.retire_leaf(leaf.clone());
             }
+            if process.stop.is_none() && exit.as_ref().is_some_and(|exit| exit.not_launched) {
+                match hook.action {
+                    HookAction::Setup { job, instance } => {
+                        self.start_setup(&job, &instance, &hook.cwd, hook.command, false)?;
+                    }
+                    HookAction::Teardown(teardown) => self.run_teardown(teardown, false)?,
+                }
+                continue;
+            }
             match hook.action {
                 HookAction::Setup { job, instance } => {
                     let mut stop = process.stop.map(|stop| stop_detail(stop.reason).into());
@@ -1965,9 +2247,9 @@ impl Engine {
         process: &mut Running,
         timeout: std::time::Duration,
     ) -> Result<ProcessState, EngineError> {
-        let exit = self.deps.spawner.read_exit(&process.exit)?;
-        if exit.is_some() || !self.same_process(process)? {
-            return Ok(ProcessState::Finished(exit));
+        let state = self.process_state(process)?;
+        if matches!(state, ProcessState::Finished(_)) {
+            return Ok(state);
         }
         if elapsed(process.started, self.time.wall) >= millis(timeout) {
             self.signal_stop(process, StopReason::Timeout)?;
@@ -2013,11 +2295,28 @@ impl Engine {
     }
 
     pub(crate) fn start_teardown(&mut self, teardown: Teardown) -> Result<(), EngineError> {
+        self.run_teardown(teardown, true)
+    }
+
+    fn run_teardown(&mut self, teardown: Teardown, grouped: bool) -> Result<(), EngineError> {
         let cwd = PathBuf::from(&teardown.repo);
         let command = teardown.command.clone();
-        let hook = self.spawn_hook(HookAction::Teardown(teardown), &cwd, command)?;
-        self.hooks.push(hook);
-        Ok(())
+        let (instance, repo, resource) = (
+            teardown.instance.clone(),
+            teardown.repo.clone(),
+            teardown.resource.clone(),
+        );
+        match self.spawn_hook(HookAction::Teardown(teardown), &cwd, command, grouped) {
+            Ok(hook) => {
+                self.hooks.push(hook);
+                Ok(())
+            }
+            Err(error) => {
+                eprintln!("airspace: warning: could not tear down {instance}: {error}");
+                self.pools.teardown_finished(&instance);
+                self.destroy_instance(&instance, repo, resource)
+            }
+        }
     }
 
     pub(crate) fn destroy_instance(
@@ -2026,22 +2325,15 @@ impl Engine {
         repo: String,
         resource: String,
     ) -> Result<(), EngineError> {
-        match fs::remove_file(self.setup_path(name)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        remove_if_present(&self.setup_path(name))?;
         self.append(LedgerRecord::InstanceDestroyed {
             ts: self.time.wall,
             repo: repo.into(),
             resource,
             name: name.into(),
         })?;
-        match fs::remove_file(self.instance_path(name)) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        remove_if_present(&self.instance_path(name))?;
+        Ok(())
     }
 
     pub(crate) fn inspect_instance(&self, name: &str) -> Result<InstanceRecord, EngineError> {
@@ -2104,6 +2396,29 @@ impl Engine {
     }
 }
 
+/// The result of a shard whose shim ended without an exit record.
+pub(crate) fn lost(kind: InterruptKind) -> ShardOutcome {
+    let mut detail = String::from("shim disappeared without an exit record");
+    if kind == InterruptKind::LostUnproven {
+        detail.push_str("; its command may still run, so it is not started again");
+    }
+    ShardOutcome::Interrupted { kind, detail }
+}
+
+fn lost_mark(outcome: &ShardOutcome) -> Option<&'static str> {
+    match outcome {
+        ShardOutcome::Interrupted {
+            kind: InterruptKind::Lost,
+            ..
+        } => Some(LOST),
+        ShardOutcome::Interrupted {
+            kind: InterruptKind::LostUnproven,
+            ..
+        } => Some(LOST_UNPROVEN),
+        _ => None,
+    }
+}
+
 fn stop_outcome(reason: StopReason) -> (Outcome, i32) {
     match reason {
         StopReason::Pressure => (Outcome::Preempted, 76),
@@ -2128,6 +2443,8 @@ const RELAY_ROUNDS: usize = 64;
 
 pub(crate) struct Relay {
     input: Option<OwnedFd>,
+    /// The command's end of `input`, so that what the client sent waits for another launch.
+    command_input: Option<OwnedFd>,
     outputs: [Option<OwnedFd>; 2],
     log: Option<File>,
     replay: File,
@@ -2147,23 +2464,41 @@ struct RelayClient {
 impl Relay {
     fn new(path: &Path, client: Stdio) -> io::Result<(Self, Stdio)> {
         let (stdin, input) = io::pipe()?;
-        let (out, stdout) = io::pipe()?;
-        let (err, stderr) = io::pipe()?;
-        for fd in [input.as_fd(), out.as_fd(), err.as_fd()] {
-            fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
-        }
+        fcntl_setfl(&input, fcntl_getfl(&input)? | OFlags::NONBLOCK)?;
         let mut relay = Self::replay(path, client)?;
         relay.input = Some(input.into());
-        relay.outputs = [Some(out.into()), Some(err.into())];
+        relay.command_input = Some(stdin.into());
         relay.log = Some(OpenOptions::new().append(true).open(path)?);
         relay.finishing = false;
-        Ok((relay, [stdin.into(), stdout.into(), stderr.into()]))
+        let descriptors = relay.command_stdio()?;
+        Ok((relay, descriptors))
+    }
+
+    /// The descriptors for a second start of a command that never ran.
+    fn relaunch(&mut self) -> io::Result<Stdio> {
+        while self.pump_job_output(0)? || self.pump_job_output(1)? {}
+        self.command_stdio()
+    }
+
+    fn command_stdio(&mut self) -> io::Result<Stdio> {
+        let Some(stdin) = &self.command_input else {
+            return Err(io::Error::other("the command's input is closed"));
+        };
+        let stdin = stdin.try_clone()?;
+        let (out, stdout) = io::pipe()?;
+        let (err, stderr) = io::pipe()?;
+        for fd in [out.as_fd(), err.as_fd()] {
+            fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
+        }
+        self.outputs = [Some(out.into()), Some(err.into())];
+        Ok([stdin, stdout.into(), stderr.into()])
     }
 
     pub(crate) fn replay(path: &Path, client: Stdio) -> io::Result<Self> {
         let history = File::open(path)?;
         let mut relay = Self {
             input: None,
+            command_input: None,
             outputs: [None, None],
             log: None,
             written: history.metadata()?.len(),
@@ -2194,6 +2529,7 @@ impl Relay {
     fn finish(&mut self) {
         self.finishing = true;
         self.input = None;
+        self.command_input = None;
         self.pending_input.clear();
     }
 
