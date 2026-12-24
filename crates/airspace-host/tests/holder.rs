@@ -272,6 +272,9 @@ fn refusal(groups: &HolderGroups) -> String {
 
 /// A running holder that failed a check: nothing was written and no process was moved.
 fn assert_refused(setup: &Setup, host: HolderHost, reason: &str) {
+    let leaf = setup.top().join("jobs/req-r/j");
+    fs::create_dir_all(&leaf).unwrap();
+    fs::write(leaf.join("cgroup.kill"), "").unwrap();
     let before = setup.paths();
     let groups = setup.open_with(OWN, PID, host);
     assert_eq!(groups.holder(), HolderState::Refused(reason.into()));
@@ -279,6 +282,15 @@ fn assert_refused(setup: &Setup, host: HolderHost, reason: &str) {
         refusal(&groups),
         format!("airspace-jobs.service cannot be used: {reason}")
     );
+    assert!(matches!(
+        groups.kill("req-r/j"),
+        Err(HostError::NoHolder(_))
+    ));
+    assert!(matches!(
+        groups.remove("req-r/j"),
+        Err(HostError::NoHolder(_))
+    ));
+    assert_eq!(fs::read_to_string(leaf.join("cgroup.kill")).unwrap(), "");
     assert_eq!(setup.paths(), before);
     assert_eq!(setup.moves(), 0);
 }

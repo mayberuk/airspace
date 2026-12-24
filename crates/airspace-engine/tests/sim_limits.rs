@@ -4,9 +4,10 @@ use std::fs;
 use std::sync::mpsc::Receiver;
 
 use airspace_engine::Engine;
+use airspace_host::fake::fake_holder_id;
 use airspace_host::{
-    CgroupSupport, CgroupUsage, Cgroups as _, Controllers, ExitRecord, LeafSettings, MemoryLimits,
-    Signal,
+    CgroupSupport, CgroupUsage, Cgroups as _, Controllers, ExitRecord, HolderState, LeafSettings,
+    MemoryLimits, Signal,
 };
 use airspace_model::RequestId;
 use airspace_proto::{
@@ -246,6 +247,33 @@ fn without_a_stated_size_a_counted_kill_outranks_the_exit_record() {
     sim.finish(1000, 0);
     sim.tick(&mut engine, 100);
     assert_eq!(finished(&events), (Outcome::ResourceInterrupted, 71, None));
+}
+
+#[test]
+fn an_uncapped_job_keeps_its_exit_status_after_a_counted_oom_kill() {
+    for (code, outcome) in [(0, Outcome::Passed), (3, Outcome::Failed)] {
+        let sim = Sim::new(
+            "[enforcement]\nmode = 'advisory'\nconflicts = []\n",
+            Some(CgroupSupport {
+                controllers: Controllers {
+                    cpu: true,
+                    memory: true,
+                    pids: true,
+                },
+                can_create_child: true,
+            }),
+        );
+        let groups = sim.groups.as_ref().unwrap();
+        groups.set_holder(HolderState::Ready(fake_holder_id()));
+        let mut engine = sim.open();
+        let (_, events) = start_run(&sim, &mut engine, None);
+        assert_eq!(memory_limits(&sim), [None]);
+        script_events(&sim, &[OUTSIDE_KILL]);
+        sim.tick(&mut engine, 100);
+        sim.finish(1000, code);
+        sim.tick(&mut engine, 100);
+        assert_eq!(finished(&events), (outcome, code, None));
+    }
 }
 
 #[test]

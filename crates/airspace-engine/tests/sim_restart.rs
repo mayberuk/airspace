@@ -1,11 +1,16 @@
 mod sim_support;
 
+use std::collections::BTreeSet;
 use std::fs;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixListener;
+use std::sync::Arc;
 
-use airspace_host::fake::{FakeSpawn, fake_holder_id};
+use airspace_engine::{Engine, EngineDeps};
+use airspace_host::fake::{FakeCgroups, FakeSpawn, fake_holder_id};
 use airspace_host::{
-    CgroupSupport, Controllers, HolderId, HolderState, LeafSettings, Signal, StartToken,
+    CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Controllers, HolderId, HolderState, HostError,
+    LeafId, LeafSettings, Signal, StartToken,
 };
 use airspace_proto::{EnforcementState, Guard, Outcome};
 use serde_json::json;
@@ -23,7 +28,7 @@ const ENFORCED: &str = "[enforcement]\nconflicts = []\n";
 const ADVISORY: &str = "[enforcement]\nmode = 'advisory'\nconflicts = []\n";
 /// A setup, one step and a teardown.
 const WITH_HOOKS: &str = "version = 1\n[resources.db]\nsetup = 'make {name}'\n\
-     teardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\n\
+     teardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\nthreads = 2\n[gates]\n\
      default = ['unit']\n";
 
 fn recorded_group() -> serde_json::Value {
@@ -320,7 +325,7 @@ fn the_rerun_of_a_lost_shard_survives_a_restart() {
 #[test]
 fn restart_waits_for_running_setup_before_tearing_down_its_instance() {
     let sim = Sim::new("", None);
-    sim.declaration("version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n");
+    sim.declaration("version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\nthreads = 2\n[gates]\ndefault = ['unit']\n");
     let mut engine = sim.open();
     let id = engine
         .submit_gate(sim.gate(airspace_proto::Guard::Off))
@@ -407,7 +412,7 @@ fn assert_advisory_leaves(sim: &Sim, engine: &mut airspace_engine::Engine, reaso
     let events = engine.attach(request.clone(), None).unwrap();
     let mut leaves = Vec::new();
     // An idle instance is torn down after ten minutes.
-    for (command, wait) in [("make ", 1), ("unit", 1), ("drop ", 600_001)] {
+    for (command, wait, threads) in [("make ", 1, 1), ("unit", 1, 2), ("drop ", 600_001, 1)] {
         sim.tick(engine, 1);
         sim.tick(engine, wait);
         let enforcement = engine.status().enforcement;
@@ -419,7 +424,7 @@ fn assert_advisory_leaves(sim: &Sim, engine: &mut airspace_engine::Engine, reaso
         assert_eq!(
             groups.leaves().get(&leaf),
             Some(&LeafSettings {
-                threads: 1,
+                threads,
                 memory: None
             }),
             "{command}"
@@ -570,4 +575,104 @@ fn a_running_setup_keeps_its_group_across_a_restart() {
         groups.leaves().into_keys().collect::<Vec<_>>(),
         [placed(&sim, teardown)]
     );
+}
+
+/// Fails to make a job's group, or else makes it and then cannot open the shims group.
+struct Unplaceable {
+    groups: FakeCgroups,
+    fail_create: bool,
+}
+
+impl Cgroups for Unplaceable {
+    fn support(&self) -> Result<CgroupSupport, HostError> {
+        self.groups.support()
+    }
+
+    fn prepare(&self) -> Result<(), HostError> {
+        self.groups.prepare()
+    }
+
+    fn create_leaf(&self, leaf: &LeafId, settings: &LeafSettings) -> Result<CgroupLeaf, HostError> {
+        if self.fail_create {
+            return Err(HostError::NoHolder("no leaf".into()));
+        }
+        self.groups.create_leaf(leaf, settings)
+    }
+
+    fn usage(&self, name: &str) -> Result<CgroupUsage, HostError> {
+        self.groups.usage(name)
+    }
+
+    fn kill(&self, name: &str) -> Result<(), HostError> {
+        self.groups.kill(name)
+    }
+
+    fn remove(&self, name: &str) -> Result<(), HostError> {
+        self.groups.remove(name)
+    }
+
+    fn holder(&self) -> HolderState {
+        self.groups.holder()
+    }
+
+    fn refresh(&self) {
+        self.groups.refresh();
+    }
+
+    fn start_holder(&self) {
+        self.groups.start_holder();
+    }
+
+    fn populated(&self) -> Option<bool> {
+        self.groups.populated()
+    }
+
+    fn leaf_populated(&self, name: &str) -> Option<bool> {
+        self.groups.leaf_populated(name)
+    }
+
+    fn adopt(&self, name: &str, group: &HolderId) -> bool {
+        self.groups.adopt(name, group)
+    }
+
+    fn sweep(&self, keep: &BTreeSet<String>) -> Result<Vec<String>, HostError> {
+        self.groups.sweep(keep)
+    }
+
+    fn shim_procs(&self) -> Option<Arc<OwnedFd>> {
+        self.groups.shim_procs().filter(|_| self.fail_create)
+    }
+
+    fn leftovers(&self) -> Vec<(u32, String)> {
+        self.groups.leftovers()
+    }
+
+    fn unit_limits(&self) -> Vec<(String, String)> {
+        self.groups.unit_limits()
+    }
+}
+
+#[test]
+fn a_command_that_cannot_be_placed_is_not_run() {
+    for fail_create in [true, false] {
+        let sim = Sim::new(ENFORCED, Some(DELEGATED));
+        let groups = Arc::new(Unplaceable {
+            groups: FakeCgroups::new(DELEGATED),
+            fail_create,
+        });
+        groups
+            .groups
+            .set_holder(HolderState::Ready(fake_holder_id()));
+        let mut engine = Engine::open(EngineDeps {
+            cgroups: Some(groups.clone()),
+            ..sim.deps()
+        })
+        .unwrap();
+        sim.tick(&mut engine, 1);
+        let (_, events) = sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, 1);
+        assert_eq!(outcome(&events), (Outcome::Error, 125), "{fail_create}");
+        assert!(sim.spawner.spawns().is_empty(), "{fail_create}");
+        assert!(groups.groups.leaves().is_empty(), "{fail_create}");
+    }
 }
