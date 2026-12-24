@@ -41,6 +41,7 @@ cap_margin = "25%"
 cap_margin_min = "512MiB"
 retry_factor = 1.25
 cap_retries = 1
+unstated_ceiling = "36GiB"
 
 [pressure]
 window = "2s"
@@ -124,7 +125,7 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `start_charge`: how long a started job's threads count against idle before its usage is measured.
 
 ### `[memory]`
-- `mode`: `shadow` records memory decisions only; `enforce` makes them and adds `memory.max` caps to every job. In both modes `aspc run --mem SIZE` limits that run under cgroup enforcement.
+- `mode`: `shadow` records memory decisions only; `enforce` makes them and adds `memory.max` caps to every job. In both modes `aspc run --mem SIZE` limits that run, and `unstated_ceiling` limits jobs that state no size, under cgroup enforcement.
 - `desktop_cushion`: memory kept free for the desktop; `auto` is `max(2 GiB, 7% of RAM)`.
 - `growth_horizon`: how far ahead memory growth is forecast when deciding a start.
 - `sample_interval`: memory sampling period while jobs start or run.
@@ -141,6 +142,7 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `cap_margin_min`: smallest margin added to a memory cap.
 - `retry_factor`: multiplier applied to a cap when a shard is retried after hitting it.
 - `cap_retries`: how many times a shard may be retried after hitting its memory cap.
+- `unstated_ceiling`: the most memory a run without `--mem`, or a shard whose step has no `mem`, may use under cgroup enforcement; `"off"` removes it. It is cut to RAM minus the profile's `margin`, and a job under it may also use 8 GiB of swap. `aspc config set memory.unstated_ceiling 24GiB` applies to jobs started afterwards; an edit of the file by hand needs a daemon restart. Programs from before this key refuse a file that contains it, so remove it before going back to them.
 
 ### `[pressure]`
 - `window`: length of one pressure reading window.

@@ -596,6 +596,27 @@ fn run_finished_with_a_reason_tells_the_caller() {
 }
 
 #[test]
+fn a_gate_stopped_for_memory_tells_the_caller_why() {
+    let daemon = Daemon::start(vec![script(|peer| {
+        peer.request();
+        peer.send(&json!({"type": "accepted", "id": "g-8", "state": "queued"}));
+        let mut result = gate_result("g-8", "resource_interrupted", 71, &json!([]));
+        result["resource_interruptions"] = json!([{"step": "unit", "shard": 1,
+            "kind": "memory_cap", "detail": "memory_cap: the kernel killed this step"}]);
+        peer.send(&json!({"type": "gate_finished", "id": "g-8", "result": result}));
+    })]);
+    let repo = repo_with(&daemon, DECLARATION);
+    let output = daemon.command(&repo, &["gate"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(71), "{}", stderr(&output));
+    assert!(
+        stderr(&output)
+            .contains("aspc: gate g-8 unit shard 1: memory_cap: the kernel killed this step\n"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn run_outcomes_map_to_airspace_codes() {
     for (outcome, exit_code, expected, slug, out) in [
         ("passed", 0, 0, None, ""),

@@ -217,6 +217,14 @@ fn cgroup_pressure_kills_one_rerunnable_shard_and_requeues_it() {
             .collect::<Vec<_>>(),
         ["unit", "unit"]
     );
+    // A restart replays a stopped step from its outcome alone, so only the ledger shows this record.
+    let requeued: Vec<_> = sim
+        .rows("ledger.jsonl")
+        .into_iter()
+        .filter(|row| row["rec"]["type"] == "job_requeued")
+        .map(|row| row["rec"]["reason"].clone())
+        .collect();
+    assert_eq!(requeued, ["pressure"]);
     sim.finish(1001, 0);
     sim.tick(&mut engine, 1);
     assert_eq!(outcome(&events), (Outcome::Passed, 0));

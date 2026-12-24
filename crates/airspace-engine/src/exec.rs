@@ -14,7 +14,9 @@ use airspace_gate::{InterruptKind, Program, ShardEnv, ShardKind, ShardOutcome, S
 use airspace_host::{
     CgroupUsage, ExitRecord, JobStdio, LeafSettings, MemoryLimits, Signal, SpawnRequest, StartToken,
 };
-use airspace_memory::{Estimate, Growth, Usage, cap_for, estimate, retry_allowed, retry_estimate};
+use airspace_memory::{
+    CapVerdict, Estimate, Growth, Usage, cap_for, estimate, retry_allowed, retry_estimate,
+};
 use airspace_model::{
     JobId, JobKind, JobSpec, MemoryMode, class_key_for, fingerprint, format_size,
 };
@@ -31,10 +33,13 @@ use crate::engine::{elapsed, millis};
 use crate::requests::{MISSING_ENV, safe_component};
 use crate::{Engine, EngineError, Stdio};
 
-/// Opens the reason of a run with a stated limit that was killed for memory.
-const STATED_LIMIT_REASON: &str = "memory_cap:";
+/// Opens the reason of a job with a stated size or a ceiling that was killed for memory.
+pub(crate) const LIMIT_REASON: &str = "memory_cap:";
 /// Opens the reason of such a run that ended unseen while the daemon was down.
-const STATED_LOST_REASON: &str = "lost:";
+const LOST_REASON: &str = "lost:";
+/// Swap for a job under the ceiling. With none, its memory cannot be swapped out and the pressure
+/// lands on everything else.
+const CEILING_SWAP: u64 = 8 << 30;
 
 pub(crate) struct Job {
     pub(crate) spec: JobSpec,
@@ -55,6 +60,8 @@ pub(crate) struct Job {
     pub(crate) log: Option<PathBuf>,
     pub(crate) relay: Option<Relay>,
     pub(crate) cap: Option<u64>,
+    /// The configured ceiling, when it is what set `cap`.
+    pub(crate) ceiling: Option<u64>,
     pub(crate) retry_prior: Option<u64>,
     instances: Vec<String>,
     hook_env: BTreeMap<String, String>,
@@ -96,6 +103,7 @@ impl Job {
             log: None,
             relay: None,
             cap: None,
+            ceiling: None,
             retry_prior: None,
             instances: Vec::new(),
             hook_env: BTreeMap::new(),
@@ -222,6 +230,8 @@ pub(crate) struct LaunchRecord {
     pub(crate) ports: BTreeMap<String, u16>,
     pub(crate) estimate_ms: Option<u64>,
     pub(crate) cap: Option<u64>,
+    #[serde(default)]
+    pub(crate) ceiling: Option<u64>,
     pub(crate) log: PathBuf,
     pub(crate) instances: Vec<String>,
 }
@@ -243,6 +253,15 @@ fn stated_limit_size(spec: &JobSpec) -> Option<u64> {
 /// The stated size and the limit it set, for a job launched with one.
 fn stated_limit(job: &Job) -> Option<(u64, u64)> {
     stated_limit_size(&job.spec).zip(job.cap)
+}
+
+/// The configured ceiling and the limit it set, for a job launched under it.
+fn ceiling_limit(job: &Job) -> Option<(u64, u64)> {
+    job.ceiling.zip(job.cap)
+}
+
+fn limited(job: &Job) -> bool {
+    stated_limit(job).is_some() || ceiling_limit(job).is_some()
 }
 
 /// `format_size` prints raw bytes for a size that is not round.
@@ -501,27 +520,20 @@ impl Engine {
             .as_ref()
             .map(|shard| self.duration_estimate(job, shard));
         let mut cap = None;
+        let mut ceiling = None;
         let leaf_settings = if self.enforcement.doc.state == EnforcementState::Cgroup {
-            let stated = stated_limit_size(&job.spec);
-            let memory = if stated.is_some() || self.deps.config.memory.mode == MemoryMode::Enforce
-            {
-                let mut estimate = self.job_estimate(job);
-                // The caller's limit follows the size they gave, not what earlier runs peaked at.
-                estimate.bytes = stated.unwrap_or(estimate.bytes);
-                let verdict = self
-                    .memory
-                    .cap(id, &estimate, self.snapshot.mem_total, self.time.ms);
+            let (verdict, bound_by) = self.memory_verdict(id);
+            ceiling = bound_by;
+            let memory = verdict.map(|verdict| {
                 cap = Some(verdict.bytes);
-                Some((
+                (
                     MemoryLimits {
                         max_bytes: verdict.bytes,
-                        swap_max_bytes: 0,
+                        swap_max_bytes: if ceiling.is_some() { CEILING_SWAP } else { 0 },
                     },
                     verdict.decision,
-                ))
-            } else {
-                None
-            };
+                )
+            });
             Some((candidate.threads, memory))
         } else {
             None
@@ -531,6 +543,7 @@ impl Engine {
             ports,
             estimate_ms: dur,
             cap,
+            ceiling,
             log: log.clone(),
             instances: job.instances.clone(),
         };
@@ -571,6 +584,35 @@ impl Engine {
             launch.leaf = Some(leaf.name);
         }
         Ok(launch)
+    }
+
+    /// The memory limit to launch a job with, and the configured ceiling when that is what set it.
+    fn memory_verdict(&self, id: &JobId) -> (Option<CapVerdict>, Option<u64>) {
+        let job = &self.jobs[id];
+        let (mem_total, now) = (self.snapshot.mem_total, self.time.ms);
+        let stated = stated_limit_size(&job.spec);
+        let mut estimate = self.job_estimate(job);
+        // The caller's limit follows the size they gave, not what earlier runs peaked at.
+        estimate.bytes = stated.unwrap_or(estimate.bytes);
+        let capped = (stated.is_some() || self.deps.config.memory.mode == MemoryMode::Enforce)
+            .then(|| self.memory.cap(id, &estimate, mem_total, now));
+        // Any size a job states, a gate step's `mem` included, takes it out from under the ceiling.
+        let Some(configured) = self
+            .deps
+            .config
+            .memory
+            .unstated_ceiling
+            .filter(|_| job.spec.mem_bytes.is_none())
+        else {
+            return (capped, None);
+        };
+        let ceiling = self
+            .memory
+            .ceiling(id, &estimate, configured, mem_total, now);
+        match capped {
+            Some(capped) if capped.bytes < ceiling.bytes => (Some(capped), None),
+            _ => (Some(ceiling), Some(configured)),
+        }
     }
 
     fn record_manifest(&mut self, id: &JobId, launch: &Launch) -> Result<(), EngineError> {
@@ -671,6 +713,7 @@ impl Engine {
         job.log = Some(log.clone());
         job.relay = relay;
         job.cap = launch.record.cap;
+        job.ceiling = launch.record.ceiling;
         self.append(LedgerRecord::JobStarted {
             ts: self.time.wall,
             job: id.clone(),
@@ -1064,7 +1107,7 @@ impl Engine {
         }
         if !self.same_process(running)? {
             // The OOM killer takes the shim with its group, possibly after the reading above.
-            if stated_limit(&self.jobs[id]).is_some()
+            if limited(&self.jobs[id])
                 && let Some((usage, _)) = self.observe_process(running)?
             {
                 running.count_ooms(&usage);
@@ -1084,10 +1127,24 @@ impl Engine {
         Ok(ProcessState::Running)
     }
 
-    /// Reads what the group of a run with a stated limit counted while no daemon polled it. Returns
-    /// the result to report when the group cannot be read.
+    /// Reads what the group of a limited job counted while no daemon polled it. Returns the result
+    /// to report for a run whose group cannot be read.
     pub(crate) fn read_unwatched_group(&mut self, id: &JobId) -> Option<(Outcome, i32, String)> {
-        let (stated, cap) = stated_limit(&self.jobs[id])?;
+        let job = &self.jobs[id];
+        let limit = if let Some((stated, cap)) = stated_limit(job) {
+            format!(
+                "its memory limit was {} (stated --mem {})",
+                readable_size(cap),
+                readable_size(stated)
+            )
+        } else {
+            let (_, cap) = ceiling_limit(job)?;
+            format!(
+                "its memory ceiling, for a job that states no size, was {}",
+                readable_size(cap)
+            )
+        };
+        let shard = job.shard.is_some();
         let running = self.jobs.get_mut(id)?.running.as_mut()?;
         let usage = running
             .leaf
@@ -1096,15 +1153,85 @@ impl Engine {
             .and_then(|(leaf, groups)| groups.usage(leaf).ok());
         if let Some(usage) = usage {
             running.count_ooms(&usage);
+            running.peak = running
+                .peak
+                .max(usage.memory_peak.unwrap_or(usage.memory_current));
+            return None;
+        }
+        // A step keeps the lost-shard handling; failing it here would report a test failure.
+        if shard {
             return None;
         }
         let detail = format!(
-            "{STATED_LOST_REASON} the daemon was down when this run ended and its cgroup cannot be \
-             read; its memory limit was {} (stated --mem {})",
-            readable_size(cap),
-            readable_size(stated)
+            "{LOST_REASON} the daemon was down when this run ended and its cgroup cannot be read; \
+             {limit}"
         );
         Some((Outcome::Error, 70, detail))
+    }
+
+    fn kill_reason(&self, job: &Job) -> Option<String> {
+        if let Some((stated, cap)) = stated_limit(job) {
+            return Some(self.stated_kill_reason(job, stated, cap));
+        }
+        ceiling_limit(job).map(|(configured, cap)| self.ceiling_kill_reason(job, configured, cap))
+    }
+
+    fn ceiling_kill_reason(&self, job: &Job, configured: u64, cap: u64) -> String {
+        let what = if job.shard.is_some() { "step" } else { "run" };
+        let ceiling = readable_size(cap);
+        let running = job.running.as_ref();
+        let peak = running.map_or(0, |run| run.peak);
+        let used = if peak > 0 {
+            format!("; it used {} at its peak", readable_size(peak))
+        } else {
+            String::new()
+        };
+        if running.is_some_and(|run| run.limit_ooms == 0) {
+            return format!(
+                "{LIMIT_REASON} the kernel killed this {what} because the machine, or a cgroup \
+                 above the {what}, ran out of memory; the {what} had not reached its ceiling of \
+                 {ceiling}{used}"
+            );
+        }
+        // The group counts a kill at any limit inside it, such as one the job lowered for itself.
+        // The kernel kills within a charge batch of a limit, well inside this 1/64.
+        if peak < cap - cap / 64 {
+            return format!(
+                "{LIMIT_REASON} the kernel killed this {what} for memory at a lower limit set \
+                 inside the {what}; it had not reached its ceiling of {ceiling}{used}"
+            );
+        }
+        let swap = readable_size(CEILING_SWAP);
+        let cut = cap < configured;
+        let most = if cut {
+            ", the most this machine allows,"
+        } else {
+            ""
+        };
+        let advice = if cut {
+            String::new()
+        } else if let Some(shard) = &job.shard {
+            let effect = match self.deps.config.memory.mode {
+                MemoryMode::Shadow => "leaves that step with no memory limit",
+                MemoryMode::Enforce => "limits that step by its memory estimate instead",
+            };
+            format!(
+                "; to allow more, set `mem` under [steps.{}] in airspace.toml, which {effect}",
+                shard.step
+            )
+        } else {
+            // A stated size gets no swap, so it has to cover what the swap held too.
+            format!(
+                "; to allow more, run it again with --mem SIZE of at least {}",
+                readable_size(cap.saturating_add(CEILING_SWAP))
+            )
+        };
+        format!(
+            "{LIMIT_REASON} the kernel killed this {what} for memory; it states no size, so its \
+             ceiling was {ceiling}{most} plus {swap} of swap; its memory peaked at {}, swap not \
+             counted{advice}",
+            readable_size(peak)
+        )
     }
 
     fn stated_kill_reason(&self, job: &Job, stated: u64, cap: u64) -> String {
@@ -1115,7 +1242,7 @@ impl Engine {
         );
         if job.running.as_ref().is_some_and(|run| run.limit_ooms == 0) {
             return format!(
-                "{STATED_LIMIT_REASON} the kernel killed this run because the machine, or a cgroup \
+                "{LIMIT_REASON} the kernel killed this run because the machine, or a cgroup \
                  above the run, ran out of memory; the run had not reached its limit of {sizes}"
             );
         }
@@ -1128,7 +1255,7 @@ impl Engine {
             "; to allow more, run it again with a larger --mem SIZE"
         };
         format!(
-            "{STATED_LIMIT_REASON} the kernel killed this run for memory; its limit was \
+            "{LIMIT_REASON} the kernel killed this run for memory; its limit was \
              {sizes}{advice}"
         )
     }
@@ -1315,9 +1442,7 @@ impl Engine {
         let told = reason
             .as_deref()
             .filter(|r| {
-                *r == MISSING_ENV
-                    || r.starts_with(STATED_LIMIT_REASON)
-                    || r.starts_with(STATED_LOST_REASON)
+                *r == MISSING_ENV || r.starts_with(LIMIT_REASON) || r.starts_with(LOST_REASON)
             })
             .map(str::to_owned);
         self.append(LedgerRecord::JobFinished {
@@ -1329,21 +1454,7 @@ impl Engine {
             duration_ms: duration,
             peak_bytes: peak,
         })?;
-        if matches!(
-            shard_outcome,
-            ShardOutcome::Stopped
-                | ShardOutcome::Interrupted {
-                    kind: InterruptKind::Lost | InterruptKind::MemoryCap,
-                    ..
-                }
-        ) && self.jobs[id].shard.is_some()
-        {
-            self.append(LedgerRecord::JobRequeued {
-                ts: finished_at,
-                job: id.clone(),
-                reason: reason.clone().unwrap_or_default(),
-            })?;
-        }
+        self.record_requeue(id, finished_at, &shard_outcome, reason.as_deref())?;
         let request_id = self.jobs[id].spec.request.clone();
         self.leave_wait(id)?;
         self.scheduler.remove(id);
@@ -1376,7 +1487,10 @@ impl Engine {
         }) = job.shard.as_ref().map(|_| &shard_outcome)
         {
             job.retry_prior = Some(retry_estimate(
-                job.cap.unwrap_or_default(),
+                // Raising from the ceiling would reserve more than any job under it can use.
+                job.cap
+                    .filter(|_| job.ceiling.is_none())
+                    .unwrap_or_default(),
                 peak,
                 &self.deps.config.memory,
             ));
@@ -1389,6 +1503,36 @@ impl Engine {
         }
         self.jobs.insert(id.clone(), job);
         self.dispatch_finish(id, &request_id, shard_outcome, reason)
+    }
+
+    fn record_requeue(
+        &mut self,
+        id: &JobId,
+        ts: Timestamp,
+        outcome: &ShardOutcome,
+        reason: Option<&str>,
+    ) -> Result<(), EngineError> {
+        if self.jobs[id].shard.is_none() {
+            return Ok(());
+        }
+        let reason = match outcome {
+            ShardOutcome::Stopped
+            | ShardOutcome::Interrupted {
+                kind: InterruptKind::Lost,
+                ..
+            } => reason.unwrap_or_default(),
+            // Programs from before the ceiling replay only this exact word as a step to run again.
+            ShardOutcome::Interrupted {
+                kind: InterruptKind::MemoryCap,
+                ..
+            } => "memory_cap",
+            _ => return Ok(()),
+        };
+        self.append(LedgerRecord::JobRequeued {
+            ts,
+            job: id.clone(),
+            reason: reason.into(),
+        })
     }
 
     fn release_instances(&mut self, job: &mut Job) -> Result<(), EngineError> {
@@ -1495,26 +1639,30 @@ impl Engine {
             };
             return (outcome, code, shard, Some(detail));
         }
-        // A stated limit kills the whole group, shim included, so with an exit record the command
-        // had already ended.
-        if job.running.as_ref().is_some_and(|running| {
-            running.oom_kills > 0 && (exit.is_none() || stated_limit(job).is_none())
-        }) {
-            let detail = "shard hit its memory cap".to_owned();
+        // A stated limit or a ceiling kills the whole group, shim included, so with an exit record
+        // the command had already ended.
+        if let Some(running) = job
+            .running
+            .as_ref()
+            .filter(|running| running.oom_kills > 0 && (exit.is_none() || !limited(job)))
+        {
+            let reason = self.kill_reason(job);
+            let detail = reason
+                .clone()
+                .unwrap_or_else(|| "shard hit its memory cap".into());
             let retry = retry_allowed(
                 u32::from(job.shard.as_ref().is_some_and(|shard| shard.raise_memory)),
                 &self.deps.config.memory,
             );
-            let kind = if retry || job.shard.as_ref().is_some_and(|shard| shard.raise_memory) {
+            let kind = if ceiling_limit(job).is_some() && running.limit_ooms > 0 {
+                InterruptKind::MemoryCeiling
+            } else if retry || job.shard.as_ref().is_some_and(|shard| shard.raise_memory) {
                 InterruptKind::MemoryCap
             } else {
                 InterruptKind::Setup
             };
             let shard = ShardOutcome::Interrupted { kind, detail };
-            let reason = match stated_limit(job) {
-                Some((stated, cap)) => self.stated_kill_reason(job, stated, cap),
-                None => "memory_cap".into(),
-            };
+            let reason = reason.unwrap_or_else(|| "memory_cap".into());
             return (Outcome::ResourceInterrupted, 71, shard, Some(reason));
         }
         let Some(exit) = exit else {

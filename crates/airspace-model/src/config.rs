@@ -238,6 +238,9 @@ config_table! {
         cap_margin_min: u64 as Size => value(cap_margin_min, 512 * MIB),
         retry_factor: f64 as RetryFactor => value(retry_factor, 1.25),
         cap_retries: u32 => cap_retries.unwrap_or(1),
+        // The highest peak recorded here for a job that stated no size was 29.5 GiB, swap aside.
+        #[serde(serialize_with = "serialize_ceiling")]
+        unstated_ceiling: Option<u64> as Ceiling => value(unstated_ceiling, Some(36 * GIB)),
     }
 }
 
@@ -545,6 +548,17 @@ fn serialize_size<S: Serializer>(bytes: &u64, serializer: S) -> Result<S::Ok, S:
     serializer.serialize_str(&format_size(*bytes))
 }
 
+#[expect(clippy::ref_option, reason = "Serde passes fields by reference")]
+fn serialize_ceiling<S: Serializer>(
+    ceiling: &Option<u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match ceiling {
+        Some(bytes) => serialize_size(bytes, serializer),
+        None => serializer.serialize_str("off"),
+    }
+}
+
 fn serialize_time<S: Serializer>(time: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
     let seconds = time.as_secs();
     let nanos = time.subsec_nanos();
@@ -627,6 +641,20 @@ config_value!(Size(u64), SizeInput, |input| match input {
     SizeInput::Bytes(bytes) => Ok(bytes),
     SizeInput::Text(text) => parse_size(&text),
 });
+config_value!(Ceiling(Option<u64>), SizeInput, |input| match input {
+    SizeInput::Text(text) if text == "off" => Ok(None),
+    SizeInput::Bytes(bytes) => ceiling(bytes),
+    SizeInput::Text(text) => parse_size(&text)
+        .map_err(|error| error.to_string())
+        .and_then(ceiling),
+});
+
+fn ceiling(bytes: u64) -> Result<Option<u64>, String> {
+    if bytes == 0 {
+        return Err("a ceiling of 0 would stop every job; write \"off\" for none".into());
+    }
+    Ok(Some(bytes))
+}
 config_value!(Time(Duration), String, |text: String| parse_duration(&text));
 config_value!(Percent(f64), String, |text: String| parse_percent(&text));
 config_value!(Percentile(u32), u32, |value| {
