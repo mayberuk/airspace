@@ -492,6 +492,43 @@ fn a_shard_gets_a_short_passable_unlistable_temp_folder_whatever_the_job_and_sta
 }
 
 #[test]
+fn a_shard_temp_folder_stays_passable_under_a_restrictive_umask() {
+    const NAME: &str = "a_shard_temp_folder_stays_passable_under_a_restrictive_umask";
+    if std::env::var_os(CASE).is_some() {
+        let probe = std::env::temp_dir().join("umask-probe");
+        fs::create_dir(&probe).unwrap();
+        let mode = fs::metadata(&probe).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "the umask is not in force");
+
+        let sim = Sim::new("", None);
+        sim.declaration(ONE_STEP);
+        let mut engine = sim.open();
+        let (_, pid, env) = start_shard(&sim, &mut engine);
+        let mode = fs::metadata(&env["TMPDIR"]).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o711, "{}", env["TMPDIR"]);
+        sim.finish(pid, 0);
+        sim.tick(&mut engine, 1);
+        return;
+    }
+    // The umask belongs to the whole process, so it is set in a shell that execs the child.
+    let root = tempfile::tempdir().unwrap();
+    let output = Command::new("sh")
+        .args(["-c", r#"umask 077 && exec "$@""#, "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+        .env("TMPDIR", root.path())
+        .env(CASE, "umask 077")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{stderr}"
+    );
+}
+
+#[test]
 fn a_step_env_tmpdir_gives_way_to_the_job_folder() {
     let sim = Sim::new("", None);
     sim.declaration("version = 1\n[steps.unit]\nrun = 'true'\nenv = { TMPDIR = '/nonexistent/step-tmp' }\n[gates]\ndefault = ['unit']\n");
@@ -988,9 +1025,16 @@ fn a_retry_with_another_caller_path_is_a_different_submission() {
 
 #[test]
 fn a_run_gets_its_granted_thread_count_unless_its_environment_states_one() {
-    for (stated, expected) in [(None, "3"), (Some("9"), "9")] {
+    for (name, (min, max), busy_cpus, stated, expected) in [
+        ("fixed request", (3, 3), 0, None, "3"),
+        // 8 CPUs, less 3 busy and 1 headroom, leaves 4.
+        ("range cut to free capacity", (2, 6), 3, None, "4"),
+        ("stated by the environment", (3, 3), 0, Some("9"), "9"),
+    ] {
         let sim = Sim::new("", None);
-        let mut request = sim.run(3, 3, false, true);
+        sim.host
+            .set_snapshot(Sim::snapshot(busy_cpus, Sim::facts().mem_total));
+        let mut request = sim.run(min, max, false, true);
         let Request::SubmitRun { env, .. } = &mut request else {
             unreachable!()
         };
@@ -1005,7 +1049,7 @@ fn a_run_gets_its_granted_thread_count_unless_its_environment_states_one() {
                 ("AIRSPACE_JOB_ID", &spawned.env["AIRSPACE_JOB_ID"]),
                 ("AIRSPACE_THREADS", expected),
             ]),
-            "{stated:?}"
+            "{name}"
         );
     }
 }
