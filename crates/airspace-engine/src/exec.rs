@@ -1712,24 +1712,25 @@ impl Engine {
         let grace = millis(self.deps.config.stop.grace);
         let killed = if running.watch.shim_lost {
             self.kill_leaf(running)
-        } else if self.time.ms.saturating_sub(stop.since) >= grace {
-            self.signal_owned_session(running, Signal::KILL)?;
-            true
         } else {
-            false
+            self.time.ms.saturating_sub(stop.since) >= grace
+                && self.signal_owned_session(running, Signal::KILL)?
         };
         running.stop = Some(Stop { killed, ..stop });
         Ok(())
     }
 
-    fn signal_owned_session(&self, running: &Running, signal: Signal) -> Result<(), EngineError> {
-        if self.same_process(running)? {
-            // Advisory enforcement accepts the brief risk of group ID reuse between the host's session listing and signal.
-            if let Err(error) = self.deps.spawner.signal_session(running.pid, signal) {
-                eprintln!("airspace: warning: could not stop a job: {error}");
-            }
+    /// False when the signal was not delivered to the session.
+    fn signal_owned_session(&self, running: &Running, signal: Signal) -> Result<bool, EngineError> {
+        if !self.same_process(running)? {
+            return Ok(false);
         }
-        Ok(())
+        // Advisory enforcement accepts the brief risk of group ID reuse between the host's session listing and signal.
+        if let Err(error) = self.deps.spawner.signal_session(running.pid, signal) {
+            eprintln!("airspace: warning: could not stop a job: {error}");
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     pub(crate) fn finish_process(

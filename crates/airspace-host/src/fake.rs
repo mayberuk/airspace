@@ -601,6 +601,7 @@ struct FakeSpawnState {
     running: BTreeSet<u32>,
     exits: BTreeMap<PathBuf, ExitRecord>,
     signals: Vec<(u32, Signal)>,
+    fail_signals: bool,
     fail_next: Option<HostError>,
     next_stdout: Option<String>,
 }
@@ -616,6 +617,7 @@ impl Default for FakeSpawner {
                 running: BTreeSet::new(),
                 exits: BTreeMap::new(),
                 signals: Vec::new(),
+                fail_signals: false,
                 fail_next: None,
                 next_stdout: None,
             }),
@@ -638,6 +640,11 @@ impl FakeSpawner {
 
     pub fn signals(&self) -> Vec<(u32, Signal)> {
         locked(&self.state).signals.clone()
+    }
+
+    /// While set, signals are still recorded in [`FakeSpawner::signals`] but report an error.
+    pub fn fail_signals(&self, fail: bool) {
+        locked(&self.state).fail_signals = fail;
     }
 
     pub fn set_next_stdout(&self, output: &str) {
@@ -722,6 +729,9 @@ impl Spawner for FakeSpawner {
     fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
         let mut state = locked(&self.state);
         state.signals.push((sid, signal));
+        if state.fail_signals {
+            return Err(HostError::InvalidRequest("signal refused".into()));
+        }
         Ok(usize::from(state.running.contains(&sid)))
     }
 
