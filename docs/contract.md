@@ -520,7 +520,7 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   never above RAM minus the active profile's `margin` (a margin that leaves nothing does not cut it),
   with `memory.swap.max` = 8 GiB and `memory.oom.group = 1`. A stated size gets no swap; with the
   ceiling `"off"`, swap is left as it was. In enforce mode the lower of this and the limit from the
-  estimate applies.
+  estimate applies; a job limited by its estimate gets no swap.
   The ceiling is per job: each run and each shard has its own, and nothing adds them up, so two such
   jobs can together use more than the machine has. A job stopped at the ceiling exits 71 and reports
   a `reason` beginning `memory_cap:` with the ceiling, the swap beyond it, the peak it used (swap not

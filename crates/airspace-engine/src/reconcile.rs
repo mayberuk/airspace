@@ -615,7 +615,7 @@ impl Engine {
         let code = finish.code;
         let outcome = finish.outcome;
         let missing = finish.reason.as_deref() == Some(MISSING_ENV);
-        // Only a step under a ceiling is told why; one told and not queued again reached it.
+        // Only a step under a ceiling is told why. Told and not queued again, it is not run again.
         let told = finish
             .reason
             .clone()

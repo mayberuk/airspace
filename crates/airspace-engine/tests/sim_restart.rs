@@ -247,6 +247,30 @@ fn lost_shard_is_never_relaunched_from_disk() {
 }
 
 #[test]
+fn the_rerun_of_a_lost_shard_survives_a_restart() {
+    let sim = Sim::new("", None);
+    sim.declaration(
+        "version = 1\n[steps.unit]\nrun = 'unit'\nrerunnable = true\n[gates]\ndefault = ['unit']\n",
+    );
+    let mut engine = sim.open();
+    let id = engine
+        .submit_gate(sim.gate(airspace_proto::Guard::Off))
+        .unwrap();
+    sim.tick(&mut engine, 1);
+    sim.host.set_start_token(1000, None);
+    sim.tick(&mut engine, 100);
+    sim.tick(&mut engine, 100);
+    assert_eq!(sim.spawner.spawns().len(), 2);
+    drop(engine);
+
+    let mut engine = sim.open();
+    let events = engine.attach(id, None).unwrap();
+    sim.finish(sim.spawner.spawns()[1].pid, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Passed, 0));
+}
+
+#[test]
 fn restart_waits_for_running_setup_before_tearing_down_its_instance() {
     let sim = Sim::new("", None);
     sim.declaration("version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n");
