@@ -242,7 +242,11 @@ impl MemoryModel {
         mem_total: u64,
         now_ms: u64,
     ) -> CapVerdict {
-        let bytes = ceiling.min(mem_total.saturating_sub(self.cushion));
+        // A margin that leaves nothing must not become a limit of 0, which kills at once.
+        let bytes = match mem_total.saturating_sub(self.cushion) {
+            0 => ceiling,
+            left => ceiling.min(left),
+        };
         let detail = format!("ceiling {}", format_size(bytes));
         self.verdict(job, estimate, bytes, detail, now_ms)
     }

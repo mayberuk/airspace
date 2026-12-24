@@ -517,14 +517,19 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   cgroup (`systemd-run --scope`) leave the limit.
 - Ceiling for jobs that state no size: under cgroup enforcement, a run without `--mem` and a shard
   whose step has no `mem` get `memory.max` = `[memory] unstated_ceiling` (36 GiB; `"off"` for none),
-  never above RAM minus the active profile's `margin`, with `memory.swap.max = 0` and
-  `memory.oom.group = 1`. In enforce mode the lower of this and the limit from the estimate applies.
+  never above RAM minus the active profile's `margin` (a margin that leaves nothing does not cut it),
+  with `memory.swap.max` = 8 GiB and `memory.oom.group = 1`. A stated size gets no swap; with the
+  ceiling `"off"`, swap is left as it was. In enforce mode the lower of this and the limit from the
+  estimate applies.
   The ceiling is per job: each run and each shard has its own, and nothing adds them up, so two such
   jobs can together use more than the machine has. A job stopped at the ceiling exits 71 and reports
-  a `reason` beginning `memory_cap:` with the ceiling, the peak it used and how to state a size; a
-  shard is not run again, and its `resource_interruptions` entry carries that text as `detail`. A
-  kill because the machine or a parent group ran out of memory says so, and a shard is retried as
-  before. A change through `aspc config set` applies to jobs started after it, without a restart. The
+  a `reason` beginning `memory_cap:` with the ceiling, the swap beyond it, the peak it used (swap not
+  counted) and how to state a size. A job killed with its peak below the ceiling met a lower limit
+  inside its group, such as one it set itself; the `reason` says that and advises no size. A shard
+  killed either way is not run again, and its `resource_interruptions` entry carries the text as
+  `detail`. A kill because the machine or a parent group ran out of memory says so, and a shard is
+  retried as before. A command that outlives a kill in a group nested inside its own keeps its exit
+  status. A change through `aspc config set` applies to jobs started after it, without a restart. The
   ceiling does not reach a job in `advisory` enforcement, a command with no daemon, processes moved
   to another cgroup, or resource setup and teardown hooks.
 - Setup hooks run once per instance, before the first shard leasing it, with `{name}` set to the

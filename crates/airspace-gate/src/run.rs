@@ -16,7 +16,7 @@ pub enum InterruptKind {
     Environment,
     /// The shard hit its memory cap; re-run once with a raised prior.
     MemoryCap,
-    /// The shard reached the ceiling for jobs that state no size; a re-run would reach it again.
+    /// Killed at a limit of its own group, the ceiling or a lower one; a re-run would meet it again.
     MemoryCeiling,
     /// A resource setup hook failed or timed out.
     Setup,

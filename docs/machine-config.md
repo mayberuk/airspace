@@ -142,7 +142,7 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `cap_margin_min`: smallest margin added to a memory cap.
 - `retry_factor`: multiplier applied to a cap when a shard is retried after hitting it.
 - `cap_retries`: how many times a shard may be retried after hitting its memory cap.
-- `unstated_ceiling`: the most memory a run without `--mem`, or a shard whose step has no `mem`, may use under cgroup enforcement; `"off"` removes it. It is cut to RAM minus the profile's `margin`. `aspc config set memory.unstated_ceiling 24GiB` applies to jobs started afterwards; an edit of the file by hand needs a daemon restart.
+- `unstated_ceiling`: the most memory a run without `--mem`, or a shard whose step has no `mem`, may use under cgroup enforcement; `"off"` removes it. It is cut to RAM minus the profile's `margin`, and a job under it may also use 8 GiB of swap. `aspc config set memory.unstated_ceiling 24GiB` applies to jobs started afterwards; an edit of the file by hand needs a daemon restart. Programs from before this key refuse a file that contains it, so remove it before going back to them.
 
 ### `[pressure]`
 - `window`: length of one pressure reading window.

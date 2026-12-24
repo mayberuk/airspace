@@ -268,8 +268,16 @@ fn a_run_under_its_stated_size_passes() {
 const CEILING: &str = "unstated_ceiling = '64MiB'";
 
 const STOPPED_AT_CEILING: &str = "memory_cap: the kernel killed this run for memory; it states no \
-     size, so its ceiling was 64MiB; it used 64MiB at its peak; to allow more, run it again with \
-     --mem SIZE of at least 64MiB";
+     size, so its ceiling was 64MiB plus 8GiB of swap; its memory peaked at 64MiB, swap not \
+     counted; to allow more, run it again with --mem SIZE of at least 8256MiB";
+
+/// The limits of a job under the ceiling, which unlike a stated size may swap.
+fn under_ceiling(max_bytes: u64) -> MemoryLimits {
+    MemoryLimits {
+        max_bytes,
+        swap_max_bytes: 8 * GIB,
+    }
+}
 
 fn script_kill(sim: &Sim, leaf: &str, events: (u64, u64), peak: u64) {
     sim.groups.as_ref().unwrap().script_usage(
@@ -319,15 +327,16 @@ fn step_process(sim: &Sim, command: &str) -> (u32, String) {
 const ONE_STEP: &str = "version = 1\n[steps.unit]\nrun = 'unit'\n[gates]\ndefault = ['unit']\n";
 
 const STEP_STOPPED_AT_CEILING: &str = "memory_cap: the kernel killed this step for memory; it \
-     states no size, so its ceiling was 64MiB; it used 64MiB at its peak; to allow more, set `mem` \
-     under [steps.unit] in airspace.toml, which leaves that step with no memory limit";
+     states no size, so its ceiling was 64MiB plus 8GiB of swap; its memory peaked at 64MiB, swap \
+     not counted; to allow more, set `mem` under [steps.unit] in airspace.toml, which leaves that \
+     step with no memory limit";
 
 #[test]
 fn an_unstated_run_under_the_ceiling_passes() {
     let sim = sim_with("shadow", CEILING);
     let mut engine = sim.open();
     let (_, events) = start_run(&sim, &mut engine, None);
-    assert_eq!(memory_limits(&sim), [Some(limit(64 * MIB))]);
+    assert_eq!(memory_limits(&sim), [Some(under_ceiling(64 * MIB))]);
     script_kill(&sim, &leaf(&sim), NO_KILL, 64 * MIB - 4096);
     sim.finish(1000, 0);
     sim.tick(&mut engine, 100);
@@ -373,14 +382,15 @@ fn a_ceiling_above_what_the_machine_can_give_is_cut_to_it() {
     let mut engine = sim.open();
     let (_, events) = start_run(&sim, &mut engine, None);
     // The default 36 GiB on the sim's 16 GiB of RAM, less the default profile's 2 GiB margin.
-    assert_eq!(memory_limits(&sim), [Some(limit(14 * GIB))]);
+    assert_eq!(memory_limits(&sim), [Some(under_ceiling(14 * GIB))]);
     script_kill(&sim, &leaf(&sim), OWN_LIMIT_KILL, 14 * GIB);
     kill_group(&sim, &mut engine);
     assert_eq!(
         finished(&events),
         stopped(
             "memory_cap: the kernel killed this run for memory; it states no size, so its ceiling \
-             was 14GiB; it used 14GiB at its peak, the most this machine allows"
+             was 14GiB, the most this machine allows, plus 8GiB of swap; its memory peaked at \
+             14GiB, swap not counted"
         )
     );
 }
@@ -433,6 +443,150 @@ fn an_unstated_run_whose_group_is_gone_at_restart_is_lost_with_its_ceiling_named
 }
 
 #[test]
+fn a_kill_below_the_ceiling_names_a_limit_set_inside_the_run() {
+    let sim = sim_with("shadow", CEILING);
+    let mut engine = sim.open();
+    let (_, events) = start_run(&sim, &mut engine, None);
+    script_kill(&sim, &leaf(&sim), OWN_LIMIT_KILL, 32 * MIB);
+    kill_group(&sim, &mut engine);
+    assert_eq!(
+        finished(&events),
+        stopped(
+            "memory_cap: the kernel killed this run for memory at a lower limit set inside the \
+             run; it had not reached its ceiling of 64MiB; it used 32MiB at its peak"
+        )
+    );
+}
+
+#[test]
+fn a_ceiling_kill_counted_after_the_reading_is_still_named() {
+    let sim = sim_with("shadow", CEILING);
+    let mut engine = sim.open();
+    let (_, events) = start_run(&sim, &mut engine, None);
+    sim.groups.as_ref().unwrap().script_usage(
+        &leaf(&sim),
+        [(NO_KILL, 8 * MIB), (OWN_LIMIT_KILL, 64 * MIB)].map(|(events, peak)| CgroupUsage {
+            memory_peak: Some(peak),
+            events_oom: events.0,
+            events_oom_kill: events.1,
+            ..Default::default()
+        }),
+    );
+    kill_group(&sim, &mut engine);
+    assert_eq!(finished(&events), stopped(STOPPED_AT_CEILING));
+}
+
+#[test]
+fn an_unstated_command_that_ended_before_the_kill_keeps_its_status() {
+    for (code, outcome) in [(0, Outcome::Passed), (3, Outcome::Failed)] {
+        let sim = sim_with("shadow", CEILING);
+        let mut engine = sim.open();
+        let (_, events) = start_run(&sim, &mut engine, None);
+        script_kill(&sim, &leaf(&sim), OWN_LIMIT_KILL, 64 * MIB);
+        sim.finish(1000, code);
+        sim.tick(&mut engine, 100);
+        assert_eq!(finished(&events), (outcome, code, None));
+    }
+}
+
+#[test]
+fn a_margin_as_large_as_the_machine_does_not_cut_the_ceiling_to_nothing() {
+    let sim = sim_with(
+        "shadow",
+        "unstated_ceiling = '64MiB'\ndesktop_cushion = '16GiB'",
+    );
+    let mut engine = sim.open();
+    start_run(&sim, &mut engine, None);
+    assert_eq!(memory_limits(&sim), [Some(under_ceiling(64 * MIB))]);
+}
+
+#[test]
+fn a_step_killed_at_a_limit_set_inside_it_is_not_run_again() {
+    let sim = sim_with("shadow", CEILING);
+    let (mut engine, _, events) = start_gate(&sim, ONE_STEP);
+    let (pid, group) = step_process(&sim, "unit");
+    script_kill(&sim, &group, OWN_LIMIT_KILL, 32 * MIB);
+    sim.host.set_start_token(pid, None);
+    for _ in 0..3 {
+        sim.tick(&mut engine, 100);
+    }
+    assert_eq!(sim.spawner.spawns().len(), 1);
+    let result = gate_result(&events);
+    assert_eq!(
+        result.resource_interruptions[0].detail,
+        "memory_cap: the kernel killed this step for memory at a lower limit set inside the step; \
+         it had not reached its ceiling of 64MiB; it used 32MiB at its peak"
+    );
+}
+
+/// Kills the step from outside its group and waits for the gate to start it again.
+fn retry_after_outside_kill(sim: &Sim, engine: &mut Engine) {
+    let (pid, group) = step_process(sim, "unit");
+    script_kill(sim, &group, OUTSIDE_KILL, 8 * MIB);
+    sim.host.set_start_token(pid, None);
+    for _ in 0..3 {
+        sim.tick(engine, 100);
+    }
+    assert_eq!(sim.spawner.spawns().len(), 2);
+}
+
+#[test]
+fn a_retried_step_survives_a_restart_and_is_recorded_as_older_programs_expect() {
+    let sim = sim_with("shadow", CEILING);
+    let (mut engine, id, _events) = start_gate(&sim, ONE_STEP);
+    retry_after_outside_kill(&sim, &mut engine);
+    let requeued: Vec<_> = sim
+        .rows("ledger.jsonl")
+        .into_iter()
+        .filter(|row| row["rec"]["type"] == "job_requeued")
+        .map(|row| row["rec"]["reason"].clone())
+        .collect();
+    assert_eq!(requeued, ["memory_cap"]);
+    drop(engine);
+    let mut engine = sim.open();
+    let events = engine.attach(id, None).unwrap();
+    sim.finish(sim.spawner.spawns()[1].pid, 0);
+    sim.tick(&mut engine, 100);
+    assert_eq!(outcome(&events), (Outcome::Passed, 0));
+}
+
+#[test]
+fn a_retry_after_an_outside_kill_is_sized_by_what_the_step_used() {
+    let sim = sim_with(
+        "shadow",
+        "unstated_ceiling = '64MiB'\nunknown_estimate = '1MiB'",
+    );
+    let (mut engine, _, _events) = start_gate(&sim, ONE_STEP);
+    retry_after_outside_kill(&sim, &mut engine);
+    let estimates: Vec<_> = sim
+        .rows("decisions.jsonl")
+        .into_iter()
+        .filter(|row| row["kind"] == "cap")
+        .map(|row| row["estimate"].as_u64().unwrap())
+        .collect();
+    // The 8 MiB it used by the default retry factor of 1.25, not the 64 MiB ceiling by it.
+    assert_eq!(estimates, [MIB, 10 * MIB]);
+}
+
+#[test]
+fn a_step_whose_group_is_gone_at_restart_is_not_reported_as_a_test_failure() {
+    let sim = sim_with("shadow", CEILING);
+    let (engine, id, _events) = start_gate(&sim, ONE_STEP);
+    let (pid, group) = step_process(&sim, "unit");
+    drop(engine);
+    sim.host.set_start_token(pid, None);
+    sim.groups.as_ref().unwrap().remove(&group).unwrap();
+    let mut engine = sim.open();
+    let events = engine.attach(id, None).unwrap();
+    sim.tick(&mut engine, 100);
+    let result = gate_result(&events);
+    assert_eq!(
+        (result.outcome, result.exit_code),
+        (Outcome::ResourceInterrupted, 71)
+    );
+}
+
+#[test]
 fn enforce_mode_keeps_an_estimate_limit_tighter_than_the_ceiling() {
     let sim = sim_with(
         "enforce",
@@ -451,14 +605,14 @@ fn a_ceiling_tighter_than_the_enforce_estimate_wins() {
     let sim = sim_with("enforce", CEILING);
     let mut engine = sim.open();
     start_run(&sim, &mut engine, None);
-    assert_eq!(memory_limits(&sim), [Some(limit(64 * MIB))]);
+    assert_eq!(memory_limits(&sim), [Some(under_ceiling(64 * MIB))]);
 }
 
 #[test]
 fn a_gate_step_over_the_ceiling_is_stopped_once_and_told_the_key_to_set() {
     let sim = sim_with("shadow", CEILING);
     let (mut engine, _, events) = start_gate(&sim, ONE_STEP);
-    assert_eq!(memory_limits(&sim), [Some(limit(64 * MIB))]);
+    assert_eq!(memory_limits(&sim), [Some(under_ceiling(64 * MIB))]);
     let (pid, group) = step_process(&sim, "unit");
     script_kill(&sim, &group, OWN_LIMIT_KILL, 64 * MIB);
     sim.host.set_start_token(pid, None);

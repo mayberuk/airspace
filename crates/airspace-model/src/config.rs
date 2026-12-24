@@ -238,7 +238,7 @@ config_table! {
         cap_margin_min: u64 as Size => value(cap_margin_min, 512 * MIB),
         retry_factor: f64 as RetryFactor => value(retry_factor, 1.25),
         cap_retries: u32 => cap_retries.unwrap_or(1),
-        // The highest peak recorded here for a job that stated no size was 29.5 GiB.
+        // The highest peak recorded here for a job that stated no size was 29.5 GiB, swap aside.
         #[serde(serialize_with = "serialize_ceiling")]
         unstated_ceiling: Option<u64> as Ceiling => value(unstated_ceiling, Some(36 * GIB)),
     }

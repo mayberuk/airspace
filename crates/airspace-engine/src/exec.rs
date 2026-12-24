@@ -37,6 +37,9 @@ use crate::{Engine, EngineError, Stdio};
 pub(crate) const LIMIT_REASON: &str = "memory_cap:";
 /// Opens the reason of such a run that ended unseen while the daemon was down.
 const LOST_REASON: &str = "lost:";
+/// Swap for a job under the ceiling. With none, its memory cannot be swapped out and the pressure
+/// lands on everything else.
+const CEILING_SWAP: u64 = 8 << 30;
 
 pub(crate) struct Job {
     pub(crate) spec: JobSpec,
@@ -526,7 +529,7 @@ impl Engine {
                 (
                     MemoryLimits {
                         max_bytes: verdict.bytes,
-                        swap_max_bytes: 0,
+                        swap_max_bytes: if ceiling.is_some() { CEILING_SWAP } else { 0 },
                     },
                     verdict.decision,
                 )
@@ -1155,7 +1158,7 @@ impl Engine {
                 .max(usage.memory_peak.unwrap_or(usage.memory_current));
             return None;
         }
-        // A step that cannot be read stays a lost shard, which the gate may run again.
+        // A step keeps the lost-shard handling; failing it here would report a test failure.
         if shard {
             return None;
         }
@@ -1166,7 +1169,6 @@ impl Engine {
         Some((Outcome::Error, 70, detail))
     }
 
-    /// The reason to report for a limited job killed for memory.
     fn kill_reason(&self, job: &Job) -> Option<String> {
         if let Some((stated, cap)) = stated_limit(job) {
             return Some(self.stated_kill_reason(job, stated, cap));
@@ -1178,11 +1180,12 @@ impl Engine {
         let what = if job.shard.is_some() { "step" } else { "run" };
         let ceiling = readable_size(cap);
         let running = job.running.as_ref();
-        let used = running
-            .filter(|run| run.peak > 0)
-            .map_or_else(String::new, |run| {
-                format!("; it used {} at its peak", readable_size(run.peak))
-            });
+        let peak = running.map_or(0, |run| run.peak);
+        let used = if peak > 0 {
+            format!("; it used {} at its peak", readable_size(peak))
+        } else {
+            String::new()
+        };
         if running.is_some_and(|run| run.limit_ooms == 0) {
             return format!(
                 "{LIMIT_REASON} the kernel killed this {what} because the machine, or a cgroup \
@@ -1190,8 +1193,23 @@ impl Engine {
                  {ceiling}{used}"
             );
         }
-        let advice = if cap < configured {
-            ", the most this machine allows".to_owned()
+        // The group counts a kill at any limit inside it, such as one the job lowered for itself.
+        // The kernel kills within a charge batch of a limit, well inside this 1/64.
+        if peak < cap - cap / 64 {
+            return format!(
+                "{LIMIT_REASON} the kernel killed this {what} for memory at a lower limit set \
+                 inside the {what}; it had not reached its ceiling of {ceiling}{used}"
+            );
+        }
+        let swap = readable_size(CEILING_SWAP);
+        let cut = cap < configured;
+        let most = if cut {
+            ", the most this machine allows,"
+        } else {
+            ""
+        };
+        let advice = if cut {
+            String::new()
         } else if let Some(shard) = &job.shard {
             let effect = match self.deps.config.memory.mode {
                 MemoryMode::Shadow => "leaves that step with no memory limit",
@@ -1202,11 +1220,17 @@ impl Engine {
                 shard.step
             )
         } else {
-            format!("; to allow more, run it again with --mem SIZE of at least {ceiling}")
+            // A stated size gets no swap, so it has to cover what the swap held too.
+            format!(
+                "; to allow more, run it again with --mem SIZE of at least {}",
+                readable_size(cap.saturating_add(CEILING_SWAP))
+            )
         };
         format!(
             "{LIMIT_REASON} the kernel killed this {what} for memory; it states no size, so its \
-             ceiling was {ceiling}{used}{advice}"
+             ceiling was {ceiling}{most} plus {swap} of swap; its memory peaked at {}, swap not \
+             counted{advice}",
+            readable_size(peak)
         )
     }
 
@@ -1430,21 +1454,7 @@ impl Engine {
             duration_ms: duration,
             peak_bytes: peak,
         })?;
-        if matches!(
-            shard_outcome,
-            ShardOutcome::Stopped
-                | ShardOutcome::Interrupted {
-                    kind: InterruptKind::Lost | InterruptKind::MemoryCap,
-                    ..
-                }
-        ) && self.jobs[id].shard.is_some()
-        {
-            self.append(LedgerRecord::JobRequeued {
-                ts: finished_at,
-                job: id.clone(),
-                reason: reason.clone().unwrap_or_default(),
-            })?;
-        }
+        self.record_requeue(id, finished_at, &shard_outcome, reason.as_deref())?;
         let request_id = self.jobs[id].spec.request.clone();
         self.leave_wait(id)?;
         self.scheduler.remove(id);
@@ -1493,6 +1503,36 @@ impl Engine {
         }
         self.jobs.insert(id.clone(), job);
         self.dispatch_finish(id, &request_id, shard_outcome, reason)
+    }
+
+    fn record_requeue(
+        &mut self,
+        id: &JobId,
+        ts: Timestamp,
+        outcome: &ShardOutcome,
+        reason: Option<&str>,
+    ) -> Result<(), EngineError> {
+        if self.jobs[id].shard.is_none() {
+            return Ok(());
+        }
+        let reason = match outcome {
+            ShardOutcome::Stopped
+            | ShardOutcome::Interrupted {
+                kind: InterruptKind::Lost,
+                ..
+            } => reason.unwrap_or_default(),
+            // Programs from before the ceiling replay only this exact word as a step to run again.
+            ShardOutcome::Interrupted {
+                kind: InterruptKind::MemoryCap,
+                ..
+            } => "memory_cap",
+            _ => return Ok(()),
+        };
+        self.append(LedgerRecord::JobRequeued {
+            ts,
+            job: id.clone(),
+            reason: reason.into(),
+        })
     }
 
     fn release_instances(&mut self, job: &mut Job) -> Result<(), EngineError> {

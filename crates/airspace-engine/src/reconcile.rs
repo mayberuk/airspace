@@ -615,11 +615,11 @@ impl Engine {
         let code = finish.code;
         let outcome = finish.outcome;
         let missing = finish.reason.as_deref() == Some(MISSING_ENV);
-        // A kill that was never queued again, which only a ceiling leaves with this reason.
-        let at_ceiling = finish
+        // Only a step under a ceiling is told why; one told and not queued again reached it.
+        let told = finish
             .reason
             .clone()
-            .filter(|told| reason.is_none() && told.starts_with(LIMIT_REASON));
+            .filter(|told| told.starts_with(LIMIT_REASON));
         job.finished = Some(finish);
         job.running = None;
         job.reservation = None;
@@ -652,22 +652,16 @@ impl Engine {
                     kind: InterruptKind::Environment,
                     detail: MISSING_ENV.into(),
                 },
-                (Outcome::ResourceInterrupted, _) => {
-                    let (kind, detail) = if let Some(told) = at_ceiling {
-                        (InterruptKind::MemoryCeiling, told)
-                    } else {
-                        let capped = reason.is_some_and(|reason| {
-                            reason == "memory_cap" || reason.starts_with(LIMIT_REASON)
-                        });
-                        let kind = if capped {
-                            InterruptKind::MemoryCap
-                        } else {
-                            InterruptKind::Setup
-                        };
-                        (kind, reason.unwrap_or("resource setup failed").into())
-                    };
-                    ShardOutcome::Interrupted { kind, detail }
-                }
+                (Outcome::ResourceInterrupted, _) => ShardOutcome::Interrupted {
+                    kind: match reason {
+                        Some("memory_cap") => InterruptKind::MemoryCap,
+                        None if told.is_some() => InterruptKind::MemoryCeiling,
+                        _ => InterruptKind::Setup,
+                    },
+                    detail: told
+                        .or_else(|| reason.map(str::to_owned))
+                        .unwrap_or_else(|| "resource setup failed".into()),
+                },
                 _ => ShardOutcome::Failed(code),
             };
             self.on_shard_result(&request, shard, result)?;
