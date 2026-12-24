@@ -95,6 +95,14 @@ mod fake_daemon {
             self.send(&reply);
         }
 
+        pub fn hello_listing_caller_env(&mut self) {
+            self.line();
+            self.send(&json!({"type": "hello", "proto": 1, "min_proto": 1,
+                "submission_tokens": true, "submission_fingerprints": true,
+                "server_version": env!("CARGO_PKG_VERSION"), "pid": 4242,
+                "server": {"options": ["caller_env"]}}));
+        }
+
         /// Completes the hello exchange and returns the single request that follows it.
         pub fn request(&mut self) -> (Value, Vec<OwnedFd>) {
             self.hello(env!("CARGO_PKG_VERSION"));
@@ -426,8 +434,15 @@ fn gate_through_the_daemon_streams_events_and_writes_proposals() {
     let (tx, rx) = std::sync::mpsc::channel::<std::path::PathBuf>();
     let daemon = Daemon::start(vec![script(move |peer| {
         let repo = rx.recv().unwrap();
-        let (mut request, fds) = peer.request();
+        peer.hello_listing_caller_env();
+        let (mut frame, fds) = peer.line();
         assert_eq!(fds.len(), 0);
+        let mut request = frame["request"].take();
+        assert_eq!(
+            frame,
+            json!({"type": "with_options", "request": null, "options": {"caller_env":
+                {"HOME": "/caller/home", "PATH": "/caller/bin:/usr/bin:/bin"}}})
+        );
         assert!(
             request
                 .as_object_mut()
@@ -481,6 +496,8 @@ fn gate_through_the_daemon_streams_events_and_writes_proposals() {
                 report.to_str().unwrap(),
             ],
         )
+        .env("HOME", "/caller/home")
+        .env("PATH", "/caller/bin:/usr/bin:/bin")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));

@@ -16,8 +16,8 @@ use airspace_gate::{
 };
 use airspace_model::{JobId, JobKind, JobSpec, RequestId, RequestKind, ThreadRange, fingerprint};
 use airspace_proto::{
-    AcceptedState, GateResult, Guard, LintFinding, Message, Outcome, Request, Response, RunResult,
-    ShardState, write_line,
+    AcceptedState, GateResult, Guard, LintFinding, Message, Outcome, Request, RequestOptions,
+    Response, RunResult, ShardState, write_line,
 };
 use airspace_sched::{ResourceKind, ResourceUse};
 use airspace_store::{LedgerRecord, RequestResult, RunManifest};
@@ -43,6 +43,8 @@ pub(crate) struct RequestState {
     fingerprint: Option<String>,
     queued_reply: Option<Response>,
     pub(crate) request: Request,
+    /// The submitting client's HOME and PATH. Held in memory only, never stored.
+    pub(crate) caller_env: BTreeMap<String, String>,
     pub(crate) submitted: Timestamp,
     pub(crate) started: Option<Timestamp>,
     pub(crate) finished: Option<Timestamp>,
@@ -214,13 +216,21 @@ impl Engine {
     }
 
     pub fn existing_submission(&self, request: &Request) -> Result<Option<RequestId>, EngineError> {
+        self.existing_submission_with(request, &RequestOptions::default())
+    }
+
+    pub fn existing_submission_with(
+        &self,
+        request: &Request,
+        options: &RequestOptions,
+    ) -> Result<Option<RequestId>, EngineError> {
         let Some(token) = request
             .submission_token()
             .filter(|token| self.submissions.contains_key(*token))
         else {
             return Ok(None);
         };
-        self.submission_id(token, request.submission_fingerprint().as_deref())
+        self.submission_id(token, request.fingerprint_with(options).as_deref())
             .map(Some)
     }
 
@@ -247,12 +257,21 @@ impl Engine {
     }
 
     pub fn submit_run(&mut self, request: Request, stdio: Stdio) -> Result<RequestId, EngineError> {
+        self.submit_run_with(request, &RequestOptions::default(), stdio)
+    }
+
+    pub fn submit_run_with(
+        &mut self,
+        request: Request,
+        options: &RequestOptions,
+        stdio: Stdio,
+    ) -> Result<RequestId, EngineError> {
         self.refresh_time();
         request.validate().map_err(bad)?;
         let Request::SubmitRun { id, argv, cwd, .. } = &request else {
             return Err(bad("expected submit_run"));
         };
-        if let Some(id) = self.existing_submission(&request)? {
+        if let Some(id) = self.existing_submission_with(&request, options)? {
             return Ok(id);
         }
         if argv.first().is_none_or(String::is_empty)
@@ -287,7 +306,7 @@ impl Engine {
         let id = explicit.unwrap_or_else(|| self.request_id(RequestKind::Run));
         self.insert_request(
             id.clone(),
-            request.submission_fingerprint(),
+            request.fingerprint_with(options),
             request,
             None,
             Some(stdio),
@@ -305,10 +324,18 @@ impl Engine {
     }
 
     pub fn submit_gate(&mut self, request: Request) -> Result<RequestId, EngineError> {
+        self.submit_gate_with(request, &RequestOptions::default())
+    }
+
+    pub fn submit_gate_with(
+        &mut self,
+        request: Request,
+        options: &RequestOptions,
+    ) -> Result<RequestId, EngineError> {
         if !matches!(request, Request::SubmitGate { .. }) {
             return Err(bad("expected submit_gate"));
         }
-        self.submit_planned(request, None)
+        self.submit_planned(request, options, None)
     }
 
     pub fn submit_linted_gate(
@@ -316,12 +343,21 @@ impl Engine {
         request: Request,
         lint: GateLint,
     ) -> Result<RequestId, EngineError> {
+        self.submit_linted_gate_with(request, &RequestOptions::default(), lint)
+    }
+
+    pub fn submit_linted_gate_with(
+        &mut self,
+        request: Request,
+        options: &RequestOptions,
+        lint: GateLint,
+    ) -> Result<RequestId, EngineError> {
         if !matches!(&request, Request::SubmitGate { repo, base: Some(base), .. }
             if Path::new(repo) == lint.repo && base == &lint.base)
         {
             return Err(bad("lint does not match gate repository and base"));
         }
-        self.submit_planned(request, Some(lint))
+        self.submit_planned(request, options, Some(lint))
     }
 
     pub fn submit_prove(&mut self, request: Request) -> Result<RequestId, EngineError> {
@@ -333,35 +369,53 @@ impl Engine {
         request: Request,
         caller: CallerKind,
     ) -> Result<RequestId, EngineError> {
+        self.submit_prove_as_with(request, &RequestOptions::default(), caller)
+    }
+
+    pub fn submit_prove_as_with(
+        &mut self,
+        request: Request,
+        options: &RequestOptions,
+        caller: CallerKind,
+    ) -> Result<RequestId, EngineError> {
         let Request::SerialProve { runs, .. } = request else {
             return Err(bad("expected serial_prove"));
         };
         if runs > MAX_PROVE_RUNS {
             return Err(bad(format!("prove allows at most {MAX_PROVE_RUNS} runs")));
         }
-        if let Some(id) = self.existing_submission(&request)? {
+        if let Some(id) = self.existing_submission_with(&request, options)? {
             return Ok(id);
         }
-        let id = self.submit_planned(request, None)?;
+        let id = self.submit_planned(request, options, None)?;
         self.audit("serial_prove", caller)?;
         Ok(id)
     }
 
     pub fn submit_repro(&mut self, request: Request) -> Result<RequestId, EngineError> {
+        self.submit_repro_with(request, &RequestOptions::default())
+    }
+
+    pub fn submit_repro_with(
+        &mut self,
+        request: Request,
+        options: &RequestOptions,
+    ) -> Result<RequestId, EngineError> {
         if !matches!(request, Request::SubmitRepro { .. }) {
             return Err(bad("expected submit_repro"));
         }
-        self.submit_planned(request, None)
+        self.submit_planned(request, options, None)
     }
 
     fn submit_planned(
         &mut self,
         request: Request,
+        options: &RequestOptions,
         lint: Option<GateLint>,
     ) -> Result<RequestId, EngineError> {
         self.refresh_time();
         request.validate().map_err(bad)?;
-        if let Some(id) = self.existing_submission(&request)? {
+        if let Some(id) = self.existing_submission_with(&request, options)? {
             return Ok(id);
         }
         let id = if let Request::SubmitGate { id: Some(id), .. } = &request {
@@ -380,14 +434,25 @@ impl Engine {
         let gate = self.build_gate(&id, &request, seed, self.time.wall, lint)?;
         gate.manifest.write(&self.deps.state_dir)?;
         self.save_gate_plan(&id, &gate)?;
+        let original = match &request {
+            Request::SubmitRepro { id, .. } => self
+                .root_request(&RequestId(id.clone()))
+                .map(|root| &root.caller_env)
+                .filter(|env| !env.is_empty()),
+            _ => None,
+        };
+        let caller_env = original.unwrap_or(&options.caller_env).clone();
         self.insert_request(
             id.clone(),
-            request.submission_fingerprint(),
+            request.fingerprint_with(options),
             request,
             Some(gate),
             None,
             self.time.wall,
         )?;
+        if let Some(state) = self.requests.get_mut(&id) {
+            state.caller_env = caller_env;
+        }
         self.dispatch_shards(&id)?;
         Ok(id)
     }
@@ -455,6 +520,7 @@ impl Engine {
             id,
             RequestState {
                 fingerprint,
+                caller_env: BTreeMap::new(),
                 queued_reply: None,
                 origin: if self.replaying {
                     Origin::Ledger

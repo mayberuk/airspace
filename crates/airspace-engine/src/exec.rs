@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
@@ -30,6 +31,7 @@ use airspace_store::{JobStartToken, LedgerRecord, RequestResult};
 use jiff::Timestamp;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::rand::{GetRandomFlags, getrandom};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{elapsed, millis};
@@ -46,6 +48,11 @@ pub(crate) const LOST_UNPROVEN: &str = "lost_unproven";
 /// The pause after a launch that did not happen, doubled each time up to the second one.
 const RELAUNCH_MS: u64 = 100;
 const RELAUNCH_MAX_MS: u64 = 30_000;
+const JOB_TMP_PREFIX: &str = "as-";
+const JOB_TMP_RANDOM: usize = 8;
+/// 32 characters, so a random byte picks each of them equally often.
+const JOB_TMP_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+const JOB_TMP_RETRIES: u32 = 16;
 /// Swap for a job under the ceiling. With none, its memory cannot be swapped out and the pressure
 /// lands on everything else.
 const CEILING_SWAP: u64 = 8 << 30;
@@ -272,6 +279,9 @@ pub(crate) struct LaunchRecord {
     pub(crate) advisory: bool,
     pub(crate) log: PathBuf,
     pub(crate) instances: Vec<String>,
+    /// Absent in records of jobs whose folder is under the per-daemon root instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tmpdir: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -581,7 +591,7 @@ impl Engine {
         });
         self.jobs.insert(id.clone(), job);
         self.memory.release(id);
-        self.remove_job_tmpdir(id);
+        self.remove_job_tmpdir(&self.jobs[id]);
         self.clear_start(id);
         self.shard_event(id, ShardState::Queued, None, None, None);
         Ok(())
@@ -620,19 +630,13 @@ impl Engine {
         let candidate = job.reservation.as_ref().unwrap();
         let dir = self.run_dir(&job.spec.request);
         private_dir(&dir)?;
-        let tmp_root = self.job_tmp_root();
-        owned_private_dir(&tmp_root)?;
-        let tmpdir = tmp_root.join(id.to_string());
-        private_dir(&tmpdir)?;
+        let tmpdir = create_job_tmpdir(&std::env::temp_dir(), random_tmp_name)?;
+        let mut unrecorded = UnrecordedTmpdir(Some(tmpdir.clone()));
         let log = self.log_path(job);
         let exit = dir.join(format!("{id}.exit.json"));
         let mut env = job.spec.env.clone();
-        let (command, ports) = if let Some(shard) = &job.shard {
-            shard_command(job, shard, &tmpdir, candidate, &mut env)?
-        } else {
-            env.insert("AIRSPACE_JOB_ID".into(), id.to_string());
-            (argv_command(&job.spec.argv), BTreeMap::new())
-        };
+        let caller_env = &self.requests[&job.spec.request].caller_env;
+        let (command, ports) = job_command(job, &tmpdir, candidate, caller_env, &mut env)?;
         let dur = job
             .shard
             .as_ref()
@@ -676,6 +680,7 @@ impl Engine {
             advisory,
             log: log.clone(),
             instances: job.instances.clone(),
+            tmpdir: Some(tmpdir),
         };
         let spawn = SpawnRequest {
             command,
@@ -699,6 +704,7 @@ impl Engine {
             &dir.join(format!("{id}.launch.json")),
             &airspace_store::record_bytes(&launch.record)?,
         )?;
+        unrecorded.0 = None;
         if let Some((threads, memory)) = leaf_settings {
             if let Some((_, decision)) = &memory {
                 self.record_decision(decision)?;
@@ -996,26 +1002,30 @@ impl Engine {
         self.deps.state_dir.join("runs").join(id.as_str())
     }
 
-    /// Not under the state directory: tools under test refuse paths with a hidden component such as
-    /// `~/.local/state`, and Unix socket paths stop at 108 bytes.
+    /// The root of the layout used by jobs whose launch record names no folder.
     fn job_tmp_root(&self) -> PathBuf {
         let daemon = fnv1a(self.deps.state_dir.as_os_str().as_bytes());
         let uid = airspace_host::user_id();
         std::env::temp_dir().join(format!("airspace-{uid}-{daemon:08x}"))
     }
 
-    fn remove_job_tmpdir(&self, id: &JobId) {
+    fn remove_job_tmpdir(&self, job: &Job) {
+        let id = &job.spec.id;
+        let record = self
+            .run_dir(&job.spec.request)
+            .join(format!("{id}.launch.json"));
+        let recorded = fs::read(record)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<LaunchRecord>(&bytes).ok())
+            .and_then(|record| record.tmpdir);
+        if let Some(tmp) = recorded {
+            remove_recorded_tmpdir(&tmp);
+            return;
+        }
         let tmp_root = self.job_tmp_root();
         // A root that fails the check holds no job of ours, and another user's refuses the removal.
         if is_private_dir(&tmp_root).unwrap_or(false) {
-            let tmp = tmp_root.join(id.to_string());
-            // Never an engine error: that stops the daemon, and every request on the host with it.
-            if let Err(error) = remove_job_tree(&tmp) {
-                eprintln!(
-                    "airspace: warning: could not remove {}: {error}",
-                    tmp.display()
-                );
-            }
+            remove_or_warn(&tmp_root.join(id.to_string()));
             // Succeeds only once no other job of this daemon has a directory here.
             let _ = fs::remove_dir(tmp_root);
         }
@@ -1087,11 +1097,28 @@ fn argv_command(argv: &[String]) -> String {
     )
 }
 
+fn job_command(
+    job: &Job,
+    tmpdir: &Path,
+    candidate: &Candidate,
+    caller_env: &BTreeMap<String, String>,
+    env: &mut BTreeMap<String, String>,
+) -> Result<(String, BTreeMap<String, u16>), EngineError> {
+    if let Some(shard) = &job.shard {
+        return shard_command(job, shard, tmpdir, candidate, caller_env, env);
+    }
+    env.insert("AIRSPACE_JOB_ID".into(), job.spec.id.to_string());
+    env.entry("AIRSPACE_THREADS".into())
+        .or_insert_with(|| candidate.threads.to_string());
+    Ok((argv_command(&job.spec.argv), BTreeMap::new()))
+}
+
 fn shard_command(
     job: &Job,
     shard: &ShardSpec,
     tmpdir: &Path,
     candidate: &Candidate,
+    caller_env: &BTreeMap<String, String>,
     env: &mut BTreeMap<String, String>,
 ) -> Result<(String, BTreeMap<String, u16>), EngineError> {
     let repo = job.spec.repo.as_deref().unwrap();
@@ -1118,13 +1145,14 @@ fn shard_command(
     sub.port_base = first.map(|(base, _)| base);
     match &shard.env {
         ShardEnv::Declared(values) => {
+            *env = over_caller_env(caller_env, &job.spec.env);
             for (key, value) in values {
                 env.insert(key.clone(), render(value, &sub)?);
             }
             env.extend(job.hook_env.clone());
         }
         ShardEnv::Recorded(values) => {
-            env.clone_from(values);
+            *env = over_caller_env(caller_env, values);
         }
     }
     for (key, value) in [
@@ -1159,6 +1187,15 @@ fn shard_command(
         Program::Argv(argv) => argv_command(argv),
     };
     Ok((command, sub.port_bases))
+}
+
+fn over_caller_env(
+    caller_env: &BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut all = caller_env.clone();
+    all.extend(env.clone());
+    all
 }
 
 fn job_name(id: &JobId) -> String {
@@ -1204,19 +1241,105 @@ pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
         .create(dir)
 }
 
-/// The system temp directory is shared, so another user could have made `dir` first.
-fn owned_private_dir(dir: &Path) -> io::Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
-        _ => {}
+fn random_tmp_name() -> io::Result<String> {
+    let mut bytes = [0_u8; JOB_TMP_RANDOM];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match getrandom(&mut bytes[filled..], GetRandomFlags::empty()) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => filled += count,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
-    if is_private_dir(dir)? {
-        return Ok(());
+    let random = bytes
+        .iter()
+        .map(|byte| char::from(JOB_TMP_ALPHABET[usize::from(*byte) % JOB_TMP_ALPHABET.len()]));
+    Ok(JOB_TMP_PREFIX.chars().chain(random).collect())
+}
+
+/// A new folder directly under `root`, never an existing one. Not under the state directory: tools
+/// under test refuse paths with a hidden component, and Unix socket paths stop at 108 bytes. Mode
+/// 0711 lets another user, such as one inside a container, pass through without listing it.
+fn create_job_tmpdir(
+    root: &Path,
+    mut name: impl FnMut() -> io::Result<String>,
+) -> io::Result<PathBuf> {
+    let mode = fs::metadata(root)?.mode();
+    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} can be written by others and has no sticky bit",
+                root.display()
+            ),
+        ));
+    }
+    for _ in 0..=JOB_TMP_RETRIES {
+        let dir = root.join(name()?);
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                // A second step, because the umask narrows the mode given to `mkdir`.
+                if let Err(error) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o711)) {
+                    let _ = fs::remove_dir(&dir);
+                    return Err(error);
+                }
+                return Ok(dir);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
     }
     Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!("{} is not a private directory of this user", dir.display()),
+        io::ErrorKind::AlreadyExists,
+        format!("no unused temp folder name in {}", root.display()),
     ))
+}
+
+/// Removes a folder no launch record names yet: cleanup would never find it.
+struct UnrecordedTmpdir(Option<PathBuf>);
+
+impl Drop for UnrecordedTmpdir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+fn is_job_tmpdir(dir: &Path, root: &Path, uid: u32) -> io::Result<bool> {
+    let found = fs::symlink_metadata(dir)?;
+    let named = dir
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|name| name.strip_prefix(JOB_TMP_PREFIX))
+        .is_some_and(|random| {
+            random.len() == JOB_TMP_RANDOM
+                && random.bytes().all(|byte| JOB_TMP_ALPHABET.contains(&byte))
+        });
+    Ok(named && dir.parent() == Some(root) && found.is_dir() && found.uid() == uid)
+}
+
+/// The path comes from a file, so it is checked before anything under it is removed.
+fn remove_recorded_tmpdir(dir: &Path) {
+    match is_job_tmpdir(dir, &std::env::temp_dir(), airspace_host::user_id()) {
+        Ok(true) => remove_or_warn(dir),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        _ => eprintln!(
+            "airspace: warning: skipped {}: not a job temp folder of this user",
+            dir.display()
+        ),
+    }
+}
+
+/// Never an engine error: that stops the daemon, and every request on the host with it.
+fn remove_or_warn(dir: &Path) {
+    if let Err(error) = remove_job_tree(dir) {
+        eprintln!(
+            "airspace: warning: could not remove {}: {error}",
+            dir.display()
+        );
+    }
 }
 
 /// Jobs leave read-only directories behind: Go writes its module cache that way.
@@ -1804,7 +1927,7 @@ impl Engine {
             duration,
             peak,
         });
-        self.remove_job_tmpdir(id);
+        self.remove_job_tmpdir(&job);
         if let Some(ShardOutcome::Interrupted {
             kind: InterruptKind::MemoryCap,
             ..
@@ -2091,7 +2214,10 @@ impl Engine {
             None
         };
         let env = match &action {
-            HookAction::Setup { job, .. } => self.jobs[job].spec.env.clone(),
+            HookAction::Setup { job, .. } => {
+                let spec = &self.jobs[job].spec;
+                over_caller_env(&self.requests[&spec.request].caller_env, &spec.env)
+            }
             HookAction::Teardown(_) => BTreeMap::new(),
         };
         let request = SpawnRequest {
@@ -2732,4 +2858,49 @@ fn with_nonblocking(
     let result = operation();
     fcntl_setfl(fd, flags)?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_taken_temp_folder_name_is_never_adopted_and_another_is_drawn() {
+        for (collisions, made) in [(16, true), (17, false)] {
+            let root = tempfile::tempdir().unwrap();
+            let taken = root.path().join("as-taken234");
+            fs::create_dir(&taken).unwrap();
+            fs::write(taken.join("theirs"), "kept").unwrap();
+            fs::set_permissions(&taken, fs::Permissions::from_mode(0o750)).unwrap();
+            let mut drawn = 0;
+            let result = create_job_tmpdir(root.path(), || {
+                drawn += 1;
+                Ok(if drawn <= collisions {
+                    "as-taken234"
+                } else {
+                    "as-free2345"
+                }
+                .into())
+            });
+            if made {
+                assert_eq!(result.unwrap(), root.path().join("as-free2345"));
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+                assert!(!root.path().join("as-free2345").exists());
+            }
+            assert_eq!(drawn, 17);
+            assert_eq!(fs::read_to_string(taken.join("theirs")).unwrap(), "kept");
+            assert_eq!(fs::metadata(&taken).unwrap().mode() & 0o7777, 0o750);
+        }
+    }
+
+    #[test]
+    fn a_job_temp_folder_of_another_user_is_not_ours_to_remove() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("as-abcd2345");
+        fs::create_dir(&dir).unwrap();
+        let uid = airspace_host::user_id();
+        assert!(is_job_tmpdir(&dir, root.path(), uid).unwrap());
+        assert!(!is_job_tmpdir(&dir, root.path(), uid + 1).unwrap());
+    }
 }

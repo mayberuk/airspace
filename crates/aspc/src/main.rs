@@ -31,8 +31,8 @@ use airspace_model::{
     IdSource as _, RequestKind, ThreadRange, WallIds, parse_duration, parse_size,
 };
 use airspace_proto::{
-    ExitCode, GateResult, Guard, Message, Outcome, PROTOCOL, Request, Response, RunResult,
-    Severity, Threads, TruncatedGateResult,
+    ExitCode, GateResult, Guard, Message, Outcome, PROTOCOL, Request, RequestOptions, Response,
+    RunResult, Severity, Threads, TruncatedGateResult,
 };
 use airspace_term::{Level, render_guard, render_progress};
 use clap::Parser as _;
@@ -1158,12 +1158,12 @@ fn follow_daemon(
         _ => request.submission_token().map(str::to_owned),
     };
     request.validate().map_err(Failure::usage)?;
-    let fingerprint = request.submission_fingerprint();
-    let message = Message::Request(request);
+    let beside = caller_options(&conn, &request);
+    let fingerprint = request.fingerprint_with(&beside);
     interrupt::check()?;
     let sent = match &stdio {
-        Some(handles) => conn.send_with_stdio(&message, handles.fds()),
-        None => conn.send(&message),
+        Some(handles) => conn.send_with_stdio(&Message::Request(request), handles.fds()),
+        None => conn.send_request(&request, &beside),
     };
     let result = match sent {
         Ok(()) => {
@@ -1191,6 +1191,29 @@ fn follow_daemon(
         }
     }
     result
+}
+
+/// HOME and PATH for the submissions whose steps would otherwise get the daemon's. Nothing else of
+/// this environment is sent.
+fn caller_options(conn: &Conn, request: &Request) -> RequestOptions {
+    let mut options = RequestOptions::default();
+    let planned = matches!(
+        request,
+        Request::SubmitGate { .. } | Request::SubmitRepro { .. } | Request::SerialProve { .. }
+    );
+    if !planned || !conn.supports("caller_env") {
+        return options;
+    }
+    for name in ["HOME", "PATH"] {
+        match env_var(name).map(OsString::into_string) {
+            Some(Ok(value)) => {
+                options.caller_env.insert(name.into(), value);
+            }
+            Some(Err(_)) => eprintln!("aspc: {name} is not UTF-8, so it is not sent to the daemon"),
+            None => {}
+        }
+    }
+    options
 }
 
 fn run_direct(ctx: &Ctx, command: &[String], report: Option<&Path>) -> Done {

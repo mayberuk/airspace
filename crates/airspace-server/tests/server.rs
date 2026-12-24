@@ -378,7 +378,8 @@ fn hello_with_protocol_one_answers_the_protocol_range_version_and_pid() {
         json!({
             "type": "hello", "proto": 1, "min_proto": 1, "submission_tokens": true, "submission_fingerprints": true,
             "repro_env_guard": true, "server_version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
-            "server": {"commit": airspace_build::COMMIT, "state_dir": fixture.state},
+            "server": {"commit": airspace_build::COMMIT, "state_dir": fixture.state,
+                "options": ["caller_env"]},
         })
     );
 }
@@ -393,7 +394,6 @@ fn options_the_daemon_does_not_take_are_refused_by_name_and_nothing_is_accepted(
         (json!({"follow": true}), "follow"),
         (json!({"reason": "r"}), "reason"),
         (json!({"rejoin_ms": 1}), "rejoin_ms"),
-        (json!({"caller_env": {"K": "V"}}), "caller_env"),
         (json!({"follow": true, "reason": "r"}), "follow, reason"),
         (json!({"max_cores": 2}), "`max_cores`"),
     ] {
@@ -422,6 +422,79 @@ fn options_the_daemon_does_not_take_are_refused_by_name_and_nothing_is_accepted(
     let reply =
         fixture.ask(&json!({"type": "with_options", "options": {}, "request": {"type": "status"}}));
     assert_eq!(reply["type"], "status", "{reply}");
+}
+
+#[test]
+fn every_planned_submission_runs_with_the_callers_home_and_path_it_was_sent_with() {
+    let fixture = Fixture::new();
+    write_oversized_lint_repo(&fixture);
+    fs::write(
+        fixture.repo.join("airspace.toml"),
+        "version = 1\n[steps.unit]\nrun = 'true'\nunits = ['*.case']\n[gates]\ndefault = ['unit']\n",
+    )
+    .unwrap();
+    fs::remove_file(fixture.repo.join("large_test.go")).unwrap();
+    fs::write(fixture.repo.join("one.case"), "").unwrap();
+    fs::write(
+        fixture.repo.join("airspace.serial.toml"),
+        "version = 1\n[[serial]]\nstep = 'unit'\nunit = 'one.case'\nreason = 'r'\nsince = 2026-12-11\n",
+    )
+    .unwrap();
+    let _running = fixture.start();
+    let gate = json!({"type": "submit_gate", "repo": fixture.repo, "gate": "default",
+        "steps": [], "base": null, "env": {}, "fail_fast": false, "guard": "off"});
+    let mut linted = gate.clone();
+    linted["base"] = json!("HEAD");
+    let prove = json!({"type": "serial_prove", "repo": fixture.repo, "step": "unit",
+        "unit": "one.case", "runs": 1, "seed": 7, "label": null, "client": null});
+    let mut original = String::new();
+    for (kind, request) in [
+        ("gate", Some(gate)),
+        ("linted-gate", Some(linted)),
+        ("serial-prove", Some(prove)),
+        ("repro", None),
+    ] {
+        let mut request = request.unwrap_or_else(|| {
+            json!({"type": "submit_repro", "id": original, "step": "unit", "shard": 1,
+                "label": null})
+        });
+        request["submission_token"] = json!(kind);
+        let sent = json!({"HOME": format!("/caller/{kind}"), "PATH": format!("/bin/{kind}")});
+        let frame = json!({"type": "with_options", "options": {"caller_env": sent},
+            "request": request});
+        let started = fixture.jobs.fake.spawns().len();
+        let mut owner = fixture.client();
+        owner.send(&frame);
+        let id = owner.recv_until("accepted")["id"].clone();
+        let pid = fixture.running_pid();
+        let env = fixture.jobs.fake.spawns()[started].env.clone();
+        // A repro keeps what its original was sent while the daemon still holds it.
+        let from = if kind == "repro" { "gate" } else { kind };
+        assert_eq!(
+            (&env["HOME"], &env["PATH"]),
+            (&format!("/caller/{from}"), &format!("/bin/{from}")),
+            "{kind}"
+        );
+
+        let mut retry = fixture.client();
+        retry.send(&frame);
+        assert_eq!(retry.recv_until("accepted")["id"], id, "{kind}");
+        let mut other = frame.clone();
+        other["options"]["caller_env"]["PATH"] = json!("/another/bin");
+        assert_eq!(fixture.ask(&other)["code"], "submission_conflict", "{kind}");
+        assert_eq!(
+            fixture.ask(&request)["code"],
+            "submission_conflict",
+            "{kind}"
+        );
+
+        fixture.finish(pid, 0);
+        // The retry took the event stream over from the first connection.
+        retry.recv_until("gate_finished");
+        if kind == "gate" {
+            original = id.as_str().unwrap().to_owned();
+        }
+    }
 }
 
 #[test]

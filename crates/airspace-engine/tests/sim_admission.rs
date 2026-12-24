@@ -287,7 +287,10 @@ fn reattach_replays_the_log_then_relays_live_output_and_new_stdin() {
             assert_eq!(request.cwd, self.cwd);
             assert_eq!(
                 request.env,
-                std::collections::BTreeMap::from([("AIRSPACE_JOB_ID".into(), "j-0002".into())])
+                std::collections::BTreeMap::from([
+                    ("AIRSPACE_JOB_ID".into(), "j-0002".into()),
+                    ("AIRSPACE_THREADS".into(), "1".into()),
+                ])
             );
             assert!(request.affinity.is_none());
             assert!(request.cgroup_procs.is_none());

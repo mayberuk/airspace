@@ -166,8 +166,7 @@ fn serve(
     engine: &mut Engine,
     caller: CallerKind,
     request: Request,
-    // The connection refuses every option the daemon does not act on yet.
-    _options: &RequestOptions,
+    options: &RequestOptions,
     stdio: Option<Stdio>,
     lint: Option<Result<GateLint, EngineError>>,
 ) -> Result<(Receiver<Message>, Option<RequestId>), EngineError> {
@@ -176,7 +175,7 @@ fn serve(
             "submit_run requires three descriptors".into(),
         ));
     }
-    let (id, stdio) = if let Some(id) = engine.existing_submission(&request)? {
+    let (id, stdio) = if let Some(id) = engine.existing_submission_with(&request, options)? {
         if let Some(events) = engine.queued_retry(&id) {
             return Ok((events, None));
         }
@@ -199,16 +198,21 @@ fn serve(
                 let stdio = stdio.filter(|_| engine.is_run(&id));
                 (id, stdio)
             }
-            Request::SubmitRun { .. } => (engine.submit_run(request, stdio.unwrap())?, None),
+            Request::SubmitRun { .. } => (
+                engine.submit_run_with(request, options, stdio.unwrap())?,
+                None,
+            ),
             Request::SubmitGate { .. } => {
                 let id = match lint {
-                    Some(lint) => engine.submit_linted_gate(request, lint?)?,
-                    None => engine.submit_gate(request)?,
+                    Some(lint) => engine.submit_linted_gate_with(request, options, lint?)?,
+                    None => engine.submit_gate_with(request, options)?,
                 };
                 (id, None)
             }
-            Request::SerialProve { .. } => (engine.submit_prove_as(request, caller)?, None),
-            Request::SubmitRepro { .. } => (engine.submit_repro(request)?, None),
+            Request::SerialProve { .. } => {
+                (engine.submit_prove_as_with(request, options, caller)?, None)
+            }
+            Request::SubmitRepro { .. } => (engine.submit_repro_with(request, options)?, None),
             Request::Attach { id } => (RequestId(id), stdio),
             request => {
                 let reply = engine.control(Message::Request(request), caller)?;

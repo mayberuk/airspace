@@ -1,7 +1,7 @@
 mod sim_support;
 
 use airspace_engine::Engine;
-use airspace_model::RequestId;
+use airspace_model::{PressureLine, PressureSample, RequestId};
 use airspace_proto::{Guard, Request};
 use sim_support::{GIB, Sim, control};
 
@@ -91,6 +91,39 @@ fn idle_time_counts_only_while_a_request_waits_for_a_thread() {
             "{reason} with {idle} idle"
         );
     }
+}
+
+#[test]
+fn a_request_held_by_a_memory_pressure_pause_adds_nothing() {
+    let (sim, mut engine) = open(
+        &format!("{EVERY_SAMPLE}[memory]\nmode = 'enforce'\n"),
+        4,
+        16 * GIB,
+    );
+    // 200 ms of stall in each 2 s is 10%: over the 5% that pauses starts.
+    let stalled_tick = |engine: &mut Engine, total_us| {
+        let line = |total_us| {
+            Some(PressureLine {
+                avg10: 0.0,
+                total_us,
+            })
+        };
+        let mut snapshot = Sim::snapshot(4, 16 * GIB);
+        snapshot.psi_memory = PressureSample {
+            some: line(total_us),
+            full: line(0),
+        };
+        sim.host.set_snapshot(snapshot);
+        sim.tick(engine, 2_000);
+    };
+    stalled_tick(&mut engine, 200_000);
+    let (id, _events) = sim.submit_run(&mut engine, 1, 1);
+    stalled_tick(&mut engine, 400_000);
+    stalled_tick(&mut engine, 600_000);
+
+    assert_eq!(wait_of(&engine, &id), "pressure");
+    assert_eq!(engine.status().free_threads, 3);
+    assert_eq!(total(&idle_waiting(&sim, 0)), (0, 0));
 }
 
 #[test]

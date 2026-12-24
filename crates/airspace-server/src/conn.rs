@@ -23,7 +23,7 @@ const HANGUP_CHECK: Duration = Duration::from_millis(50);
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 // A client sends an option only when `hello` lists it, so a name belongs here once the daemon
 // acts on that option.
-pub(crate) const SUPPORTED_OPTIONS: &[&str] = &[];
+pub(crate) const SUPPORTED_OPTIONS: &[&str] = &["caller_env"];
 
 struct Conn {
     stream: UnixStream,
