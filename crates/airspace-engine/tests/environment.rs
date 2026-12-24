@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use airspace_engine::{CallerKind, Engine, EngineDeps};
+use airspace_host::fake::FakeSpawn;
 use airspace_model::{IdSource, JobId, JobKind, RequestId, RequestKind};
 use airspace_proto::{Guard, Message, Outcome, Request, RequestOptions, Response};
 use sim_support::{Sim, outcome};
@@ -898,6 +899,71 @@ fn a_setup_hook_gets_the_callers_home_and_path_beneath_the_request_env() {
         variables(&[("HOME", CALLER_HOME), ("PATH", "/request/bin")])
     );
     assert_not_stored(&sim.state);
+}
+
+const POOLED: &str = "version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n";
+
+fn run_pooled_gate(sim: &Sim, engine: &mut Engine, home: &str, path: &str) -> Vec<FakeSpawn> {
+    let before = sim.spawner.spawns().len();
+    let id = engine
+        .submit_gate_with(sim.gate(Guard::Off), &caller(home, path))
+        .unwrap();
+    let events = engine.attach(id, None).unwrap();
+    for _ in 0..4 {
+        sim.tick(engine, 1);
+        for pid in sim.spawner.running() {
+            sim.finish(pid, 0);
+        }
+    }
+    assert_eq!(outcome(&events), (Outcome::Passed, 0));
+    sim.spawner.spawns().split_off(before)
+}
+
+fn spawned<'a>(spawns: &'a [FakeSpawn], verb: &str) -> &'a FakeSpawn {
+    spawns
+        .iter()
+        .find(|spawn| spawn.command.starts_with(verb))
+        .unwrap_or_else(|| panic!("nothing ran {verb}"))
+}
+
+#[test]
+fn a_teardown_hook_gets_the_home_and_path_its_instance_was_set_up_under() {
+    let sim = Sim::new("[resources]\nidle_teardown = '1ms'\n", None);
+    sim.declaration(POOLED);
+    let mut engine = sim.open();
+    let mut spawns = run_pooled_gate(&sim, &mut engine, CALLER_HOME, CALLER_PATH);
+    let before = sim.spawner.spawns().len();
+    sim.tick(&mut engine, 10);
+    spawns.extend(sim.spawner.spawns().split_off(before));
+    assert_eq!(
+        home_and_path(&spawned(&spawns, "drop ").env),
+        (Some(CALLER_HOME), Some(CALLER_PATH))
+    );
+    assert_not_stored(&sim.state);
+}
+
+#[test]
+fn a_pooled_instance_is_not_handed_to_a_caller_with_another_home_or_path() {
+    for (home, path) in [(OTHER_HOME, CALLER_PATH), (CALLER_HOME, OTHER_PATH)] {
+        let sim = Sim::new("", None);
+        sim.declaration(POOLED);
+        let mut engine = sim.open();
+        run_pooled_gate(&sim, &mut engine, CALLER_HOME, CALLER_PATH);
+
+        let same = run_pooled_gate(&sim, &mut engine, CALLER_HOME, CALLER_PATH);
+        assert!(!same.iter().any(|spawn| spawn.command.starts_with("make ")));
+
+        let other = run_pooled_gate(&sim, &mut engine, home, path);
+        assert_eq!(
+            home_and_path(&spawned(&other, "make ").env),
+            (Some(home), Some(path))
+        );
+        assert_eq!(
+            home_and_path(&spawned(&other, "drop ").env),
+            (Some(CALLER_HOME), Some(CALLER_PATH))
+        );
+        assert_not_stored(&sim.state);
+    }
 }
 
 #[test]

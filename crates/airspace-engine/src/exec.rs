@@ -459,9 +459,11 @@ impl Engine {
             let hook = gate
                 .and_then(|gate| gate.resources.get(&resource))
                 .and_then(Hook::from_decl);
+            let setup_env =
+                over_caller_env(&self.requests[&job.spec.request].caller_env, &job.spec.env);
             let acquired = hook.as_ref().map(|hook| {
                 self.pools
-                    .acquire(&repo.to_string_lossy(), &resource, hook, id, &job.spec.env)
+                    .acquire(&repo.to_string_lossy(), &resource, hook, id, &setup_env)
             });
             self.jobs.get_mut(id).unwrap().next_resource += 1;
             let acquired = match acquired {
@@ -2218,7 +2220,7 @@ impl Engine {
                 let spec = &self.jobs[job].spec;
                 over_caller_env(&self.requests[&spec.request].caller_env, &spec.env)
             }
-            HookAction::Teardown(_) => BTreeMap::new(),
+            HookAction::Teardown(teardown) => self.teardown_env(&teardown.instance),
         };
         let request = SpawnRequest {
             command: command.clone(),
@@ -2272,6 +2274,15 @@ impl Engine {
                 Err(error.into())
             }
         }
+    }
+
+    /// The rest of the setup environment is the gate's own, which a teardown does not get.
+    fn teardown_env(&self, instance: &str) -> BTreeMap<String, String> {
+        let setup_env = self.pools.gate_env(instance).into_iter().flatten();
+        setup_env
+            .filter(|(name, _)| matches!(name.as_str(), "HOME" | "PATH"))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
     }
 
     fn start_setup(

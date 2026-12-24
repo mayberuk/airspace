@@ -335,6 +335,10 @@ impl Pools {
         }
     }
 
+    pub fn gate_env(&self, instance: &str) -> Option<&BTreeMap<String, String>> {
+        self.instances.get(instance).map(|entry| &entry.gate_env)
+    }
+
     /// The instances currently leased to `job`, including ones still in setup.
     pub fn leased_by(&self, job: &JobId) -> Vec<String> {
         self.instances

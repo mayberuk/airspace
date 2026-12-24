@@ -481,10 +481,11 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   step whose id is the gate name, with `threads = "1..<host threads>"`, no resources.
 
 ## What a shard receives
-- Environment: the step's `env`, then `AIRSPACE_JOB_ID`, `AIRSPACE_GATE_ID`, `AIRSPACE_STEP`,
-  `AIRSPACE_SHARD`, `AIRSPACE_SHARDS`, `AIRSPACE_THREADS` (threads granted at start),
-  `AIRSPACE_TMPDIR` and `TMPDIR` (a fresh empty directory per attempt, removed after it ends,
-  under `airspace-<uid>-<daemon>` in the daemon's temp directory so no path component is hidden),
+- Environment: the submitting caller's `HOME` and `PATH` (the gate's environment and the step's
+  `env` override them), the step's `env`, then `AIRSPACE_JOB_ID`, `AIRSPACE_GATE_ID`,
+  `AIRSPACE_STEP`, `AIRSPACE_SHARD`, `AIRSPACE_SHARDS`, `AIRSPACE_THREADS` (threads granted at
+  start), `AIRSPACE_TMPDIR` and `TMPDIR` (a fresh empty directory per attempt, removed after it
+  ends, named `as-<8 random characters>` directly in the daemon's temp directory, mode 0711),
   `AIRSPACE_NAME`, `AIRSPACE_PORT_BASE` and `AIRSPACE_PORT_COUNT` (first ports resource),
   `AIRSPACE_PORT_BASE_<RESOURCE>` (resource name upper-cased, `-` to `_`), `AIRSPACE_SEED` (the
   gate's seed: random per gate, the prove seed under `serial prove`, the original under `repro`;
@@ -534,7 +535,9 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   to another cgroup, or resource setup and teardown hooks.
 - Setup hooks run once per instance, before the first shard leasing it, with `{name}` set to the
   instance name; a pooled instance is reused by later shards of any gate of the same repo with the
-  same gate environment (`--env`, `--env-file`), since its setup ran with that environment. An idle
+  same gate environment (`--env`, `--env-file`) and caller `HOME` and `PATH`, since its setup ran
+  with that environment. Its teardown gets that `HOME` and `PATH`, except after a daemon restart,
+  which does not keep them. An idle
   instance set up under another environment is torn down when a gate needs the resource, and does
   not count against `pool`. An instance is also torn down after `idle_teardown` (10 min) unused
   or when its setup output fails. A non-zero setup exit
