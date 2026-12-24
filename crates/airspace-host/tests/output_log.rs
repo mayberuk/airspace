@@ -174,7 +174,7 @@ fn a_part_larger_than_one_chunk_arrives_whole_and_in_order() {
         assert!((1..=65_536).contains(&bytes.len()), "{}", bytes.len());
         read.extend(bytes);
     }
-    assert!(read == data);
+    assert_eq!(read, data);
 }
 
 #[test]

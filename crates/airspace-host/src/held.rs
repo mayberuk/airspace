@@ -231,7 +231,9 @@ pub(crate) fn held_main() -> i32 {
 
 /// Takes the control socket, so that it is closed before the command starts.
 fn wait_for_release(control: OwnedFd) -> bool {
-    let Ok((json, _)) = receive(&control) else {
+    let received = receive(&control);
+    drop(control);
+    let Ok((json, _)) = received else {
         return false;
     };
     let Ok(ReleaseFrame { release }) = serde_json::from_slice(&json) else {

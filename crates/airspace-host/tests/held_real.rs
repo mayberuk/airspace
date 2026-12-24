@@ -120,6 +120,7 @@ impl Job {
         }
     }
 
+    #[allow(clippy::unused_self)]
     fn start(&self, host: &LinuxHost, request: HeldRequest) -> u32 {
         let held = host.hold(request).unwrap();
         let pid = held.spawned.pid;
@@ -393,6 +394,7 @@ fn both_outputs_are_stored_once_and_in_order_within_each_channel() {
     let record =
         job.run("i=0; while [ $i -lt 300 ]; do echo out$i; echo err$i >&2; i=$((i+1)); done");
     assert_eq!((record.exit_code, record.output_lost), (Some(0), false));
+    #[allow(clippy::format_collect)]
     let lines = |name: &str| -> String { (0..300).map(|line| format!("{name}{line}\n")).collect() };
     assert_eq!(job.channel(1), lines("out"));
     assert_eq!(job.channel(2), lines("err"));
@@ -447,6 +449,7 @@ fn a_second_launch_into_the_same_log_continues_it() {
 #[test]
 fn a_log_that_cannot_be_written_loses_the_output_and_not_the_job() {
     let full = || PathBuf::from("/dev/full");
+    #[allow(clippy::type_complexity)]
     let cases: [(&str, fn(&mut Capture, PathBuf)); 3] = [
         ("log", |capture, full| capture.log = full),
         ("index", |capture, full| capture.index = full),
@@ -660,7 +663,8 @@ fn without_a_capture_the_command_writes_straight_to_the_log_and_reads_nothing() 
 #[test]
 fn the_shim_keeps_extra_descriptors_and_the_command_does_not_get_them() {
     let (host, job) = (host(), Job::new());
-    let mut request = job.captured("ls -l /proc/$PPID/fd; echo command >&2; ls -l /proc/$$/fd >&2");
+    let mut request =
+        job.captured("ls -l /proc/$PPID/fd 2>/dev/null; echo command >&2; ls -l /proc/$$/fd >&2");
     request.extra = ["extra.one", "extra.two"]
         .map(|name| File::create(job.path(name)).unwrap().into())
         .into();
@@ -679,6 +683,7 @@ fn the_shim_keeps_extra_descriptors_and_the_command_does_not_get_them() {
 #[test]
 fn a_request_that_cannot_be_held_is_refused_and_starts_nothing() {
     let null = || -> OwnedFd { File::open("/dev/null").unwrap().into() };
+    #[allow(clippy::type_complexity)]
     let cases: [(&str, fn(&mut HeldRequest, &dyn Fn() -> OwnedFd)); 3] = [
         ("empty affinity", |request, _| {
             request.spawn.affinity = Some(CpuList::parse("").unwrap());
