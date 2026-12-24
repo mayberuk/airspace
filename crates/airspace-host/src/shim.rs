@@ -14,18 +14,20 @@ use jiff::Timestamp;
 use rustix::io::FdFlags;
 
 use crate::LinuxHost;
+use crate::capture::Relay;
+use crate::held::{HELD_ARG, held_main};
 use crate::procfs::ProcFs;
 use crate::traits::{ExitRecord, Signal, Spawner as _};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const EXIT_SPAWN_FAILED: i32 = 125;
 const EXIT_USAGE: i32 = 64;
-const EXIT_INTERNAL: i32 = 70;
+pub(crate) const EXIT_INTERNAL: i32 = 70;
 /// Added to the error number of a failed move into the command's group. `spawn` passes the number on
 /// from the child, and without this it could not be told from a failure to start `/bin/sh`.
 const REFUSED_BY_GROUP: i32 = 1 << 16;
 const GROUP_ARG: &str = "--group-fd=";
-const USAGE: &str = "usage: __shim [--group-fd=N] EXIT_FILE COMMAND";
+const USAGE: &str = "usage: __shim [--group-fd=N] EXIT_FILE COMMAND | __shim --held";
 
 pub fn stop_marker(exit_file: &Path) -> PathBuf {
     exit_file.with_extension("stop")
@@ -39,11 +41,19 @@ pub(crate) fn group_arg(procs: RawFd) -> String {
 /// Body of the hidden `__shim [--group-fd=N] EXIT_FILE COMMAND` subcommand; `args` follow `__shim`.
 /// Runs `COMMAND` under `/bin/sh -c` in the group that descriptor `N` opens, waits for it, writes
 /// its [`ExitRecord`] to `EXIT_FILE` and returns the status the shim process should exit with.
+/// `__shim --held` instead gets what to run, and leave to run it, over a socket on descriptor 3.
 pub fn shim_main<I>(args: I) -> i32
 where
     I: IntoIterator<Item = OsString>,
 {
     let mut args = args.into_iter().peekable();
+    if args.next_if(|arg| arg == HELD_ARG).is_some() {
+        if args.next().is_some() {
+            eprintln!("{USAGE}");
+            return EXIT_USAGE;
+        }
+        return held_main();
+    }
     let group = args
         .next_if(|arg| arg.as_bytes().starts_with(GROUP_ARG.as_bytes()))
         .map(|arg| {
@@ -67,19 +77,35 @@ where
         }
         Some(Some(number)) => match inherited(number) {
             Ok(procs) => Some(procs),
-            Err(err) => return not_launched(&exit_file, "cannot use the command's group", &err),
+            Err(err) => {
+                return not_launched(&exit_file, None, "cannot use the command's group", &err);
+            }
         },
     };
+    let mut shell = Command::new("/bin/sh");
+    shell.arg("-c").arg(&command);
+    run(shell, group, &exit_file, None)
+}
 
+/// Runs `shell` to its end and writes its [`ExitRecord`], keeping its output if there is a `relay`.
+pub(crate) fn run(
+    mut shell: Command,
+    group: Option<OwnedFd>,
+    exit_file: &Path,
+    mut relay: Option<Relay>,
+) -> i32 {
     // The command gets its own process group so a signal sent to the session's job groups
     // spares the shim, which must outlive the command to record how it ended.
-    let mut shell = Command::new("/bin/sh");
-    shell.arg("-c").arg(&command).process_group(0);
+    shell.process_group(0);
     if let Some(procs) = group {
         place(&mut shell, procs, REFUSED_BY_GROUP);
     }
+    if let Some(Err(err)) = relay.as_mut().map(|relay| relay.connect(&mut shell)) {
+        let what = "cannot connect the command's input and output";
+        return not_started(exit_file, relay, what, &err);
+    }
     let spawned = shell.spawn();
-    // Holds the shim's last copy of the group's descriptor.
+    // Holds the shim's last copy of the group's descriptor and of the command's ends of the pipes.
     drop(shell);
     let mut child = match spawned {
         Ok(child) => child,
@@ -88,14 +114,17 @@ where
             if refusal > 0 {
                 let err = io::Error::from_raw_os_error(refusal);
                 let what = "cannot start /bin/sh in the command's group";
-                return not_launched(&exit_file, what, &err);
+                return not_launched(exit_file, relay, what, &err);
             }
-            return not_started(&exit_file, "cannot start /bin/sh", &err);
+            return not_started(exit_file, relay, "cannot start /bin/sh", &err);
         }
     };
 
     let sampler = PeakSampler::start();
-    let status = child.wait();
+    let status = match &mut relay {
+        Some(relay) => relay.wait(&mut child),
+        None => child.wait(),
+    };
     let max_rss_kib = sampler.finish();
     let status = match status {
         Ok(status) => status,
@@ -106,11 +135,12 @@ where
     };
     // The scheduler can verify session ownership only while the shim lives.
     if rustix::process::getsid(None) == Ok(rustix::process::getpid())
-        && (fs::remove_file(stop_marker(&exit_file)).is_ok() || status.signal().is_some())
+        && (fs::remove_file(stop_marker(exit_file)).is_ok() || status.signal().is_some())
         && let Ok(host) = LinuxHost::new()
     {
         let _ = host.signal_session(std::process::id(), Signal::KILL);
     }
+    let output_lost = relay.is_some_and(Relay::finish);
     let record = ExitRecord {
         exit_code: status.code(),
         signal: if status.code().is_some() {
@@ -121,17 +151,18 @@ where
         ended_at: Timestamp::now(),
         max_rss_kib,
         not_launched: false,
+        output_lost,
     };
     let code = record
         .exit_code
         .or(record.signal.map(|signal| 128 + signal))
         .unwrap_or(EXIT_INTERNAL);
-    finish(&exit_file, &record, code)
+    finish(exit_file, &record, code)
 }
 
 /// Takes over a descriptor the spawner left open for this process, and keeps it from the command.
 #[allow(unsafe_code)]
-fn inherited(number: RawFd) -> io::Result<OwnedFd> {
+pub(crate) fn inherited(number: RawFd) -> io::Result<OwnedFd> {
     // SAFETY: borrowed only to ask the kernel whether the number is open.
     let borrowed = unsafe { BorrowedFd::borrow_raw(number) };
     rustix::io::fcntl_setfd(borrowed, FdFlags::CLOEXEC)?;
@@ -157,24 +188,57 @@ fn place(command: &mut Command, procs: OwnedFd, mark: i32) {
     }
 }
 
-fn not_started(exit_file: &Path, what: &str, err: &io::Error) -> i32 {
-    record_failure(exit_file, what, err, false)
-}
-
-fn not_launched(exit_file: &Path, what: &str, err: &io::Error) -> i32 {
-    record_failure(exit_file, what, err, true)
-}
-
-fn record_failure(exit_file: &Path, what: &str, err: &io::Error, not_launched: bool) -> i32 {
-    eprintln!("airspace shim: {what}: {err}");
+pub(crate) fn not_started(
+    exit_file: &Path,
+    relay: Option<Relay>,
+    what: &str,
+    err: &io::Error,
+) -> i32 {
+    let output_lost = report(relay, what, err);
     let record = ExitRecord {
-        exit_code: (!not_launched).then_some(EXIT_SPAWN_FAILED),
+        exit_code: Some(EXIT_SPAWN_FAILED),
+        not_launched: false,
+        output_lost,
+        ..never_ran()
+    };
+    finish(exit_file, &record, EXIT_SPAWN_FAILED)
+}
+
+fn not_launched(exit_file: &Path, relay: Option<Relay>, what: &str, err: &io::Error) -> i32 {
+    let output_lost = report(relay, what, err);
+    let record = ExitRecord {
+        output_lost,
+        ..never_ran()
+    };
+    finish(exit_file, &record, EXIT_SPAWN_FAILED)
+}
+
+/// Records a launch that was never released. It is an ordinary end for a held shim, so it leaves
+/// no message in the job's log.
+pub(crate) fn unreleased(exit_file: &Path) -> i32 {
+    finish(exit_file, &never_ran(), 0)
+}
+
+fn never_ran() -> ExitRecord {
+    ExitRecord {
+        exit_code: None,
         signal: None,
         ended_at: Timestamp::now(),
         max_rss_kib: 0,
-        not_launched,
+        not_launched: true,
+        output_lost: false,
+    }
+}
+
+/// Puts the failure where the command's stderr would have gone, and returns whether it was lost.
+fn report(relay: Option<Relay>, what: &str, err: &io::Error) -> bool {
+    let message = format!("airspace shim: {what}: {err}");
+    let Some(mut relay) = relay else {
+        eprintln!("{message}");
+        return false;
     };
-    finish(exit_file, &record, EXIT_SPAWN_FAILED)
+    relay.note(&format!("{message}\n"));
+    relay.finish()
 }
 
 fn finish(exit_file: &Path, record: &ExitRecord, code: i32) -> i32 {

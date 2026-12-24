@@ -216,6 +216,7 @@ impl Fixture {
                 ended_at: Timestamp::try_from(self.clock.wall()).unwrap(),
                 max_rss_kib: 128,
                 not_launched: false,
+                output_lost: false,
             },
         ));
         self.jobs.host.set_start_token(pid, None);

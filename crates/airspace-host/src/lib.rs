@@ -1,8 +1,11 @@
 #![deny(unsafe_code)]
 
+mod capture;
 mod cgroup;
 pub mod fake;
+mod held;
 mod holder;
+mod output_log;
 mod procfs;
 mod shim;
 mod spawn;
@@ -16,11 +19,14 @@ use std::sync::{Mutex, PoisonError};
 
 use airspace_model::HostFacts;
 
+pub use capture::connect_input;
 pub use cgroup::CgroupFs;
+pub use held::HeldShim;
 pub use holder::{
     HolderGroups, HolderHost, HolderId, HolderState, ManagerError, Systemctl, UnitFacts,
     UnitManager, own_service,
 };
+pub use output_log::{Channel, IndexRecord, LogFollower};
 pub use shim::{shim_main, stop_marker};
 pub use traits::*;
 

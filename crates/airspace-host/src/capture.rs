@@ -1,0 +1,366 @@
+use std::ffi::OsString;
+use std::io;
+use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags};
+use rustix::io::Errno;
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+use rustix::pipe::PipeFlags;
+use rustix::process::{Pid, PidfdFlags};
+
+use crate::output_log::{CHUNK, Channel, LogWriter};
+use crate::traits::{Capture, HostError};
+
+const CHANNELS: [Channel; 2] = [Channel::Stdout, Channel::Stderr];
+const WAITING_OWNERS: i32 = 64;
+/// How long the command's end can go unnoticed when the kernel gives no descriptor to wait on.
+const EXIT_CHECK: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 100_000_000,
+};
+
+/// Connects to the input socket of a shim that captures output. The command's input is sent as
+/// frames: a little-endian `u32` length and that many bytes, where length zero ends the input.
+///
+/// The shim makes the socket only after it has started, so a caller that is early gets `NotFound`.
+pub fn connect_input(path: &Path) -> Result<OwnedFd, HostError> {
+    let connect = || -> io::Result<OwnedFd> {
+        let place = SocketPlace::of(path)?;
+        let socket = stream_socket()?;
+        rustix::net::connect(&socket, &place.address)?;
+        rustix::io::ioctl_fionbio(&socket, false)?;
+        Ok(socket)
+    };
+    connect().map_err(|err| HostError::io(path, err))
+}
+
+/// Not blocking, because connecting to a socket whose queue is full would otherwise wait for an
+/// earlier owner to leave.
+fn stream_socket() -> io::Result<OwnedFd> {
+    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+    Ok(rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        flags,
+        None,
+    )?)
+}
+
+/// A socket's name in an open folder. The address goes through `/proc/self/fd` because a socket
+/// address holds at most 107 bytes and run folders can be longer.
+struct SocketPlace {
+    folder: OwnedFd,
+    name: OsString,
+    address: SocketAddrUnix,
+}
+
+impl SocketPlace {
+    fn of(path: &Path) -> io::Result<Self> {
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let folder = if folder.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            folder
+        };
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let folder = rustix::fs::openat(CWD, folder, flags, Mode::empty())?;
+        let short = Path::new("/proc/self/fd")
+            .join(folder.as_raw_fd().to_string())
+            .join(name);
+        Ok(Self {
+            folder,
+            name: name.to_owned(),
+            address: SocketAddrUnix::new(&short)?,
+        })
+    }
+}
+
+/// The listening socket, whose name goes away with it.
+struct InputSocket {
+    listener: OwnedFd,
+    place: SocketPlace,
+}
+
+impl InputSocket {
+    fn listen(path: &Path) -> io::Result<Self> {
+        let place = SocketPlace::of(path)?;
+        let left_over = rustix::fs::statat(&place.folder, &place.name, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Socket);
+        if left_over {
+            rustix::fs::unlinkat(&place.folder, &place.name, AtFlags::empty())?;
+        }
+        let listener = stream_socket()?;
+        rustix::net::bind(&listener, &place.address)?;
+        let socket = Self { listener, place };
+        rustix::net::listen(&socket.listener, WAITING_OWNERS)?;
+        Ok(socket)
+    }
+
+    fn accept(&self) -> Option<Owner> {
+        let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+        let connection = rustix::net::accept_with(&self.listener, flags).ok()?;
+        let peer = rustix::net::sockopt::socket_peercred(&connection).ok()?;
+        (peer.uid == rustix::process::getuid()).then(|| Owner {
+            connection,
+            frames: Frames::default(),
+        })
+    }
+}
+
+impl Drop for InputSocket {
+    fn drop(&mut self) {
+        let _ = rustix::fs::unlinkat(&self.place.folder, &self.place.name, AtFlags::empty());
+    }
+}
+
+struct Owner {
+    connection: OwnedFd,
+    frames: Frames,
+}
+
+#[derive(Default)]
+struct Frames {
+    header: Vec<u8>,
+    left: usize,
+}
+
+impl Frames {
+    /// Adds the payload in `bytes` to `input`; true once the frame that ends the input is read.
+    fn take(&mut self, mut bytes: &[u8], input: &mut Vec<u8>) -> bool {
+        while !bytes.is_empty() {
+            let wanted = if self.left > 0 {
+                self.left
+            } else {
+                size_of::<u32>() - self.header.len()
+            };
+            let (part, rest) = bytes.split_at(wanted.min(bytes.len()));
+            bytes = rest;
+            if self.left > 0 {
+                input.extend_from_slice(part);
+                self.left -= part.len();
+                continue;
+            }
+            self.header.extend_from_slice(part);
+            if let Ok(length) = <[u8; 4]>::try_from(self.header.as_slice()) {
+                self.header.clear();
+                self.left = usize::try_from(u32::from_le_bytes(length)).unwrap_or(usize::MAX);
+                if self.left == 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Carries a command's output into the log and an owner's input to the command.
+pub(crate) struct Relay {
+    log: LogWriter,
+    socket: Option<InputSocket>,
+    refusal: Option<io::Error>,
+    owner: Option<Owner>,
+    outputs: [Option<OwnedFd>; 2],
+    stdin: Option<OwnedFd>,
+    unsent: Vec<u8>,
+    input_ended: bool,
+    buffer: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Exit,
+    Output(usize),
+    Socket,
+    Owner,
+    Stdin,
+}
+
+impl Relay {
+    /// A socket that cannot be made is reported by [`Relay::connect`], once there is a launch that
+    /// can fail.
+    pub(crate) fn open(capture: &Capture) -> Self {
+        let (socket, refusal) = match InputSocket::listen(&capture.input) {
+            Ok(socket) => (Some(socket), None),
+            Err(err) => (None, Some(err)),
+        };
+        Self {
+            log: LogWriter::open(&capture.log, &capture.index),
+            socket,
+            refusal,
+            owner: None,
+            outputs: [None, None],
+            stdin: None,
+            unsent: Vec::new(),
+            input_ended: false,
+            buffer: vec![0; CHUNK],
+        }
+    }
+
+    pub(crate) fn connect(&mut self, command: &mut Command) -> io::Result<()> {
+        if let Some(refusal) = self.refusal.take() {
+            return Err(refusal);
+        }
+        let pipe = || rustix::pipe::pipe_with(PipeFlags::CLOEXEC);
+        let ((stdin, to_stdin), (from_stdout, stdout), (from_stderr, stderr)) =
+            (pipe()?, pipe()?, pipe()?);
+        // Each end of a pipe has its own flags, so the command's ends still block as it expects.
+        for ours in [&to_stdin, &from_stdout, &from_stderr] {
+            rustix::io::ioctl_fionbio(ours, true)?;
+        }
+        command.stdin(stdin).stdout(stdout).stderr(stderr);
+        self.stdin = Some(to_stdin);
+        self.outputs = [Some(from_stdout), Some(from_stderr)];
+        Ok(())
+    }
+
+    /// Records a message of the shim's own as if the command had written it to stderr.
+    pub(crate) fn note(&mut self, message: &str) {
+        self.log.append(Channel::Stderr, message.as_bytes());
+    }
+
+    pub(crate) fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
+        let exit = i32::try_from(child.id())
+            .ok()
+            .and_then(Pid::from_raw)
+            .and_then(|pid| rustix::process::pidfd_open(pid, PidfdFlags::empty()).ok());
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            for source in self.ready(exit.as_ref())? {
+                match source {
+                    Source::Exit => {}
+                    Source::Output(channel) => {
+                        self.read_output(channel);
+                    }
+                    Source::Socket => {
+                        self.owner = self.socket.as_ref().and_then(InputSocket::accept);
+                    }
+                    Source::Owner => self.read_owner(),
+                    Source::Stdin => self.write_stdin(),
+                }
+            }
+        }
+    }
+
+    /// Watches the owner only while nothing waits for the command, which holds a fast owner back,
+    /// and the socket only while there is no owner, which keeps the next one waiting.
+    fn ready(&self, exit: Option<&OwnedFd>) -> io::Result<Vec<Source>> {
+        let stdin = self.stdin.as_ref().filter(|_| !self.unsent.is_empty());
+        let owner = self.owner.as_ref().filter(|_| self.unsent.is_empty());
+        let socket = self.socket.as_ref().filter(|_| self.owner.is_none());
+        let watched = [
+            (Source::Exit, exit, PollFlags::IN),
+            (Source::Output(0), self.outputs[0].as_ref(), PollFlags::IN),
+            (Source::Output(1), self.outputs[1].as_ref(), PollFlags::IN),
+            (
+                Source::Socket,
+                socket.map(|socket| &socket.listener),
+                PollFlags::IN,
+            ),
+            (
+                Source::Owner,
+                owner.map(|owner| &owner.connection),
+                PollFlags::IN,
+            ),
+            (Source::Stdin, stdin, PollFlags::OUT),
+        ];
+        let (sources, mut fds): (Vec<Source>, Vec<PollFd<'_>>) = watched
+            .into_iter()
+            .filter_map(|(source, fd, events)| Some((source, PollFd::new(fd?, events))))
+            .unzip();
+        let timeout = exit.is_none().then_some(&EXIT_CHECK);
+        match poll(&mut fds, timeout) {
+            Ok(_) => {}
+            Err(Errno::INTR) => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        }
+        Ok(sources
+            .into_iter()
+            .zip(&fds)
+            .filter(|(_, fd)| !fd.revents().is_empty())
+            .map(|(source, _)| source)
+            .collect())
+    }
+
+    /// Stores what one read gives; `None` when the pipe is empty or closed.
+    fn read_output(&mut self, channel: usize) -> Option<usize> {
+        let pipe = self.outputs[channel].as_ref()?;
+        match rustix::io::retry_on_intr(|| rustix::io::read(pipe, &mut self.buffer[..])) {
+            Ok(count) if count > 0 => {
+                self.log.append(CHANNELS[channel], &self.buffer[..count]);
+                Some(count)
+            }
+            Err(Errno::AGAIN) => None,
+            _ => {
+                self.outputs[channel] = None;
+                None
+            }
+        }
+    }
+
+    fn read_owner(&mut self) {
+        let Some(owner) = &mut self.owner else {
+            return;
+        };
+        match rustix::io::read(&owner.connection, &mut self.buffer[..]) {
+            Ok(count) if count > 0 => {
+                let ended = owner.frames.take(&self.buffer[..count], &mut self.unsent);
+                self.input_ended |= ended;
+                if self.stdin.is_none() {
+                    self.unsent.clear();
+                }
+                self.close_ended_stdin();
+            }
+            Err(Errno::AGAIN | Errno::INTR) => {}
+            _ => self.owner = None,
+        }
+    }
+
+    fn write_stdin(&mut self) {
+        let Some(stdin) = &self.stdin else {
+            return;
+        };
+        match rustix::io::write(stdin, &self.unsent) {
+            Ok(count) => {
+                self.unsent.drain(..count);
+            }
+            Err(Errno::AGAIN | Errno::INTR) => {}
+            Err(_) => {
+                self.stdin = None;
+                self.unsent.clear();
+            }
+        }
+        self.close_ended_stdin();
+    }
+
+    fn close_ended_stdin(&mut self) {
+        if self.input_ended && self.unsent.is_empty() {
+            self.stdin = None;
+        }
+    }
+
+    /// Stores what the command left in its pipes and returns whether any output was lost. A pipe
+    /// holds no more than its size, so reading that much is enough, and a background child that
+    /// keeps writing cannot hold up the exit record.
+    pub(crate) fn finish(mut self) -> bool {
+        for channel in 0..self.outputs.len() {
+            let size = self.outputs[channel]
+                .as_ref()
+                .and_then(|pipe| rustix::pipe::fcntl_getpipe_size(pipe).ok())
+                .unwrap_or(CHUNK);
+            let mut read = 0;
+            while read < size
+                && let Some(count) = self.read_output(channel)
+            {
+                read += count;
+            }
+        }
+        self.log.lost()
+    }
+}

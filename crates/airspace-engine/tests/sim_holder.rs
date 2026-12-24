@@ -86,6 +86,7 @@ fn refuse_command(sim: &Sim, pid: u32) {
         ended_at: sim_support::EPOCH.parse().unwrap(),
         max_rss_kib: 0,
         not_launched: true,
+        output_lost: false,
     };
     assert!(sim.spawner.finish(pid, record));
     sim.host.set_start_token(pid, None);

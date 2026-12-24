@@ -248,6 +248,7 @@ fn cgroup_pressure_kills_one_rerunnable_shard_and_requeues_it() {
             ended_at: sim_support::EPOCH.parse().unwrap(),
             max_rss_kib: 128,
             not_launched: false,
+            output_lost: false,
         }
     ));
     sim.host.set_start_token(1000, None);

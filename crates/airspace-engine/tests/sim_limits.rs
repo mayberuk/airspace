@@ -106,6 +106,7 @@ fn kill_command(sim: &Sim, pid: u32) {
             ended_at: sim_support::EPOCH.parse().unwrap(),
             max_rss_kib: 128,
             not_launched: false,
+            output_lost: false,
         }
     ));
     sim.host.set_start_token(pid, None);

@@ -12,8 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use airspace_host::{
-    ExitRecord, HostError, HostProbe, JobStdio, LinuxHost, PortProbe, ShimProgram, Signal,
-    SpawnRequest, Spawned, Spawner,
+    Capture, ExitRecord, HeldRequest, HostError, HostProbe, JobStdio, LinuxHost, PortProbe,
+    ShimProgram, Signal, SpawnRequest, Spawned, Spawner,
 };
 use airspace_model::CpuList;
 use jiff::Timestamp;
@@ -396,6 +396,62 @@ fn cgroup_placement_writes_zero_to_the_procs_file_before_exec() {
 }
 
 #[test]
+fn a_held_shim_waits_in_its_group_and_its_command_enters_the_other_on_release() {
+    let (host, job) = (host(), Job::new());
+    let (shims, leaf) = (Group::new(), Group::new());
+    let mut spawn = job.request("echo shell=$$");
+    spawn.cgroup_procs = Some(Arc::clone(&leaf.procs));
+    spawn.shim_procs = Some(Arc::clone(&shims.procs));
+    let held = host
+        .hold(HeldRequest {
+            spawn,
+            capture: None,
+            extra: Vec::new(),
+        })
+        .unwrap();
+    let shim = held.spawned.pid;
+    assert_eq!(shims.next(), ("0".to_owned(), shim));
+    held.release(None).unwrap();
+    assert_eq!(wait_exit(&host, &job.exit_file()).exit_code, Some(0));
+    let (text, command) = leaf.next();
+    assert_eq!(text, "0");
+    assert_ne!(command, shim);
+    let lines = job.log_lines();
+    assert!(lines.contains(&format!("shell={command}")), "{lines:?}");
+    assert!(shims.is_unused() && leaf.is_unused());
+}
+
+#[test]
+fn a_held_command_that_cannot_enter_its_group_says_so_in_its_captured_output() {
+    let (host, job) = (host(), Job::new());
+    let mut spawn = job.request("touch ran");
+    spawn.cgroup_procs = Some(broken_group());
+    let index = job.dir.path().join("job.idx");
+    let request = HeldRequest {
+        spawn,
+        capture: Some(Capture {
+            log: job.log(),
+            index: index.clone(),
+            input: job.dir.path().join("input"),
+        }),
+        extra: Vec::new(),
+    };
+    host.hold(request).unwrap().release(None).unwrap();
+    let record = wait_exit(&host, &job.exit_file());
+    assert_eq!(
+        (record.exit_code, record.signal, record.not_launched),
+        (None, None, true)
+    );
+    assert!(!job.dir.path().join("ran").exists());
+    let message = "airspace shim: cannot start /bin/sh in the command's group: No space left on \
+                   device (os error 28)\n";
+    assert_eq!(fs::read_to_string(job.log()).unwrap(), message);
+    let mut stderr_to_the_end = vec![2, 0, 0, 0, 0, 0, 0, 0];
+    stderr_to_the_end.extend((message.len() as u64).to_le_bytes());
+    assert_eq!(fs::read(index).unwrap(), stderr_to_the_end);
+}
+
+#[test]
 fn neither_the_running_command_nor_its_shim_keeps_a_group_open() {
     let (host, job) = (host(), Job::new());
     let [leaf, shims] = ["leaf.procs", "shims.procs"].map(|name| job.dir.path().join(name));
@@ -485,14 +541,18 @@ fn a_job_that_can_never_start_is_not_taken_for_a_refusal_by_its_group() {
 }
 
 #[test]
-fn an_exit_record_names_only_a_launch_that_did_not_happen() {
+fn an_exit_record_names_only_a_missing_launch_and_lost_output() {
     let old = r#"{"exit_code":0,"signal":null,"ended_at":"2026-01-02T03:04:05Z","max_rss_kib":7}"#;
     let mut record: ExitRecord = serde_json::from_str(old).unwrap();
-    assert!(!record.not_launched);
+    assert!(!record.not_launched && !record.output_lost);
     assert_eq!(serde_json::to_string(&record).unwrap(), old);
     record.not_launched = true;
     let written = serde_json::to_value(&record).unwrap();
     assert_eq!(written["not_launched"], true);
+    assert!(written.get("output_lost").is_none());
+    record.output_lost = true;
+    let written = serde_json::to_value(&record).unwrap();
+    assert_eq!(written["output_lost"], true);
 }
 
 #[test]
@@ -518,6 +578,9 @@ fn a_shim_handed_an_unusable_descriptor_number_never_runs_the_command() {
             command.clone().into(),
         ])
     };
+    let held_takes_no_arguments =
+        airspace_host::shim_main(["--held".into(), job.exit_file().into_os_string()]);
+    assert_eq!(held_takes_no_arguments, 64);
     for not_a_number in [
         "--group-fd=",
         "--group-fd=x",

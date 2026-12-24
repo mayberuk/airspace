@@ -12,6 +12,7 @@ use jiff::Timestamp;
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
+use crate::held::HeldShim;
 use crate::holder::{HolderId, HolderState};
 
 pub use rustix::process::Signal;
@@ -76,6 +77,13 @@ pub trait Cgroups: Send + Sync {
 
 pub trait Spawner: Send + Sync {
     fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError>;
+    /// Starts a shim that runs nothing until [`HeldShim::release`], so that the caller can first
+    /// record which process it is.
+    fn hold(&self, _request: HeldRequest) -> Result<HeldShim, HostError> {
+        Err(HostError::InvalidRequest(
+            "this spawner cannot hold a launch".into(),
+        ))
+    }
     /// Signals every process group of session `sid` except the leader's own, so the shim that
     /// leads the session survives to record how its command ended. Returns the groups signalled.
     fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError>;
@@ -130,9 +138,13 @@ pub struct ExitRecord {
     pub signal: Option<i32>,
     pub ended_at: Timestamp,
     pub max_rss_kib: u64,
-    /// The command could not enter its group, so nothing of it ran and it can be started again.
+    /// The command could not enter its group or was never released, so nothing of it ran and it can
+    /// be started again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_launched: bool,
+    /// The log could not be written, so it lacks some of the command's output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_lost: bool,
 }
 
 /// The ledger's reason for queueing a job again whose command never ran.
@@ -319,6 +331,27 @@ pub struct SpawnRequest {
     pub shim_procs: Option<Arc<OwnedFd>>,
 }
 
+#[derive(Debug)]
+pub struct HeldRequest {
+    /// With a `capture`, `stdio` must be [`JobStdio::Log`] and its path is not used.
+    pub spawn: SpawnRequest,
+    /// Lets the shim carry the command's output and input. `None` leaves both to `spawn.stdio`.
+    pub capture: Option<Capture>,
+    /// Kept open by the shim until the command has ended. The command does not get them.
+    pub extra: Vec<OwnedFd>,
+}
+
+/// Where a shim keeps a command's output and takes its input.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capture {
+    pub log: PathBuf,
+    /// One [`crate::IndexRecord`] for each part of the log.
+    pub index: PathBuf,
+    /// The socket for [`crate::connect_input`].
+    pub input: PathBuf,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Spawned {
     /// The shim's pid, which is also the job's session id.
@@ -357,6 +390,11 @@ pub enum HostError {
     InvalidRequest(String),
     /// Why there is no holder to work in.
     NoHolder(String),
+    /// Releasing the shim `pid` failed at a point where it could have read the release already.
+    MayHaveLaunched {
+        pid: u32,
+        source: io::Error,
+    },
 }
 
 impl HostError {
@@ -400,6 +438,9 @@ impl fmt::Display for HostError {
                 )
             }
             Self::InvalidRequest(detail) | Self::NoHolder(detail) => f.write_str(detail),
+            Self::MayHaveLaunched { pid, source } => {
+                write!(f, "shim {pid} may have launched its command: {source}")
+            }
         }
     }
 }
@@ -407,7 +448,7 @@ impl fmt::Display for HostError {
 impl std::error::Error for HostError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
+            Self::Io { source, .. } | Self::MayHaveLaunched { source, .. } => Some(source),
             _ => None,
         }
     }

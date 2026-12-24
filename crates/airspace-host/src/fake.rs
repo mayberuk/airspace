@@ -9,14 +9,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use jiff::Timestamp;
+
 use airspace_model::{CpuList, HostFacts, HostSnapshot, PressureLine, PressureSample};
 
 use crate::cgroup::LeafName;
+use crate::held::HeldShim;
 use crate::holder::{HolderId, HolderState};
+use crate::output_log::{Channel, LogWriter};
 use crate::traits::{
-    CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Clock, CpuTimes, ExitRecord, HostError,
-    HostProbe, LeafId, LeafSettings, MemInfo, PortProbe, Pressure, PsiLine, PsiReading,
-    SessionUsage, Signal, SpawnRequest, Spawned, Spawner, StartToken,
+    Capture, CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Clock, CpuTimes, ExitRecord,
+    HeldRequest, HostError, HostProbe, LeafId, LeafSettings, MemInfo, PortProbe, Pressure, PsiLine,
+    PsiReading, SessionUsage, Signal, SpawnRequest, Spawned, Spawner, StartToken,
 };
 
 pub const FAKE_BOOT_ID: &str = "fake-boot";
@@ -586,12 +590,25 @@ pub struct FakeSpawn {
     pub affinity: Option<CpuList>,
     pub cgroup_procs: Option<FakeProcs>,
     pub shim_procs: Option<FakeProcs>,
+    pub capture: Option<Capture>,
 }
 
-/// Records spawns and signals; a job runs until a test calls [`FakeSpawner::finish`].
+/// What becomes of the next release of a held shim.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FakeRelease {
+    #[default]
+    Delivered,
+    /// The call succeeds but the shim ends without launching, as after a deadline.
+    Never,
+    /// The call fails although the shim got it: the job runs until [`FakeSpawner::finish`].
+    Lost,
+}
+
+/// Records spawns and signals; a job runs until a test calls [`FakeSpawner::finish`]. A held job
+/// starts to run when it is released.
 #[derive(Debug)]
 pub struct FakeSpawner {
-    state: Mutex<FakeSpawnState>,
+    state: Arc<Mutex<FakeSpawnState>>,
 }
 
 #[derive(Debug)]
@@ -599,6 +616,10 @@ struct FakeSpawnState {
     next_pid: u32,
     spawns: Vec<FakeSpawn>,
     running: BTreeSet<u32>,
+    held: BTreeSet<u32>,
+    releases: Vec<(u32, Option<u64>)>,
+    next_release: FakeRelease,
+    outputs: BTreeMap<u32, LogWriter>,
     exits: BTreeMap<PathBuf, ExitRecord>,
     signals: Vec<(u32, Signal)>,
     fail_signals: bool,
@@ -606,21 +627,121 @@ struct FakeSpawnState {
     next_stdout: Option<String>,
 }
 
+impl FakeSpawnState {
+    fn start(
+        &mut self,
+        request: SpawnRequest,
+        capture: Option<Capture>,
+    ) -> Result<Spawned, HostError> {
+        if let Some(error) = self.fail_next.take() {
+            return Err(error);
+        }
+        self.exits.remove(&request.exit_file);
+        if let Some(output) = self.next_stdout.take()
+            && let crate::JobStdio::Handed { stdout, .. } = request.stdio
+        {
+            use std::io::Write as _;
+            std::fs::File::from(stdout)
+                .write_all(output.as_bytes())
+                .unwrap();
+        }
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        self.spawns.push(FakeSpawn {
+            pid,
+            command: request.command,
+            cwd: request.cwd,
+            env: request.env,
+            exit_file: request.exit_file,
+            affinity: request.affinity,
+            cgroup_procs: request.cgroup_procs.map(FakeProcs),
+            shim_procs: request.shim_procs.map(FakeProcs),
+            capture,
+        });
+        Ok(Spawned {
+            pid,
+            start_token: FakeSpawner::start_token_for(pid),
+        })
+    }
+
+    fn end(&mut self, pid: u32, record: ExitRecord) -> bool {
+        let Some(spawn) = self.spawns.iter().find(|spawn| spawn.pid == pid) else {
+            return false;
+        };
+        self.exits.insert(spawn.exit_file.clone(), record);
+        true
+    }
+}
+
+/// Ends the shim as a real one ends when its control socket closes without a release.
+#[derive(Debug)]
+struct FakeControl {
+    state: Arc<Mutex<FakeSpawnState>>,
+    pid: u32,
+}
+
+impl FakeControl {
+    fn release(&self, not_after_boot_ms: Option<u64>) -> Result<(), HostError> {
+        let lost = || HostError::MayHaveLaunched {
+            pid: self.pid,
+            source: io::ErrorKind::BrokenPipe.into(),
+        };
+        let mut state = locked(&self.state);
+        if !state.held.contains(&self.pid) {
+            return Err(lost());
+        }
+        let release = std::mem::take(&mut state.next_release);
+        if release == FakeRelease::Never {
+            return Ok(());
+        }
+        state.held.remove(&self.pid);
+        state.running.insert(self.pid);
+        state.releases.push((self.pid, not_after_boot_ms));
+        match release {
+            FakeRelease::Lost => Err(lost()),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Drop for FakeControl {
+    fn drop(&mut self) {
+        let mut state = locked(&self.state);
+        if state.held.remove(&self.pid) {
+            state.end(
+                self.pid,
+                ExitRecord {
+                    exit_code: None,
+                    signal: None,
+                    ended_at: Timestamp::UNIX_EPOCH,
+                    max_rss_kib: 0,
+                    not_launched: true,
+                    output_lost: false,
+                },
+            );
+        }
+    }
+}
+
 pub const FAKE_FIRST_PID: u32 = 1000;
 
 impl Default for FakeSpawner {
     fn default() -> Self {
         Self {
-            state: Mutex::new(FakeSpawnState {
+            state: Arc::new(Mutex::new(FakeSpawnState {
                 next_pid: FAKE_FIRST_PID,
                 spawns: Vec::new(),
                 running: BTreeSet::new(),
+                held: BTreeSet::new(),
+                releases: Vec::new(),
+                next_release: FakeRelease::default(),
+                outputs: BTreeMap::new(),
                 exits: BTreeMap::new(),
                 signals: Vec::new(),
                 fail_signals: false,
                 fail_next: None,
                 next_stdout: None,
-            }),
+            })),
         }
     }
 }
@@ -636,6 +757,30 @@ impl FakeSpawner {
 
     pub fn running(&self) -> Vec<u32> {
         locked(&self.state).running.iter().copied().collect()
+    }
+
+    /// Shims that were neither released nor dropped yet.
+    pub fn held(&self) -> Vec<u32> {
+        locked(&self.state).held.iter().copied().collect()
+    }
+
+    /// Every release that reached its shim, with its deadline.
+    pub fn releases(&self) -> Vec<(u32, Option<u64>)> {
+        locked(&self.state).releases.clone()
+    }
+
+    pub fn set_next_release(&self, release: FakeRelease) {
+        locked(&self.state).next_release = release;
+    }
+
+    /// Adds output of job `pid` to the files of its capture; false when it has none.
+    pub fn push_output(&self, pid: u32, channel: Channel, bytes: &[u8]) -> bool {
+        let mut state = locked(&self.state);
+        let Some(output) = state.outputs.get_mut(&pid) else {
+            return false;
+        };
+        output.append(channel, bytes);
+        !output.lost()
     }
 
     pub fn signals(&self) -> Vec<(u32, Signal)> {
@@ -663,25 +808,14 @@ impl FakeSpawner {
 
     /// Ends the shim of job `pid` without an exit record.
     pub fn lose_shim(&self, pid: u32) -> bool {
-        locked(&self.state).running.remove(&pid)
+        let mut state = locked(&self.state);
+        state.held.remove(&pid) || state.running.remove(&pid)
     }
 
     /// Ends job `pid` with `record`; false when `pid` is not a running fake job.
     pub fn finish(&self, pid: u32, record: ExitRecord) -> bool {
         let mut state = locked(&self.state);
-        if !state.running.remove(&pid) {
-            return false;
-        }
-        let Some(exit_file) = state
-            .spawns
-            .iter()
-            .find(|spawn| spawn.pid == pid)
-            .map(|spawn| spawn.exit_file.clone())
-        else {
-            return false;
-        };
-        state.exits.insert(exit_file, record);
-        true
+        state.running.remove(&pid) && state.end(pid, record)
     }
 
     pub fn start_token_for(pid: u32) -> StartToken {
@@ -695,35 +829,26 @@ impl FakeSpawner {
 impl Spawner for FakeSpawner {
     fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError> {
         let mut state = locked(&self.state);
-        if let Some(error) = state.fail_next.take() {
-            return Err(error);
+        let spawned = state.start(request, None)?;
+        state.running.insert(spawned.pid);
+        Ok(spawned)
+    }
+
+    fn hold(&self, request: HeldRequest) -> Result<HeldShim, HostError> {
+        let mut state = locked(&self.state);
+        let spawned = state.start(request.spawn, request.capture.clone())?;
+        let pid = spawned.pid;
+        state.held.insert(pid);
+        if let Some(Capture { log, index, .. }) = &request.capture {
+            state.outputs.insert(pid, LogWriter::open(log, index));
         }
-        state.exits.remove(&request.exit_file);
-        if let Some(output) = state.next_stdout.take()
-            && let crate::JobStdio::Handed { stdout, .. } = request.stdio
-        {
-            use std::io::Write as _;
-            std::fs::File::from(stdout)
-                .write_all(output.as_bytes())
-                .unwrap();
-        }
-        let pid = state.next_pid;
-        state.next_pid += 1;
-        state.running.insert(pid);
-        state.spawns.push(FakeSpawn {
+        let control = FakeControl {
+            state: Arc::clone(&self.state),
             pid,
-            command: request.command,
-            cwd: request.cwd,
-            env: request.env,
-            exit_file: request.exit_file,
-            affinity: request.affinity,
-            cgroup_procs: request.cgroup_procs.map(FakeProcs),
-            shim_procs: request.shim_procs.map(FakeProcs),
-        });
-        Ok(Spawned {
-            pid,
-            start_token: Self::start_token_for(pid),
-        })
+        };
+        Ok(HeldShim::new(spawned, move |not_after_boot_ms| {
+            control.release(not_after_boot_ms)
+        }))
     }
 
     fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {

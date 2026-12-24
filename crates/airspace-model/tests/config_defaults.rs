@@ -847,7 +847,7 @@ use_try_shorthand = true
                     ("airspace-engine", "rustix") => "workspace = true\nfeatures = ['event', 'fs']",
                     ("airspace-host", "rustix") => {
                         r#"workspace = true
-features = ["event", "fs", "net", "pipe", "process", "rand", "thread"]"#
+features = ["event", "fs", "net", "pipe", "process", "rand", "thread", "time"]"#
                     }
                     ("airspace-server" | "airspaced", "rustix") => {
                         "workspace = true\nfeatures = ['event', 'net', 'process']"
