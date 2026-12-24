@@ -14,7 +14,7 @@ use jiff::Timestamp;
 
 use crate::control::STARTS;
 use crate::engine::{elapsed, millis};
-use crate::exec::{Finished, Job, LaunchRecord, Running, SetupRecord};
+use crate::exec::{Finished, Job, LIMIT_REASON, LaunchRecord, Running, SetupRecord};
 use crate::requests::{MISSING_ENV, safe_component};
 use crate::{Engine, EngineError};
 
@@ -568,6 +568,7 @@ impl Engine {
         job.granted_threads = Some(threads);
         job.estimate_ms = record.as_ref().and_then(|record| record.estimate_ms);
         job.cap = record.as_ref().and_then(|record| record.cap);
+        job.ceiling = record.as_ref().and_then(|record| record.ceiling);
         job.restore_instances(record.map_or_else(Vec::new, |record| record.instances));
         job.running = Some(Running {
             pid,
@@ -614,6 +615,11 @@ impl Engine {
         let code = finish.code;
         let outcome = finish.outcome;
         let missing = finish.reason.as_deref() == Some(MISSING_ENV);
+        // A kill that was never queued again, which only a ceiling leaves with this reason.
+        let at_ceiling = finish
+            .reason
+            .clone()
+            .filter(|told| reason.is_none() && told.starts_with(LIMIT_REASON));
         job.finished = Some(finish);
         job.running = None;
         job.reservation = None;
@@ -646,14 +652,22 @@ impl Engine {
                     kind: InterruptKind::Environment,
                     detail: MISSING_ENV.into(),
                 },
-                (Outcome::ResourceInterrupted, _) => ShardOutcome::Interrupted {
-                    kind: if reason == Some("memory_cap") {
-                        InterruptKind::MemoryCap
+                (Outcome::ResourceInterrupted, _) => {
+                    let (kind, detail) = if let Some(told) = at_ceiling {
+                        (InterruptKind::MemoryCeiling, told)
                     } else {
-                        InterruptKind::Setup
-                    },
-                    detail: reason.unwrap_or("resource setup failed").into(),
-                },
+                        let capped = reason.is_some_and(|reason| {
+                            reason == "memory_cap" || reason.starts_with(LIMIT_REASON)
+                        });
+                        let kind = if capped {
+                            InterruptKind::MemoryCap
+                        } else {
+                            InterruptKind::Setup
+                        };
+                        (kind, reason.unwrap_or("resource setup failed").into())
+                    };
+                    ShardOutcome::Interrupted { kind, detail }
+                }
                 _ => ShardOutcome::Failed(code),
             };
             self.on_shard_result(&request, shard, result)?;

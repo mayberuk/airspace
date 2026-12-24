@@ -1,5 +1,6 @@
 mod sim_support;
 
+use std::fs;
 use std::sync::mpsc::Receiver;
 
 use airspace_engine::Engine;
@@ -7,14 +8,20 @@ use airspace_host::{
     CgroupSupport, CgroupUsage, Cgroups as _, Controllers, LeafSettings, MemoryLimits,
 };
 use airspace_model::RequestId;
-use airspace_proto::{Guard, Message, Outcome, Request, Response};
+use airspace_proto::{
+    GateResult, Guard, Message, Outcome, Request, ResourceInterruption, Response,
+};
 use sim_support::{GIB, Sim, outcome};
 
 const MIB: u64 = 1 << 20;
 
 fn sim(mode: &str) -> Sim {
+    sim_with(mode, "")
+}
+
+fn sim_with(mode: &str, memory: &str) -> Sim {
     Sim::new(
-        &format!("[memory]\nmode = '{mode}'\n[enforcement]\nconflicts = []\n"),
+        &format!("[memory]\nmode = '{mode}'\n{memory}\n[enforcement]\nconflicts = []\n"),
         Some(CgroupSupport {
             controllers: Controllers {
                 cpu: true,
@@ -68,9 +75,13 @@ fn script_events(sim: &Sim, readings: &[(u64, u64)]) {
 }
 
 /// Ends a run the way a group kill while no daemon runs does, then starts a daemon again.
-fn kill_while_down(sim: &Sim, before_restart: impl FnOnce()) -> (Outcome, i32, Option<String>) {
+fn kill_while_down(
+    sim: &Sim,
+    size: Option<u64>,
+    before_restart: impl FnOnce(),
+) -> (Outcome, i32, Option<String>) {
     let mut engine = sim.open();
-    let (id, _) = start_run(sim, &mut engine, Some(64 * MIB));
+    let (id, _) = start_run(sim, &mut engine, size);
     drop(engine);
     sim.host.set_start_token(1000, None);
     before_restart();
@@ -217,14 +228,16 @@ fn a_command_that_ended_before_the_kill_keeps_its_status() {
 #[test]
 fn a_run_killed_by_its_limit_while_the_daemon_was_down_is_told_why() {
     let sim = sim("shadow");
-    let result = kill_while_down(&sim, || script_events(&sim, &[OWN_LIMIT_KILL]));
+    let result = kill_while_down(&sim, Some(64 * MIB), || {
+        script_events(&sim, &[OWN_LIMIT_KILL]);
+    });
     assert_eq!(result, stopped(STOPPED_AT_576));
 }
 
 #[test]
 fn a_run_whose_group_is_gone_at_restart_is_lost_with_its_limit_named() {
     let sim = sim("shadow");
-    let result = kill_while_down(&sim, || {
+    let result = kill_while_down(&sim, Some(64 * MIB), || {
         sim.groups.as_ref().unwrap().remove(&leaf(&sim)).unwrap();
     });
     assert_eq!(
@@ -252,12 +265,261 @@ fn a_run_under_its_stated_size_passes() {
     assert_eq!(finished(&events), (Outcome::Passed, 0, None));
 }
 
+const CEILING: &str = "unstated_ceiling = '64MiB'";
+
+const STOPPED_AT_CEILING: &str = "memory_cap: the kernel killed this run for memory; it states no \
+     size, so its ceiling was 64MiB; it used 64MiB at its peak; to allow more, run it again with \
+     --mem SIZE of at least 64MiB";
+
+fn script_kill(sim: &Sim, leaf: &str, events: (u64, u64), peak: u64) {
+    sim.groups.as_ref().unwrap().script_usage(
+        leaf,
+        [CgroupUsage {
+            memory_peak: Some(peak),
+            events_oom: events.0,
+            events_oom_kill: events.1,
+            ..Default::default()
+        }],
+    );
+}
+
+fn start_gate(sim: &Sim, steps: &str) -> (Engine, RequestId, Receiver<Message>) {
+    sim.declaration(steps);
+    let mut engine = sim.open();
+    sim.tick(&mut engine, 1);
+    let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    let events = engine.attach(id.clone(), None).unwrap();
+    sim.tick(&mut engine, 1);
+    (engine, id, events)
+}
+
+fn gate_result(events: &Receiver<Message>) -> GateResult {
+    events
+        .try_iter()
+        .find_map(|message| match message {
+            Message::Response(Response::GateFinished { result, .. }) => Some(*result),
+            _ => None,
+        })
+        .expect("gate result")
+}
+
+/// The pid and group of the step that runs `command`.
+fn step_process(sim: &Sim, command: &str) -> (u32, String) {
+    let spawn = sim
+        .spawner
+        .spawns()
+        .into_iter()
+        .find(|spawn| spawn.command == command)
+        .expect("step was started");
+    let procs = spawn.cgroup_procs.unwrap();
+    let name = procs.parent().unwrap().file_name().unwrap();
+    (spawn.pid, name.to_str().unwrap().to_owned())
+}
+
+const ONE_STEP: &str = "version = 1\n[steps.unit]\nrun = 'unit'\n[gates]\ndefault = ['unit']\n";
+
+const STEP_STOPPED_AT_CEILING: &str = "memory_cap: the kernel killed this step for memory; it \
+     states no size, so its ceiling was 64MiB; it used 64MiB at its peak; to allow more, set `mem` \
+     under [steps.unit] in airspace.toml, which leaves that step with no memory limit";
+
 #[test]
-fn a_run_stating_no_size_gets_no_limit_in_shadow() {
-    let sim = sim("shadow");
+fn an_unstated_run_under_the_ceiling_passes() {
+    let sim = sim_with("shadow", CEILING);
+    let mut engine = sim.open();
+    let (_, events) = start_run(&sim, &mut engine, None);
+    assert_eq!(memory_limits(&sim), [Some(limit(64 * MIB))]);
+    script_kill(&sim, &leaf(&sim), NO_KILL, 64 * MIB - 4096);
+    sim.finish(1000, 0);
+    sim.tick(&mut engine, 100);
+    assert_eq!(finished(&events), (Outcome::Passed, 0, None));
+}
+
+#[test]
+fn an_unstated_run_over_the_ceiling_is_stopped_told_why_and_not_restarted() {
+    let sim = sim_with("shadow", CEILING);
+    let mut engine = sim.open();
+    let (_, events) = start_run(&sim, &mut engine, None);
+    script_kill(&sim, &leaf(&sim), OWN_LIMIT_KILL, 64 * MIB);
+    kill_group(&sim, &mut engine);
+    assert_eq!(finished(&events), stopped(STOPPED_AT_CEILING));
+    for _ in 0..3 {
+        sim.tick(&mut engine, 60_000);
+    }
+    assert_eq!(sim.spawner.spawns().len(), 1);
+}
+
+#[test]
+fn with_the_ceiling_off_an_unstated_run_gets_no_limit() {
+    let sim = sim_with("shadow", "unstated_ceiling = 'off'");
     let mut engine = sim.open();
     start_run(&sim, &mut engine, None);
     assert_eq!(memory_limits(&sim), [None]);
+}
+
+#[test]
+fn a_stated_size_above_the_ceiling_keeps_its_own_limit_and_message() {
+    let sim = sim_with("shadow", "unstated_ceiling = '32MiB'");
+    let mut engine = sim.open();
+    let (_, events) = start_run(&sim, &mut engine, Some(64 * MIB));
+    assert_eq!(memory_limits(&sim), [Some(limit(576 * MIB))]);
+    script_events(&sim, &[OWN_LIMIT_KILL]);
+    kill_group(&sim, &mut engine);
+    assert_eq!(finished(&events), stopped(STOPPED_AT_576));
+}
+
+#[test]
+fn a_ceiling_above_what_the_machine_can_give_is_cut_to_it() {
+    let sim = sim("shadow");
+    let mut engine = sim.open();
+    let (_, events) = start_run(&sim, &mut engine, None);
+    // The default 36 GiB on the sim's 16 GiB of RAM, less the default profile's 2 GiB margin.
+    assert_eq!(memory_limits(&sim), [Some(limit(14 * GIB))]);
+    script_kill(&sim, &leaf(&sim), OWN_LIMIT_KILL, 14 * GIB);
+    kill_group(&sim, &mut engine);
+    assert_eq!(
+        finished(&events),
+        stopped(
+            "memory_cap: the kernel killed this run for memory; it states no size, so its ceiling \
+             was 14GiB; it used 14GiB at its peak, the most this machine allows"
+        )
+    );
+}
+
+#[test]
+fn a_kill_from_outside_an_unstated_run_does_not_blame_the_ceiling() {
+    let sim = sim_with("shadow", CEILING);
+    let mut engine = sim.open();
+    let (_, events) = start_run(&sim, &mut engine, None);
+    script_kill(&sim, &leaf(&sim), OUTSIDE_KILL, 8 * MIB);
+    kill_group(&sim, &mut engine);
+    assert_eq!(
+        finished(&events),
+        stopped(
+            "memory_cap: the kernel killed this run because the machine, or a cgroup above the \
+             run, ran out of memory; the run had not reached its ceiling of 64MiB; it used 8MiB \
+             at its peak"
+        )
+    );
+}
+
+#[test]
+fn an_unstated_run_stopped_while_the_daemon_was_down_is_told_the_ceiling_it_ran_under() {
+    let sim = sim_with("shadow", CEILING);
+    let result = kill_while_down(&sim, None, || {
+        script_kill(&sim, &leaf(&sim), OWN_LIMIT_KILL, 64 * MIB);
+        fs::write(&sim.config, "[memory]\nunstated_ceiling = 'off'\n").unwrap();
+    });
+    assert_eq!(result, stopped(STOPPED_AT_CEILING));
+}
+
+#[test]
+fn an_unstated_run_whose_group_is_gone_at_restart_is_lost_with_its_ceiling_named() {
+    let sim = sim_with("shadow", CEILING);
+    let result = kill_while_down(&sim, None, || {
+        sim.groups.as_ref().unwrap().remove(&leaf(&sim)).unwrap();
+    });
+    assert_eq!(
+        result,
+        (
+            Outcome::Error,
+            70,
+            Some(
+                "lost: the daemon was down when this run ended and its cgroup cannot be read; its \
+                 memory ceiling, for a job that states no size, was 64MiB"
+                    .into()
+            )
+        )
+    );
+}
+
+#[test]
+fn enforce_mode_keeps_an_estimate_limit_tighter_than_the_ceiling() {
+    let sim = sim_with(
+        "enforce",
+        "unknown_estimate = '1GiB'\nunstated_ceiling = '10GiB'",
+    );
+    let mut engine = sim.open();
+    let (_, events) = start_run(&sim, &mut engine, None);
+    assert_eq!(memory_limits(&sim), [Some(limit(GIB + 512 * MIB))]);
+    script_events(&sim, &[OWN_LIMIT_KILL]);
+    kill_group(&sim, &mut engine);
+    assert_eq!(finished(&events), (Outcome::ResourceInterrupted, 71, None));
+}
+
+#[test]
+fn a_ceiling_tighter_than_the_enforce_estimate_wins() {
+    let sim = sim_with("enforce", CEILING);
+    let mut engine = sim.open();
+    start_run(&sim, &mut engine, None);
+    assert_eq!(memory_limits(&sim), [Some(limit(64 * MIB))]);
+}
+
+#[test]
+fn a_gate_step_over_the_ceiling_is_stopped_once_and_told_the_key_to_set() {
+    let sim = sim_with("shadow", CEILING);
+    let (mut engine, _, events) = start_gate(&sim, ONE_STEP);
+    assert_eq!(memory_limits(&sim), [Some(limit(64 * MIB))]);
+    let (pid, group) = step_process(&sim, "unit");
+    script_kill(&sim, &group, OWN_LIMIT_KILL, 64 * MIB);
+    sim.host.set_start_token(pid, None);
+    for _ in 0..3 {
+        sim.tick(&mut engine, 100);
+    }
+    assert_eq!(sim.spawner.spawns().len(), 1);
+    let result = gate_result(&events);
+    assert_eq!(
+        (result.outcome, result.exit_code),
+        (Outcome::ResourceInterrupted, 71)
+    );
+    assert_eq!(
+        result.resource_interruptions,
+        [ResourceInterruption {
+            step: "unit".into(),
+            shard: 1,
+            kind: "memory_cap".into(),
+            detail: STEP_STOPPED_AT_CEILING.into(),
+        }]
+    );
+}
+
+#[test]
+fn a_gate_step_killed_from_outside_is_run_again() {
+    let sim = sim_with("shadow", CEILING);
+    let (mut engine, _, _events) = start_gate(&sim, ONE_STEP);
+    let (pid, group) = step_process(&sim, "unit");
+    script_kill(&sim, &group, OUTSIDE_KILL, 8 * MIB);
+    sim.host.set_start_token(pid, None);
+    for _ in 0..3 {
+        sim.tick(&mut engine, 100);
+    }
+    assert_eq!(sim.spawner.spawns().len(), 2);
+}
+
+#[test]
+fn a_step_stopped_at_the_ceiling_is_still_explained_after_a_restart() {
+    let sim = sim_with("shadow", CEILING);
+    let (mut engine, id, _events) = start_gate(
+        &sim,
+        "version = 1\n[steps.unit]\nrun = 'unit'\n[steps.other]\nrun = 'other'\n[gates]\n\
+         default = ['unit', 'other']\n",
+    );
+    let (pid, group) = step_process(&sim, "unit");
+    let (other, _) = step_process(&sim, "other");
+    script_kill(&sim, &group, OWN_LIMIT_KILL, 64 * MIB);
+    sim.host.set_start_token(pid, None);
+    sim.tick(&mut engine, 100);
+    drop(engine);
+    let mut engine = sim.open();
+    let events = engine.attach(id, None).unwrap();
+    sim.finish(other, 0);
+    sim.tick(&mut engine, 100);
+    let result = gate_result(&events);
+    let interrupted: Vec<_> = result
+        .resource_interruptions
+        .iter()
+        .map(|item| (item.kind.as_str(), item.detail.as_str()))
+        .collect();
+    assert_eq!(interrupted, [("memory_cap", STEP_STOPPED_AT_CEILING)]);
 }
 
 #[test]
@@ -270,7 +532,7 @@ fn a_stated_size_sets_the_same_limit_in_enforce() {
 
 #[test]
 fn a_gate_step_stating_a_size_gets_no_limit_in_shadow() {
-    let sim = sim("shadow");
+    let sim = sim_with("shadow", CEILING);
     sim.declaration(
         "version = 1\n[steps.unit]\nrun = 'unit'\nmem = '64MiB'\n[gates]\ndefault = ['unit']\n",
     );

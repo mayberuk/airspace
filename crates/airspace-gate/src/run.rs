@@ -16,6 +16,8 @@ pub enum InterruptKind {
     Environment,
     /// The shard hit its memory cap; re-run once with a raised prior.
     MemoryCap,
+    /// The shard reached the ceiling for jobs that state no size; a re-run would reach it again.
+    MemoryCeiling,
     /// A resource setup hook failed or timed out.
     Setup,
     /// The shard's process was lost, as across a daemon crash; re-run when rerunnable.
@@ -25,7 +27,7 @@ pub enum InterruptKind {
 impl InterruptKind {
     pub fn code(self) -> &'static str {
         match self {
-            Self::MemoryCap => "memory_cap",
+            Self::MemoryCap | Self::MemoryCeiling => "memory_cap",
             Self::Setup => "setup",
             Self::Environment => "environment",
             Self::Lost => "lost",

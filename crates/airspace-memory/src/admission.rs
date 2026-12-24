@@ -229,6 +229,32 @@ impl MemoryModel {
 
     pub fn cap(&self, job: &JobId, estimate: &Estimate, mem_total: u64, now_ms: u64) -> CapVerdict {
         let bytes = cap_for(estimate, &self.config, mem_total, self.cushion);
+        let detail = format!("cap {}", format_size(bytes));
+        self.verdict(job, estimate, bytes, detail, now_ms)
+    }
+
+    /// The limit for a job that states no size, cut like a cap to what the machine can give.
+    pub fn ceiling(
+        &self,
+        job: &JobId,
+        estimate: &Estimate,
+        ceiling: u64,
+        mem_total: u64,
+        now_ms: u64,
+    ) -> CapVerdict {
+        let bytes = ceiling.min(mem_total.saturating_sub(self.cushion));
+        let detail = format!("ceiling {}", format_size(bytes));
+        self.verdict(job, estimate, bytes, detail, now_ms)
+    }
+
+    fn verdict(
+        &self,
+        job: &JobId,
+        estimate: &Estimate,
+        bytes: u64,
+        detail: String,
+        now_ms: u64,
+    ) -> CapVerdict {
         CapVerdict {
             bytes,
             decision: Decision {
@@ -243,7 +269,7 @@ impl MemoryModel {
                 estimate: estimate.bytes,
                 psi_some: 0.0,
                 psi_full: 0.0,
-                detail: format!("cap {}", format_size(bytes)),
+                detail,
             },
         }
     }

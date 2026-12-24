@@ -165,7 +165,7 @@ fn absent_controller_and_disabled_child_creation_each_prevent_prepare() {
 #[test]
 fn delegated_controllers_create_leaf_without_memory_limits_in_shadow() {
     let sim = Sim::new(
-        "[enforcement]\nconflicts = []\n",
+        "[memory]\nunstated_ceiling = 'off'\n[enforcement]\nconflicts = []\n",
         Some(CgroupSupport {
             controllers: Controllers {
                 cpu: true,
