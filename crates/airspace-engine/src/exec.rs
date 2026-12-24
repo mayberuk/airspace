@@ -397,12 +397,14 @@ impl Engine {
 
     /// Why no memory limit can be set on a job started now, or `None` when one can.
     pub(crate) fn no_limit_cause(&self) -> Option<String> {
+        self.no_limit_cause_with(self.ready_holder().is_some())
+    }
+
+    fn no_limit_cause_with(&self, holder_ready: bool) -> Option<String> {
         if self.enforcement.doc.state != EnforcementState::Cgroup {
             return Some(self.enforcement.doc.reason.clone());
         }
-        self.ready_holder()
-            .is_none()
-            .then(|| "the job group is not ready".into())
+        (!holder_ready).then(|| "the job group is not ready".into())
     }
 
     fn pool_wait(&self, job: &Job) -> Option<String> {
@@ -637,14 +639,16 @@ impl Engine {
             .map(|shard| self.duration_estimate(job, shard));
         let mut cap = None;
         let mut ceiling = None;
-        let no_limit = self.no_limit_cause();
+        // Read once: a holder that stops between two reads would start a stated limit without one.
+        let holder_ready = self.ready_holder().is_some();
+        let no_limit = self.no_limit_cause_with(holder_ready);
         let advisory = no_limit.is_some();
         if stated_limit_size(&job.spec).is_some()
             && let Some(cause) = no_limit
         {
             return Err(LaunchError::NotLaunched(cause));
         }
-        let leaf_settings = if self.ready_holder().is_none() {
+        let leaf_settings = if !holder_ready {
             None
         } else if advisory {
             Some((candidate.threads, None))
