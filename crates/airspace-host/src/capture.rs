@@ -30,6 +30,8 @@ pub fn connect_input(path: &Path) -> Result<OwnedFd, HostError> {
     let connect = || -> io::Result<OwnedFd> {
         let place = SocketPlace::of(path)?;
         let socket = stream_socket()?;
+        // The host's default can be large enough to swallow input the command is not reading.
+        rustix::net::sockopt::set_socket_send_buffer_size(&socket, CHUNK)?;
         rustix::net::connect(&socket, &place.address)?;
         rustix::io::ioctl_fionbio(&socket, false)?;
         Ok(socket)
