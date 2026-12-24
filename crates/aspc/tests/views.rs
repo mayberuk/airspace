@@ -88,6 +88,15 @@ impl Peer {
         write_line(&mut self.stream, &message).unwrap();
     }
 
+    fn hello(&mut self, server: Option<Value>) {
+        let mut hello = json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,
+            "submission_fingerprints":true,"server_version":env!("CARGO_PKG_VERSION"),"pid":1});
+        if let Some(server) = server {
+            hello["server"] = server;
+        }
+        self.send(hello);
+    }
+
     fn request(&mut self) {
         self.send(
             json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"submission_fingerprints":true,
@@ -605,14 +614,17 @@ fn report_uses_the_requested_window_and_all_history_sections_without_a_daemon() 
         ),
         ts, finish, day, ts
     );
+    let state = format!("state  {}", fixture.path("state").display());
     let listener = fixture.listen();
-    listener.set_nonblocking(true).unwrap();
     for online in [true, false] {
+        // A daemon that predates the `server` object leaves the client to its own rule.
+        let daemon = online.then(|| answer_hello(&listener, None));
         let output = fixture.output(&["report", "--days", "7"]);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert_eq!(output.stderr, b"");
         let text = String::from_utf8(output.stdout).unwrap();
         let mut lines = text.lines();
+        assert_eq!(lines.next(), Some(state.as_str()));
         let without_days = lines.by_ref().take(2).collect::<Vec<_>>().join("\n");
         let (calendar, rest): (Vec<_>, Vec<_>) = lines.partition(|line| {
             line.chars()
@@ -626,11 +638,8 @@ fn report_uses_the_requested_window_and_all_history_sections_without_a_daemon() 
             calendar.contains(&format!("  {day}  {}", cells.iter().collect::<String>()).as_str())
         );
         assert_eq!(format!("{without_days}\n{}\n", rest.join("\n")), wants);
-        if online {
-            assert_eq!(
-                listener.accept().unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock
-            );
+        if let Some(daemon) = daemon {
+            daemon.join().unwrap();
             fs::remove_file(fixture.path("aspc.sock")).unwrap();
         }
     }
@@ -677,6 +686,87 @@ fn report_uses_the_requested_window_and_all_history_sections_without_a_daemon() 
         "hourly":[],"held_windows":[],"waiting_per_day":[],"slowest_units":[],
         "memory":{"mode":"shadow","days_recorded":0,"days_required":7,"paused_starts":0,"waited_starts":0,"stops":[]}})
     );
+}
+
+/// Serves one connection that ends after `hello`.
+fn answer_hello(listener: &UnixListener, server: Option<Value>) -> std::thread::JoinHandle<()> {
+    let listener = listener.try_clone().unwrap();
+    std::thread::spawn(move || Peer::accept(&listener).hello(server))
+}
+
+#[test]
+fn report_reads_the_folder_the_daemon_names() {
+    let fixture = Fixture::new();
+    history_fixture(&fixture);
+    let theirs = fixture.path("daemon-state");
+    fs::rename(fixture.path("state"), &theirs).unwrap();
+    let listener = fixture.listen();
+
+    let daemon = answer_hello(&listener, Some(json!({"state_dir": theirs})));
+    let output = fixture.output(&["report"]);
+    daemon.join().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stderr, b"");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        text.lines().take(2).collect::<Vec<_>>(),
+        [
+            format!("state  {}", theirs.display()).as_str(),
+            "gates  1 · 2s with airspace · 1s one at a time"
+        ]
+    );
+
+    let daemon = answer_hello(&listener, Some(json!({"state_dir": theirs})));
+    let output = fixture.output(&["report", "--json"]);
+    daemon.join().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["gates"]["count"], 1);
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!("aspc: reporting on {}\n", theirs.display())
+    );
+}
+
+#[test]
+fn report_refuses_a_daemons_folder_it_cannot_read() {
+    let fixture = Fixture::new();
+    let listener = fixture.listen();
+    fs::write(fixture.path("a-file"), "").unwrap();
+    for name in ["missing", "a-file"] {
+        let theirs = fixture.path(name);
+        let daemon = answer_hello(&listener, Some(json!({"state_dir": theirs})));
+        let output = fixture.output(&["report"]);
+        daemon.join().unwrap();
+        assert_eq!(output.status.code(), Some(70), "{output:?}");
+        assert_eq!(output.stdout, b"");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("history {}: ", theirs.display())),
+            "{stderr}"
+        );
+        assert!(stderr.ends_with("ERROR_CODE=internal\n"), "{stderr}");
+    }
+}
+
+#[test]
+fn report_uses_its_own_rule_when_the_daemon_speaks_another_protocol() {
+    let fixture = Fixture::new();
+    let listener = fixture.listen();
+    let daemon = std::thread::spawn(move || {
+        Peer::accept(&listener)
+            .send(json!({"type":"error","code":"version_skew","message":"too new"}));
+    });
+    let output = fixture.output(&["report"]);
+    daemon.join().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        text.lines().next(),
+        Some(format!("state  {}", fixture.path("state").display()).as_str())
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("too new"), "{stderr}");
 }
 
 #[test]

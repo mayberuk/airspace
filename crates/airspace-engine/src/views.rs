@@ -9,7 +9,8 @@ use airspace_proto::{
     HoldsStatus, HostStatus, JobKind, LogChunk, MemoryMode, Need, NeedKind, Outcome, PressureState,
     ProfileStatus, QueueEntry, ResourceInterruption, Response, RunningEntry, SerialProposal,
     SerialSummary, ShardResult, ShardState, ShardSummary, ShardTimeline, ShardWait, StartsHold,
-    StatusDoc, StepDetail, StepResult, StepState, StepSummary, ThreadsHold, WaitEvent, WaitRecord,
+    StatusDoc, StatusFacts, StepDetail, StepResult, StepState, StepSummary, ThreadsHold, WaitEvent,
+    WaitRecord,
 };
 use airspace_store::RequestResult;
 
@@ -111,6 +112,7 @@ impl Engine {
             },
             gates,
             serial,
+            facts: StatusFacts::default(),
         }
     }
 

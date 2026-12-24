@@ -35,7 +35,7 @@ impl<'de> Deserialize<'de> for Message {
     }
 }
 
-fn deserialize_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn deserialize_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -205,6 +205,60 @@ pub enum Request {
 
 pub const MAX_LOG_BYTES: u32 = 524_288;
 
+/// What travels beside a [`Request`]. `Request` itself is frozen: the ledger stores it whole,
+/// and an installed daemon cannot replay a row with a field it does not know.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestOptions {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caller_env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejoin_ms: Option<u64>,
+}
+
+impl RequestOptions {
+    /// The wire names of the options that are set.
+    pub fn set_names(&self) -> Vec<String> {
+        match serde_json::to_value(self) {
+            Ok(serde_json::Value::Object(fields)) => {
+                fields.into_iter().map(|(name, _)| name).collect()
+            }
+            _ => unreachable!("options serialize to a JSON object"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RequestFrame {
+    pub message: Message,
+    pub options: RequestOptions,
+}
+
+/// The daemon's `server` object in `hello`; a daemon that sends none has every field unset.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub status_pages: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maintenance: bool,
+}
+
+impl ServerFacts {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 impl Request {
     pub fn submission_token(&self) -> Option<&str> {
         match self {
@@ -225,8 +279,21 @@ impl Request {
     }
 
     pub fn submission_fingerprint(&self) -> Option<String> {
+        self.fingerprint_with(&RequestOptions::default())
+    }
+
+    /// Only options that change what runs enter the hash, so that a client may rejoin with a
+    /// different `follow`, `rejoin_ms` or `reason`.
+    pub fn fingerprint_with(&self, options: &RequestOptions) -> Option<String> {
         self.submission_token()?;
-        let bytes = serde_json::to_vec(self).expect("submission fields serialize to JSON");
+        let mut bytes = serde_json::to_vec(self).expect("submission fields serialize to JSON");
+        if !options.caller_env.is_empty() {
+            let what_runs = RequestOptions {
+                caller_env: options.caller_env.clone(),
+                ..RequestOptions::default()
+            };
+            serde_json::to_writer(&mut bytes, &what_runs).expect("options serialize to JSON");
+        }
         Some(blake3::hash(&bytes).to_hex().to_string())
     }
 
@@ -364,6 +431,8 @@ pub enum Response {
         repro_env_guard: bool,
         server_version: String,
         pid: u32,
+        #[serde(default, skip_serializing_if = "ServerFacts::is_empty")]
+        server: ServerFacts,
     },
     Accepted {
         id: String,
@@ -770,6 +839,23 @@ pub struct StatusDoc {
     pub holds: HoldsStatus,
     pub gates: Vec<GateSummary>,
     pub serial: Vec<SerialSummary>,
+    /// Everything newer than the fields above goes here, so that builders of this document
+    /// do not change with it.
+    #[serde(default, skip_serializing_if = "StatusFacts::is_empty")]
+    pub facts: StatusFacts,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StatusFacts {
+    /// Plain sentences that `status` prints under its first line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+impl StatusFacts {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -30,6 +30,15 @@ pub struct JobStartToken {
     pub starttime: u64,
 }
 
+/// The run of the job group's unit that a leaf was made under, since a leaf's name alone could mean
+/// a group in a later one.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct JobGroup {
+    pub path: String,
+    pub inode: u64,
+    pub invocation: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LedgerRecord {
@@ -54,6 +63,8 @@ pub enum LedgerRecord {
         pid: u32,
         start_token: JobStartToken,
         leaf: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<JobGroup>,
     },
     JobFinished {
         ts: Timestamp,

@@ -4,17 +4,19 @@ use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 use airspace_engine::Engine;
 use airspace_model::MachineConfig;
+use airspace_proto::ServerFacts;
 use airspace_store::token_path;
 use rustix::fs::{FlockOperation, flock};
 use rustix::process::getuid;
 
 use crate::ServeError;
-use crate::conn::serve;
+use crate::conn::{SUPPORTED_OPTIONS, serve};
 use crate::dispatch::{EngineHandle, spawn_engine};
 
 pub struct ServerConfig {
@@ -24,6 +26,7 @@ pub struct ServerConfig {
     /// The only uid a socket peer may have.
     pub peer_uid: u32,
     ledger_path: PathBuf,
+    state_dir: PathBuf,
 }
 
 impl ServerConfig {
@@ -34,6 +37,8 @@ impl ServerConfig {
             token_file: token_path(&config.dashboard, state_dir),
             peer_uid: getuid().as_raw(),
             ledger_path: state_dir.join("ledger.jsonl"),
+            // A client resolves what `hello` says against its own working folder.
+            state_dir: std::path::absolute(state_dir).unwrap_or_else(|_| state_dir.to_path_buf()),
         }
     }
 }
@@ -72,6 +77,13 @@ pub fn start(config: ServerConfig, engine: Engine) -> Result<Running, ServeError
     let handle = spawn_engine(engine, config.token_file, exits.clone())?;
     let accepting = handle.clone();
     let peer_uid = config.peer_uid;
+    let facts = Arc::new(ServerFacts {
+        commit: Some(airspace_build::COMMIT.into()),
+        state_dir: Some(config.state_dir.to_string_lossy().into_owned()),
+        options: SUPPORTED_OPTIONS.iter().map(|&name| name.into()).collect(),
+        status_pages: false,
+        maintenance: false,
+    });
     thread::Builder::new()
         .name("airspace-accept".into())
         .spawn(move || {
@@ -80,6 +92,7 @@ pub fn start(config: ServerConfig, engine: Engine) -> Result<Running, ServeError
                 &accepting,
                 peer_uid,
                 &config.ledger_path,
+                &facts,
             ));
         })
         .map_err(|source| ServeError::io("start the accept thread", source))?;
@@ -161,16 +174,18 @@ fn accept_loop(
     handle: &EngineHandle,
     peer_uid: u32,
     ledger: &Path,
+    facts: &Arc<ServerFacts>,
 ) -> ServeError {
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
                 let handle = handle.clone();
                 let ledger = ledger.to_path_buf();
+                let facts = facts.clone();
                 // A connection whose thread cannot start is closed when the closure drops.
                 let _ = thread::Builder::new()
                     .name("airspace-conn".into())
-                    .spawn(move || serve(stream, &handle, peer_uid, &ledger));
+                    .spawn(move || serve(stream, &handle, peer_uid, &ledger, &facts));
             }
             Err(error)
                 if matches!(

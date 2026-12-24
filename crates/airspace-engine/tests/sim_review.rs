@@ -1,7 +1,9 @@
 mod sim_support;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use airspace_engine::{Engine, EngineDeps};
 use airspace_host::fake::{FAKE_CGROUP_ROOT, FakeCgroups};
 use airspace_host::{
-    CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Controllers, HostError, LeafSettings,
+    CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Controllers, HolderId, HolderState, HostError,
+    LeafId, LeafSettings,
 };
 use airspace_proto::{EnforcementState, Request, WaitEvent};
 use sim_support::{Sim, control};
@@ -49,8 +52,8 @@ impl Cgroups for ObservedCgroups {
         self.groups.prepare()
     }
 
-    fn create_leaf(&self, name: &str, settings: &LeafSettings) -> Result<CgroupLeaf, HostError> {
-        self.groups.create_leaf(name, settings)
+    fn create_leaf(&self, leaf: &LeafId, settings: &LeafSettings) -> Result<CgroupLeaf, HostError> {
+        self.groups.create_leaf(leaf, settings)
     }
 
     fn usage(&self, name: &str) -> Result<CgroupUsage, HostError> {
@@ -70,6 +73,46 @@ impl Cgroups for ObservedCgroups {
             });
         }
         self.groups.remove(name)
+    }
+
+    fn holder(&self) -> HolderState {
+        self.groups.holder()
+    }
+
+    fn refresh(&self) {
+        self.groups.refresh();
+    }
+
+    fn start_holder(&self) {
+        self.groups.start_holder();
+    }
+
+    fn populated(&self) -> Option<bool> {
+        self.groups.populated()
+    }
+
+    fn leaf_populated(&self, name: &str) -> Option<bool> {
+        self.groups.leaf_populated(name)
+    }
+
+    fn adopt(&self, name: &str, group: &HolderId) -> bool {
+        self.groups.adopt(name, group)
+    }
+
+    fn sweep(&self, keep: &BTreeSet<String>) -> Result<Vec<String>, HostError> {
+        self.groups.sweep(keep)
+    }
+
+    fn shim_procs(&self) -> Option<Arc<OwnedFd>> {
+        self.groups.shim_procs()
+    }
+
+    fn leftovers(&self) -> Vec<(u32, String)> {
+        self.groups.leftovers()
+    }
+
+    fn unit_limits(&self) -> Vec<(String, String)> {
+        self.groups.unit_limits()
     }
 }
 

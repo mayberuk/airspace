@@ -18,6 +18,7 @@ use rustix::fs::{Mode, OFlags};
 use serde::Serialize;
 
 use crate::client::{self, CLIENT_VERSION, Connect, DeadlineStream};
+use crate::output::print_out;
 use crate::{Ctx, Done, Failure, decl_failure, local};
 
 #[allow(clippy::cast_precision_loss)]
@@ -62,7 +63,7 @@ fn status_segment(paths: &local::Paths, status: &StatusDoc, level: Level) -> Str
 pub fn status_line(ctx: &Ctx) -> Done {
     if ctx.no_local {
         let status = required_status(ctx)?;
-        println!("{}", status_segment(&ctx.paths, &status, ctx.out_level));
+        print_out(&status_segment(&ctx.paths, &status, ctx.out_level))?;
         return Ok(ExitCode::Success);
     }
     let deadline = Instant::now() + STATUS_BUDGET;
@@ -173,7 +174,7 @@ pub fn status(ctx: &Ctx) -> Done {
         return Err(unexpected("status"));
     };
     if ctx.json {
-        println!("{}", status_json(&doc)?);
+        print_out(&status_json(&doc)?)?;
         return Ok(ExitCode::Success);
     }
     let repo = ctx.repo(None).ok();
@@ -188,11 +189,18 @@ pub fn status(ctx: &Ctx) -> Done {
                 .ok()
                 .map(|file| (repo.to_path_buf(), file))
         });
-    print!(
-        "{}",
-        render_status(&doc, daemon.as_deref(), serial.as_ref(), ctx.out_level)
-    );
+    print_block(&render_status(
+        &doc,
+        daemon.as_deref(),
+        serial.as_ref(),
+        ctx.out_level,
+    ))?;
     Ok(ExitCode::Success)
+}
+
+/// `text` already ends its last line.
+fn print_block(text: &str) -> Result<(), Failure> {
+    print_out(text.strip_suffix('\n').unwrap_or(text))
 }
 
 pub fn status_json(doc: &StatusDoc) -> Result<String, Failure> {
@@ -242,6 +250,10 @@ pub fn render_status(
         let _ = write!(text, " ({})", doc.enforcement.reason);
     }
     text.push('\n');
+    for note in &doc.facts.notes {
+        text.push_str(note);
+        text.push('\n');
+    }
     let _ = writeln!(
         text,
         "{}  {:.1}/{} busy · {} idle · {} kept",
@@ -395,10 +407,11 @@ pub fn queue(ctx: &Ctx) -> Done {
     if ctx.json {
         ctx.print_json(&response)?;
     } else {
-        println!("{} queued", entries.len());
+        let mut text = format!("{} queued\n", entries.len());
         for entry in entries {
-            print!("{}", queue_line(entry, ctx.out_level));
+            text.push_str(&queue_line(entry, ctx.out_level));
         }
+        print_block(&text)?;
     }
     Ok(ExitCode::Success)
 }
@@ -411,7 +424,7 @@ pub fn why(ctx: &Ctx, id: String) -> Done {
     if ctx.json {
         ctx.print_json(&response)?;
     } else {
-        print!("{}", render_waits(waits, ctx.out_level));
+        print_block(&render_waits(waits, ctx.out_level))?;
     }
     Ok(ExitCode::Success)
 }
@@ -549,7 +562,7 @@ pub fn check(ctx: &Ctx, repo: Option<&Path>) -> Done {
     if ctx.json {
         ctx.print_json(&doc)?;
     } else {
-        print!("{}", render_check(&doc, ctx.out_level));
+        print_block(&render_check(&doc, ctx.out_level))?;
     }
     Ok(ExitCode::Success)
 }
@@ -672,11 +685,11 @@ pub fn doctor(ctx: &Ctx) -> Done {
             } else {
                 paint(Role::Failed.glyph(), Role::Failed, ctx.out_level)
             };
-            println!(
+            print_out(&format!(
                 "{mark} {} {}",
                 item.name,
                 paint(&item.detail, Role::Label, ctx.out_level)
-            );
+            ))?;
         }
     }
     Ok(if failed {
@@ -703,15 +716,22 @@ struct VersionDoc {
     #[serde(rename = "type")]
     kind: &'static str,
     client_version: &'static str,
+    commit: &'static str,
     proto: u32,
     server_version: Option<String>,
+    server_commit: Option<String>,
     server_pid: Option<u32>,
     repro_env_guard: Option<bool>,
 }
 
 pub fn version(ctx: &Ctx) -> Done {
     let daemon = match client::connect(&ctx.socket)? {
-        Connect::Ready(conn) => Some((conn.server_version, conn.pid, conn.repro_env_guard)),
+        Connect::Ready(conn) => Some((
+            conn.server_version,
+            conn.pid,
+            conn.repro_env_guard,
+            conn.server.commit,
+        )),
         Connect::Absent if ctx.no_local => return Err(ctx.local_refused()),
         Connect::Absent => None,
     };
@@ -719,34 +739,61 @@ pub fn version(ctx: &Ctx) -> Done {
         ctx.print_json(&VersionDoc {
             kind: "version",
             client_version: CLIENT_VERSION,
+            commit: airspace_build::COMMIT,
             proto: PROTOCOL,
-            server_version: daemon.as_ref().map(|(version, _, _)| version.clone()),
-            server_pid: daemon.as_ref().map(|(_, pid, _)| *pid),
-            repro_env_guard: daemon.as_ref().map(|(_, _, guard)| *guard),
+            server_version: daemon.as_ref().map(|(version, ..)| version.clone()),
+            server_commit: daemon.as_ref().and_then(|(.., commit)| commit.clone()),
+            server_pid: daemon.as_ref().map(|(_, pid, ..)| *pid),
+            repro_env_guard: daemon.as_ref().map(|(_, _, guard, _)| *guard),
         })?;
     } else {
-        println!("aspc {CLIENT_VERSION} · protocol {PROTOCOL}");
+        let mut text = format!(
+            "aspc {CLIENT_VERSION} ({}) · protocol {PROTOCOL}\n",
+            short_commit(Some(airspace_build::COMMIT))
+        );
         match daemon {
-            Some((version, pid, repro_env_guard)) => {
-                println!("daemon {version} · pid {pid}");
+            Some((version, pid, repro_env_guard, commit)) => {
+                let _ = writeln!(
+                    text,
+                    "daemon {version} ({}) · pid {pid}",
+                    short_commit(commit.as_deref())
+                );
+                let other_commit = commit.is_some_and(|commit| commit != airspace_build::COMMIT);
+                if version != CLIENT_VERSION || other_commit {
+                    text.push_str("note: the daemon is a different build from this client\n");
+                }
                 let guard = if repro_env_guard {
                     "yes"
                 } else {
                     "not advertised"
                 };
-                println!("repro refuses a missing environment: {guard}");
+                let _ = writeln!(text, "repro refuses a missing environment: {guard}");
             }
-            None => println!("daemon unreachable at {}", ctx.socket.display()),
+            None => {
+                let _ = writeln!(text, "daemon unreachable at {}", ctx.socket.display());
+            }
         }
+        print_block(&text)?;
     }
     Ok(ExitCode::Success)
+}
+
+fn short_commit(commit: Option<&str>) -> String {
+    let Some(commit) = commit.filter(|&commit| commit != "unknown") else {
+        return "commit unknown".into();
+    };
+    let (hash, dirty) = match commit.strip_suffix("-dirty") {
+        Some(hash) => (hash, "-dirty"),
+        None => (commit, ""),
+    };
+    format!("{}{dirty}", hash.get(..8).unwrap_or(hash))
 }
 
 #[cfg(test)]
 mod tests {
     use airspace_proto::{
         Enforcement, HoldsStatus, HostStatus, MemoryMode, PressureState, ProfileSource,
-        ProfileStatus, RunningEntry,
+        ProfileStatus, RunningEntry, StatusFacts,
     };
 
     use super::*;
@@ -808,6 +855,7 @@ mod tests {
             },
             gates: Vec::new(),
             serial: Vec::new(),
+            facts: StatusFacts::default(),
         }
     }
 
@@ -841,5 +889,30 @@ mod tests {
         queued 0
         versions  client 0.1.0 · daemon 0.1.0 · protocol 1
         ");
+    }
+
+    #[test]
+    fn status_prints_each_note_under_its_first_line() {
+        let mut doc = doc();
+        let plain = render_status(&doc, None, None, Level::None);
+        let (first, rest) = plain.split_once('\n').unwrap();
+        doc.facts.notes = vec!["Starts wait.".into(), "A restart is due.".into()];
+        assert_eq!(
+            render_status(&doc, None, None, Level::None),
+            format!("{first}\nStarts wait.\nA restart is due.\n{rest}")
+        );
+    }
+
+    #[test]
+    fn a_commit_prints_short_and_keeps_its_dirty_mark() {
+        for (commit, shown) in [
+            (Some("0123456789abcdef"), "01234567"),
+            (Some("0123456789abcdef-dirty"), "01234567-dirty"),
+            (Some("r7"), "r7"),
+            (Some("unknown"), "commit unknown"),
+            (None, "commit unknown"),
+        ] {
+            assert_eq!(short_commit(commit), shown, "{commit:?}");
+        }
     }
 }

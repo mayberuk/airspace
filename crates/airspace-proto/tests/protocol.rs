@@ -1,10 +1,12 @@
+use std::collections::BTreeMap;
 use std::io::{BufReader, Cursor, ErrorKind};
 
 use airspace_proto::{
     AcceptedState, EnforcementState, ExitCode, GateState, Guard, JobKind, MAX_LINE_BYTES,
     MemoryMode, Message, NeedKind, NewWork, Outcome, PressureState, Priority, ProfileSource,
-    Request, Response, RunResult, Severity, ShardState, StepState, WaitEvent, is_write, read_line,
-    remote_allowed, server_hello, write_line,
+    Request, RequestOptions, Response, RunResult, ServerFacts, Severity, ShardState, StepState,
+    WaitEvent, is_write, read_frame, read_line, remote_allowed, server_hello, server_hello_with,
+    write_line, write_request,
 };
 use serde_json::{Value, json};
 
@@ -643,8 +645,16 @@ fn status_preserves_running_argv_and_other_dashboard_fields() {
     let Message::Response(Response::Status(timed)) = round_trip(&status) else {
         panic!("expected status response");
     };
+    assert_eq!(timed.facts.notes, Vec::<String>::new());
     assert!(timed.holds.starts.is_none());
     assert_eq!(timed.profile.until.as_deref(), Some("2026-12-11T22:40:00Z"));
+
+    let mut noted = status.clone();
+    noted["facts"] = json!({"notes":["Starts wait for a restart."]});
+    let Message::Response(Response::Status(noted)) = round_trip(&noted) else {
+        panic!("expected status response");
+    };
+    assert_eq!(noted.facts.notes, ["Starts wait for a restart."]);
 
     for index in [0, 1] {
         let mut invalid = status.clone();
@@ -875,6 +885,348 @@ fn assert_extensions(document: &Value, paths: &[&str]) {
             .unwrap_or_else(|error| panic!("extension at {path:?} in {document}: {error}"));
         assert_eq!(&serde_json::to_value(response).unwrap(), document);
     }
+}
+
+// The ledger stores `Request` whole, and an installed daemon cannot replay a row holding a
+// field or type it does not know.
+const STORED_FIELDS: &[(&str, &[&str])] = &[
+    ("hello", &["proto", "client", "client_version"]),
+    (
+        "submit_run",
+        &[
+            "submission_token",
+            "argv",
+            "cwd",
+            "env",
+            "threads",
+            "mem_bytes",
+            "label",
+            "fail_fast",
+            "preemptible",
+            "id",
+        ],
+    ),
+    (
+        "submit_gate",
+        &[
+            "submission_token",
+            "id",
+            "repo",
+            "gate",
+            "steps",
+            "base",
+            "env",
+            "fallback_argv",
+            "fail_fast",
+            "deadline_ms",
+            "guard",
+            "label",
+            "client",
+        ],
+    ),
+    ("attach_submission", &["submission_token", "fingerprint"]),
+    ("cancel_submission", &["submission_token", "fingerprint"]),
+    ("attach", &["id"]),
+    ("cancel", &["id"]),
+    ("status", &[]),
+    ("queue", &[]),
+    ("why", &["id"]),
+    ("doctor", &[]),
+    ("profile_list", &[]),
+    ("profile_use", &["name", "for_ms", "until"]),
+    ("hold_starts", &["for_ms", "until"]),
+    ("release_starts", &[]),
+    ("hold_threads", &["purpose", "threads", "for_ms", "until"]),
+    ("release_threads", &["purpose"]),
+    ("limit", &["id", "threads"]),
+    ("serial_list", &["repo"]),
+    (
+        "serial_add",
+        &["repo", "step", "unit", "reason", "evidence", "note"],
+    ),
+    ("serial_remove", &["repo", "step", "unit"]),
+    ("serial_dismiss", &["repo", "step", "unit"]),
+    (
+        "serial_prove",
+        &[
+            "submission_token",
+            "repo",
+            "step",
+            "unit",
+            "runs",
+            "seed",
+            "label",
+            "client",
+        ],
+    ),
+    (
+        "submit_repro",
+        &["submission_token", "id", "step", "shard", "label"],
+    ),
+    ("config_set", &["key", "value"]),
+    ("dashboard_token", &["rotate"]),
+    ("gate_detail", &["id"]),
+    ("log", &["id", "step", "shard", "offset", "max_bytes"]),
+    ("history", &["days"]),
+];
+
+/// The names serde lists when it refuses an unknown one, which include fields that are left
+/// out of JSON while unset.
+fn names_serde_expects(document: &Value) -> Vec<String> {
+    let error = serde_json::from_value::<Request>(document.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("`__probe`"), "{document}: {error}");
+    error
+        .split('`')
+        .skip(3)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn stored_request_types_take_no_new_type_or_field() {
+    const ELSEWHERE: &str = "a stored request type changed, which stops an installed daemon from \
+                             reading its ledger after a rollback; put the new value in \
+                             `RequestOptions`, which travels beside the request";
+    let types: Vec<_> = STORED_FIELDS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        names_serde_expects(&json!({"type":"__probe"})),
+        types,
+        "{ELSEWHERE}"
+    );
+    for (name, fields) in STORED_FIELDS {
+        assert_eq!(
+            names_serde_expects(&json!({"type":name,"__probe":1})),
+            *fields,
+            "{name}: {ELSEWHERE}"
+        );
+    }
+    let threads = json!({"type":"submit_run","argv":[],"cwd":"/","env":{},
+        "threads":{"min":1,"max":1,"__probe":1},"mem_bytes":null,"label":null,
+        "fail_fast":false,"preemptible":true,"id":null});
+    assert_eq!(names_serde_expects(&threads), ["min", "max"], "{ELSEWHERE}");
+}
+
+const RUN_LINE: &str = concat!(
+    r#"{"type":"submit_run","submission_token":"t-1","argv":["true"],"cwd":"/abs","env":{},"#,
+    r#""threads":{"min":1,"max":1},"mem_bytes":null,"label":null,"fail_fast":false,"#,
+    r#""preemptible":true,"id":null}"#
+);
+
+fn run_request() -> Request {
+    let Message::Request(request) = serde_json::from_str(RUN_LINE).unwrap() else {
+        panic!("not a request");
+    };
+    request
+}
+
+fn every_option() -> RequestOptions {
+    RequestOptions {
+        caller_env: BTreeMap::from([("K".into(), "V".into())]),
+        reason: Some("release".into()),
+        follow: true,
+        rejoin_ms: Some(250),
+    }
+}
+
+fn written(request: &Request, options: &RequestOptions) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_request(&mut bytes, request, options).unwrap();
+    bytes
+}
+
+#[test]
+fn a_request_without_options_is_the_plain_line() {
+    assert_eq!(
+        written(&run_request(), &RequestOptions::default()),
+        format!("{RUN_LINE}\n").into_bytes()
+    );
+    for case in REQUESTS {
+        let message: Message = serde_json::from_str(case.wire).unwrap();
+        let Message::Request(request) = &message else {
+            panic!("not a request: {}", case.wire);
+        };
+        let mut plain = Vec::new();
+        write_line(&mut plain, &message).unwrap();
+        assert_eq!(written(request, &RequestOptions::default()), plain);
+
+        let frame = read_frame(&mut plain.as_slice()).unwrap().unwrap();
+        assert_eq!(frame.message, message, "{}", case.wire);
+        assert_eq!(frame.options, RequestOptions::default(), "{}", case.wire);
+    }
+    assert_eq!(read_frame(&mut &b""[..]).unwrap(), None);
+}
+
+#[test]
+fn options_travel_beside_the_request_and_come_back() {
+    for (options, object) in [
+        (
+            every_option(),
+            r#"{"caller_env":{"K":"V"},"reason":"release","follow":true,"rejoin_ms":250}"#,
+        ),
+        (
+            RequestOptions {
+                follow: true,
+                ..RequestOptions::default()
+            },
+            r#"{"follow":true}"#,
+        ),
+    ] {
+        let line =
+            format!("{{\"type\":\"with_options\",\"options\":{object},\"request\":{RUN_LINE}}}\n");
+        let bytes = written(&run_request(), &options);
+        assert_eq!(String::from_utf8(bytes.clone()).unwrap(), line);
+        let frame = read_frame(&mut bytes.as_slice()).unwrap().unwrap();
+        assert_eq!(frame.message, Message::Request(run_request()));
+        assert_eq!(frame.options, options);
+    }
+    assert_eq!(
+        every_option().set_names(),
+        ["caller_env", "follow", "reason", "rejoin_ms"]
+    );
+    assert_eq!(RequestOptions::default().set_names(), Vec::<String>::new());
+}
+
+#[test]
+fn frames_with_an_unknown_option_or_a_bad_shape_are_refused() {
+    let status = r#"{"type":"status"}"#;
+    let framed = |options: &str, request: &str| {
+        format!(r#"{{"type":"with_options","options":{options},"request":{request}}}"#)
+    };
+    for (line, names) in [
+        (framed(r#"{"max_cores":2}"#, status), "`max_cores`"),
+        (framed("[]", status), "object"),
+        (framed("{}", r#"["status"]"#), "object"),
+        (
+            framed("{}", r#"{"type":"status","follow":true}"#),
+            "`follow`",
+        ),
+        (
+            framed(
+                "{}",
+                r#"{"type":"attach_submission","submission_token":""}"#,
+            ),
+            "invalid submission token",
+        ),
+        (
+            format!(r#"{{"type":"with_options","request":{status}}}"#),
+            "`options`",
+        ),
+        (
+            r#"{"type":"with_options","options":{}}"#.into(),
+            "`request`",
+        ),
+        (
+            format!(r#"{{"type":"with_options","options":{{}},"request":{status},"x":1}}"#),
+            "`x`",
+        ),
+        (format!(r#"["with_options",{{}},{status}]"#), ""),
+    ] {
+        let error = read_frame(&mut format!("{line}\n").as_bytes()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "{line}");
+        assert!(error.to_string().contains(names), "{line}: {error}");
+    }
+    let unended = framed("{}", status);
+    let error = read_frame(&mut unended.as_bytes()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+}
+
+#[test]
+fn a_frame_with_options_has_the_same_line_limit() {
+    const LIMIT: usize = 1_048_576;
+    let framed = |reason: &str| {
+        format!(
+            "{{\"type\":\"with_options\",\"options\":{{\"reason\":\"{reason}\"}},\
+             \"request\":{{\"type\":\"status\"}}}}\n"
+        )
+    };
+    for delta in [0, 1] {
+        let reason = "x".repeat(LIMIT + delta - framed("").len());
+        let line = framed(&reason);
+        let decoded = read_frame(&mut line.as_bytes());
+        let options = RequestOptions {
+            reason: Some(reason),
+            ..RequestOptions::default()
+        };
+        let mut bytes = Vec::new();
+        let encoded = write_request(&mut bytes, &Request::Status {}, &options);
+        if delta == 0 {
+            assert_eq!(decoded.unwrap().unwrap().options, options);
+            encoded.unwrap();
+            assert_eq!(bytes, line.as_bytes());
+        } else {
+            assert_eq!(decoded.unwrap_err().kind(), ErrorKind::InvalidData);
+            assert_eq!(encoded.unwrap_err().kind(), ErrorKind::InvalidData);
+            assert_eq!(bytes, [] as [u8; 0]);
+        }
+    }
+}
+
+#[test]
+fn only_options_that_change_what_runs_change_the_fingerprint() {
+    let request = run_request();
+    let hashed = |input: &str| Some(blake3::hash(input.as_bytes()).to_hex().to_string());
+    let without_env = RequestOptions {
+        caller_env: BTreeMap::new(),
+        ..every_option()
+    };
+    assert_eq!(request.submission_fingerprint(), hashed(RUN_LINE));
+    assert_eq!(
+        request.fingerprint_with(&RequestOptions::default()),
+        hashed(RUN_LINE)
+    );
+    assert_eq!(request.fingerprint_with(&without_env), hashed(RUN_LINE));
+    assert_eq!(
+        request.fingerprint_with(&every_option()),
+        hashed(&format!(r#"{RUN_LINE}{{"caller_env":{{"K":"V"}}}}"#))
+    );
+    assert_eq!(Request::Status {}.fingerprint_with(&every_option()), None);
+}
+
+#[test]
+fn hello_carries_the_daemons_facts_only_when_it_has_some() {
+    let plain = serde_json::to_value(server_hello(1, "0.1.0", 7)).unwrap();
+    assert_eq!(
+        serde_json::to_value(server_hello_with(1, "0.1.0", 7, ServerFacts::default())).unwrap(),
+        plain
+    );
+    let Message::Response(Response::Hello { server, .. }) = round_trip(&plain) else {
+        panic!("expected hello");
+    };
+    assert_eq!(server, ServerFacts::default());
+
+    let every = ServerFacts {
+        commit: Some("abc".into()),
+        state_dir: Some("/state".into()),
+        options: vec!["follow".into()],
+        status_pages: true,
+        maintenance: true,
+    };
+    let commit_only = ServerFacts {
+        commit: Some("abc".into()),
+        ..ServerFacts::default()
+    };
+    for (facts, object) in [
+        (
+            every,
+            json!({"commit":"abc","state_dir":"/state","options":["follow"],
+                "status_pages":true,"maintenance":true}),
+        ),
+        (commit_only, json!({"commit":"abc"})),
+    ] {
+        let mut expected = plain.clone();
+        expected["server"] = object;
+        let sent = server_hello_with(1, "0.1.0", 7, facts.clone());
+        assert_eq!(serde_json::to_value(&sent).unwrap(), expected);
+        expected["server"]["newer"] = json!(1);
+        assert_eq!(decode(&expected).unwrap(), sent);
+    }
+    assert!(matches!(
+        server_hello_with(2, "0.1.0", 7, ServerFacts::default()),
+        Message::Response(Response::Error { code, .. }) if code == "version_skew"
+    ));
 }
 
 fn decode(document: &Value) -> std::io::Result<Message> {

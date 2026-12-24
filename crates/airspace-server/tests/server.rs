@@ -377,8 +377,50 @@ fn hello_with_protocol_one_answers_the_protocol_range_version_and_pid() {
         json!({
             "type": "hello", "proto": 1, "min_proto": 1, "submission_tokens": true, "submission_fingerprints": true,
             "repro_env_guard": true, "server_version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
+            "server": {"commit": airspace_build::COMMIT, "state_dir": fixture.state},
         })
     );
+}
+
+#[test]
+fn options_the_daemon_does_not_take_are_refused_by_name_and_nothing_is_accepted() {
+    let fixture = Fixture::new();
+    let _running = fixture.start();
+    let mut submit = fixture.run_request(false);
+    submit["submission_token"] = json!("t-1");
+    for (options, named) in [
+        (json!({"follow": true}), "follow"),
+        (json!({"reason": "r"}), "reason"),
+        (json!({"rejoin_ms": 1}), "rejoin_ms"),
+        (json!({"caller_env": {"K": "V"}}), "caller_env"),
+        (json!({"follow": true, "reason": "r"}), "follow, reason"),
+        (json!({"max_cores": 2}), "`max_cores`"),
+    ] {
+        let reply =
+            fixture.ask(&json!({"type": "with_options", "options": options, "request": submit}));
+        assert_eq!(
+            (&reply["type"], &reply["code"]),
+            (&json!("error"), &json!("bad_request")),
+            "{reply}"
+        );
+        let message = reply["message"].as_str().unwrap();
+        assert!(message.contains(named), "{named}: {message}");
+    }
+
+    let mut client = fixture.raw();
+    client.send(&json!({"type": "with_options", "options": {"follow": true},
+        "request": {"type": "hello", "proto": 1, "client": "test", "client_version": "0"}}));
+    assert_eq!(client.recv().unwrap()["code"], "bad_request");
+    assert_eq!(client.recv(), None);
+
+    let ledger = fs::read_to_string(fixture.state.join("ledger.jsonl")).unwrap_or_default();
+    assert!(!ledger.contains("request_submitted"), "{ledger}");
+    assert_eq!(fixture.jobs.fake.spawns().len(), 0);
+
+    // With no option set the frame is an ordinary request.
+    let reply =
+        fixture.ask(&json!({"type": "with_options", "options": {}, "request": {"type": "status"}}));
+    assert_eq!(reply["type"], "status", "{reply}");
 }
 
 #[test]

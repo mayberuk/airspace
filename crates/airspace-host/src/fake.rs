@@ -1,19 +1,22 @@
 //! Deterministic stand-ins for the host interfaces, for tests and the simulation.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::File;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use airspace_model::{CpuList, HostFacts, HostSnapshot, PressureLine, PressureSample};
 
-use crate::cgroup::check_name;
+use crate::cgroup::LeafName;
+use crate::holder::{HolderId, HolderState};
 use crate::traits::{
     CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Clock, CpuTimes, ExitRecord, HostError,
-    HostProbe, MemInfo, PortProbe, Pressure, PsiLine, PsiReading, SessionUsage, Signal,
-    SpawnRequest, Spawned, Spawner, StartToken,
+    HostProbe, LeafId, LeafSettings, MemInfo, PortProbe, Pressure, PsiLine, PsiReading,
+    SessionUsage, Signal, SpawnRequest, Spawned, Spawner, StartToken,
 };
 
 pub const FAKE_BOOT_ID: &str = "fake-boot";
@@ -195,31 +198,113 @@ impl HostProbe for FakeHost {
     }
 }
 
-/// An in-memory cgroup tree that applies the same name rules as [`crate::CgroupFs`]. Scripted
-/// usage readings are returned in order, the last one repeating.
+/// A descriptor that a leaf or the shims group handed out. Two are equal only when they are the
+/// same open file, so a test can tell which group a process was placed in.
+#[derive(Clone, Debug)]
+pub struct FakeProcs(Arc<OwnedFd>);
+
+impl PartialEq for FakeProcs {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for FakeProcs {}
+
+impl FakeProcs {
+    fn open() -> Self {
+        Self(Arc::new(
+            File::options()
+                .write(true)
+                .open("/dev/null")
+                .expect("/dev/null opens")
+                .into(),
+        ))
+    }
+}
+
+/// An in-memory holder that applies the same name rules as [`crate::CgroupFs`]. Scripted usage
+/// readings are returned in order, the last one repeating.
+///
+/// The holder is not active until a test prepares it or calls [`FakeCgroups::set_holder`].
 #[derive(Debug)]
 pub struct FakeCgroups {
     state: Mutex<FakeCgroupState>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct FakeCgroupState {
     support: CgroupSupport,
     prepared: bool,
-    leaves: BTreeMap<String, crate::traits::LeafSettings>,
+    holder: Option<HolderState>,
+    leaves: BTreeMap<String, LeafSettings>,
+    procs: BTreeMap<String, FakeProcs>,
+    shims: FakeProcs,
     usage: BTreeMap<String, VecDeque<CgroupUsage>>,
     kills: Vec<String>,
     removed: Vec<String>,
+    populated: PopulatedAnswer,
+    leaf_populated: BTreeMap<String, Option<bool>>,
+    leftovers: Vec<(u32, String)>,
+    limits: Vec<(String, String)>,
+    refreshes: usize,
+    starts: usize,
+}
+
+#[derive(Debug)]
+enum PopulatedAnswer {
+    FromLeaves,
+    Scripted(Option<bool>),
+}
+
+impl FakeCgroupState {
+    fn holder(&self) -> HolderState {
+        self.holder.clone().unwrap_or_else(|| {
+            if self.prepared {
+                HolderState::Ready(fake_holder_id())
+            } else {
+                HolderState::NotActive
+            }
+        })
+    }
+
+    fn ready(&self) -> Result<(), HostError> {
+        match self.holder() {
+            HolderState::Ready(_) => Ok(()),
+            state => Err(HostError::NoHolder(format!("fake holder: {state:?}"))),
+        }
+    }
 }
 
 pub const FAKE_CGROUP_ROOT: &str = "/fake-cgroup";
+
+pub fn fake_holder_id() -> HolderId {
+    HolderId {
+        control_group: format!("{FAKE_CGROUP_ROOT}/airspace-jobs.service"),
+        inode: 4242,
+        invocation: "fake-invocation".into(),
+    }
+}
 
 impl FakeCgroups {
     pub fn new(support: CgroupSupport) -> Self {
         Self {
             state: Mutex::new(FakeCgroupState {
                 support,
-                ..FakeCgroupState::default()
+                prepared: false,
+                holder: None,
+                leaves: BTreeMap::new(),
+                procs: BTreeMap::new(),
+                shims: FakeProcs::open(),
+                usage: BTreeMap::new(),
+                kills: Vec::new(),
+                removed: Vec::new(),
+                populated: PopulatedAnswer::FromLeaves,
+                leaf_populated: BTreeMap::new(),
+                leftovers: Vec::new(),
+                limits: Vec::new(),
+                refreshes: 0,
+                starts: 0,
             }),
         }
     }
@@ -232,11 +317,35 @@ impl FakeCgroups {
             .extend(readings);
     }
 
+    pub fn set_holder(&self, holder: HolderState) {
+        locked(&self.state).holder = Some(holder);
+    }
+
+    /// Overrides the answer that otherwise follows from the leaves.
+    pub fn set_populated(&self, answer: Option<bool>) {
+        locked(&self.state).populated = PopulatedAnswer::Scripted(answer);
+    }
+
+    /// Overrides the answer that otherwise follows from the leaf's presence.
+    pub fn set_leaf_populated(&self, name: &str, answer: Option<bool>) {
+        locked(&self.state)
+            .leaf_populated
+            .insert(name.to_owned(), answer);
+    }
+
+    pub fn set_leftovers(&self, leftovers: Vec<(u32, String)>) {
+        locked(&self.state).leftovers = leftovers;
+    }
+
+    pub fn set_unit_limits(&self, limits: Vec<(String, String)>) {
+        locked(&self.state).limits = limits;
+    }
+
     pub fn prepared(&self) -> bool {
         locked(&self.state).prepared
     }
 
-    pub fn leaves(&self) -> BTreeMap<String, crate::traits::LeafSettings> {
+    pub fn leaves(&self) -> BTreeMap<String, LeafSettings> {
         locked(&self.state).leaves.clone()
     }
 
@@ -246,6 +355,27 @@ impl FakeCgroups {
 
     pub fn removed(&self) -> Vec<String> {
         locked(&self.state).removed.clone()
+    }
+
+    pub fn refreshes(&self) -> usize {
+        locked(&self.state).refreshes
+    }
+
+    pub fn starts(&self) -> usize {
+        locked(&self.state).starts
+    }
+
+    /// The leaf that handed out `procs`, which stays known after the leaf is removed.
+    pub fn leaf_of(&self, procs: &FakeProcs) -> Option<String> {
+        locked(&self.state)
+            .procs
+            .iter()
+            .find(|(_, known)| *known == procs)
+            .map(|(name, _)| name.clone())
+    }
+
+    pub fn is_shims_group(&self, procs: &FakeProcs) -> bool {
+        locked(&self.state).shims == *procs
     }
 }
 
@@ -258,39 +388,37 @@ fn missing_leaf(name: &str) -> HostError {
 
 impl Cgroups for FakeCgroups {
     fn support(&self) -> Result<CgroupSupport, HostError> {
-        Ok(locked(&self.state).support)
+        let state = locked(&self.state);
+        if state.holder.is_some() {
+            state.ready()?;
+        }
+        Ok(state.support)
     }
 
     fn prepare(&self) -> Result<(), HostError> {
-        locked(&self.state).prepared = true;
+        let mut state = locked(&self.state);
+        if state.holder.is_some() {
+            state.ready()?;
+        }
+        state.prepared = true;
         Ok(())
     }
 
-    fn create_leaf(
-        &self,
-        name: &str,
-        settings: &crate::traits::LeafSettings,
-    ) -> Result<CgroupLeaf, HostError> {
-        check_name(name)?;
+    fn create_leaf(&self, leaf: &LeafId, settings: &LeafSettings) -> Result<CgroupLeaf, HostError> {
+        let name = LeafName::of(leaf)?.to_string();
         let mut state = locked(&self.state);
-        if !state.prepared {
-            return Err(HostError::io(
-                Path::new(FAKE_CGROUP_ROOT).join("jobs"),
-                io::ErrorKind::NotFound.into(),
-            ));
-        }
-        state.leaves.insert(name.to_owned(), *settings);
+        state.ready()?;
+        state.leaves.insert(name.clone(), *settings);
+        let procs = FakeProcs::open();
+        state.procs.insert(name.clone(), procs.clone());
         Ok(CgroupLeaf {
-            name: name.to_owned(),
-            procs: Path::new(FAKE_CGROUP_ROOT)
-                .join("jobs")
-                .join(name)
-                .join("cgroup.procs"),
+            name,
+            procs: procs.0,
         })
     }
 
     fn usage(&self, name: &str) -> Result<CgroupUsage, HostError> {
-        check_name(name)?;
+        LeafName::parse(name)?;
         let mut state = locked(&self.state);
         if !state.leaves.contains_key(name) {
             return Err(missing_leaf(name));
@@ -307,7 +435,7 @@ impl Cgroups for FakeCgroups {
     }
 
     fn kill(&self, name: &str) -> Result<(), HostError> {
-        check_name(name)?;
+        LeafName::parse(name)?;
         let mut state = locked(&self.state);
         if !state.leaves.contains_key(name) {
             return Err(missing_leaf(name));
@@ -317,16 +445,85 @@ impl Cgroups for FakeCgroups {
     }
 
     fn remove(&self, name: &str) -> Result<(), HostError> {
-        check_name(name)?;
+        LeafName::parse(name)?;
         let mut state = locked(&self.state);
         if state.leaves.remove(name).is_some() {
             state.removed.push(name.to_owned());
         }
         Ok(())
     }
+
+    fn holder(&self) -> HolderState {
+        locked(&self.state).holder()
+    }
+
+    fn refresh(&self) {
+        locked(&self.state).refreshes += 1;
+    }
+
+    fn start_holder(&self) {
+        locked(&self.state).starts += 1;
+    }
+
+    fn populated(&self) -> Option<bool> {
+        let state = locked(&self.state);
+        match state.populated {
+            PopulatedAnswer::FromLeaves => Some(!state.leaves.is_empty()),
+            PopulatedAnswer::Scripted(answer) => answer,
+        }
+    }
+
+    fn leaf_populated(&self, name: &str) -> Option<bool> {
+        LeafName::parse(name).ok()?;
+        let state = locked(&self.state);
+        state
+            .leaf_populated
+            .get(name)
+            .copied()
+            .unwrap_or(Some(state.leaves.contains_key(name)))
+    }
+
+    fn adopt(&self, name: &str, group: &HolderId) -> bool {
+        LeafName::parse(name).is_ok()
+            && match locked(&self.state).holder() {
+                HolderState::Ready(id) => id.inode == group.inode,
+                _ => true,
+            }
+    }
+
+    fn sweep(&self, keep: &BTreeSet<String>) -> Result<Vec<String>, HostError> {
+        let mut state = locked(&self.state);
+        state.ready()?;
+        let empty: Vec<String> = state
+            .leaves
+            .keys()
+            .filter(|name| {
+                !keep.contains(*name) && state.leaf_populated.get(*name) == Some(&Some(false))
+            })
+            .cloned()
+            .collect();
+        for name in &empty {
+            state.leaves.remove(name);
+        }
+        state.removed.extend(empty.iter().cloned());
+        Ok(empty)
+    }
+
+    fn shim_procs(&self) -> Option<Arc<OwnedFd>> {
+        let state = locked(&self.state);
+        state.ready().ok().map(|()| Arc::clone(&state.shims.0))
+    }
+
+    fn leftovers(&self) -> Vec<(u32, String)> {
+        locked(&self.state).leftovers.clone()
+    }
+
+    fn unit_limits(&self) -> Vec<(String, String)> {
+        locked(&self.state).limits.clone()
+    }
 }
 
-/// What [`FakeSpawner`] kept of one spawn; the request's descriptors are dropped.
+/// What [`FakeSpawner`] kept of one spawn; the descriptors for the command's stdio are dropped.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FakeSpawn {
     pub pid: u32,
@@ -335,7 +532,8 @@ pub struct FakeSpawn {
     pub env: BTreeMap<String, String>,
     pub exit_file: PathBuf,
     pub affinity: Option<CpuList>,
-    pub cgroup_procs: Option<PathBuf>,
+    pub cgroup_procs: Option<FakeProcs>,
+    pub shim_procs: Option<FakeProcs>,
 }
 
 /// Records spawns and signals; a job runs until a test calls [`FakeSpawner::finish`].
@@ -448,7 +646,8 @@ impl Spawner for FakeSpawner {
             env: request.env,
             exit_file: request.exit_file,
             affinity: request.affinity,
-            cgroup_procs: request.cgroup_procs,
+            cgroup_procs: request.cgroup_procs.map(FakeProcs),
+            shim_procs: request.shim_procs.map(FakeProcs),
         });
         Ok(Spawned {
             pid,

@@ -2,7 +2,8 @@ use airspace_proto::{
     DailyWait, Enforcement, EnforcementState, GateResult, GuardResult, HeldWindow, HistoryDoc,
     HistoryGates, HistoryMemory, HoldsStatus, HostStatus, HourlyUse, JobKind, MemoryMode,
     MemoryStop, Need, NeedKind, Outcome, PressureState, ProfileSource, ProfileStatus, QueueEntry,
-    Response, RunningEntry, SerialSummary, ShardState, SlowUnit, StartsHold, StatusDoc, StepResult,
+    Response, RunningEntry, SerialSummary, ShardState, SlowUnit, StartsHold, StatusDoc,
+    StatusFacts, StepResult,
 };
 use airspace_term::{
     Level, LineInput, Role, paint, render_board, render_board_with_headroom, render_connecting,
@@ -162,6 +163,7 @@ fn status() -> StatusDoc {
                 proposals: vec![],
             },
         ],
+        facts: StatusFacts::default(),
     }
 }
 

@@ -2,6 +2,7 @@
 
 mod cgroup;
 pub mod fake;
+mod holder;
 mod procfs;
 mod shim;
 mod spawn;
@@ -16,6 +17,10 @@ use std::sync::{Mutex, PoisonError};
 use airspace_model::HostFacts;
 
 pub use cgroup::CgroupFs;
+pub use holder::{
+    HolderGroups, HolderHost, HolderId, HolderState, ManagerError, Systemctl, UnitFacts,
+    UnitManager, own_service,
+};
 pub use shim::{shim_main, stop_marker};
 pub use traits::*;
 

@@ -53,11 +53,15 @@ expect_untouched() {
   fi
 }
 
-install_plan="+ cargo build --release --locked --manifest-path $root/Cargo.toml -p aspc -p airspaced
+install_head="+ cargo build --release --locked --manifest-path $root/Cargo.toml -p aspc -p airspaced
 + install -D -m 0755 $root/target/release/aspc $work/prefix/bin/aspc
 + install -D -m 0755 $root/target/release/airspaced $work/prefix/bin/airspaced
-+ install -D -m 0644 $root/packaging/airspace.service $work/units/airspace.service
-+ systemctl --user daemon-reload"
++ install -D -m 0644 $root/packaging/airspace.service $work/units/airspace.service"
+holder_step="+ install -D -m 0644 $root/packaging/airspace-jobs.service $work/units/airspace-jobs.service"
+reload_step="+ systemctl --user daemon-reload"
+install_plan="$install_head
+$holder_step
+$reload_step"
 enable_step="+ systemctl --user enable --now airspace.service"
 
 run_script install.sh --dry-run
@@ -75,6 +79,12 @@ run_script install.sh --enable --dry-run
 expect_eq "install --enable --dry-run matches the other flag order" "$install_plan
 $enable_step" "$out"
 expect_untouched "install --enable --dry-run"
+
+touch "$work/units/airspace-jobs.service"
+run_script install.sh --dry-run
+expect_eq "install leaves an installed holder unit alone" "$install_head
+$reload_step" "$out"
+rm -f -- "$work/units/airspace-jobs.service"
 
 run_script install.sh --bogus --dry-run
 expect_eq "install rejects an unknown flag with 64" 64 "$status"
@@ -145,15 +155,37 @@ for bad in '' 'relative\n' '/srv/a\n/srv/b\n' '/srv/a\n\n'; do
   [ ! -s "$work/calls" ] || fail "uninstall called a real tool for '$bad'"
 done
 
-unit=$pkg/airspace.service
-for line in Type=simple 'ExecStart=%h/.local/bin/airspaced' Delegate=yes KillMode=process \
-  Restart=on-failure RuntimeDirectory=airspace RuntimeDirectoryPreserve=yes \
-  WantedBy=default.target; do
-  grep -qxF -- "$line" "$unit" || fail "airspace.service lacks the line $line"
-done
-if grep -qi 'ManagedOOM' "$unit"; then
-  fail "airspace.service sets a ManagedOOM option"
-fi
+service_unit="[Unit]
+Description=airspace scheduler daemon
+Wants=airspace-jobs.service
+After=airspace-jobs.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/airspaced
+KillMode=process
+OOMPolicy=continue
+Restart=on-failure
+RuntimeDirectory=airspace
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=default.target"
+holder_unit="[Unit]
+Description=airspace job group (stopping this does not stop jobs)
+RefuseManualStop=yes
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/sleep infinity
+Delegate=yes
+DelegateSubgroup=holder
+KillMode=process
+OOMPolicy=continue
+Restart=no"
+expect_eq "airspace.service has exactly the agreed lines" "$service_unit" "$(<"$pkg/airspace.service")"
+expect_eq "airspace-jobs.service has exactly the agreed lines" "$holder_unit" \
+  "$(<"$pkg/airspace-jobs.service")"
 
 recursive_rm='(^|[^[:alnum:]_])rm[[:space:]]+(-[[:alpha:]]*[rR]|--recursive)|rmdir'
 if grep -nE "$recursive_rm" "$pkg/install.sh" "$pkg/uninstall.sh"; then
@@ -164,12 +196,15 @@ if command -v systemd-analyze >/dev/null 2>&1; then
   mkdir -p "$work/verify/.local/bin"
   printf '#!/bin/sh\nexit 0\n' >"$work/verify/.local/bin/airspaced"
   chmod +x "$work/verify/.local/bin/airspaced"
-  sed "s|%h|$work/verify|" "$unit" >"$work/verify/airspace.service"
-  if ! verify_out=$(systemd-analyze --user verify "$work/verify/airspace.service" 2>&1); then
-    fail "systemd-analyze rejected the unit: $verify_out"
+  for unit in airspace.service airspace-jobs.service; do
+    sed "s|%h|$work/verify|" "$pkg/$unit" >"$work/verify/$unit"
+  done
+  if ! verify_out=$(systemd-analyze --user verify "$work/verify/airspace.service" \
+    "$work/verify/airspace-jobs.service" 2>&1); then
+    fail "systemd-analyze rejected a unit: $verify_out"
   fi
   if [ -n "$verify_out" ]; then
-    fail "systemd-analyze warned about the unit: $verify_out"
+    fail "systemd-analyze warned about a unit: $verify_out"
   fi
 fi
 

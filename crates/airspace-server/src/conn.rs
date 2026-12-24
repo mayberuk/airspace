@@ -6,8 +6,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use airspace_proto::{
-    GateFinishedSummary, LedgerRecordRef, MAX_LINE_BYTES, Message, Outcome, Request, Response,
-    Severity, TruncatedGateResult, read_line, server_hello, write_line,
+    GateFinishedSummary, LedgerRecordRef, MAX_LINE_BYTES, Message, Outcome, Request, RequestFrame,
+    Response, ServerFacts, Severity, TruncatedGateResult, read_frame, server_hello_with,
+    write_line,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
@@ -20,6 +21,9 @@ use crate::fds::recv_with_fds;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const HANGUP_CHECK: Duration = Duration::from_millis(50);
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+// A client sends an option only when `hello` lists it, so a name belongs here once the daemon
+// acts on that option.
+pub(crate) const SUPPORTED_OPTIONS: &[&str] = &[];
 
 struct Conn {
     stream: UnixStream,
@@ -27,7 +31,13 @@ struct Conn {
     fds: Option<[OwnedFd; 3]>,
 }
 
-pub(crate) fn serve(stream: UnixStream, handle: &EngineHandle, peer_uid: u32, ledger: &Path) {
+pub(crate) fn serve(
+    stream: UnixStream,
+    handle: &EngineHandle,
+    peer_uid: u32,
+    ledger: &Path,
+    facts: &ServerFacts,
+) {
     let mut conn = Conn {
         stream,
         pending: Vec::new(),
@@ -46,21 +56,25 @@ pub(crate) fn serve(stream: UnixStream, handle: &EngineHandle, peer_uid: u32, le
     let Some(hello) = conn.read_or_refuse() else {
         return;
     };
-    let Message::Request(Request::Hello { proto, .. }) = hello else {
+    let Message::Request(Request::Hello { proto, .. }) = hello.message else {
         let _ = conn.send(&error_message("bad_request", "expected hello"));
         return;
     };
-    let reply = server_hello(proto, SERVER_VERSION, std::process::id());
+    let reply = server_hello_with(proto, SERVER_VERSION, std::process::id(), facts.clone());
     let skew = matches!(reply, Message::Response(Response::Error { .. }));
     if conn.send(&reply).is_err() || skew {
         return;
     }
-    let Some(request) = conn.read_or_refuse() else {
+    let Some(RequestFrame {
+        message: request,
+        options,
+    }) = conn.read_or_refuse()
+    else {
         return;
     };
     let submission =
         matches!(&request, Message::Request(request) if request.submission_token().is_some());
-    let dispatched = match handle.dispatch_with(Caller::Local, request, conn.fds.take()) {
+    let dispatched = match handle.dispatch_with(Caller::Local, request, options, conn.fds.take()) {
         Ok(dispatched) => dispatched,
         Err(error) => {
             let _ = conn.send(&error_message(
@@ -85,9 +99,24 @@ pub(crate) fn serve(stream: UnixStream, handle: &EngineHandle, peer_uid: u32, le
 }
 
 impl Conn {
-    fn read_or_refuse(&mut self) -> Option<Message> {
+    fn read_or_refuse(&mut self) -> Option<RequestFrame> {
         match self.read_message() {
-            Ok(message) => message,
+            Ok(frame) => {
+                let frame = frame?;
+                let mut unsupported = frame.options.set_names();
+                unsupported.retain(|name| !SUPPORTED_OPTIONS.contains(&name.as_str()));
+                if unsupported.is_empty() {
+                    return Some(frame);
+                }
+                let _ = self.send(&error_message(
+                    "bad_request",
+                    format!(
+                        "the daemon does not support the option {}",
+                        unsupported.join(", ")
+                    ),
+                ));
+                None
+            }
             Err(error) if error.kind() == ErrorKind::InvalidData => {
                 let _ = self.send(&error_message("bad_request", error.to_string()));
                 None
@@ -96,11 +125,11 @@ impl Conn {
         }
     }
 
-    fn read_message(&mut self) -> io::Result<Option<Message>> {
+    fn read_message(&mut self) -> io::Result<Option<RequestFrame>> {
         loop {
             if let Some(end) = self.pending.iter().position(|&byte| byte == b'\n') {
                 let line: Vec<u8> = self.pending.drain(..=end).collect();
-                return read_line(&mut line.as_slice());
+                return read_frame(&mut line.as_slice());
             }
             if self.pending.len() >= MAX_LINE_BYTES {
                 return Err(io::Error::new(

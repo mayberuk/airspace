@@ -42,6 +42,10 @@ run cargo build --release --locked --manifest-path "$root/Cargo.toml" -p aspc -p
 run install -D -m 0755 "$release/aspc" "$bindir/aspc"
 run install -D -m 0755 "$release/airspaced" "$bindir/airspaced"
 run install -D -m 0644 "$root/packaging/airspace.service" "$unitdir/airspace.service"
+# Running jobs live in this unit, so a changed file could only take effect at the next boot.
+if [ ! -e "$unitdir/airspace-jobs.service" ]; then
+  run install -D -m 0644 "$root/packaging/airspace-jobs.service" "$unitdir/airspace-jobs.service"
+fi
 run systemctl --user daemon-reload
 if [ "$enable" -eq 1 ]; then
   run systemctl --user enable --now airspace.service

@@ -1,8 +1,55 @@
 mod sim_support;
 
-use airspace_host::{CgroupSupport, Controllers, StartToken};
-use airspace_proto::{EnforcementState, Outcome};
+use std::fs;
+use std::os::unix::net::UnixListener;
+
+use airspace_host::fake::{FakeSpawn, fake_holder_id};
+use airspace_host::{
+    CgroupSupport, Controllers, HolderId, HolderState, LeafSettings, Signal, StartToken,
+};
+use airspace_proto::{EnforcementState, Guard, Outcome};
+use serde_json::json;
 use sim_support::{Sim, outcome};
+
+const DELEGATED: CgroupSupport = CgroupSupport {
+    controllers: Controllers {
+        cpu: true,
+        memory: true,
+        pids: true,
+    },
+    can_create_child: true,
+};
+const ENFORCED: &str = "[enforcement]\nconflicts = []\n";
+const ADVISORY: &str = "[enforcement]\nmode = 'advisory'\nconflicts = []\n";
+/// A setup, one step and a teardown.
+const WITH_HOOKS: &str = "version = 1\n[resources.db]\nsetup = 'make {name}'\n\
+     teardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\n\
+     default = ['unit']\n";
+
+fn recorded_group() -> serde_json::Value {
+    json!({
+        "path": "/fake-cgroup/airspace-jobs.service",
+        "inode": 4242,
+        "invocation": "fake-invocation",
+    })
+}
+
+/// The command's leaf, after checking that its shim went to the group for shims.
+fn placed(sim: &Sim, spawn: &FakeSpawn) -> String {
+    let groups = sim.groups.as_ref().unwrap();
+    assert!(groups.is_shims_group(spawn.shim_procs.as_ref().unwrap()));
+    let leaf = spawn.cgroup_procs.as_ref().unwrap();
+    assert!(!groups.is_shims_group(leaf));
+    groups.leaf_of(leaf).unwrap()
+}
+
+fn start_record(sim: &Sim) -> serde_json::Value {
+    sim.rows("ledger.jsonl")
+        .into_iter()
+        .map(|row| row["rec"].clone())
+        .find(|record| record["type"] == "job_started")
+        .unwrap()
+}
 
 #[test]
 fn live_job_is_adopted_and_real_exit_is_delivered_once() {
@@ -297,4 +344,230 @@ fn restart_waits_for_running_setup_before_tearing_down_its_instance() {
     sim.finish(spawns[1].pid, 0);
     sim.tick(&mut engine, 1);
     assert_eq!(sim.spawner.spawns().len(), 2);
+}
+
+#[test]
+fn a_start_record_names_the_leaf_and_the_group_it_belongs_to() {
+    let sim = Sim::new(ENFORCED, Some(DELEGATED));
+    let mut engine = sim.open();
+    sim.tick(&mut engine, 1);
+    let (request, _) = sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    let spawn = &sim.spawner.spawns()[0];
+    let leaf = placed(&sim, spawn);
+    let job = &spawn.env["AIRSPACE_JOB_ID"];
+    assert_eq!(leaf, format!("req-{request}/{job}"));
+    let record = start_record(&sim);
+    assert_eq!(record["leaf"], json!(leaf));
+    assert_eq!(record["group"], recorded_group());
+}
+
+#[test]
+fn without_a_ready_holder_a_job_has_no_group_and_its_record_names_none() {
+    for holder in [
+        HolderState::Absent,
+        HolderState::NotActive,
+        HolderState::Unknown,
+        HolderState::Refused("another daemon already uses it".into()),
+    ] {
+        let sim = Sim::new(ENFORCED, Some(DELEGATED));
+        let groups = sim.groups.as_ref().unwrap();
+        groups.set_holder(holder.clone());
+        let mut engine = sim.open();
+        assert_eq!(
+            engine.status().enforcement.state,
+            EnforcementState::Advisory
+        );
+        sim.tick(&mut engine, 1);
+        let (_, events) = sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, 1);
+        let spawn = &sim.spawner.spawns()[0];
+        assert_eq!(
+            (&spawn.cgroup_procs, &spawn.shim_procs),
+            (&None, &None),
+            "{holder:?}"
+        );
+        assert!(groups.leaves().is_empty() && !groups.prepared());
+        let record = start_record(&sim);
+        assert_eq!(record["leaf"], json!(null));
+        assert_eq!(record.get("group"), None);
+        sim.finish(1000, 0);
+        sim.tick(&mut engine, 1);
+        assert_eq!(outcome(&events), (Outcome::Passed, 0));
+    }
+}
+
+/// Every command of a gate has its own leaf with a weight and without limits, although the machine
+/// has a memory ceiling for enforced jobs.
+fn assert_advisory_leaves(sim: &Sim, engine: &mut airspace_engine::Engine, reason: &str) {
+    let groups = sim.groups.as_ref().unwrap();
+    let earlier = sim.spawner.spawns().len();
+    sim.declaration(WITH_HOOKS);
+    let request = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    let events = engine.attach(request.clone(), None).unwrap();
+    let mut leaves = Vec::new();
+    // An idle instance is torn down after ten minutes.
+    for (command, wait) in [("make ", 1), ("unit", 1), ("drop ", 600_001)] {
+        sim.tick(engine, 1);
+        sim.tick(engine, wait);
+        let enforcement = engine.status().enforcement;
+        assert_eq!(enforcement.state, EnforcementState::Advisory);
+        assert!(enforcement.reason.contains(reason), "{enforcement:?}");
+        let spawn = sim.spawner.spawns()[earlier + leaves.len()].clone();
+        assert!(spawn.command.starts_with(command), "{}", spawn.command);
+        let leaf = placed(sim, &spawn);
+        assert_eq!(
+            groups.leaves().get(&leaf),
+            Some(&LeafSettings {
+                threads: 1,
+                memory: None
+            }),
+            "{command}"
+        );
+        leaves.push(leaf);
+        sim.finish(spawn.pid, 0);
+    }
+    sim.tick(engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Passed, 0));
+    let own = format!("req-{request}/");
+    assert!(leaves[..2].iter().all(|leaf| leaf.starts_with(&own)));
+    assert!(leaves[0] != leaves[1] && !leaves[2].starts_with(&own));
+    assert!(groups.leaves().is_empty());
+}
+
+#[test]
+fn with_a_ready_holder_an_advisory_job_set_in_the_config_has_a_leaf_without_limits() {
+    let sim = Sim::new(ADVISORY, Some(DELEGATED));
+    let groups = sim.groups.as_ref().unwrap();
+    groups.set_holder(HolderState::Ready(fake_holder_id()));
+    let mut engine = sim.open();
+    assert_advisory_leaves(&sim, &mut engine, "configured advisory");
+}
+
+#[test]
+fn with_a_ready_holder_a_job_beside_another_scheduler_has_a_leaf_without_limits() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("other.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let config = format!(
+        "[enforcement]\nconflicts = [{{name = 'other', socket = '{}'}}]\n",
+        socket.display()
+    );
+    let sim = Sim::new(&config, Some(DELEGATED));
+    let groups = sim.groups.as_ref().unwrap();
+    groups.set_holder(HolderState::Ready(fake_holder_id()));
+    let mut engine = sim.open();
+    assert_advisory_leaves(&sim, &mut engine, "conflicting scheduler other answers");
+}
+
+#[test]
+fn with_a_ready_holder_a_job_beside_older_advisory_jobs_has_a_leaf_without_limits() {
+    let config = "[enforcement]\nrecheck = '1ms'\nconflicts = []\n";
+    let sim = Sim::new(config, Some(DELEGATED));
+    let groups = sim.groups.as_ref().unwrap();
+    groups.set_holder(HolderState::NotActive);
+    let mut engine = sim.open();
+    sim.tick(&mut engine, 1);
+    sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.spawns()[0].cgroup_procs, None);
+    groups.set_holder(HolderState::Ready(fake_holder_id()));
+    sim.tick(&mut engine, 1);
+    assert_advisory_leaves(&sim, &mut engine, "waiting for running advisory jobs");
+}
+
+#[test]
+fn an_advisory_job_with_a_leaf_is_still_stopped_by_term_and_then_kill() {
+    let sim = Sim::new(
+        &format!("{ADVISORY}[stop]\ngrace = '10ms'\n"),
+        Some(DELEGATED),
+    );
+    let groups = sim.groups.as_ref().unwrap();
+    groups.set_holder(HolderState::Ready(fake_holder_id()));
+    let mut engine = sim.open();
+    sim.tick(&mut engine, 1);
+    let (id, _) = sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    assert_eq!(groups.leaves().len(), 1);
+    drop(engine);
+
+    let mut engine = sim.open();
+    engine.cancel(id).unwrap();
+    assert_eq!(sim.spawner.signals(), [(1000, Signal::TERM)]);
+    sim.tick(&mut engine, 10);
+    assert_eq!(
+        sim.spawner.signals(),
+        [(1000, Signal::TERM), (1000, Signal::KILL)]
+    );
+    assert_eq!(groups.kills(), [] as [String; 0]);
+}
+
+#[test]
+fn an_adopted_job_is_stopped_through_its_leaf_only_while_its_group_is_the_recorded_one() {
+    for (inode, same) in [(4242, true), (4243, false)] {
+        let sim = Sim::new(ENFORCED, Some(DELEGATED));
+        let groups = sim.groups.as_ref().unwrap();
+        let mut engine = sim.open();
+        sim.tick(&mut engine, 1);
+        let (id, _) = sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, 1);
+        let leaf = placed(&sim, &sim.spawner.spawns()[0]);
+        drop(engine);
+
+        groups.set_holder(HolderState::Ready(HolderId {
+            inode,
+            ..fake_holder_id()
+        }));
+        let mut engine = sim.open();
+        engine.cancel(id).unwrap();
+        if same {
+            assert_eq!(groups.kills(), [leaf]);
+            assert_eq!(sim.spawner.signals(), [] as [(u32, Signal); 0]);
+        } else {
+            assert_eq!(groups.kills(), [] as [String; 0]);
+            assert_eq!(sim.spawner.signals(), [(1000, Signal::TERM)]);
+        }
+    }
+}
+
+#[test]
+fn a_running_setup_keeps_its_group_across_a_restart() {
+    let sim = Sim::new(ENFORCED, Some(DELEGATED));
+    sim.declaration(WITH_HOOKS);
+    let groups = sim.groups.as_ref().unwrap();
+    let mut engine = sim.open();
+    engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.tick(&mut engine, 1);
+    let setup = sim.spawner.spawns()[0].clone();
+    let leaf = placed(&sim, &setup);
+    let name = setup.command.strip_prefix("make ").unwrap();
+    let mut records = Vec::new();
+    let mut folders = vec![sim.state.clone()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if let Ok(text) = fs::read_to_string(&path)
+                && let Ok(record) = serde_json::from_str::<serde_json::Value>(&text)
+                && record["leaf"] == json!(leaf)
+            {
+                records.push(record["group"].clone());
+            }
+        }
+    }
+    assert_eq!(records, [recorded_group()]);
+    drop(engine);
+
+    let mut engine = sim.open();
+    sim.tick(&mut engine, 1);
+    assert_eq!(groups.leaves().into_keys().collect::<Vec<_>>(), [leaf]);
+    sim.finish(setup.pid, 0);
+    sim.tick(&mut engine, 1);
+    let teardown = &sim.spawner.spawns()[1];
+    assert_eq!(teardown.command, format!("drop {name}"));
+    assert_eq!(
+        groups.leaves().into_keys().collect::<Vec<_>>(),
+        [placed(&sim, teardown)]
+    );
 }

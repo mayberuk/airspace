@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use airspace_engine::{CallerKind, Engine, EngineError, GateLint, HistorySource, Stdio};
 use airspace_model::RequestId;
-use airspace_proto::{Message, Request, Response, is_write, remote_allowed};
+use airspace_proto::{Message, Request, RequestOptions, Response, is_write, remote_allowed};
 use airspace_store::{read_or_mint_token, token_matches};
 
 use crate::ServeError;
@@ -52,6 +52,7 @@ enum Command {
     Serve {
         caller: CallerKind,
         request: Box<Request>,
+        options: RequestOptions,
         lint: Option<Result<GateLint, EngineError>>,
         stdio: Option<Stdio>,
         reply: Sender<Dispatched>,
@@ -102,6 +103,7 @@ fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool
                 Ok(Command::Serve {
                     caller,
                     request,
+                    options,
                     lint,
                     stdio,
                     reply,
@@ -112,7 +114,7 @@ fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool
                         } => Some(submission_token.clone()),
                         request => request.submission_token().map(str::to_owned),
                     };
-                    let dispatched = match serve(engine, caller, *request, stdio, lint) {
+                    let dispatched = match serve(engine, caller, *request, &options, stdio, lint) {
                         Ok((events, Some(id))) => {
                             generation += 1;
                             attachments.insert(id.clone(), generation);
@@ -164,6 +166,8 @@ fn serve(
     engine: &mut Engine,
     caller: CallerKind,
     request: Request,
+    // The connection refuses every option the daemon does not act on yet.
+    _options: &RequestOptions,
     stdio: Option<Stdio>,
     lint: Option<Result<GateLint, EngineError>>,
 ) -> Result<(Receiver<Message>, Option<RequestId>), EngineError> {
@@ -257,7 +261,8 @@ impl EngineHandle {
         request: Message,
         deadline: Instant,
     ) -> Result<Receiver<Message>, ServeError> {
-        let dispatched = self.dispatch_request(caller, request, None, Some(deadline))?;
+        let options = RequestOptions::default();
+        let dispatched = self.dispatch_request(caller, request, options, None, Some(deadline))?;
         if let Some(attachment) = dispatched.attachment {
             self.done(attachment);
         }
@@ -268,15 +273,17 @@ impl EngineHandle {
         &self,
         caller: Caller,
         request: Message,
+        options: RequestOptions,
         stdio: Option<Stdio>,
     ) -> Result<Dispatched, ServeError> {
-        self.dispatch_request(caller, request, stdio, None)
+        self.dispatch_request(caller, request, options, stdio, None)
     }
 
     fn dispatch_request(
         &self,
         caller: Caller,
         request: Message,
+        options: RequestOptions,
         stdio: Option<Stdio>,
         deadline: Option<Instant>,
     ) -> Result<Dispatched, ServeError> {
@@ -355,6 +362,7 @@ impl EngineHandle {
         self.send(Command::Serve {
             caller,
             request: Box::new(request),
+            options,
             lint,
             stdio,
             reply,

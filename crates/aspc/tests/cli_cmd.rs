@@ -251,19 +251,51 @@ fn hello_range_excluding_the_client_exits_78() {
     assert_eq!(stdout(&output), "");
 }
 
+fn own_commit() -> String {
+    let commit = airspace_build::COMMIT;
+    match commit.split_once('-') {
+        Some((hash, dirty)) => format!("{}-{dirty}", &hash[..8]),
+        None => commit
+            .get(..8)
+            .filter(|_| commit != "unknown")
+            .map_or_else(|| "commit unknown".into(), str::to_owned),
+    }
+}
+
+/// Answers `hello` as a daemon built from `commit` does; `None` is one that predates `server`.
+fn hello_from_build(
+    version: &'static str,
+    repro_env_guard: Option<bool>,
+    commit: Option<&'static str>,
+) -> Script {
+    script(move |peer| {
+        peer.line();
+        let mut reply = json!({"type": "hello", "proto": 1, "min_proto": 1,
+            "submission_tokens": true, "submission_fingerprints": true,
+            "server_version": version, "pid": 4242});
+        if let Some(flag) = repro_env_guard {
+            reply["repro_env_guard"] = json!(flag);
+        }
+        if let Some(commit) = commit {
+            reply["server"] = json!({"commit": commit});
+        }
+        peer.send(&reply);
+    })
+}
+
+const OTHER_COMMIT: &str = "1111111122222222222222222222222222222222-dirty";
+
 #[test]
 fn version_json_reports_the_daemons_repro_env_guard() {
     let same = env!("CARGO_PKG_VERSION");
     // A daemon built before the flag can report the client's own version.
-    for (version, hello_flag, expected) in [
-        ("0.0.9", Some(true), true),
-        ("0.0.9", None, false),
-        (same, Some(true), true),
-        (same, None, false),
+    for (version, hello_flag, commit, expected) in [
+        ("0.0.9", Some(true), None, true),
+        ("0.0.9", None, None, false),
+        (same, Some(true), Some(OTHER_COMMIT), true),
+        (same, None, None, false),
     ] {
-        let daemon = Daemon::start(vec![script(move |peer| {
-            peer.hello_with_repro_env_guard(version, hello_flag);
-        })]);
+        let daemon = Daemon::start(vec![hello_from_build(version, hello_flag, commit)]);
         let output = daemon.aspc(&["version", "--json", "--no-local"]);
         assert_eq!(
             output.status.code(),
@@ -275,7 +307,8 @@ fn version_json_reports_the_daemons_repro_env_guard() {
         assert_eq!(
             printed,
             json!({"type": "version", "client_version": env!("CARGO_PKG_VERSION"), "proto": 1,
-                "server_version": version, "server_pid": 4242, "repro_env_guard": expected}),
+                "commit": airspace_build::COMMIT, "server_version": version,
+                "server_commit": commit, "server_pid": 4242, "repro_env_guard": expected}),
             "daemon {version}, hello flag: {hello_flag:?}"
         );
     }
@@ -283,10 +316,51 @@ fn version_json_reports_the_daemons_repro_env_guard() {
 
 #[test]
 fn version_human_reports_the_daemons_repro_env_guard() {
-    for (hello_flag, expected) in [(Some(true), "yes"), (None, "not advertised")] {
-        let daemon = Daemon::start(vec![script(move |peer| {
-            peer.hello_with_repro_env_guard("0.0.9", hello_flag);
-        })]);
+    let same = env!("CARGO_PKG_VERSION");
+    let differs = "note: the daemon is a different build from this client\n";
+    for (version, hello_flag, commit, shown, note, expected) in [
+        (
+            "0.0.9",
+            Some(true),
+            None,
+            "commit unknown".to_owned(),
+            differs,
+            "yes",
+        ),
+        (
+            "0.0.9",
+            None,
+            None,
+            "commit unknown".to_owned(),
+            differs,
+            "not advertised",
+        ),
+        (
+            same,
+            None,
+            None,
+            "commit unknown".to_owned(),
+            "",
+            "not advertised",
+        ),
+        (
+            same,
+            None,
+            Some(airspace_build::COMMIT),
+            own_commit(),
+            "",
+            "not advertised",
+        ),
+        (
+            same,
+            None,
+            Some(OTHER_COMMIT),
+            "11111111-dirty".to_owned(),
+            differs,
+            "not advertised",
+        ),
+    ] {
+        let daemon = Daemon::start(vec![hello_from_build(version, hello_flag, commit)]);
         let output = daemon.aspc(&["version", "--no-local"]);
         assert_eq!(
             output.status.code(),
@@ -297,10 +371,10 @@ fn version_human_reports_the_daemons_repro_env_guard() {
         assert_eq!(
             stdout(&output),
             format!(
-                "aspc {} · protocol 1\ndaemon 0.0.9 · pid 4242\nrepro refuses a missing environment: {expected}\n",
-                env!("CARGO_PKG_VERSION")
+                "aspc {same} ({}) · protocol 1\ndaemon {version} ({shown}) · pid 4242\n{note}repro refuses a missing environment: {expected}\n",
+                own_commit()
             ),
-            "hello flag: {hello_flag:?}"
+            "daemon {version} {commit:?}"
         );
     }
 }

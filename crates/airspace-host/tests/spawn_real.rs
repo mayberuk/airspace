@@ -1,9 +1,13 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
+use std::io::IoSliceMut;
+use std::mem::MaybeUninit;
 use std::net::TcpListener;
 use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,6 +17,7 @@ use airspace_host::{
 };
 use airspace_model::CpuList;
 use jiff::Timestamp;
+use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
 
 const SHIM_MARKER: &str = "__shim";
 
@@ -73,6 +78,7 @@ impl Job {
             exit_file: self.exit_file(),
             affinity: None,
             cgroup_procs: None,
+            shim_procs: None,
         }
     }
 
@@ -308,26 +314,182 @@ fn an_empty_affinity_is_refused_before_anything_starts() {
     assert!(!job.log().exists());
 }
 
-#[test]
-fn cgroup_placement_writes_zero_to_the_procs_file_before_exec() {
-    let job = Job::new();
-    let procs = job.dir.path().join("cgroup.procs");
-    fs::write(&procs, "").unwrap();
-    let host = host();
-    let mut request = job.request("true");
-    request.cgroup_procs = Some(procs.clone());
-    host.spawn(request).unwrap();
-    assert_eq!(wait_exit(&host, &job.exit_file()).exit_code, Some(0));
-    assert_eq!(fs::read_to_string(&procs).unwrap(), "0");
+/// Stands in for a group's `cgroup.procs`: the kernel attaches the writer's pid to each message.
+struct Group {
+    written: UnixDatagram,
+    procs: Arc<OwnedFd>,
+}
+
+impl Group {
+    fn new() -> Self {
+        let (written, procs) = UnixDatagram::pair().unwrap();
+        written
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        rustix::net::sockopt::set_socket_passcred(&written, true).unwrap();
+        Self {
+            written,
+            procs: Arc::new(procs.into()),
+        }
+    }
+
+    /// The text of the next write and the pid that made it.
+    fn next(&self) -> (String, u32) {
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let mut bytes = [0; 64];
+        let received = recvmsg(
+            &self.written,
+            &mut [IoSliceMut::new(&mut bytes)],
+            &mut control,
+            RecvFlags::empty(),
+        )
+        .unwrap();
+        let pid = control
+            .drain()
+            .find_map(|message| match message {
+                RecvAncillaryMessage::ScmCredentials(writer) => Some(writer.pid),
+                _ => None,
+            })
+            .unwrap();
+        (
+            String::from_utf8(bytes[..received.bytes].to_vec()).unwrap(),
+            u32::try_from(pid.as_raw_nonzero().get()).unwrap(),
+        )
+    }
+
+    fn is_unused(&self) -> bool {
+        self.written.set_nonblocking(true).unwrap();
+        let empty = self.written.recv(&mut [0; 64]);
+        empty.is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock)
+    }
+}
+
+/// An open file every write to which fails, as for a group that was removed.
+fn broken_group() -> Arc<OwnedFd> {
+    Arc::new(
+        File::options()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+            .into(),
+    )
 }
 
 #[test]
-fn a_missing_procs_file_fails_the_spawn() {
+fn cgroup_placement_writes_zero_to_the_procs_file_before_exec() {
+    let (host, job) = (host(), Job::new());
+    let (shims, leaf) = (Group::new(), Group::new());
+    let mut request = job.request("echo shell=$$");
+    request.cgroup_procs = Some(Arc::clone(&leaf.procs));
+    request.shim_procs = Some(Arc::clone(&shims.procs));
+    let shim = host.spawn(request).unwrap().pid;
+    assert_eq!(wait_exit(&host, &job.exit_file()).exit_code, Some(0));
+
+    assert_eq!(shims.next(), ("0".to_owned(), shim));
+    let (text, command) = leaf.next();
+    assert_eq!(text, "0");
+    assert_ne!(command, shim);
+    let lines = job.log_lines();
+    assert!(lines.contains(&format!("shell={command}")), "{lines:?}");
+    assert!(shims.is_unused() && leaf.is_unused());
+}
+
+#[test]
+fn neither_the_running_command_nor_its_shim_keeps_a_group_open() {
+    let (host, job) = (host(), Job::new());
+    let [leaf, shims] = ["leaf.procs", "shims.procs"].map(|name| job.dir.path().join(name));
+    let open = |path: &Path| Some(Arc::new(OwnedFd::from(File::create(path).unwrap())));
+    let mut request = job.request("ls -l /proc/$$/fd /proc/$PPID/fd; echo listed");
+    request.cgroup_procs = open(&leaf);
+    request.shim_procs = open(&shims);
+    host.spawn(request).unwrap();
+    assert_eq!(wait_exit(&host, &job.exit_file()).exit_code, Some(0));
+    let lines = job.log_lines();
+    assert!(lines.contains(&"listed".to_owned()), "{lines:?}");
+    assert!(
+        lines.iter().any(|line| line.contains("job.log")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains(".procs")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_command_that_cannot_enter_its_group_does_not_run_and_is_recorded_as_125() {
+    let (host, job) = (host(), Job::new());
+    let shims = Group::new();
+    let mut request = job.request("echo ran; touch ran");
+    request.cgroup_procs = Some(broken_group());
+    request.shim_procs = Some(Arc::clone(&shims.procs));
+    host.spawn(request).unwrap();
+    let record = wait_exit(&host, &job.exit_file());
+    assert_eq!((record.exit_code, record.signal), (Some(125), None));
+    assert!(!job.dir.path().join("ran").exists());
+    let lines = job.log_lines();
+    assert!(!lines.contains(&"ran".to_owned()), "{lines:?}");
+    assert!(
+        lines.contains(
+            &"airspace shim: cannot start /bin/sh in the command's group: No space left on device \
+              (os error 28)"
+                .to_owned()
+        ),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_shim_that_cannot_enter_its_group_fails_the_spawn() {
     let job = Job::new();
-    let mut request = job.request("true");
-    request.cgroup_procs = Some(job.dir.path().join("absent/cgroup.procs"));
+    let leaf = Group::new();
+    let mut request = job.request("touch ran");
+    request.cgroup_procs = Some(Arc::clone(&leaf.procs));
+    request.shim_procs = Some(broken_group());
     assert!(matches!(host().spawn(request), Err(HostError::Io { .. })));
-    assert!(!job.log().exists());
+    assert!(leaf.is_unused());
+    assert!(!job.dir.path().join("ran").exists());
+    assert!(!job.exit_file().exists());
+}
+
+#[test]
+fn without_a_group_for_the_command_the_shim_stays_out_of_the_shims_group() {
+    let (host, job) = (host(), Job::new());
+    let shims = Group::new();
+    let mut request = job.request("true");
+    request.shim_procs = Some(Arc::clone(&shims.procs));
+    host.spawn(request).unwrap();
+    assert_eq!(wait_exit(&host, &job.exit_file()).exit_code, Some(0));
+    assert!(shims.is_unused());
+}
+
+#[test]
+fn a_shim_handed_an_unusable_descriptor_number_never_runs_the_command() {
+    let job = Job::new();
+    let ran = job.dir.path().join("ran");
+    let command = format!("touch {}", ran.display());
+    let shim = |group: &str| {
+        airspace_host::shim_main([
+            OsString::from(group),
+            job.exit_file().into(),
+            command.clone().into(),
+        ])
+    };
+    for not_a_number in [
+        "--group-fd=",
+        "--group-fd=x",
+        "--group-fd=1",
+        "--group-fd=-3",
+    ] {
+        assert_eq!(shim(not_a_number), 64, "{not_a_number}");
+        assert!(!job.exit_file().exists());
+    }
+    // Above any descriptor this process can have open.
+    assert_eq!(shim("--group-fd=2000000000"), 125);
+    let record = host().read_exit(&job.exit_file()).unwrap().unwrap();
+    assert_eq!((record.exit_code, record.signal), (Some(125), None));
+    assert!(!ran.exists());
 }
 
 #[test]

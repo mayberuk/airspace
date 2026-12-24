@@ -4,14 +4,16 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 #[cfg(target_os = "linux")]
-use std::{fs, io::ErrorKind, path::Path, sync::Arc};
+use std::{fs, io::ErrorKind, sync::Arc};
 
 #[cfg(target_os = "linux")]
 use airspace_decl::GoList;
 #[cfg(target_os = "linux")]
 use airspace_engine::{Engine, EngineDeps, EngineError};
 #[cfg(target_os = "linux")]
-use airspace_host::{CgroupFs, Cgroups, HostProbe as _, LinuxHost, SystemClock};
+use airspace_host::{
+    Cgroups, HolderGroups, HostProbe as _, LinuxHost, SystemClock, Systemctl, own_service,
+};
 #[cfg(target_os = "linux")]
 use airspace_model::{MachineConfig, WallIds, resolve_state_dir};
 #[cfg(target_os = "linux")]
@@ -166,7 +168,7 @@ fn run(flags: Flags) -> Result<(), Failure> {
         config,
         clock: Arc::new(SystemClock::new()),
         host: host.clone(),
-        cgroups: own_cgroup().map(|root| Arc::new(CgroupFs::new(root)) as Arc<dyn Cgroups>),
+        cgroups: job_groups(),
         spawner: host.clone(),
         ports: host,
         ids: Arc::new(WallIds),
@@ -212,9 +214,17 @@ fn home() -> PathBuf {
     env_path("HOME").unwrap_or_default()
 }
 
+/// The groups for jobs in the holder unit beside this service, never in the service's own group:
+/// systemd cannot start a unit again while its own group has controllers enabled for children.
 #[cfg(target_os = "linux")]
-fn own_cgroup() -> Option<PathBuf> {
-    let text = fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = text.lines().find_map(|line| line.strip_prefix("0::"))?;
-    Some(Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')))
+fn job_groups() -> Option<Arc<dyn Cgroups>> {
+    let unit = own_service(&fs::read_to_string("/proc/self/cgroup").ok()?)?;
+    let runtime = env_path("XDG_RUNTIME_DIR")
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", airspace_host::user_id())));
+    Some(Arc::new(HolderGroups::for_service(
+        &unit,
+        std::process::id(),
+        &runtime,
+        Arc::new(Systemctl::default()),
+    )))
 }

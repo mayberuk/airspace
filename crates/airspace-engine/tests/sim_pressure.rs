@@ -1,6 +1,6 @@
 mod sim_support;
 
-use airspace_host::{SessionUsage, Signal, StartToken};
+use airspace_host::{ExitRecord, SessionUsage, Signal, StartToken};
 use airspace_model::PressureLine;
 use airspace_proto::{Outcome, PressureState};
 use sim_support::{GIB, Sim, outcome};
@@ -204,7 +204,17 @@ fn cgroup_pressure_kills_one_rerunnable_shard_and_requeues_it() {
         sim.spawner.signals(),
         [] as [(u32, airspace_host::Signal); 0]
     );
-    sim.finish(1000, 137);
+    // The shim outlives its command's group and records the signal that ended the command.
+    assert!(sim.spawner.finish(
+        1000,
+        ExitRecord {
+            exit_code: None,
+            signal: Some(Signal::KILL.as_raw()),
+            ended_at: sim_support::EPOCH.parse().unwrap(),
+            max_rss_kib: 128,
+        }
+    ));
+    sim.host.set_start_token(1000, None);
     sim.host.set_snapshot(Sim::snapshot(0, 16 * GIB));
     sim.tick(&mut engine, 100);
     sim.tick(&mut engine, 100);

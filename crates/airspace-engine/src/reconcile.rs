@@ -9,6 +9,7 @@ use airspace_model::{JobId, JobSpec, RequestId, StartsHold, ThreadsHold};
 use airspace_proto::{Outcome, WaitRecord};
 use airspace_provision::InstanceRecord;
 use airspace_sched::{Candidate, Holder, ResourceKey, ResourceKind};
+use airspace_store::ledger::JobGroup;
 use airspace_store::{LedgerRecord, RequestResult, RunManifest};
 use jiff::Timestamp;
 
@@ -113,6 +114,7 @@ impl Engine {
             self.replay_record(record, &mut replay, unreadable_runs)?;
         }
         self.replaying = false;
+        self.adopt_running_groups();
         self.restore_live_leases()?;
         self.restore_instances(replay.instances)?;
         self.restore_pending(replay.ready)?;
@@ -168,6 +170,7 @@ impl Engine {
                 pid,
                 start_token,
                 leaf,
+                group,
             } => {
                 if self.jobs.contains_key(&job) {
                     self.restore_start(
@@ -178,7 +181,7 @@ impl Engine {
                             boot_id: start_token.boot_id,
                             starttime: start_token.starttime,
                         },
-                        leaf,
+                        leaf.zip(group),
                     )?;
                 }
             }
@@ -328,13 +331,15 @@ impl Engine {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        let process = Running {
+        let mut process = Running {
             pid: record.pid,
             token: StartToken {
                 boot_id: record.token.boot_id,
                 starttime: record.token.starttime,
             },
-            leaf: record.leaf.filter(|name| safe_component(name)),
+            leaf: record.leaf,
+            group: record.group,
+            advisory: record.advisory,
             exit: record.exit,
             started: record.started,
             resident: 0,
@@ -344,12 +349,31 @@ impl Engine {
             oom_kills: 0,
             limit_ooms: 0,
         };
+        self.adopt_group(&mut process);
         if self.deps.spawner.read_exit(&process.exit)?.is_none() && self.same_process(&process)? {
             self.recovered_setups.insert(instance.to_owned(), process);
         } else if let Some(leaf) = process.leaf {
             self.retire_leaf(leaf);
         }
         Ok(())
+    }
+
+    /// A leaf whose group is gone counts as no leaf, so the job is followed by its session instead.
+    fn adopt_group(&self, process: &mut Running) {
+        if let Some(leaf) = process.leaf.take()
+            && self.adopt_leaf(&leaf, process.group.as_ref())
+        {
+            process.leaf = Some(leaf);
+        }
+    }
+
+    /// After the whole replay, so that finished jobs from the ledger open no group.
+    fn adopt_running_groups(&mut self) {
+        let mut jobs = std::mem::take(&mut self.jobs);
+        for process in jobs.values_mut().filter_map(|job| job.running.as_mut()) {
+            self.adopt_group(process);
+        }
+        self.jobs = jobs;
     }
 
     fn restore_pending(
@@ -407,10 +431,8 @@ impl Engine {
                     Some(exit) => Some(exit),
                     None => self.deps.spawner.read_exit(&process.exit)?,
                 };
-                let failure = match exit {
-                    Some(_) => None,
-                    None => self.read_unwatched_group(&id),
-                };
+                let unreadable = self.read_unwatched_group(&id);
+                let failure = unreadable.filter(|_| exit.is_none());
                 self.finish_process(&id, exit.as_ref(), failure)?;
             }
         }
@@ -550,7 +572,7 @@ impl Engine {
         ts: Timestamp,
         pid: u32,
         token: StartToken,
-        leaf: Option<PathBuf>,
+        placed: Option<(PathBuf, JobGroup)>,
     ) -> Result<(), EngineError> {
         let job = &self.jobs[id];
         let dir = self.run_dir(&job.spec.request);
@@ -569,16 +591,15 @@ impl Engine {
         job.estimate_ms = record.as_ref().and_then(|record| record.estimate_ms);
         job.cap = record.as_ref().and_then(|record| record.cap);
         job.ceiling = record.as_ref().and_then(|record| record.ceiling);
+        let advisory = record.as_ref().is_some_and(|record| record.advisory);
+        let (leaf, group) = placed.unzip();
         job.restore_instances(record.map_or_else(Vec::new, |record| record.instances));
         job.running = Some(Running {
             pid,
             token,
-            leaf: leaf.and_then(|path| {
-                path.file_name()?
-                    .to_str()
-                    .filter(|name| safe_component(name))
-                    .map(str::to_owned)
-            }),
+            leaf: leaf.and_then(|path| path.into_os_string().into_string().ok()),
+            group,
+            advisory,
             exit: dir.join(format!("{id}.exit.json")),
             started: ts,
             resident: 0,

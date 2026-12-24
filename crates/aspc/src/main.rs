@@ -7,6 +7,7 @@ mod hook;
 mod interrupt;
 mod lint_cmd;
 mod local;
+mod output;
 mod profile_cmd;
 mod render;
 mod report_cmd;
@@ -37,6 +38,8 @@ use airspace_term::{Level, render_guard, render_progress};
 use clap::Parser as _;
 use clap::error::ErrorKind;
 use serde::Serialize;
+
+use output::{print_following, print_out};
 
 use crate::cli::{Cli, Command as Verb, GateArgs, GuardArg, HookCommand, PrintLogs, RunArgs};
 use crate::client::{Conn, Connect, Recovery};
@@ -130,10 +133,7 @@ impl Ctx {
     }
 
     pub fn print_json(&self, value: &impl Serialize) -> Result<(), Failure> {
-        let text = serde_json::to_string(value)
-            .map_err(|error| Failure::new(ExitCode::Internal, error.to_string()))?;
-        println!("{text}");
-        Ok(())
+        print_out(&json_line(value)?)
     }
 
     /// The repository a verb acts on: `--repo`, else the nearest ancestor holding
@@ -323,7 +323,7 @@ fn cancel(ctx: &Ctx, id: String) -> Done {
     if ctx.json {
         ctx.print_json(&response)?;
     } else if let Response::Applied { detail, .. } = &response {
-        println!("{detail}");
+        print_out(detail)?;
     }
     Ok(ExitCode::Success)
 }
@@ -508,6 +508,11 @@ impl Follow {
     }
 }
 
+fn json_line(value: &impl Serialize) -> Result<String, Failure> {
+    serde_json::to_string(value)
+        .map_err(|error| Failure::new(ExitCode::Internal, error.to_string()))
+}
+
 /// Follows one request's event stream to its terminal event, printing progress, and maps
 /// the result to the exit code of the verb that submitted it.
 fn follow(
@@ -607,7 +612,7 @@ fn follow(
             }
             event => {
                 if ctx.json && json_events && is_gate_event(&event) {
-                    ctx.print_json(&event).map_err(unconfirmed)?;
+                    print_following(&json_line(&event).map_err(unconfirmed)?);
                 }
                 if let Some(line) = render_progress(&event, ctx.err_level) {
                     eprintln!("{line}");
@@ -650,7 +655,7 @@ fn finish_run(result: &RunResult, report: Option<&Path>) -> Done {
         write_report(path, result)?;
     }
     if result.outcome == Outcome::Queued {
-        println!("{}", result.id);
+        print_following(&result.id);
     }
     Ok(run_exit(result.outcome, result.exit_code))
 }
@@ -727,14 +732,14 @@ fn finish_gate(
         eprintln!("{line}");
     }
     if ctx.json {
-        ctx.print_json(&result)?;
+        print_following(&json_line(&result)?);
     }
     if let Some(path) = &options.report {
         write_report(path, &result)?;
     }
     let code = gate_exit(&result, options.prove.is_some());
     if code == ExitCode::Queued && !ctx.json {
-        println!("{}", result.id);
+        print_following(&result.id);
     }
     Ok(code)
 }
@@ -745,14 +750,14 @@ fn finish_gate_summary(ctx: &Ctx, result: &TruncatedGateResult, options: &Follow
         result.ledger_record.id, result.ledger_record.path,
     );
     if ctx.json {
-        ctx.print_json(result)?;
+        print_following(&json_line(result)?);
     }
     if let Some(path) = &options.report {
         write_report(path, result)?;
     }
     let code = gate_exit(&result.summary, options.prove.is_some());
     if code == ExitCode::Queued && !ctx.json {
-        println!("{}", result.summary.id);
+        print_following(&result.summary.id);
     }
     Ok(code)
 }

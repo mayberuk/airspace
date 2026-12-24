@@ -1,6 +1,8 @@
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::os::fd::{BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,6 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use jiff::Timestamp;
+use rustix::io::FdFlags;
 
 use crate::LinuxHost;
 use crate::procfs::ProcFs;
@@ -18,43 +21,73 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const EXIT_SPAWN_FAILED: i32 = 125;
 const EXIT_USAGE: i32 = 64;
 const EXIT_INTERNAL: i32 = 70;
+const GROUP_ARG: &str = "--group-fd=";
+const USAGE: &str = "usage: __shim [--group-fd=N] EXIT_FILE COMMAND";
 
 pub fn stop_marker(exit_file: &Path) -> PathBuf {
     exit_file.with_extension("stop")
 }
 
-/// Body of the hidden `__shim EXIT_FILE COMMAND` subcommand; `args` follow `__shim`. Runs
-/// `COMMAND` under `/bin/sh -c`, waits for it, writes its [`ExitRecord`] to `EXIT_FILE` and
-/// returns the status the shim process should exit with.
+/// Tells the shim which inherited descriptor is the `cgroup.procs` of its command's group.
+pub(crate) fn group_arg(procs: RawFd) -> String {
+    format!("{GROUP_ARG}{procs}")
+}
+
+/// Body of the hidden `__shim [--group-fd=N] EXIT_FILE COMMAND` subcommand; `args` follow `__shim`.
+/// Runs `COMMAND` under `/bin/sh -c` in the group that descriptor `N` opens, waits for it, writes
+/// its [`ExitRecord`] to `EXIT_FILE` and returns the status the shim process should exit with.
 pub fn shim_main<I>(args: I) -> i32
 where
     I: IntoIterator<Item = OsString>,
 {
-    let mut args = args.into_iter();
-    let (Some(exit_file), Some(command), None) = (args.next(), args.next(), args.next()) else {
-        eprintln!("usage: __shim EXIT_FILE COMMAND");
+    let mut args = args.into_iter().peekable();
+    let group = args
+        .next_if(|arg| arg.as_bytes().starts_with(GROUP_ARG.as_bytes()))
+        .map(|arg| {
+            arg.to_str()
+                .and_then(|arg| arg.strip_prefix(GROUP_ARG))
+                .and_then(|number| number.parse::<RawFd>().ok())
+                .filter(|number| *number > 2)
+        });
+    let (group, Some(exit_file), Some(command), None) =
+        (group, args.next(), args.next(), args.next())
+    else {
+        eprintln!("{USAGE}");
         return EXIT_USAGE;
     };
     let exit_file = PathBuf::from(exit_file);
+    let group = match group {
+        None => None,
+        Some(None) => {
+            eprintln!("{USAGE}");
+            return EXIT_USAGE;
+        }
+        Some(Some(number)) => match inherited(number) {
+            Ok(procs) => Some(procs),
+            Err(err) => return not_started(&exit_file, "cannot use the command's group", &err),
+        },
+    };
 
     // The command gets its own process group so a signal sent to the session's job groups
     // spares the shim, which must outlive the command to record how it ended.
-    let spawned = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(&command)
-        .process_group(0)
-        .spawn();
+    let mut shell = Command::new("/bin/sh");
+    shell.arg("-c").arg(&command).process_group(0);
+    let placed = group.is_some();
+    if let Some(procs) = group {
+        place_in_group(&mut shell, procs);
+    }
+    let spawned = shell.spawn();
+    // Holds the shim's last copy of the group's descriptor.
+    drop(shell);
     let mut child = match spawned {
         Ok(child) => child,
         Err(err) => {
-            eprintln!("airspace shim: cannot start /bin/sh: {err}");
-            let record = ExitRecord {
-                exit_code: Some(EXIT_SPAWN_FAILED),
-                signal: None,
-                ended_at: Timestamp::now(),
-                max_rss_kib: 0,
+            let what = if placed {
+                "cannot start /bin/sh in the command's group"
+            } else {
+                "cannot start /bin/sh"
             };
-            return finish(&exit_file, &record, EXIT_SPAWN_FAILED);
+            return not_started(&exit_file, what, &err);
         }
     };
 
@@ -90,6 +123,39 @@ where
         .or(record.signal.map(|signal| 128 + signal))
         .unwrap_or(EXIT_INTERNAL);
     finish(&exit_file, &record, code)
+}
+
+/// Takes over a descriptor the spawner left open for this process, and keeps it from the command.
+#[allow(unsafe_code)]
+fn inherited(number: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: borrowed only to ask the kernel whether the number is open.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(number) };
+    rustix::io::fcntl_setfd(borrowed, FdFlags::CLOEXEC)?;
+    // SAFETY: the call above proved it open, and the spawner passed it for the shim alone to own.
+    Ok(unsafe { OwnedFd::from_raw_fd(number) })
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn place_in_group(command: &mut Command, procs: OwnedFd) {
+    // SAFETY: the closure runs in the forked child before exec and makes one raw write to a
+    // descriptor opened before the fork; it never allocates.
+    unsafe {
+        command.pre_exec(move || {
+            rustix::io::write(&procs, b"0")?;
+            Ok(())
+        });
+    }
+}
+
+fn not_started(exit_file: &Path, what: &str, err: &io::Error) -> i32 {
+    eprintln!("airspace shim: {what}: {err}");
+    let record = ExitRecord {
+        exit_code: Some(EXIT_SPAWN_FAILED),
+        signal: None,
+        ended_at: Timestamp::now(),
+        max_rss_kib: 0,
+    };
+    finish(exit_file, &record, EXIT_SPAWN_FAILED)
 }
 
 fn finish(exit_file: &Path, record: &ExitRecord, code: i32) -> i32 {

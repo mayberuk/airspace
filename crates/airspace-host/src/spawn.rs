@@ -2,20 +2,22 @@ use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use airspace_model::CpuList;
-use rustix::fs::{Mode, OFlags};
+use rustix::io::FdFlags;
 use rustix::process::Pid;
 #[cfg(target_os = "linux")]
 use rustix::thread::CpuSet;
 
 use crate::LinuxHost;
+use crate::shim::group_arg;
 use crate::traits::{
     ExitRecord, HostError, HostProbe, JobStdio, PortProbe, Signal, SpawnRequest, Spawned, Spawner,
 };
@@ -31,24 +33,20 @@ impl Spawner for LinuxHost {
             exit_file,
             affinity,
             cgroup_procs,
+            shim_procs,
         } = request;
         #[cfg(target_os = "linux")]
         let cpu_set = affinity.as_ref().map(cpu_set_for).transpose()?;
         #[cfg(not(target_os = "linux"))]
         let _ = affinity;
-        let procs = cgroup_procs
-            .as_deref()
-            .map(|path| {
-                let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-                rustix::fs::open(path, flags, Mode::empty())
-                    .map_err(|err| HostError::io(path, err.into()))
-            })
-            .transpose()?;
         let (stdin, stdout, stderr) = job_stdio(stdio)?;
 
         let mut command_line = Command::new(&self.shim.program);
+        command_line.args(&self.shim.args);
+        if let Some(procs) = &cgroup_procs {
+            command_line.arg(group_arg(procs.as_raw_fd()));
+        }
         command_line
-            .args(&self.shim.args)
             .arg(&exit_file)
             .arg(&command)
             .current_dir(&cwd)
@@ -61,7 +59,8 @@ impl Spawner for LinuxHost {
             &mut command_line,
             #[cfg(target_os = "linux")]
             cpu_set,
-            procs,
+            shim_procs.filter(|_| cgroup_procs.is_some()),
+            cgroup_procs,
         );
         let child = command_line
             .spawn()
@@ -169,15 +168,20 @@ fn job_stdio(stdio: JobStdio) -> Result<(Stdio, Stdio, Stdio), HostError> {
 fn place_in_session(
     command: &mut Command,
     #[cfg(target_os = "linux")] cpu_set: Option<CpuSet>,
-    procs: Option<OwnedFd>,
+    shim_procs: Option<Arc<OwnedFd>>,
+    command_procs: Option<Arc<OwnedFd>>,
 ) {
     // SAFETY: the closure runs in the forked child before exec, where only async-signal-safe
     // work is allowed: it makes raw system calls on values built before the fork and never
     // allocates (errno converts to io::Error without allocation).
     unsafe {
         command.pre_exec(move || {
-            if let Some(fd) = &procs {
+            if let Some(fd) = &shim_procs {
                 rustix::io::write(fd, b"0")?;
+            }
+            // Only this child may pass the descriptor on, so the parent's copy keeps close-on-exec.
+            if let Some(fd) = &command_procs {
+                rustix::io::fcntl_setfd(fd, FdFlags::empty())?;
             }
             rustix::process::setsid()?;
             #[cfg(target_os = "linux")]

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use airspace_proto::{
-    ExitCode, MAX_LINE_BYTES, MIN_PROTOCOL, Message, PROTOCOL, Request, Response, read_line,
-    write_line,
+    ExitCode, MAX_LINE_BYTES, MIN_PROTOCOL, Message, PROTOCOL, Request, RequestOptions, Response,
+    ServerFacts, read_line, write_line, write_request,
 };
 #[cfg(target_os = "linux")]
 use rustix::net::SocketFlags;
@@ -160,6 +160,7 @@ pub struct Conn {
     pub server_version: String,
     pub pid: u32,
     pub repro_env_guard: bool,
+    pub server: ServerFacts,
 }
 
 pub enum Connect {
@@ -203,6 +204,7 @@ fn connect_until(path: &Path, deadline: Instant, interruptible: bool) -> Result<
         server_version: String::new(),
         pid: 0,
         repro_env_guard: false,
+        server: ServerFacts::default(),
     };
     let hello = Message::Request(Request::Hello {
         proto: PROTOCOL,
@@ -219,6 +221,8 @@ fn connect_until(path: &Path, deadline: Instant, interruptible: bool) -> Result<
             repro_env_guard,
             server_version,
             pid,
+            server,
+            ..
         }))) => {
             if !(min_proto..=proto).contains(&PROTOCOL) {
                 return Err(skew(&format!(
@@ -232,6 +236,7 @@ fn connect_until(path: &Path, deadline: Instant, interruptible: bool) -> Result<
             conn.server_version = server_version;
             conn.pid = pid;
             conn.repro_env_guard = repro_env_guard;
+            conn.server = server;
             Ok(Connect::Ready(conn))
         }
         Ok(Some(Message::Response(Response::Error { code, message })))
@@ -264,6 +269,25 @@ impl Conn {
 
     pub fn send(&mut self, message: &Message) -> io::Result<()> {
         write_line(self.reader.get_mut(), message)
+    }
+
+    // No command sets an option yet.
+    #[allow(dead_code)]
+    pub fn supports(&self, option: &str) -> bool {
+        self.server.options.iter().any(|name| name == option)
+    }
+
+    /// Refuses, without sending, an option the daemon does not list: dropping it would change
+    /// what the caller asked for. Ask [`Conn::supports`] first.
+    #[allow(dead_code)]
+    pub fn send_request(&mut self, request: &Request, options: &RequestOptions) -> io::Result<()> {
+        if let Some(name) = options.set_names().iter().find(|name| !self.supports(name)) {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                format!("the daemon does not support the option {name}"),
+            ));
+        }
+        write_request(self.reader.get_mut(), request, options)
     }
 
     /// Sends one request with the three descriptors attached to the same `sendmsg`, as the
@@ -493,4 +517,62 @@ pub fn recover(
         ExitCode::OutcomeUnknown,
         format!("could not confirm {action} with the daemon"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixListener;
+
+    use super::*;
+
+    #[test]
+    fn an_option_goes_out_only_when_the_daemon_lists_it() {
+        let follow = RequestOptions {
+            follow: true,
+            ..RequestOptions::default()
+        };
+        let framed = concat!(
+            r#"{"type":"with_options","options":{"follow":true},"#,
+            r#""request":{"type":"status"}}"#,
+            "\n"
+        );
+        for (server, supported) in [
+            (None, false),
+            (Some(r#"{"options":["reason"]}"#), false),
+            (Some(r#"{"options":["follow"]}"#), true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let daemon = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                reader.read_line(&mut String::new()).unwrap();
+                let server = server.map_or_else(String::new, |s| format!(r#","server":{s}"#));
+                writeln!(
+                    stream,
+                    r#"{{"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"submission_fingerprints":true,"server_version":"0.1.0","pid":1{server}}}"#
+                )
+                .unwrap();
+                let mut rest = String::new();
+                reader.read_to_string(&mut rest).unwrap();
+                rest
+            });
+            let Ok(Connect::Ready(mut conn)) = connect(&socket) else {
+                panic!("no daemon");
+            };
+            assert_eq!(conn.supports("follow"), supported, "{server:?}");
+            let sent = conn.send_request(&Request::Status {}, &follow);
+            if supported {
+                sent.unwrap();
+            } else {
+                let error = sent.unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::Unsupported);
+                assert!(error.to_string().ends_with("option follow"), "{error}");
+            }
+            drop(conn);
+            let wrote = daemon.join().unwrap();
+            assert_eq!(wrote, if supported { framed } else { "" }, "{server:?}");
+        }
+    }
 }

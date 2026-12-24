@@ -757,6 +757,17 @@ fn doctor_without_a_daemon_fails_the_socket_check() {
     );
 }
 
+fn own_commit() -> String {
+    let commit = airspace_build::COMMIT;
+    match commit.split_once('-') {
+        Some((hash, dirty)) => format!("{}-{dirty}", &hash[..8]),
+        None => commit
+            .get(..8)
+            .filter(|_| commit != "unknown")
+            .map_or_else(|| "commit unknown".into(), str::to_owned),
+    }
+}
+
 #[test]
 fn version_without_a_daemon_reports_the_client_and_protocol() {
     let env = Env::new("");
@@ -766,7 +777,8 @@ fn version_without_a_daemon_reports_the_client_and_protocol() {
     assert_eq!(
         doc,
         serde_json::json!({"type": "version", "client_version": env!("CARGO_PKG_VERSION"), "proto": 1,
-            "server_version": null, "server_pid": null, "repro_env_guard": null})
+            "commit": airspace_build::COMMIT, "server_version": null, "server_commit": null,
+            "server_pid": null, "repro_env_guard": null})
     );
 
     let output = env.aspc(&["version"]);
@@ -774,8 +786,9 @@ fn version_without_a_daemon_reports_the_client_and_protocol() {
     assert_eq!(
         stdout(&output),
         format!(
-            "aspc {} · protocol 1\ndaemon unreachable at {}\n",
+            "aspc {} ({}) · protocol 1\ndaemon unreachable at {}\n",
             env!("CARGO_PKG_VERSION"),
+            own_commit(),
             env.path("missing.sock").display()
         )
     );

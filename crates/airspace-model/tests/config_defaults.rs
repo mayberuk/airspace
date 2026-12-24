@@ -621,6 +621,7 @@ mod workspace {
     use toml::{Table, Value};
 
     const PACKAGES: &[(&str, &str, &str)] = &[
+        ("airspace-build", "", "tempfile"),
         (
             "airspace-decl",
             "airspace-model globset serde toml toml_edit",
@@ -655,7 +656,7 @@ mod workspace {
         ("airspace-sched", "airspace-model", "proptest"),
         (
             "airspace-server",
-            "airspace-engine airspace-host airspace-model airspace-proto airspace-store rustix",
+            "airspace-build airspace-engine airspace-host airspace-model airspace-proto airspace-store rustix",
             "airspace-decl jiff serde_json tempfile",
         ),
         (
@@ -677,8 +678,8 @@ mod workspace {
         ),
         (
             "aspc",
-            "airspace-decl airspace-engine airspace-gate airspace-host airspace-lint airspace-model \
-             airspace-proto airspace-store airspace-term clap jiff libc rustix serde serde_json",
+            "airspace-build airspace-decl airspace-engine airspace-gate airspace-host airspace-lint \
+             airspace-model airspace-proto airspace-store airspace-term clap jiff libc rustix serde serde_json",
             "insta proptest tempfile trycmd",
         ),
     ];

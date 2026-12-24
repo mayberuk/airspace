@@ -7,12 +7,14 @@ use std::os::unix::fs::{
     DirBuilderExt, FileExt, MetadataExt as _, OpenOptionsExt, PermissionsExt as _,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use airspace_decl::{render, shell_quote};
 use airspace_gate::{InterruptKind, Program, ShardEnv, ShardKind, ShardOutcome, ShardSpec};
 use airspace_host::{
-    CgroupUsage, ExitRecord, JobStdio, LeafSettings, MemoryLimits, Signal, SpawnRequest, StartToken,
+    CgroupLeaf, CgroupUsage, Cgroups, ExitRecord, HolderId, HolderState, HostError, JobStdio,
+    LeafId, LeafSettings, MemoryLimits, Signal, SpawnRequest, StartToken,
 };
 use airspace_memory::{
     CapVerdict, Estimate, Growth, Usage, cap_for, estimate, retry_allowed, retry_estimate,
@@ -23,6 +25,7 @@ use airspace_model::{
 use airspace_proto::{EnforcementState, Outcome, ShardState};
 use airspace_provision::{Acquire, Hook, HookOutput, InstanceRecord, SetupResult, Teardown};
 use airspace_sched::{Candidate, Grant, Lease, ResourceUse};
+use airspace_store::ledger::JobGroup;
 use airspace_store::{JobStartToken, LedgerRecord, RequestResult};
 use jiff::Timestamp;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -130,6 +133,10 @@ pub(crate) struct Running {
     pub(crate) pid: u32,
     pub(crate) token: StartToken,
     pub(crate) leaf: Option<String>,
+    pub(crate) group: Option<JobGroup>,
+    /// Started without enforcement: a leaf then only shares out the processor, and stopping the job
+    /// gives it the grace period.
+    pub(crate) advisory: bool,
     pub(crate) exit: PathBuf,
     pub(crate) started: Timestamp,
     pub(crate) resident: u64,
@@ -232,6 +239,8 @@ pub(crate) struct LaunchRecord {
     pub(crate) cap: Option<u64>,
     #[serde(default)]
     pub(crate) ceiling: Option<u64>,
+    #[serde(default)]
+    pub(crate) advisory: bool,
     pub(crate) log: PathBuf,
     pub(crate) instances: Vec<String>,
 }
@@ -241,8 +250,19 @@ pub(crate) struct SetupRecord {
     pub(crate) pid: u32,
     pub(crate) token: JobStartToken,
     pub(crate) leaf: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) group: Option<JobGroup>,
+    #[serde(default)]
+    pub(crate) advisory: bool,
     pub(crate) exit: PathBuf,
     pub(crate) started: Timestamp,
+}
+
+/// Where a command and its shim are placed.
+struct Placement {
+    leaf: CgroupLeaf,
+    group: JobGroup,
+    shims: Arc<OwnedFd>,
 }
 
 /// A gate step's `mem_bytes` is its declared scheduling prior, so only a run's is a limit.
@@ -471,6 +491,8 @@ impl Engine {
                 starttime: process.token.starttime,
             },
             leaf: process.leaf.clone(),
+            group: process.group.clone(),
+            advisory: process.advisory,
             exit: process.exit.clone(),
             started: process.started,
         };
@@ -521,7 +543,12 @@ impl Engine {
             .map(|shard| self.duration_estimate(job, shard));
         let mut cap = None;
         let mut ceiling = None;
-        let leaf_settings = if self.enforcement.doc.state == EnforcementState::Cgroup {
+        let advisory = self.enforcement.doc.state != EnforcementState::Cgroup;
+        let leaf_settings = if self.ready_holder().is_none() {
+            None
+        } else if advisory {
+            Some((candidate.threads, None))
+        } else {
             let (verdict, bound_by) = self.memory_verdict(id);
             ceiling = bound_by;
             let memory = verdict.map(|verdict| {
@@ -535,8 +562,6 @@ impl Engine {
                 )
             });
             Some((candidate.threads, memory))
-        } else {
-            None
         };
         let record = LaunchRecord {
             threads: candidate.threads,
@@ -544,6 +569,7 @@ impl Engine {
             estimate_ms: dur,
             cap,
             ceiling,
+            advisory,
             log: log.clone(),
             instances: job.instances.clone(),
         };
@@ -555,11 +581,14 @@ impl Engine {
             exit_file: exit,
             affinity: candidate.affinity.clone(),
             cgroup_procs: None,
+            shim_procs: None,
         };
+        let request = job.spec.request.clone();
         let mut launch = Launch {
             record,
             spawn,
             leaf: None,
+            group: None,
         };
         self.record_manifest(id, &launch)?;
         atomic_write(
@@ -574,16 +603,70 @@ impl Engine {
                 threads,
                 memory: memory.map(|(limits, _)| limits),
             };
-            let leaf = self
-                .deps
-                .cgroups
-                .as_ref()
-                .unwrap()
-                .create_leaf(id.as_str(), &settings)?;
-            launch.spawn.cgroup_procs = Some(leaf.procs);
-            launch.leaf = Some(leaf.name);
+            let placement = self.place(request.as_str(), id, &settings)?;
+            launch.spawn.cgroup_procs = Some(placement.leaf.procs);
+            launch.spawn.shim_procs = Some(placement.shims);
+            launch.leaf = Some(placement.leaf.name);
+            launch.group = Some(placement.group);
         }
         Ok(launch)
+    }
+
+    fn ready_holder(&self) -> Option<(&dyn Cgroups, HolderId)> {
+        let groups = self.deps.cgroups.as_deref()?;
+        match groups.holder() {
+            HolderState::Ready(id) => Some((groups, id)),
+            _ => None,
+        }
+    }
+
+    /// Makes the group for one command. Without a ready holder a command has none and stays, with
+    /// its shim, in the daemon's own group.
+    fn place(
+        &self,
+        request: &str,
+        job: &JobId,
+        settings: &LeafSettings,
+    ) -> Result<Placement, EngineError> {
+        let Some((groups, holder)) = self.ready_holder() else {
+            return Err(HostError::NoHolder("the job group is not ready any more".into()).into());
+        };
+        let id = LeafId {
+            request: request.into(),
+            job: job.to_string(),
+        };
+        let leaf = groups.create_leaf(&id, settings)?;
+        let Some(shims) = groups.shim_procs() else {
+            let _ = groups.remove(&leaf.name);
+            return Err(HostError::NoHolder("the group for shims cannot be opened".into()).into());
+        };
+        Ok(Placement {
+            leaf,
+            group: JobGroup {
+                path: holder.control_group,
+                inode: holder.inode,
+                invocation: holder.invocation,
+            },
+            shims,
+        })
+    }
+
+    /// Whether a leaf from before a restart can still be used, which its name alone cannot tell.
+    pub(crate) fn adopt_leaf(&self, leaf: &str, group: Option<&JobGroup>) -> bool {
+        self.deps
+            .cgroups
+            .as_ref()
+            .zip(group)
+            .is_some_and(|(groups, group)| {
+                groups.adopt(
+                    leaf,
+                    &HolderId {
+                        control_group: group.path.clone(),
+                        inode: group.inode,
+                        invocation: group.invocation.clone(),
+                    },
+                )
+            })
     }
 
     /// The memory limit to launch a job with, and the configured ceiling when that is what set it.
@@ -691,6 +774,7 @@ impl Engine {
             exit_file: exit.clone(),
             affinity: launch.spawn.affinity.take(),
             cgroup_procs: launch.spawn.cgroup_procs.take(),
+            shim_procs: launch.spawn.shim_procs.take(),
         })?;
         let boot_id = spawned.start_token.boot_id.clone();
         let starttime = spawned.start_token.starttime;
@@ -699,6 +783,8 @@ impl Engine {
             pid: spawned.pid,
             token: spawned.start_token,
             leaf: launch.leaf.clone(),
+            group: launch.group.clone(),
+            advisory: launch.record.advisory,
             exit,
             started: self.time.wall,
             resident: 0,
@@ -720,6 +806,7 @@ impl Engine {
             pid: spawned.pid,
             start_token: JobStartToken { boot_id, starttime },
             leaf: launch.leaf.as_ref().map(PathBuf::from),
+            group: launch.group.clone(),
         })?;
         self.admit_wait(id)?;
         self.requests
@@ -831,6 +918,7 @@ struct Launch {
     record: LaunchRecord,
     spawn: SpawnRequest,
     leaf: Option<String>,
+    group: Option<JobGroup>,
 }
 
 fn argv_command(argv: &[String]) -> String {
@@ -1103,15 +1191,11 @@ impl Engine {
             running.count_ooms(&usage);
         }
         if let Some(exit) = self.deps.spawner.read_exit(&running.exit)? {
+            self.recount_ooms(running)?;
             return Ok(ProcessState::Finished(Some(exit)));
         }
         if !self.same_process(running)? {
-            // The OOM killer takes the shim with its group, possibly after the reading above.
-            if limited(&self.jobs[id])
-                && let Some((usage, _)) = self.observe_process(running)?
-            {
-                running.count_ooms(&usage);
-            }
+            self.recount_ooms(running)?;
             return Ok(ProcessState::Finished(
                 self.deps.spawner.read_exit(&running.exit)?,
             ));
@@ -1127,9 +1211,32 @@ impl Engine {
         Ok(ProcessState::Running)
     }
 
-    /// Reads what the group of a limited job counted while no daemon polled it. Returns the result
-    /// to report for a run whose group cannot be read.
+    /// The kernel can count the kill that ended a command after the reading before its exit record.
+    fn recount_ooms(&self, running: &mut Running) -> Result<(), EngineError> {
+        if running.leaf.is_some()
+            && let Some((usage, _)) = self.observe_process(running)?
+        {
+            running.count_ooms(&usage);
+        }
+        Ok(())
+    }
+
+    /// Reads what a job's group counted while no daemon polled it. Returns the result to report for
+    /// a limited run that has no exit record and whose group cannot be read.
     pub(crate) fn read_unwatched_group(&mut self, id: &JobId) -> Option<(Outcome, i32, String)> {
+        let running = self.jobs.get_mut(id)?.running.as_mut()?;
+        let usage = running
+            .leaf
+            .as_ref()
+            .zip(self.deps.cgroups.as_ref())
+            .and_then(|(leaf, groups)| groups.usage(leaf).ok());
+        if let Some(usage) = usage {
+            running.count_ooms(&usage);
+            running.peak = running
+                .peak
+                .max(usage.memory_peak.unwrap_or(usage.memory_current));
+            return None;
+        }
         let job = &self.jobs[id];
         let limit = if let Some((stated, cap)) = stated_limit(job) {
             format!(
@@ -1144,22 +1251,8 @@ impl Engine {
                 readable_size(cap)
             )
         };
-        let shard = job.shard.is_some();
-        let running = self.jobs.get_mut(id)?.running.as_mut()?;
-        let usage = running
-            .leaf
-            .as_ref()
-            .zip(self.deps.cgroups.as_ref())
-            .and_then(|(leaf, groups)| groups.usage(leaf).ok());
-        if let Some(usage) = usage {
-            running.count_ooms(&usage);
-            running.peak = running
-                .peak
-                .max(usage.memory_peak.unwrap_or(usage.memory_current));
-            return None;
-        }
         // A step keeps the lost-shard handling; failing it here would report a test failure.
-        if shard {
+        if job.shard.is_some() {
             return None;
         }
         let detail = format!(
@@ -1272,12 +1365,11 @@ impl Engine {
         self.retired_leaves
             .retain(|leaf| match groups.remove(leaf) {
                 Ok(()) => false,
-                Err(airspace_host::HostError::Io { source, .. })
-                    if source.kind() == io::ErrorKind::NotFound =>
-                {
+                Err(HostError::NoHolder(_)) => true,
+                Err(HostError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
                     false
                 }
-                Err(airspace_host::HostError::Io { source, .. })
+                Err(HostError::Io { source, .. })
                     if matches!(
                         source.kind(),
                         io::ErrorKind::ResourceBusy | io::ErrorKind::DirectoryNotEmpty
@@ -1371,12 +1463,8 @@ impl Engine {
         if running.stop.is_some() {
             return Ok(());
         }
-        let killed = running.leaf.is_some();
-        if let Some(leaf) = &running.leaf {
-            if let Some(groups) = &self.deps.cgroups {
-                groups.kill(leaf)?;
-            }
-        } else {
+        let killed = !running.advisory && self.kill_leaf(running)?;
+        if !killed {
             // A shell can trap TERM and exit successfully while its children ignore the signal.
             let _ = File::create_new(airspace_host::stop_marker(&running.exit));
             self.signal_owned_session(running, Signal::TERM)?;
@@ -1387,6 +1475,18 @@ impl Engine {
             killed,
         });
         Ok(())
+    }
+
+    /// False when the job has no group that this daemon may write to.
+    fn kill_leaf(&self, running: &Running) -> Result<bool, EngineError> {
+        let Some((leaf, groups)) = running.leaf.as_ref().zip(self.deps.cgroups.as_ref()) else {
+            return Ok(false);
+        };
+        match groups.kill(leaf) {
+            Ok(()) => Ok(true),
+            Err(HostError::NoHolder(_)) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn escalate(&self, running: &mut Running) -> Result<(), EngineError> {
@@ -1639,12 +1739,14 @@ impl Engine {
             };
             return (outcome, code, shard, Some(detail));
         }
-        // A stated limit or a ceiling kills the whole group, shim included, so with an exit record
-        // the command had already ended.
+        // A stated limit or a ceiling kills the whole group with SIGKILL, so a command that ended any
+        // other way had already ended, or outlived a kill in a group nested inside its own.
+        let ended_itself =
+            exit.is_some_and(|exit| exit.signal != Some(Signal::KILL.as_raw())) && limited(job);
         if let Some(running) = job
             .running
             .as_ref()
-            .filter(|running| running.oom_kills > 0 && (exit.is_none() || !limited(job)))
+            .filter(|running| running.oom_kills > 0 && !ended_itself)
         {
             let reason = self.kill_reason(job);
             let detail = reason
@@ -1734,16 +1836,18 @@ impl Engine {
                 (JobStdio::Log(dir.join(format!("{id}.teardown.log"))), None)
             }
         };
-        let leaf = if self.enforcement.doc.state == EnforcementState::Cgroup {
-            Some(self.deps.cgroups.as_ref().unwrap().create_leaf(
-                id.as_str(),
-                &LeafSettings {
-                    threads: 1,
-                    memory: None,
-                },
-            )?)
-        } else {
-            None
+        let request = match &action {
+            HookAction::Setup { job, .. } => self.jobs[job].spec.request.to_string(),
+            // A teardown outlives every request that used the instance.
+            HookAction::Teardown(_) => id.to_string(),
+        };
+        let settings = LeafSettings {
+            threads: 1,
+            memory: None,
+        };
+        let placement = match self.ready_holder() {
+            Some(_) => Some(self.place(&request, &id, &settings)?),
+            None => None,
         };
         let env = match &action {
             HookAction::Setup { job, .. } => self.jobs[job].spec.env.clone(),
@@ -1756,14 +1860,24 @@ impl Engine {
             stdio,
             exit_file: exit.clone(),
             affinity: airspace_sched::affinity(&self.controls.profile, self.facts.threads),
-            cgroup_procs: leaf.as_ref().map(|leaf| leaf.procs.clone()),
+            cgroup_procs: placement
+                .as_ref()
+                .map(|placement| Arc::clone(&placement.leaf.procs)),
+            shim_procs: placement
+                .as_ref()
+                .map(|placement| Arc::clone(&placement.shims)),
         };
+        let (leaf, group) = placement
+            .map(|placement| (placement.leaf.name, placement.group))
+            .unzip();
         match self.deps.spawner.spawn(request) {
             Ok(spawn) => Ok(HookProcess {
                 running: Running {
                     pid: spawn.pid,
                     token: spawn.start_token,
-                    leaf: leaf.map(|leaf| leaf.name),
+                    leaf,
+                    group,
+                    advisory: self.enforcement.doc.state != EnforcementState::Cgroup,
                     exit,
                     started: self.time.wall,
                     resident: 0,
@@ -1778,7 +1892,7 @@ impl Engine {
             }),
             Err(error) => {
                 if let Some(leaf) = leaf {
-                    self.deps.cgroups.as_ref().unwrap().remove(&leaf.name)?;
+                    self.deps.cgroups.as_ref().unwrap().remove(&leaf)?;
                 }
                 Err(error.into())
             }
