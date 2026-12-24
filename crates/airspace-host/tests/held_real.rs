@@ -203,11 +203,18 @@ const END_OF_INPUT: [u8; 4] = [0; 4];
 
 #[test]
 fn a_shim_released_in_time_runs_the_command_once_and_records_its_exit_code() {
+    // Several reads' worth of launch record, each value under the kernel's 128 KiB per string.
+    #[allow(clippy::format_collect)]
+    let large = ["a", "b", "c"].map(|tag| {
+        let value: String = (0..12_500).map(|n| format!("{tag}{n:07}")).collect();
+        (format!("LARGE_{tag}"), value)
+    });
     for deadline in [None, Some(boot_ms() + 600_000)] {
         let (host, job) = (host(), Job::new());
-        let held = host
-            .hold(job.captured("echo x >> ran; pwd; exit 3"))
-            .unwrap();
+        let mut request = job
+            .captured(r#"echo x >> ran; pwd; printf %s "$LARGE_a" "$LARGE_b" "$LARGE_c"; exit 3"#);
+        request.spawn.env.extend(large.clone());
+        let held = host.hold(request).unwrap();
         wait_until("the shim holds", || job.input().exists());
         assert!(!job.path("ran").exists());
         assert_eq!(
@@ -227,7 +234,14 @@ fn a_shim_released_in_time_runs_the_command_once_and_records_its_exit_code() {
         );
         assert_eq!(fs::read_to_string(job.path("ran")).unwrap(), "x\n");
         let cwd = fs::canonicalize(job.dir.path()).unwrap();
-        assert_eq!(job.channel(1), format!("{}\n", cwd.display()));
+        let values: String = large.iter().map(|(_, value)| value.as_str()).collect();
+        let (said, expected) = (job.channel(1), format!("{}\n{values}", cwd.display()));
+        assert!(
+            said == expected,
+            "{} bytes came out, not the {} expected",
+            said.len(),
+            expected.len()
+        );
         assert!(!job.input().exists(), "the input socket outlived the job");
     }
 }
