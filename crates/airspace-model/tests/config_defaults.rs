@@ -44,6 +44,7 @@ fn no_file_resolves_every_published_default() {
     assert_eq!(c.memory.cap_margin_min, 536_870_912);
     assert!((c.memory.retry_factor - 1.25).abs() < f64::EPSILON);
     assert_eq!(c.memory.cap_retries, 1);
+    assert_eq!(c.memory.unstated_ceiling, Some(36 << 30));
 
     assert_eq!(c.pressure.window, Duration::from_secs(2));
     assert!((c.pressure.pause_some - 0.05).abs() < f64::EPSILON);
@@ -137,6 +138,7 @@ cap_margin = "25%"
 cap_margin_min = "512MiB"
 retry_factor = 1.25
 cap_retries = 1
+unstated_ceiling = "36GiB"
 
 [pressure]
 window = "2s"
@@ -203,6 +205,25 @@ conflicts = [{ name = "dp-referee", socket = "$XDG_RUNTIME_DIR/dp-referee/dp-ref
 enabled = true
 heavy = []
 "#;
+
+#[test]
+fn the_ceiling_takes_a_size_or_off_and_round_trips() {
+    let facts = host(32, 60 << 30);
+    for (value, expected) in [("\"12GiB\"", Some(12 << 30)), ("\"off\"", None)] {
+        let raw = format!("[memory]\nunstated_ceiling = {value}\n");
+        let config = MachineConfig::resolve(Some(&raw), facts.clone()).unwrap();
+        assert_eq!(config.memory.unstated_ceiling, expected);
+        let rendered = MachineConfig::resolve(Some(&config.to_toml()), facts.clone()).unwrap();
+        assert_eq!(rendered.memory.unstated_ceiling, expected);
+    }
+    for value in ["0", "\"0GiB\"", "\"none\""] {
+        let raw = format!("[memory]\nunstated_ceiling = {value}\n");
+        assert!(
+            MachineConfig::resolve(Some(&raw), facts.clone()).is_err(),
+            "{value}"
+        );
+    }
+}
 
 #[test]
 fn default_config_round_trips_through_toml() {

@@ -165,7 +165,7 @@ fn absent_controller_and_disabled_child_creation_each_prevent_prepare() {
 #[test]
 fn delegated_controllers_create_leaf_without_memory_limits_in_shadow() {
     let sim = Sim::new(
-        "[enforcement]\nconflicts = []\n",
+        "[memory]\nunstated_ceiling = 'off'\n[enforcement]\nconflicts = []\n",
         Some(CgroupSupport {
             controllers: Controllers {
                 cpu: true,
@@ -244,6 +244,30 @@ fn lost_shard_is_never_relaunched_from_disk() {
         assert_eq!(sim.spawner.spawns().len(), 1);
         assert_eq!(outcome(&events), (Outcome::ResourceInterrupted, 71));
     }
+}
+
+#[test]
+fn the_rerun_of_a_lost_shard_survives_a_restart() {
+    let sim = Sim::new("", None);
+    sim.declaration(
+        "version = 1\n[steps.unit]\nrun = 'unit'\nrerunnable = true\n[gates]\ndefault = ['unit']\n",
+    );
+    let mut engine = sim.open();
+    let id = engine
+        .submit_gate(sim.gate(airspace_proto::Guard::Off))
+        .unwrap();
+    sim.tick(&mut engine, 1);
+    sim.host.set_start_token(1000, None);
+    sim.tick(&mut engine, 100);
+    sim.tick(&mut engine, 100);
+    assert_eq!(sim.spawner.spawns().len(), 2);
+    drop(engine);
+
+    let mut engine = sim.open();
+    let events = engine.attach(id, None).unwrap();
+    sim.finish(sim.spawner.spawns()[1].pid, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Passed, 0));
 }
 
 #[test]

@@ -706,6 +706,16 @@ fn finish_gate(
     {
         eprintln!("aspc: {}", missing.detail);
     }
+    for stopped in result
+        .resource_interruptions
+        .iter()
+        .filter(|item| item.detail.starts_with("memory_cap:"))
+    {
+        eprintln!(
+            "aspc: gate {} {} shard {}: {}",
+            result.id, stopped.step, stopped.shard, stopped.detail
+        );
+    }
     print_logs(&result, options.print_logs);
     if let Some(line) = render_progress(
         &Response::GateFinished {

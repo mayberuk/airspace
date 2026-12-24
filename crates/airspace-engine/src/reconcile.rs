@@ -14,7 +14,7 @@ use jiff::Timestamp;
 
 use crate::control::STARTS;
 use crate::engine::{elapsed, millis};
-use crate::exec::{Finished, Job, LaunchRecord, Running, SetupRecord};
+use crate::exec::{Finished, Job, LIMIT_REASON, LaunchRecord, Running, SetupRecord};
 use crate::requests::{MISSING_ENV, safe_component};
 use crate::{Engine, EngineError};
 
@@ -568,6 +568,7 @@ impl Engine {
         job.granted_threads = Some(threads);
         job.estimate_ms = record.as_ref().and_then(|record| record.estimate_ms);
         job.cap = record.as_ref().and_then(|record| record.cap);
+        job.ceiling = record.as_ref().and_then(|record| record.ceiling);
         job.restore_instances(record.map_or_else(Vec::new, |record| record.instances));
         job.running = Some(Running {
             pid,
@@ -614,6 +615,11 @@ impl Engine {
         let code = finish.code;
         let outcome = finish.outcome;
         let missing = finish.reason.as_deref() == Some(MISSING_ENV);
+        // Only a step under a ceiling is told why. Told and not queued again, it is not run again.
+        let told = finish
+            .reason
+            .clone()
+            .filter(|told| told.starts_with(LIMIT_REASON));
         job.finished = Some(finish);
         job.running = None;
         job.reservation = None;
@@ -647,12 +653,14 @@ impl Engine {
                     detail: MISSING_ENV.into(),
                 },
                 (Outcome::ResourceInterrupted, _) => ShardOutcome::Interrupted {
-                    kind: if reason == Some("memory_cap") {
-                        InterruptKind::MemoryCap
-                    } else {
-                        InterruptKind::Setup
+                    kind: match reason {
+                        Some("memory_cap") => InterruptKind::MemoryCap,
+                        None if told.is_some() => InterruptKind::MemoryCeiling,
+                        _ => InterruptKind::Setup,
                     },
-                    detail: reason.unwrap_or("resource setup failed").into(),
+                    detail: told
+                        .or_else(|| reason.map(str::to_owned))
+                        .unwrap_or_else(|| "resource setup failed".into()),
                 },
                 _ => ShardOutcome::Failed(code),
             };

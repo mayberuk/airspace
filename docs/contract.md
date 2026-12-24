@@ -188,7 +188,7 @@ exit 69 because they need a running daemon. With no daemon, `aspc status --line`
 | 70 | `internal` | An airspace bug, an unreadable state directory, or a daemon error code with no explicit CLI mapping, including `forbidden` and `token_required` (see the note below). |
 | 70 | `lint_unknown` | A test file could not be checked, or an older plan lacks the untracked lint verdict needed to confirm a pass. |
 | 70 | `result_truncated` | A reply exceeded the socket frame limit. For a gate with `--guard write`, the proposals remain in the ledger and the serial lane was not updated. For a read-only query such as `gate_detail` or `history`, nothing changed; narrow the query. |
-| 71 | `resource_interrupted` | The gate failed only through resource interruptions (a memory cap hit twice, a setup hook failure), never through a test failure; or a `run` was stopped for memory. |
+| 71 | `resource_interrupted` | The gate failed only through resource interruptions (a memory cap hit twice, a step stopped at the memory ceiling, a setup hook failure), never through a test failure; or a `run` was stopped for memory. |
 | 72 | `outcome_unknown` | The operation may have taken effect and its outcome could not be confirmed. |
 | 75 | `queued` | `--fail-fast` and the request could not start; the id is on stdout. |
 | 76 | `preempted` | A `run` job was stopped for host pressure; it is not re-run. |
@@ -417,7 +417,8 @@ still unobserved), `age_limit` (held so an older entry past `backfill_age_limit`
   `{"ts","threads","busy_avg","busy_max","mem_total","mem_available_min","psi_mem_some_avg60","running","queued","mode","enforcement"}`.
 - `decisions.jsonl` (memory model D trace):
   `{"ts","kind":"admit|pause|resume|stop|cap","job","would":"admit|wait|pause|resume|stop","enforced":false,"mem_available","cushion","growth_sum","estimate","psi_some","psi_full","detail"}`.
-  `enforced` repeats `memory.mode`; the `cap` row of a `run` with `--mem` is applied in either mode.
+  `enforced` repeats `memory.mode`; the `cap` row of a `run` with `--mem`, and a row whose `detail` begins
+  `ceiling`, are applied in either mode.
 - In `waits.jsonl` and `utilisation.jsonl` the `mode` value is the active profile's name.
 
 ## airspace.toml (schema version 1)
@@ -447,7 +448,7 @@ needs   = ["install"]
 units   = ["scripts/**/*.test.ts", "go:./plugins/dispatch/dp/..."]
 uses    = ["mysql", "e2e-ports"]
 threads = "2..6"                  # per shard; the scheduler picks from measured idle
-mem     = "2GiB"                  # optional prior for the memory estimate
+mem     = "2GiB"                  # optional prior for the estimate; a step with it has no memory ceiling
 env     = { REVIEWDESK_E2E_PORT_BASE = "{port_base}" }
 dir     = "."                     # relative to the repo root
 timeout = "20m"
@@ -496,8 +497,8 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
 - Process: its own session and process group; in cgroup enforcement its own leaf group with
   `cpu.weight = 100 × granted threads` (capped at 10000); when the active profile keeps CPUs, a CPU
   affinity excluding them; stdout and stderr to the shard log; stdin `/dev/null`. Under cgroup
-  enforcement with `memory.mode = "enforce"`, the leaf also gets a `memory.max` cap; in shadow mode
-  a shard gets no memory limit, whatever size its step states.
+  enforcement, a shard whose step states no `mem` runs under the ceiling below. A step that states
+  `mem`, whatever the size, gets no limit in shadow mode and one from its estimate in enforce mode.
 - Memory limit of a run: under cgroup enforcement, `aspc run --mem SIZE` gives the job's leaf
   `memory.max` = SIZE plus `cap_margin` (at least `cap_margin_min`), never above RAM minus the active
   profile's `margin`, with `memory.swap.max = 0` and `memory.oom.group = 1`. This holds in shadow and
@@ -509,11 +510,28 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   exits 70 without this message. A command that had already ended when the kill came keeps its own
   exit status. When the daemon was down as the run ended, the run left no exit record, and its cgroup
   cannot be read at restart, it exits 70 with a `reason` beginning `lost:` that names the limit and
-  SIZE. A run without `--mem` gets a limit only in enforce mode, from its estimate. `--mem` limits
+  SIZE. A run without `--mem` gets the ceiling below. `--mem` limits
   nothing when
   enforcement is `advisory` (see `status`; no warning is printed), when no daemon answers, or in a
   `run` nested inside an airspace job; the last two warn on stderr. Processes CMD moves to another
   cgroup (`systemd-run --scope`) leave the limit.
+- Ceiling for jobs that state no size: under cgroup enforcement, a run without `--mem` and a shard
+  whose step has no `mem` get `memory.max` = `[memory] unstated_ceiling` (36 GiB; `"off"` for none),
+  never above RAM minus the active profile's `margin` (a margin that leaves nothing does not cut it),
+  with `memory.swap.max` = 8 GiB and `memory.oom.group = 1`. A stated size gets no swap; with the
+  ceiling `"off"`, swap is left as it was. In enforce mode the lower of this and the limit from the
+  estimate applies; a job limited by its estimate gets no swap.
+  The ceiling is per job: each run and each shard has its own, and nothing adds them up, so two such
+  jobs can together use more than the machine has. A job stopped at the ceiling exits 71 and reports
+  a `reason` beginning `memory_cap:` with the ceiling, the swap beyond it, the peak it used (swap not
+  counted) and how to state a size. A job killed with its peak below the ceiling met a lower limit
+  inside its group, such as one it set itself; the `reason` says that and advises no size. A shard
+  killed either way is not run again, and its `resource_interruptions` entry carries the text as
+  `detail`. A kill because the machine or a parent group ran out of memory says so, and a shard is
+  retried as before. A command that outlives a kill in a group nested inside its own keeps its exit
+  status. A change through `aspc config set` applies to jobs started after it, without a restart. The
+  ceiling does not reach a job in `advisory` enforcement, a command with no daemon, processes moved
+  to another cgroup, or resource setup and teardown hooks.
 - Setup hooks run once per instance, before the first shard leasing it, with `{name}` set to the
   instance name; a pooled instance is reused by later shards of any gate of the same repo with the
   same gate environment (`--env`, `--env-file`), since its setup ran with that environment. An idle
