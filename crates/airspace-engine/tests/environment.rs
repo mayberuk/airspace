@@ -904,10 +904,17 @@ fn a_setup_hook_gets_the_callers_home_and_path_beneath_the_request_env() {
 const POOLED: &str = "version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n";
 
 fn run_pooled_gate(sim: &Sim, engine: &mut Engine, home: &str, path: &str) -> Vec<FakeSpawn> {
+    run_pooled_request(sim, engine, sim.gate(Guard::Off), &caller(home, path))
+}
+
+fn run_pooled_request(
+    sim: &Sim,
+    engine: &mut Engine,
+    request: Request,
+    options: &RequestOptions,
+) -> Vec<FakeSpawn> {
     let before = sim.spawner.spawns().len();
-    let id = engine
-        .submit_gate_with(sim.gate(Guard::Off), &caller(home, path))
-        .unwrap();
+    let id = engine.submit_gate_with(request, options).unwrap();
     let events = engine.attach(id, None).unwrap();
     for _ in 0..4 {
         sim.tick(engine, 1);
@@ -931,13 +938,15 @@ fn a_teardown_hook_gets_the_home_and_path_its_instance_was_set_up_under() {
     let sim = Sim::new("[resources]\nidle_teardown = '1ms'\n", None);
     sim.declaration(POOLED);
     let mut engine = sim.open();
-    let mut spawns = run_pooled_gate(&sim, &mut engine, CALLER_HOME, CALLER_PATH);
+    let request = gate_with_env(&sim, &[("API_TOKEN", "s3cret")]);
+    let options = caller(CALLER_HOME, CALLER_PATH);
+    let mut spawns = run_pooled_request(&sim, &mut engine, request, &options);
     let before = sim.spawner.spawns().len();
     sim.tick(&mut engine, 10);
     spawns.extend(sim.spawner.spawns().split_off(before));
     assert_eq!(
-        home_and_path(&spawned(&spawns, "drop ").env),
-        (Some(CALLER_HOME), Some(CALLER_PATH))
+        spawned(&spawns, "drop ").env,
+        variables(&[("HOME", CALLER_HOME), ("PATH", CALLER_PATH)])
     );
     assert_not_stored(&sim.state);
 }

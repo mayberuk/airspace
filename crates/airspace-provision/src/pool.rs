@@ -94,8 +94,8 @@ enum State {
     /// Kept until the teardown reports back so a new instance never reuses a name that is still
     /// being dropped.
     Tearing,
-    /// Idle but set up under another gate environment. Reserves its name like `Tearing` but does
-    /// not count against the pool, or a pool full of such instances would refuse the new gate.
+    /// Idle but set up under another gate environment or caller HOME/PATH. Reserves its name like
+    /// `Tearing` but does not count against the pool, or a full pool would refuse the new gate.
     Replaced,
 }
 
@@ -104,8 +104,8 @@ struct Instance {
     resource: String,
     teardown: Option<String>,
     env: Vec<(String, String)>,
-    /// The environment of the gate whose job ran the setup. Held in memory only: the ledger
-    /// records no environment names or values.
+    /// The gate environment and caller HOME/PATH of the job that ran the setup. Held in memory
+    /// only: the ledger records no environment names or values.
     gate_env: BTreeMap<String, String>,
     state: State,
 }

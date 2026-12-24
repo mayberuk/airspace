@@ -482,7 +482,8 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
 
 ## What a shard receives
 - Environment: the submitting caller's `HOME` and `PATH` (the gate's environment and the step's
-  `env` override them), the step's `env`, then `AIRSPACE_JOB_ID`, `AIRSPACE_GATE_ID`,
+  `env` override them; the daemonless local fallback sends neither), the step's `env`, then
+  `AIRSPACE_JOB_ID`, `AIRSPACE_GATE_ID`,
   `AIRSPACE_STEP`, `AIRSPACE_SHARD`, `AIRSPACE_SHARDS`, `AIRSPACE_THREADS` (threads granted at
   start), `AIRSPACE_TMPDIR` and `TMPDIR` (a fresh empty directory per attempt, removed after it
   ends, named `as-<8 random characters>` directly in the daemon's temp directory, mode 0711),
