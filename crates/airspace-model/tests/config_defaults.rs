@@ -652,7 +652,7 @@ mod workspace {
             "airspaced",
             "airspace-decl airspace-engine airspace-host airspace-model airspace-server \
              airspace-web jiff",
-            "",
+            "rustix serde_json tempfile",
         ),
         (
             "aspc",
@@ -827,7 +827,7 @@ use_try_shorthand = true
                         r#"workspace = true
 features = ["event", "fs", "net", "pipe", "process", "rand", "thread"]"#
                     }
-                    ("airspace-server", "rustix") => {
+                    ("airspace-server" | "airspaced", "rustix") => {
                         "workspace = true\nfeatures = ['event', 'net', 'process']"
                     }
                     ("airspace-store", "rustix") => "workspace = true\nfeatures = ['fs', 'rand']",
