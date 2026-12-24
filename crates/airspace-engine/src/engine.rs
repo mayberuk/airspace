@@ -115,20 +115,26 @@ fn refuse_claimed(state_dir: &Path) -> Result<(), EngineError> {
 
 fn claim(deps: &EngineDeps) -> Result<(), EngineError> {
     let pid = std::process::id();
-    let owner = DaemonOwner {
-        pid,
-        boot_id: deps.host.boot_id()?,
-        starttime: deps
-            .host
-            .start_token(pid)?
-            .map_or(0, |token| token.starttime),
-        version: env!("CARGO_PKG_VERSION").into(),
-        unit: std::fs::read_to_string("/proc/self/cgroup")
-            .ok()
-            .and_then(|cgroup| service_unit(&cgroup)),
-    };
+    let boot_id = deps.host.boot_id()?;
+    let starttime = deps
+        .host
+        .start_token(pid)?
+        .map_or(0, |token| token.starttime);
+    let owner = daemon_owner(pid, boot_id, starttime, Path::new("/proc/self/cgroup"));
     write_owner(&deps.state_dir, &owner)?;
     Ok(())
+}
+
+fn daemon_owner(pid: u32, boot_id: String, starttime: u64, cgroup_file: &Path) -> DaemonOwner {
+    DaemonOwner {
+        pid,
+        boot_id,
+        starttime,
+        version: env!("CARGO_PKG_VERSION").into(),
+        unit: std::fs::read_to_string(cgroup_file)
+            .ok()
+            .and_then(|cgroup| service_unit(&cgroup)),
+    }
 }
 
 fn service_unit(cgroup: &str) -> Option<String> {
@@ -440,7 +446,18 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::service_unit;
+    use super::{daemon_owner, service_unit};
+
+    #[test]
+    fn the_daemon_record_names_the_unit_in_its_cgroup_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cgroup = dir.path().join("cgroup");
+        std::fs::write(&cgroup, "0::/app.slice/airspace-x.service\n").unwrap();
+
+        let owner = daemon_owner(1, "boot".into(), 2, &cgroup);
+
+        assert_eq!(owner.unit.as_deref(), Some("airspace-x.service"));
+    }
 
     #[test]
     fn the_unit_is_the_last_service_in_the_cgroup_path() {
