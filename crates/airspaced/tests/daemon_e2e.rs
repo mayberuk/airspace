@@ -1,6 +1,5 @@
 //! The real `airspaced` and `aspc` binaries against each other, one daemon per test in its own
-//! temporary directory. The package has no JSON dependency, so replies are read with the small
-//! parser below.
+//! temporary directory.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -897,9 +896,46 @@ fn fail_fast_exits_75_while_a_capacity_one_resource_is_held_and_attach_returns_t
     let fixture = Fixture::new();
     let _daemon = fixture.daemon();
 
-    let free = fixture.aspc(&["gate", "otherg", "--fail-fast"]);
-    assert_eq!(free.status.code(), Some(0), "{free:?}");
-    assert_eq!(error_codes(&free), Vec::<String>::new());
+    // Holding every thread stands in for a busy host: the free lock must still be granted, late.
+    let threads = fixture.status()["host"]["threads"]
+        .uint()
+        .unwrap()
+        .to_string();
+    let held = fixture.aspc(&[
+        "hold",
+        "threads",
+        &threads,
+        "--purpose",
+        "busy",
+        "--for",
+        "5m",
+    ]);
+    assert_eq!(held.status.code(), Some(0), "{held:?}");
+    let mut free = Client(
+        fixture
+            .command(&Fixture::aspc_bin(), &["gate", "otherg"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    fixture.wait_status("the free-lock gate to queue for a thread", |status| {
+        status["queued"]
+            .items()
+            .iter()
+            .any(|entry| entry["gate"].text_or_empty() == "otherg")
+    });
+    let released = fixture.aspc(&["release", "threads", "busy"]);
+    assert_eq!(released.status.code(), Some(0), "{released:?}");
+    assert_eq!(free.exit_code(), Some(0));
+    let mut free_stderr = String::new();
+    free.0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut free_stderr)
+        .unwrap();
+    assert!(!free_stderr.contains("ERROR_CODE="), "{free_stderr}");
 
     let mut holder = fixture.spawn_aspc(&["gate", "holdg"]);
     let status = fixture.wait_status("the holding shard", |status| {

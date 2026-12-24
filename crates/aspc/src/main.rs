@@ -224,7 +224,8 @@ fn main() {
         json: cli.json,
         no_local: cli.no_local || submission.is_some_and(Option::is_some),
         socket: client::socket_path(cli.socket.as_deref(), env_var),
-        paths: Paths::from_env(env_var),
+        paths: Paths::from_env(env_var)
+            .unwrap_or_else(|error| fail(&Failure::new(ExitCode::DeclInvalid, error.to_string()))),
         cwd,
         out_level: level(io::stdout().is_terminal()),
         err_level: level(io::stderr().is_terminal()),

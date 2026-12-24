@@ -68,6 +68,11 @@ pub enum EngineError {
     BadRequest(String),
     DeclInvalid(String),
     Forbidden,
+    /// A local engine met a state folder that a daemon has claimed.
+    DaemonOwned {
+        state_dir: PathBuf,
+        unit: Option<String>,
+    },
     Internal(String),
 }
 
@@ -83,6 +88,7 @@ impl EngineError {
             Self::BadRequest(_) => "bad_request",
             Self::DeclInvalid(_) => "decl_invalid",
             Self::Forbidden => "forbidden",
+            Self::DaemonOwned { .. } => "daemon_owned",
             Self::Internal(_) => "internal",
         }
     }
@@ -107,6 +113,17 @@ impl fmt::Display for EngineError {
             }
             Self::UnknownProfile(name) => write!(f, "unknown profile {name:?}"),
             Self::Forbidden => f.write_str("request is forbidden for remote callers"),
+            Self::DaemonOwned { state_dir, unit } => {
+                write!(
+                    f,
+                    "the airspace daemon owns {} and is not answering; ",
+                    state_dir.display()
+                )?;
+                match unit {
+                    Some(unit) => write!(f, "start it with: systemctl --user start {unit}"),
+                    None => f.write_str("start airspaced"),
+                }
+            }
             Self::BadRequest(message) | Self::DeclInvalid(message) | Self::Internal(message) => {
                 f.write_str(message)
             }

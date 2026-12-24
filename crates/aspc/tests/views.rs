@@ -813,4 +813,43 @@ fn busy_local_engine_rechecks_the_daemon_socket() {
     let doc: Value = serde_json::from_reader(child.0.stdout.take().unwrap()).unwrap();
     assert_eq!(doc, status());
     assert!(child.0.wait().unwrap().success());
+
+    let fixture = Fixture::new();
+    let state = fixture.path("state");
+    let _lock = airspace_store::lock_state_dir(&state).unwrap();
+    let mut child = Process(
+        fixture
+            .command(&["status", "--json"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut errors = BufReader::new(child.0.stderr.take().unwrap());
+    let mut wait = String::new();
+    std::io::BufRead::read_line(&mut errors, &mut wait).unwrap();
+    assert!(wait.contains("engine_busy"));
+    fs::write(
+        state.join("daemon.json"),
+        r#"{"pid":1,"boot_id":"b","starttime":2,"version":"0","unit":null}"#,
+    )
+    .unwrap();
+    let started = Instant::now();
+    let exit = loop {
+        if let Some(exit) = child.0.try_wait().unwrap() {
+            break exit;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "still waiting");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut refusal = String::new();
+    errors.read_to_string(&mut refusal).unwrap();
+    assert_eq!(exit.code(), Some(69), "{refusal}");
+    assert_eq!(
+        refusal,
+        format!(
+            "aspc: the airspace daemon owns {} and is not answering; start airspaced\nERROR_CODE=daemon_owned\n",
+            state.display()
+        )
+    );
 }

@@ -13,7 +13,7 @@ use airspace_engine::{Engine, EngineDeps, EngineError};
 #[cfg(target_os = "linux")]
 use airspace_host::{CgroupFs, Cgroups, HostProbe as _, LinuxHost, SystemClock};
 #[cfg(target_os = "linux")]
-use airspace_model::{MachineConfig, WallIds};
+use airspace_model::{MachineConfig, WallIds, resolve_state_dir};
 #[cfg(target_os = "linux")]
 use airspace_server::{ServerConfig, socket_path, start};
 #[cfg(target_os = "linux")]
@@ -124,13 +124,8 @@ fn run(flags: Flags) -> Result<(), Failure> {
                 .join("airspace/machine.toml")
         })
     });
-    let state_dir = flags.state_dir.unwrap_or_else(|| {
-        env_path("AIRSPACE_STATE_DIR").unwrap_or_else(|| {
-            env_path("XDG_STATE_HOME")
-                .unwrap_or_else(|| home().join(".local/state"))
-                .join("airspace")
-        })
-    });
+    let state_dir = resolve_state_dir(flags.state_dir, |name| std::env::var_os(name))
+        .map_err(|error| Failure::new(EXIT_CONFIG, error.to_string()))?;
     let internal = |error: &dyn std::fmt::Display| Failure::new(EXIT_INTERNAL, error.to_string());
     let host = Arc::new(LinuxHost::new().map_err(|error| internal(&error))?);
     let facts = host.facts().map_err(|error| internal(&error))?;

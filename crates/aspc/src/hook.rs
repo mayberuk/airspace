@@ -3,10 +3,10 @@ use std::io::{self, Read as _, Write as _};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
-use airspace_model::{CpuList, HostFacts, MachineConfig};
+use airspace_model::{CpuList, HostFacts, MachineConfig, resolve_state_dir};
 use serde_json::{Map, Value, json};
 
-use crate::local::{Paths, read_config_text};
+use crate::local::{config_path, read_config_text};
 
 const PREFIX: &str = "aspc run -- ";
 const MAX_INPUT: u64 = 4 << 20;
@@ -18,18 +18,18 @@ pub struct Route {
 
 impl Route {
     fn load(get: &impl Fn(&str) -> Option<OsString>) -> Self {
-        let paths = Paths::from_env(get);
+        // A bad state folder pointer must not cost the hook the user's routing rules.
+        let state_dir = resolve_state_dir(None, get).unwrap_or_default();
         let facts = HostFacts {
             name: String::new(),
             threads: 1,
             mem_total: 1 << 30,
             l3_cpu0: CpuList::default(),
         };
-        read_config_text(&paths.config)
+        read_config_text(&config_path(get))
             .ok()
             .and_then(|text| {
-                MachineConfig::resolve_with_state_dir(text.as_deref(), &facts, &paths.state_dir)
-                    .ok()
+                MachineConfig::resolve_with_state_dir(text.as_deref(), &facts, &state_dir).ok()
             })
             .map_or(
                 Self {

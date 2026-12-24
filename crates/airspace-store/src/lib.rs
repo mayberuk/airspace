@@ -5,6 +5,7 @@ pub mod history;
 pub mod ledger;
 pub mod logs;
 pub mod manifest;
+pub mod owner;
 pub mod token;
 
 pub use estimates::Estimates;
@@ -15,6 +16,7 @@ pub use ledger::{
 };
 pub use logs::AppendLog;
 pub use manifest::RunManifest;
+pub use owner::{DaemonOwner, read_owner, write_owner};
 pub use token::{read_or_mint_token, token_matches, token_path};
 
 use std::error::Error;

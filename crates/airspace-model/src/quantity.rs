@@ -7,7 +7,19 @@ use std::time::Duration;
 use jiff::{Timestamp, ZonedDateTime, civil::Time, fmt::friendly::SpanParser, tz::AmbiguousOffset};
 use serde::{Deserialize, Deserializer, Serialize, de};
 
-const SIZE_UNITS: [(&str, u64); 3] = [("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)];
+// The first PRINTED_UNITS entries are the ones sizes are printed with, largest first.
+const SIZE_UNITS: [(&str, u64); 8] = [
+    ("GiB", 1 << 30),
+    ("MiB", 1 << 20),
+    ("KiB", 1 << 10),
+    ("TiB", 1 << 40),
+    ("T", 1 << 40),
+    ("G", 1 << 30),
+    ("M", 1 << 20),
+    ("K", 1 << 10),
+];
+const PRINTED_UNITS: usize = 3;
+const DECIMAL_UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QuantityError(&'static str);
@@ -22,6 +34,11 @@ impl std::error::Error for QuantityError {}
 
 pub fn parse_size(text: &str) -> Result<u64, QuantityError> {
     let text = text.trim();
+    if DECIMAL_UNITS.iter().any(|unit| text.ends_with(unit)) {
+        return Err(QuantityError(
+            "KB, MB, GB and TB are powers of ten elsewhere; use GiB or G",
+        ));
+    }
     let (number, unit) = SIZE_UNITS
         .iter()
         .find_map(|(name, unit)| {
@@ -29,7 +46,8 @@ pub fn parse_size(text: &str) -> Result<u64, QuantityError> {
                 .map(|number| (number.trim_end(), *unit))
         })
         .unwrap_or((text, 1));
-    let invalid = QuantityError("expected a byte count or a size with KiB, MiB or GiB");
+    let invalid =
+        QuantityError("expected a byte count or a size with K, M, G, T, KiB, MiB, GiB or TiB");
     let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
     if !digits(whole) || (number.contains('.') && (unit == 1 || !digits(fraction))) {
         return Err(invalid);
@@ -50,7 +68,7 @@ pub fn parse_size(text: &str) -> Result<u64, QuantityError> {
 }
 
 pub fn format_size(bytes: u64) -> String {
-    for (name, unit) in SIZE_UNITS {
+    for &(name, unit) in &SIZE_UNITS[..PRINTED_UNITS] {
         if bytes < unit {
             continue;
         }

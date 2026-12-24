@@ -616,7 +616,12 @@ pub fn doctor(ctx: &Ctx) -> Done {
         Ok(local::Backend::Local(mut engine)) => {
             (local::control(&mut engine, Request::Doctor {}), None)
         }
-        Err(error) if matches!(error.code, ExitCode::DeclInvalid | ExitCode::Internal) => {
+        Err(error)
+            if matches!(
+                error.code,
+                ExitCode::DeclInvalid | ExitCode::DaemonOwned | ExitCode::Internal
+            ) =>
+        {
             (Err(error), None)
         }
         Err(error) => return Err(error),

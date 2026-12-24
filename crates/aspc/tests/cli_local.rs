@@ -974,3 +974,86 @@ fn oversized_setup_stdout_fails_without_launching_the_shard() {
     assert!(stdout(&output).contains("setup stdout exceeds"));
     assert!(!stdout(&output).contains("private-732"));
 }
+
+fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| (path.clone(), fs::read(path).unwrap()))
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn a_folder_a_daemon_owns_is_refused_instead_of_opened() {
+    let env = Env::new("");
+    env.declare(TWO_STEPS);
+    let state = env.path("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(
+        state.join("daemon.json"),
+        r#"{"pid":1,"boot_id":"b","starttime":2,"version":"0","unit":"airspace.service"}"#,
+    )
+    .unwrap();
+    fs::write(state.join("ledger.jsonl"), "{torn").unwrap();
+    let before = files(&state);
+    let message = format!(
+        "the airspace daemon owns {} and is not answering; start it with: systemctl --user start airspace.service",
+        state.display()
+    );
+
+    for args in [
+        &["status"][..],
+        &["queue"],
+        &["why", "g-20990101T000000-0001"],
+        &["gate"],
+        &["repro", "g-20990101T000000-0001", "--shard", "1"],
+        &["serial", "prove", "--step", "first", "--unit", "x"],
+    ] {
+        let output = env.aspc(args);
+        assert_eq!(
+            output.status.code(),
+            Some(69),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert_eq!(stdout(&output), "", "{args:?}");
+        assert_eq!(
+            stderr(&output),
+            format!("aspc: {message}\nERROR_CODE=daemon_owned\n"),
+            "{args:?}"
+        );
+        assert_eq!(files(&state), before, "{args:?}");
+    }
+
+    let run = env.aspc(&["run", "--", "sh", "-c", "printf direct; exit 7"]);
+    assert_eq!(run.status.code(), Some(7), "{}", stderr(&run));
+    assert_eq!(stdout(&run), "direct");
+    assert_eq!(files(&state), before);
+
+    let doctor = env.aspc(&["--json", "doctor"]);
+    assert_eq!(doctor.status.code(), Some(1), "{}", stderr(&doctor));
+    assert_eq!(error_codes(&doctor), ["doctor_failed"]);
+    let doc: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let checks = doc["checks"].as_array().unwrap();
+    let names: Vec<_> = checks.iter().map(|check| &check["name"]).collect();
+    assert_eq!(
+        names,
+        [
+            "socket",
+            "versions",
+            "state-dir",
+            "systemd-oomd",
+            "repo-declaration"
+        ]
+    );
+    let failed: Vec<_> = checks
+        .iter()
+        .filter(|check| check["ok"] == false)
+        .map(|check| &check["name"])
+        .collect();
+    assert_eq!(failed, ["socket", "state-dir"]);
+    assert_eq!(checks[2]["detail"], message.as_str());
+    assert_eq!(files(&state), before);
+}

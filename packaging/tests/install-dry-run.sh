@@ -23,12 +23,14 @@ for tool in cargo systemctl; do
 done
 
 # Runs a script from packaging/ with every path confined to $work; sets $status and $out.
+# state_env holds the state folder variables a case wants; the caller's own never leak in.
+state_env=()
 run_script() {
   local script=$1
   shift
   status=0
-  env -u CARGO_TARGET_DIR \
-    HOME="$work/home" PREFIX="$work/prefix" SYSTEMD_USER_DIR="$work/units" \
+  env -u CARGO_TARGET_DIR -u AIRSPACE_STATE_DIR -u XDG_CONFIG_HOME -u XDG_STATE_HOME \
+    "${state_env[@]}" HOME="$work/home" PREFIX="$work/prefix" SYSTEMD_USER_DIR="$work/units" \
     STUB_CALLS="$work/calls" PATH="$work/stubs:$PATH" \
     bash "$pkg/$script" "$@" >"$work/out" 2>"$work/err" || status=$?
   out=$(<"$work/out")
@@ -81,6 +83,7 @@ expect_untouched "install --bogus"
 
 uninstall_plan="+ systemctl --user stop airspace.service
 + systemctl --user disable airspace.service
++ rm -f -- $work/home/.local/state/airspace/daemon.json
 + rm -f -- $work/prefix/bin/aspc $work/prefix/bin/airspaced $work/units/airspace.service
 + systemctl --user daemon-reload"
 
@@ -100,6 +103,47 @@ run_script uninstall.sh --bogus
 expect_eq "uninstall rejects an unknown flag with 64" 64 "$status"
 expect_eq "uninstall prints no plan for an unknown flag" "" "$out"
 [ -e "$work/prefix/bin/aspc" ] || fail "uninstall --bogus removed a file"
+
+# Each rung of the state folder rule, with the real removal against the stubbed systemctl.
+pointer=$work/home/.config/airspace/state-dir
+mkdir -p "$work/home/.config/airspace" "$work/xdg-config/airspace" \
+  "$work/home/.local/state/airspace" "$work/xdg-state/airspace" "$work/named" "$work/from-env"
+printf '%s\n' "$work/named" >"$work/xdg-config/airspace/state-dir"
+
+removes_owner() {
+  local name=$1 folder=$2
+  touch "$folder/daemon.json" "$folder/ledger.jsonl"
+  run_script uninstall.sh
+  expect_eq "uninstall exits 0 ($name)" 0 "$status"
+  [ ! -e "$folder/daemon.json" ] || fail "uninstall left the owner file ($name)"
+  [ -e "$folder/ledger.jsonl" ] || fail "uninstall removed the ledger ($name)"
+  case $out in
+    "+ systemctl --user stop airspace.service"*"-- $folder/daemon.json"*) ;;
+    *) fail "uninstall did not remove the owner file after the stop ($name): $out" ;;
+  esac
+}
+
+removes_owner "default" "$work/home/.local/state/airspace"
+state_env=("XDG_STATE_HOME=$work/xdg-state")
+removes_owner "XDG_STATE_HOME" "$work/xdg-state/airspace"
+state_env=("XDG_CONFIG_HOME=$work/xdg-config" "XDG_STATE_HOME=$work/xdg-state")
+removes_owner "pointer file" "$work/named"
+state_env+=("AIRSPACE_STATE_DIR=$work/from-env")
+removes_owner "AIRSPACE_STATE_DIR" "$work/from-env"
+state_env=()
+
+for bad in '' 'relative\n' '/srv/a\n/srv/b\n' '/srv/a\n\n'; do
+  # shellcheck disable=SC2059
+  printf "$bad" >"$pointer"
+  touch "$work/prefix/bin/aspc" "$work/home/.local/state/airspace/daemon.json"
+  : >"$work/calls"
+  run_script uninstall.sh
+  expect_eq "uninstall exits 65 for the pointer '$bad'" 65 "$status"
+  grep -qF -- "$pointer" "$work/err" || fail "uninstall does not name the pointer file for '$bad'"
+  [ -e "$work/home/.local/state/airspace/daemon.json" ] || fail "uninstall used the default for '$bad'"
+  [ -e "$work/prefix/bin/aspc" ] || fail "uninstall removed a binary for '$bad'"
+  [ ! -s "$work/calls" ] || fail "uninstall called a real tool for '$bad'"
+done
 
 unit=$pkg/airspace.service
 for line in Type=simple 'ExecStart=%h/.local/bin/airspaced' Delegate=yes KillMode=process \

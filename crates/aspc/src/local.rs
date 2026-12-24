@@ -8,7 +8,9 @@ use std::{fs, io};
 use airspace_decl::GoList;
 use airspace_engine::{CallerKind, Engine, EngineDeps, EngineError};
 use airspace_host::{HostProbe as _, LinuxHost};
-use airspace_model::{EnforcementMode, HostFacts, MachineConfig, RequestId, WallIds};
+use airspace_model::{
+    EnforcementMode, HostFacts, MachineConfig, RequestId, StateDirError, WallIds, resolve_state_dir,
+};
 use airspace_proto::{ExitCode, Message, Request, Response};
 use jiff::tz::TimeZone;
 
@@ -41,25 +43,25 @@ pub fn purge_legacy(paths: &Paths, yes: bool) -> Done {
 }
 
 impl Paths {
-    pub fn from_env(get: impl Fn(&str) -> Option<OsString>) -> Self {
-        let set = |name: &str| {
-            get(name)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        };
-        let home = || set("HOME").unwrap_or_default();
-        let state_dir = set("AIRSPACE_STATE_DIR").unwrap_or_else(|| {
-            set("XDG_STATE_HOME")
-                .unwrap_or_else(|| home().join(".local/state"))
-                .join("airspace")
-        });
-        let config = set("AIRSPACE_CONFIG").unwrap_or_else(|| {
-            set("XDG_CONFIG_HOME")
-                .unwrap_or_else(|| home().join(".config"))
-                .join("airspace/machine.toml")
-        });
-        Self { state_dir, config }
+    pub fn from_env(get: impl Fn(&str) -> Option<OsString>) -> Result<Self, StateDirError> {
+        Ok(Self {
+            state_dir: resolve_state_dir(None, &get)?,
+            config: config_path(get),
+        })
     }
+}
+
+pub fn config_path(get: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    let set = |name: &str| {
+        get(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    set("AIRSPACE_CONFIG").unwrap_or_else(|| {
+        set("XDG_CONFIG_HOME")
+            .unwrap_or_else(|| set("HOME").unwrap_or_default().join(".config"))
+            .join("airspace/machine.toml")
+    })
 }
 
 pub fn host_facts() -> Result<HostFacts, Failure> {

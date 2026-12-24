@@ -14,5 +14,10 @@ airspace-server = { path = "../airspace-server" }
 airspace-web = { path = "../airspace-web" }
 jiff.workspace = true
 
+[dev-dependencies]
+rustix = { workspace = true, features = ["event", "net", "process"] }
+serde_json.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true

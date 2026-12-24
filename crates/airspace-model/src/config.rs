@@ -11,7 +11,9 @@ use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use toml::Spanned;
 
-use crate::{CpuList, HostFacts, format_size, parse_duration, parse_percent, parse_size};
+use crate::{
+    CpuList, HostFacts, format_size, parse_duration, parse_percent, parse_size, resolve_state_dir,
+};
 
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
@@ -37,7 +39,12 @@ pub struct MachineConfig {
 
 impl MachineConfig {
     pub fn resolve(raw: Option<&str>, host: impl Borrow<HostFacts>) -> Result<Self, ConfigError> {
-        Self::resolve_with_state_dir(raw, host.borrow(), &state_dir())
+        let state_dir =
+            resolve_state_dir(None, |name| env::var_os(name)).map_err(|error| ConfigError {
+                line: 0,
+                detail: error.to_string(),
+            })?;
+        Self::resolve_with_state_dir(raw, host.borrow(), &state_dir)
     }
 
     pub fn resolve_with_state_dir(
@@ -126,6 +133,10 @@ impl ConfigError {
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Line 0 marks an error that does not come from machine.toml.
+        if self.line == 0 {
+            return f.write_str(&self.detail);
+        }
         write!(f, "machine.toml line {}: {}", self.line, self.detail)
     }
 }
@@ -136,19 +147,6 @@ fn line_at(raw: &str, offset: usize) -> usize {
     raw.as_bytes()[..offset]
         .split(|&byte| byte == b'\n')
         .count()
-}
-
-fn state_dir() -> PathBuf {
-    let get = |name| {
-        env::var_os(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    get("AIRSPACE_STATE_DIR").unwrap_or_else(|| {
-        get("XDG_STATE_HOME")
-            .unwrap_or_else(|| get("HOME").unwrap_or_default().join(".local/state"))
-            .join("airspace")
-    })
 }
 
 #[derive(Default, Deserialize)]

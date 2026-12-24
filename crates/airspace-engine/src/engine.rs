@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -8,7 +9,10 @@ use airspace_model::{HostFacts, HostSnapshot, JobId, MemoryMode, RequestId, Wait
 use airspace_proto::{PendingProposal, WaitRecord};
 use airspace_provision::Pools;
 use airspace_sched::{Controls, RunningJob, Scheduler};
-use airspace_store::{AppendLog, Estimates, Ledger, LedgerRecord, StateDirLock, lock_state_dir};
+use airspace_store::{
+    AppendLog, DaemonOwner, Estimates, Ledger, LedgerRecord, StateDirLock, StoreError,
+    lock_state_dir, read_owner, write_owner,
+};
 use jiff::{SignedDuration, Timestamp};
 
 use crate::enforce::Enforcement;
@@ -95,6 +99,45 @@ pub(crate) fn scheduler_config(
     config
 }
 
+fn refuse_claimed(state_dir: &Path) -> Result<(), EngineError> {
+    let unit = match read_owner(state_dir) {
+        Ok(None) => return Ok(()),
+        Ok(Some(owner)) => owner.unit,
+        // The file is the claim, so one this build cannot parse still counts.
+        Err(StoreError::Json(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    Err(EngineError::DaemonOwned {
+        state_dir: state_dir.to_path_buf(),
+        unit,
+    })
+}
+
+fn claim(deps: &EngineDeps) -> Result<(), EngineError> {
+    let pid = std::process::id();
+    let owner = DaemonOwner {
+        pid,
+        boot_id: deps.host.boot_id()?,
+        starttime: deps
+            .host
+            .start_token(pid)?
+            .map_or(0, |token| token.starttime),
+        version: env!("CARGO_PKG_VERSION").into(),
+        unit: std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|cgroup| service_unit(&cgroup)),
+    };
+    write_owner(&deps.state_dir, &owner)?;
+    Ok(())
+}
+
+fn service_unit(cgroup: &str) -> Option<String> {
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    path.rsplit('/')
+        .find(|part| part.ends_with(".service"))
+        .map(str::to_owned)
+}
+
 pub(crate) fn add_ms(ts: Timestamp, ms: u64) -> Option<Timestamp> {
     ts.checked_add(SignedDuration::from_millis(i64::try_from(ms).ok()?))
         .ok()
@@ -102,7 +145,16 @@ pub(crate) fn add_ms(ts: Timestamp, ms: u64) -> Option<Timestamp> {
 
 impl Engine {
     pub fn open(deps: EngineDeps) -> Result<Self, EngineError> {
+        if deps.in_process {
+            refuse_claimed(&deps.state_dir)?;
+        }
         let lock = lock_state_dir(&deps.state_dir)?;
+        if deps.in_process {
+            // A daemon may have claimed the folder and exited since the check above.
+            refuse_claimed(&deps.state_dir)?;
+        } else {
+            claim(&deps)?;
+        }
         let unreadable_runs = crate::legacy::clean_run_artifacts(&deps.state_dir);
         let (ledger, records) = Ledger::open(&deps.state_dir)?;
         let facts = deps.host.facts()?;
@@ -383,5 +435,28 @@ impl Engine {
             return Ok(Some((reason, detail)));
         }
         self.admit_candidate(candidate, estimate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::service_unit;
+
+    #[test]
+    fn the_unit_is_the_last_service_in_the_cgroup_path() {
+        for (cgroup, unit) in [
+            (
+                "0::/user.slice/user@1000.service/app.slice/airspace.service\n",
+                Some("airspace.service"),
+            ),
+            (
+                "0::/user.slice/user@1000.service/app.slice/x.service/daemon\n",
+                Some("x.service"),
+            ),
+            ("0::/user.slice/session-2.scope\n", None),
+            ("1:name=systemd:/a.service\n", None),
+        ] {
+            assert_eq!(service_unit(cgroup).as_deref(), unit, "{cgroup}");
+        }
     }
 }

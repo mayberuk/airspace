@@ -186,6 +186,9 @@ dependencies = [
  "airspace-server",
  "airspace-web",
  "jiff",
+ "rustix",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
