@@ -210,6 +210,54 @@ fn queued_pages_return_each_row_once_in_queue_order() {
 }
 
 #[test]
+fn a_queued_page_keeps_every_row_when_an_earlier_job_of_its_request_starts() {
+    for cursor_gone in [false, true] {
+        let sim = Sim::new(ONE_THREAD, None);
+        sim.declaration(
+            "version = 1\n[steps.unit]\nrun = 'test {units}'\nunits = ['*.case']\nshards = 3\n\
+             [gates]\ndefault = ['unit']\n",
+        );
+        for unit in ["a.case", "b.case", "c.case"] {
+            fs::write(sim.repo.join(unit), "").unwrap();
+        }
+        let mut engine = sim.open();
+        submit_true(&sim, &mut engine);
+        let gates: Vec<_> = (0..2)
+            .map(|_| {
+                let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+                sim.tick(&mut engine, 1);
+                id.to_string()
+            })
+            .collect();
+        let queued = queued_jobs(&engine);
+        assert_eq!(queued.len(), 6);
+
+        let (first, next) = page(&mut engine, StatusSection::Queued, None, 2).unwrap();
+        assert_eq!(first, queued[..2]);
+        // The blocker ends, so the first gate's first shard starts.
+        sim.finish(1000, 0);
+        sim.tick(&mut engine, 1);
+        let expected = if cursor_gone {
+            control(
+                &mut engine,
+                Request::Cancel {
+                    id: gates[1].clone(),
+                },
+            );
+            sim.tick(&mut engine, 1);
+            vec![queued[2].clone(), queued[4].clone()]
+        } else {
+            queued[2..].to_vec()
+        };
+        assert_eq!(
+            page(&mut engine, StatusSection::Queued, next.as_deref(), 10).unwrap(),
+            (expected, None),
+            "cursor gone: {cursor_gone}"
+        );
+    }
+}
+
+#[test]
 fn gate_and_serial_pages_follow_the_last_id_and_repository() {
     let sim = Sim::new(ONE_THREAD, None);
     sim.declaration("version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n");

@@ -43,7 +43,7 @@ pub enum Command {
         /// Print the one-line status segment.
         #[arg(long)]
         line: bool,
-        /// Print every row and every argument, as one JSON document.
+        /// With --json, print every row and every argument rather than the short form.
         #[arg(long, conflicts_with_all = ["line", "section"])]
         full: bool,
         /// Print every row of one list as one JSON document.

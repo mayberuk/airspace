@@ -15,7 +15,6 @@ use airspace_proto::{
     StartsHold, StatusDoc, StatusFacts, StatusSection, StatusTotals, StepDetail, StepResult,
     StepState, StepSummary, ThreadsHold, WaitEvent, WaitRecord,
 };
-use airspace_store::ledger::read_records;
 use airspace_store::{LedgerRecord, RequestResult};
 use jiff::Timestamp;
 
@@ -138,8 +137,10 @@ impl Engine {
 
         let run_dir = self.run_dir(id);
         let cancelled_by = self.canceller(id);
+        let run_dir_gone = !run_dir.is_dir();
         let part = |job: JobTrail<'_>, outcome, exit_code, log| {
-            let exit = job.and_then(|((_, job), _)| {
+            // A removed folder took its exit records with it.
+            let exit = job.filter(|_| !run_dir_gone).and_then(|((_, job), _)| {
                 let file = run_dir.join(format!("{job}.exit.json"));
                 self.deps.spawner.read_exit(&file).ok().flatten()
             });
@@ -156,12 +157,13 @@ impl Engine {
                     exit_code,
                     exit: exit.as_ref(),
                     cancelled_by: cancelled_by.as_deref(),
+                    unlaunched: trail.is_some_and(Trail::unlaunched),
                 }),
                 exit_code,
                 signal: exit.as_ref().and_then(|exit| exit.signal),
                 log,
                 run_dir: run_dir.display().to_string(),
-                run_dir_gone: !run_dir.is_dir(),
+                run_dir_gone,
                 started_at: trail
                     .and_then(|trail| trail.started)
                     .map(|ts| ts.to_string()),
@@ -192,40 +194,46 @@ impl Engine {
     fn trails_of(&self, id: &RequestId) -> Result<(Trails, Option<Timestamp>), EngineError> {
         let mut trails = Trails::new();
         let mut ended = None;
-        read_records(&self.deps.state_dir, |record| match record {
-            LedgerRecord::JobQueued { job, .. } if job.request == *id => {
-                trails.insert(
-                    id_order(&job.id),
-                    Trail {
-                        step: job.step,
-                        shard: job.shard,
-                        ..Trail::default()
-                    },
-                );
-            }
-            LedgerRecord::JobStarted { ts, job, .. } => {
-                if let Some(trail) = trails.get_mut(&id_order(&job)) {
-                    trail.started = Some(ts);
+        for record in self.ledger.request_records(id)? {
+            match record {
+                LedgerRecord::JobQueued { job, .. } => {
+                    trails.insert(
+                        id_order(&job.id),
+                        Trail {
+                            step: job.step,
+                            shard: job.shard,
+                            ..Trail::default()
+                        },
+                    );
                 }
-            }
-            LedgerRecord::JobRequeued { job, reason, .. } if reason == NOT_LAUNCHED => {
-                if let Some(trail) = trails.get_mut(&id_order(&job)) {
-                    trail.started = None;
+                LedgerRecord::JobStarted { ts, job, .. } => {
+                    if let Some(trail) = trails.get_mut(&id_order(&job)) {
+                        trail.started = Some(ts);
+                    }
                 }
-            }
-            LedgerRecord::JobFinished {
-                ts, job, reason, ..
-            } => {
-                if let Some(trail) = trails.get_mut(&id_order(&job)) {
-                    trail.ended = Some(ts);
-                    trail.reason = reason;
+                LedgerRecord::JobRequeued { job, reason, .. } if reason == NOT_LAUNCHED => {
+                    if let Some(trail) = trails.get_mut(&id_order(&job)) {
+                        trail.started = None;
+                    }
                 }
+                LedgerRecord::JobFinished {
+                    ts,
+                    job,
+                    reason,
+                    outcome,
+                    exit_code,
+                    ..
+                } => {
+                    if let Some(trail) = trails.get_mut(&id_order(&job)) {
+                        trail.ended = Some(ts);
+                        trail.reason = reason;
+                        trail.finished = Some((outcome, exit_code));
+                    }
+                }
+                LedgerRecord::RequestFinished { ts, .. } => ended = Some(ts),
+                _ => {}
             }
-            LedgerRecord::RequestFinished { ts, result } if result_id(&result) == id.as_str() => {
-                ended = Some(ts);
-            }
-            _ => {}
-        })?;
+        }
         Ok((trails, ended))
     }
 
@@ -292,18 +300,17 @@ impl Engine {
                 page(&doc.running, limit, |row| &row.job)?
             }
             StatusSection::Queued => {
+                let ages = self.request_ages();
+                let key = |job: &Job| self.queue_key(job, &ages);
+                doc.queued
+                    .sort_by_cached_key(|row| self.jobs.get(&JobId(row.job.clone())).map(key));
                 if let Some(after) = after {
-                    if let Some(index) = doc.queued.iter().position(|row| row.job == after) {
-                        doc.queued.drain(..=index);
-                    } else {
-                        let queued = doc.queued.clone();
-                        let last = self.queue_key(cursor_job(after)?, &queued);
-                        doc.queued.retain(|row| {
-                            self.jobs
-                                .get(&JobId(row.job.clone()))
-                                .is_some_and(|job| self.queue_key(job, &queued) > last)
-                        });
-                    }
+                    let last = key(cursor_job(after)?);
+                    doc.queued.retain(|row| {
+                        self.jobs
+                            .get(&JobId(row.job.clone()))
+                            .is_some_and(|job| key(job) > last)
+                    });
                 }
                 page(&doc.queued, limit, |row| &row.job)?
             }
@@ -325,16 +332,24 @@ impl Engine {
         })
     }
 
-    /// Where a job stands in the scheduler's order, also once it has left the queue: priority,
-    /// then each request's k-th queued job before any request's k+1-th, then age.
-    fn queue_key(&self, job: &Job, queued: &[QueueEntry]) -> QueueKey {
-        let age = |job: &Job| (job.enqueued_ms, job.spec.shard, id_order(&job.spec.id));
+    fn request_ages(&self) -> RequestAges<'_> {
+        let mut ages = RequestAges::new();
+        for job in self.jobs.values() {
+            ages.entry(&job.spec.request).or_default().push(age(job));
+        }
+        for ages in ages.values_mut() {
+            ages.sort();
+        }
+        ages
+    }
+
+    /// The order queued pages follow: priority, then each request's k-th job before any request's
+    /// k+1-th, then age. It counts started and finished jobs too, so no row moves between pages.
+    fn queue_key(&self, job: &Job, ages: &RequestAges<'_>) -> QueueKey {
         let own = age(job);
-        let rank = queued
-            .iter()
-            .filter_map(|row| self.jobs.get(&JobId(row.job.clone())))
-            .filter(|other| other.spec.request == job.spec.request && age(other) < own)
-            .count();
+        let rank = ages
+            .get(&job.spec.request)
+            .map_or(0, |ages| ages.partition_point(|other| *other < own));
         let priority = airspace_sched::priority_of(&self.controls.profile, &job.spec);
         (
             Reverse(priority),
@@ -1277,6 +1292,13 @@ fn make_need(
 }
 
 type QueueKey = (Reverse<Priority>, usize, u64, (usize, String));
+type Age = (u64, Option<u32>, (usize, String));
+type RequestAges<'a> = BTreeMap<&'a RequestId, Vec<Age>>;
+
+fn age(job: &Job) -> Age {
+    let shard = job.spec.shard;
+    (job.enqueued_ms, shard, id_order(&job.spec.id))
+}
 
 /// Ids count upwards and only grow longer past their padding, so this is their order of creation.
 fn id_order(id: &JobId) -> (usize, String) {
@@ -1350,6 +1372,13 @@ const FINISH_SHARDS: usize = 20;
 const LOST_MARK: &str = "lost:";
 const NO_EXIT_RECORD: &str = "ended without an exit record";
 const DEADLINE: &str = "past its deadline";
+const STOPPED_FOR_MEMORY: &str = "stopped by airspace for memory";
+/// The status a step stopped at its timeout is recorded with.
+const TIMED_OUT: i32 = 124;
+/// The status of a job whose launch failed.
+const NOT_LAUNCHABLE: i32 = 125;
+/// What the gate says of a memory kill at a limit the job does not state.
+const UNSTATED_LIMIT: &str = "shard hit its memory cap";
 
 /// What the ledger holds about one job.
 #[derive(Default)]
@@ -1359,6 +1388,13 @@ struct Trail {
     started: Option<Timestamp>,
     ended: Option<Timestamp>,
     reason: Option<String>,
+    finished: Option<(Outcome, i32)>,
+}
+
+impl Trail {
+    fn unlaunched(&self) -> bool {
+        self.started.is_none() && self.finished == Some((Outcome::Error, NOT_LAUNCHABLE))
+    }
 }
 
 type Trails = BTreeMap<(usize, String), Trail>;
@@ -1374,10 +1410,10 @@ fn gate_finish(
     let failed: Vec<_> = gate
         .steps
         .iter()
-        .flat_map(|step| step.shards.iter().map(move |shard| (&step.step, shard)))
-        .filter(|(_, shard)| {
+        .flat_map(|step| (0..step.shards.len()).map(move |index| (step, index)))
+        .filter(|&(step, index)| {
             matches!(
-                shard.outcome,
+                step.shards[index].outcome,
                 Outcome::Failed
                     | Outcome::Error
                     | Outcome::ResourceInterrupted
@@ -1386,12 +1422,27 @@ fn gate_finish(
         })
         .collect();
     let total: usize = gate.steps.iter().map(|step| step.shards.len()).sum();
+    // A serial prove's result lists only its last run, so earlier ones show in the jobs alone.
+    let failed_jobs = trails
+        .values()
+        .filter(|trail| {
+            trail
+                .finished
+                .is_some_and(|(outcome, _)| outcome != Outcome::Passed)
+        })
+        .count();
     let mut finish = part(None, gate.outcome, Some(gate.exit_code), None);
     finish.cause = match gate.outcome {
         Outcome::Cancelled => cancelled_cause(cancelled_by),
         Outcome::Deadline => DEADLINE.into(),
         _ if !failed.is_empty() => format!("{} of {total} shards failed", failed.len()),
         Outcome::Passed => "every shard passed".into(),
+        Outcome::Failed if gate.steps.is_empty() && !gate.lint.is_empty() => {
+            "lint failed, so no step ran; the gate result lists the findings".into()
+        }
+        Outcome::Failed if failed_jobs > 0 => {
+            format!("earlier shard runs that failed: {failed_jobs}")
+        }
         _ => NO_EXIT_RECORD.into(),
     };
     finish.started_at = trails
@@ -1403,20 +1454,42 @@ fn gate_finish(
     finish.shards = failed
         .iter()
         .take(FINISH_SHARDS)
-        .map(|&(step, shard)| {
-            let job = trails.iter().rfind(|(_, trail)| {
-                trail.step.as_ref() == Some(step) && trail.shard == Some(shard.shard)
-            });
+        .map(|&(step, index)| {
+            let shard = &step.shards[index];
+            let same = |other: &&ShardResult| other.shard == shard.shard;
+            // Guard re-runs carry the shard's step and number and are queued after all of its own
+            // attempts, so the shard's own job is found by counting back over theirs.
+            let later: u32 = step.shards[index + 1..]
+                .iter()
+                .filter(same)
+                .map(|other| other.attempts)
+                .sum();
+            let job = trails
+                .iter()
+                .rev()
+                .filter(|(_, trail)| {
+                    trail.step.as_ref() == Some(&step.step) && trail.shard == Some(shard.shard)
+                })
+                .nth(usize::try_from(later).unwrap_or(usize::MAX))
+                .filter(|_| shard.attempts > 0);
             let mut finish = part(job, shard.outcome, shard.exit_code, Some(shard.log.clone()));
-            finish.step = Some(step.clone());
+            finish.step = Some(step.step.clone());
             finish.shard = Some(shard.shard);
             // A shard's memory kill or failed setup is told only in the gate result.
-            if let Some(interruption) = gate.resource_interruptions.iter().find(|i| {
-                i.step == *step
-                    && i.shard == shard.shard
-                    && shard.outcome == Outcome::ResourceInterrupted
-            }) {
-                finish.cause = interrupted_cause(interruption, finish.cause);
+            if shard.outcome == Outcome::ResourceInterrupted {
+                let earlier = step.shards[..index]
+                    .iter()
+                    .filter(same)
+                    .filter(|other| other.outcome == Outcome::ResourceInterrupted)
+                    .count();
+                let interruption = gate
+                    .resource_interruptions
+                    .iter()
+                    .filter(|i| i.step == step.step && i.shard == shard.shard)
+                    .nth(earlier);
+                if let Some(interruption) = interruption {
+                    finish.cause = interrupted_cause(interruption, finish.cause);
+                }
             }
             finish
         })
@@ -1431,13 +1504,14 @@ struct Ending<'a> {
     exit_code: Option<i32>,
     exit: Option<&'a ExitRecord>,
     cancelled_by: Option<&'a str>,
+    unlaunched: bool,
 }
 
 /// One sentence from what is recorded; nothing is inferred from what is not.
 fn cause(end: &Ending<'_>) -> String {
     let reason = end.reason.filter(|r| *r != LOST && *r != LOST_UNPROVEN);
     if let Some(limit) = reason.and_then(|r| r.strip_prefix(LIMIT_REASON)) {
-        return format!("over its memory limit: {}", limit.trim());
+        return memory_cause(limit);
     }
     if let Some(lost) = reason.and_then(|r| r.strip_prefix(LOST_MARK)) {
         return format!("lost in a restart: {}", lost.trim());
@@ -1445,11 +1519,27 @@ fn cause(end: &Ending<'_>) -> String {
     match end.outcome {
         Outcome::Cancelled => return cancelled_cause(end.cancelled_by),
         Outcome::Deadline => return DEADLINE.into(),
-        Outcome::Preempted => return "stopped by airspace for memory".into(),
+        Outcome::Preempted => return STOPPED_FOR_MEMORY.into(),
         _ => {}
     }
     if let Some(reason) = reason.filter(|_| !end.started) {
         return format!("refused before it started: {reason}");
+    }
+    if end.unlaunched {
+        return "refused before it started: it could not be launched, and the record does not \
+                hold the error"
+            .into();
+    }
+    // A command's own status is recorded as it is, so `TIMED_OUT` beside another is airspace's.
+    let status = |exit: &ExitRecord| exit.exit_code.or(exit.signal.map(|signal| 128 + signal));
+    if end.outcome == Outcome::Failed
+        && end.exit_code == Some(TIMED_OUT)
+        && end
+            .exit
+            .and_then(status)
+            .is_some_and(|own| own != TIMED_OUT)
+    {
+        return "stopped by airspace at its time limit".into();
     }
     if let Some(signal) = end.exit.and_then(|exit| exit.signal) {
         return format!("killed by {}", signal_name(signal));
@@ -1457,6 +1547,10 @@ fn cause(end: &Ending<'_>) -> String {
     let ran = matches!(end.outcome, Outcome::Passed | Outcome::Failed)
         && (end.started || end.exit.is_some());
     match end.exit.and_then(|exit| exit.exit_code).or(end.exit_code) {
+        // Only the exit record tells a signal or a time limit from the command's own status.
+        Some(code) if ran && end.exit.is_none() && (code == TIMED_OUT || code > 128) => format!(
+            "ended with code {code}; its exit record is gone, so what stopped it is unknown"
+        ),
         Some(code) if ran => format!("the command exited with code {code}"),
         _ => NO_EXIT_RECORD.into(),
     }
@@ -1469,14 +1563,28 @@ fn cancelled_cause(by: Option<&str>) -> String {
     )
 }
 
+/// The engine opens every memory kill with [`LIMIT_REASON`], also one the job's limit did not
+/// cause; those say the job had not reached it.
+fn memory_cause(detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.contains("had not reached its ") {
+        format!("killed for memory: {detail}")
+    } else {
+        format!("over its memory limit: {detail}")
+    }
+}
+
 fn interrupted_cause(interruption: &ResourceInterruption, otherwise: String) -> String {
     let detail = &interruption.detail;
+    // With cap retries off, a shard killed for memory is recorded as kind `setup`.
+    if let Some(limit) = detail.strip_prefix(LIMIT_REASON) {
+        return memory_cause(limit);
+    }
     match interruption.kind.as_str() {
-        "memory_cap" | "memory_ceiling" => {
-            let limit = detail.strip_prefix(LIMIT_REASON).unwrap_or(detail).trim();
-            format!("over its memory limit: {limit}")
-        }
+        "memory_cap" | "memory_ceiling" => memory_cause(detail),
+        "setup" if detail == UNSTATED_LIMIT => memory_cause(detail),
         "setup" | "environment" => format!("refused before it started: {detail}"),
+        "pressure" => STOPPED_FOR_MEMORY.into(),
         _ => otherwise,
     }
 }
@@ -1500,9 +1608,56 @@ fn signal_name(signal: i32) -> String {
     name.into()
 }
 
-fn result_id(result: &RequestResult) -> &str {
-    match result {
-        RequestResult::Gate(gate) => &gate.id,
-        RequestResult::Run(run) => &run.id,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gate_failed_by_lint_says_so() {
+        let gate = GateResult {
+            proto: airspace_proto::PROTOCOL,
+            id: "g-0001".into(),
+            repo: "/repo".into(),
+            gate: "default".into(),
+            outcome: Outcome::Failed,
+            exit_code: 1,
+            submitted_at: String::new(),
+            finished_at: String::new(),
+            wall_ms: 0,
+            waited_ms: 0,
+            steps: Vec::new(),
+            serial_proposals: Vec::new(),
+            serial_written: false,
+            lint: vec![airspace_proto::LintFinding {
+                path: "a_test.go".into(),
+                line: 1,
+                col: 1,
+                rule: "fixed-port".into(),
+                severity: airspace_proto::Severity::Error,
+                message: "fixed port".into(),
+            }],
+            resource_interruptions: Vec::new(),
+        };
+        let finish = gate_finish(&gate, &Trails::new(), None, |_, outcome, exit_code, log| {
+            Finish {
+                step: None,
+                shard: None,
+                outcome,
+                cause: NO_EXIT_RECORD.into(),
+                exit_code,
+                signal: None,
+                log,
+                run_dir: String::new(),
+                run_dir_gone: false,
+                started_at: None,
+                ended_at: None,
+                shards: Vec::new(),
+                more_shards: 0,
+            }
+        });
+        assert_eq!(
+            finish.cause,
+            "lint failed, so no step ran; the gate result lists the findings"
+        );
     }
 }

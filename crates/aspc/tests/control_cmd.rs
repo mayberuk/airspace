@@ -963,3 +963,12 @@ fn without_a_daemon_profile_use_records_the_callers_reason() {
     );
     assert!(row["pid"].as_u64().is_some_and(|pid| pid > 0), "{row}");
 }
+
+#[test]
+fn status_json_without_a_daemon_counts_every_list() {
+    let status = Fixture::new().status();
+    assert_eq!(
+        status["facts"]["totals"],
+        json!({"running": 0, "queued": 0, "gates": 0, "serial": 0})
+    );
+}

@@ -1274,6 +1274,50 @@ fn a_control_row_names_the_caller_from_the_socket_and_the_sent_reason() {
 }
 
 #[test]
+fn a_cancel_through_the_daemon_is_recorded_with_who_asked_and_why() {
+    let fixture = Fixture::new();
+    let _running = fixture.start();
+    let pipes = ClientPipes::new();
+    let mut owner = fixture.client();
+    owner.send_with(&fixture.run_request(false), pipes.fds());
+    let id = owner.recv_until("accepted")["id"].clone();
+    let pid = fixture.running_pid();
+
+    let mut canceller = fixture.client();
+    canceller.send(
+        &json!({"type": "with_options", "options": {"reason": "testing"},
+        "request": {"type": "cancel", "id": id}}),
+    );
+    let row = wait_for("the control row", || {
+        let ledger = fs::read_to_string(fixture.state.join("ledger.jsonl")).unwrap();
+        ledger
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|mut frame| frame["rec"].take())
+            .find(|record| record["type"] == "control")
+    });
+    assert_eq!(
+        (
+            &row["op"],
+            &row["target"],
+            &row["client"],
+            &row["reason"],
+            &row["result"]
+        ),
+        (
+            &json!("cancel"),
+            &id,
+            &json!("aspc"),
+            &json!("testing"),
+            &json!("applied")
+        )
+    );
+    assert_eq!(row["uid"], rustix::process::getuid().as_raw());
+    assert_eq!(row["pid"], std::process::id());
+    fixture.finish(pid, 0);
+}
+
+#[test]
 fn a_status_over_one_frame_is_named_and_can_still_be_read_in_pages() {
     let fixture = Fixture::new();
     let _running = fixture.start();
@@ -1307,6 +1351,15 @@ fn a_status_over_one_frame_is_named_and_can_still_be_read_in_pages() {
     let second = fixture.ask(&json!({"type": "status_page", "section": "running",
         "after": first["next"], "limit": 1}));
     assert_eq!(first["next"], first["rows"][0]["job"]);
+    // Two such rows exceed one page, so it ends early however many rows were asked for.
+    let capped = fixture.ask(&json!({"type": "status_page", "section": "running", "limit": 200}));
+    assert_eq!(
+        capped["rows"].as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        capped["type"]
+    );
+    assert_eq!(capped["next"], first["next"]);
     assert_eq!(second["next"], Value::Null);
     assert_ne!(first["rows"][0]["job"], second["rows"][0]["job"]);
 

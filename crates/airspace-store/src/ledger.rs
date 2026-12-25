@@ -1,7 +1,7 @@
 use std::borrow::Borrow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use airspace_model::{JobId, JobSpec, ProfileSource, RequestId};
@@ -180,6 +180,37 @@ struct Frame<T> {
     rec: T,
 }
 
+/// Where each request's job and finish records start, so reading one request's costs no more than
+/// they do.
+#[derive(Debug, Default)]
+struct Offsets {
+    jobs: HashMap<JobId, RequestId>,
+    requests: HashMap<RequestId, Vec<u64>>,
+}
+
+impl Offsets {
+    fn add(&mut self, offset: u64, record: &LedgerRecord) {
+        let request = match record {
+            LedgerRecord::JobQueued { job, .. } => {
+                self.jobs.insert(job.id.clone(), job.request.clone());
+                job.request.clone()
+            }
+            LedgerRecord::JobStarted { job, .. }
+            | LedgerRecord::JobFinished { job, .. }
+            | LedgerRecord::JobRequeued { job, .. } => match self.jobs.get(job) {
+                Some(request) => request.clone(),
+                None => return,
+            },
+            LedgerRecord::RequestFinished { result, .. } => RequestId(match result {
+                RequestResult::Gate(gate) => gate.id.clone(),
+                RequestResult::Run(run) => run.id.clone(),
+            }),
+            _ => return,
+        };
+        self.requests.entry(request).or_default().push(offset);
+    }
+}
+
 #[derive(Debug)]
 pub struct Ledger {
     path: PathBuf,
@@ -187,6 +218,7 @@ pub struct Ledger {
     torn_lines: u64,
     /// The last applied control of each operation on each target.
     applied: BTreeMap<(String, String), LedgerRecord>,
+    offsets: Offsets,
     /// The caller of the control being applied. While set, whoever set it writes the one row, so
     /// the engine's own audit writes none. It lives here to pass callers that take no argument.
     pub requester: Option<CallerInfo>,
@@ -215,8 +247,10 @@ impl Ledger {
 
         let mut records = Vec::new();
         let mut applied = BTreeMap::new();
-        let visit = |record| {
+        let mut offsets = Offsets::default();
+        let visit = |offset, record| {
             index_control(&mut applied, &record);
+            offsets.add(offset, &record);
             records.push(record);
         };
         let torn_lines = if let Some(offset) = scan(&file, visit, Err)? {
@@ -232,6 +266,7 @@ impl Ledger {
                 file,
                 torn_lines,
                 applied,
+                offsets,
                 requester: None,
             },
             records,
@@ -248,9 +283,26 @@ impl Ledger {
             v: VERSION,
             rec: record.borrow(),
         })?;
+        let offset = self.file.metadata()?.len();
         append_line(&mut self.file, &frame, |file| file.sync_all())?;
         index_control(&mut self.applied, record.borrow());
+        self.offsets.add(offset, record.borrow());
         Ok(())
+    }
+
+    /// The request's job records and its finish, in the order they were written.
+    pub fn request_records(&self, id: &RequestId) -> Result<Vec<LedgerRecord>, StoreError> {
+        // A second handle: a rotated ledger is written at the cursor, which a read here would move.
+        let mut reader = BufReader::new(File::open(&self.path)?);
+        let mut line = Vec::new();
+        let mut records = Vec::new();
+        for &offset in self.offsets.requests.get(id).into_iter().flatten() {
+            reader.seek(SeekFrom::Start(offset))?;
+            line.clear();
+            reader.read_until(b'\n', &mut line)?;
+            records.push(decode_record(&line)?);
+        }
+        Ok(records)
     }
 
     /// The last applied `op` on `target`, a `Control` record.
@@ -269,12 +321,16 @@ impl Ledger {
         }
 
         let mut next = PendingFile::create(&self.path)?;
+        let mut offsets = Offsets::default();
+        let mut offset = 0;
         for record in live_records {
             let frame = json_line(&Frame {
                 v: VERSION,
                 rec: record,
             })?;
             next.file.write_all(&frame)?;
+            offsets.add(offset, record);
+            offset += frame.len() as u64;
         }
         next.file.sync_all()?;
         let new_file = next.file.try_clone()?;
@@ -297,6 +353,7 @@ impl Ledger {
             return Err(error.into());
         }
         self.file = new_file;
+        self.offsets = offsets;
         sync_parent(&self.path)?;
         Ok(Some(archive))
     }
@@ -311,7 +368,13 @@ fn index_control(applied: &mut BTreeMap<(String, String), LedgerRecord>, record:
     } = record
         && result == APPLIED
     {
-        applied.insert((op.clone(), target.clone()), record.clone());
+        let key = (op.clone(), target.clone());
+        // A later cancel of a run already stopping changes nothing, so the first names who did it.
+        if op == "cancel" {
+            applied.entry(key).or_insert_with(|| record.clone());
+        } else {
+            applied.insert(key, record.clone());
+        }
     }
 }
 
@@ -326,7 +389,7 @@ pub fn read_records(state_dir: &Path, visit: impl FnMut(LedgerRecord)) -> Result
 
 fn scan(
     file: impl io::Read,
-    mut visit: impl FnMut(LedgerRecord),
+    mut visit: impl FnMut(u64, LedgerRecord),
     mut invalid_frame: impl FnMut(StoreError) -> Result<(), StoreError>,
 ) -> Result<Option<u64>, StoreError> {
     let mut reader = BufReader::new(file);
@@ -342,7 +405,7 @@ fn scan(
             return Ok(Some(offset));
         }
         match decode_record(&line) {
-            Ok(record) => visit(record),
+            Ok(record) => visit(offset, record),
             Err(error) => invalid_frame(error)?,
         }
         offset += size as u64;
@@ -359,9 +422,9 @@ fn decode_record(line: &[u8]) -> Result<LedgerRecord, StoreError> {
 
 pub(crate) fn visit_history_records(
     file: impl io::Read,
-    visit: impl FnMut(LedgerRecord),
+    mut visit: impl FnMut(LedgerRecord),
 ) -> Result<(), StoreError> {
-    scan(file, visit, |_| Ok(()))?;
+    scan(file, |_, record| visit(record), |_| Ok(()))?;
     Ok(())
 }
 

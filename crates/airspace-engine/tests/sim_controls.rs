@@ -840,3 +840,37 @@ fn status_queue_and_why_say_who_holds_a_waiting_job() {
         );
     }
 }
+
+#[test]
+fn a_refused_cancel_by_submission_is_recorded() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let mut request = sim.run(1, 1, false, true);
+    let Request::SubmitRun {
+        submission_token, ..
+    } = &mut request
+    else {
+        unreachable!()
+    };
+    *submission_token = Some("done".into());
+    let fingerprint = request.submission_fingerprint().unwrap();
+    let id = engine.submit_run(request, sim.stdio()).unwrap();
+    sim.tick(&mut engine, 1);
+    sim.finish(sim.spawner.spawns()[0].pid, 0);
+    sim.tick(&mut engine, 1);
+
+    for (reason, result) in [("two\nlines", "control characters"), ("testing", "passed")] {
+        let cancel = Request::CancelSubmission {
+            submission_token: "done".into(),
+            fingerprint: fingerprint.clone(),
+        };
+        let reply = engine.cancel_and_wait_as(cancel, CallerKind::Local, caller(reason));
+        assert_eq!(reply.is_err(), reason != "testing");
+        let row = control_rows(&sim).pop().unwrap();
+        assert_eq!(row["op"], "cancel");
+        assert!(row["result"].as_str().unwrap().contains(result), "{row}");
+        if reason == "testing" {
+            assert_eq!(row["target"], id.to_string());
+        }
+    }
+}

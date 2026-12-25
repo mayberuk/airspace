@@ -382,6 +382,8 @@ fn a_remote_control_write_with_the_current_token_applies_like_the_same_local_req
         fixture.controls(),
         [("hold_starts".to_owned(), "remote".to_owned())]
     );
+    let ledger = fs::read_to_string(fixture.state.join("ledger.jsonl")).unwrap();
+    assert!(ledger.contains(r#""client":"dashboard""#), "{ledger}");
 
     fixture.local(Request::ReleaseStarts {});
     assert!(!fixture.starts_held());

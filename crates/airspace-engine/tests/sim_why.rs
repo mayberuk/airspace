@@ -108,9 +108,22 @@ fn an_exit_is_explained_with_its_code_or_signal_and_log_and_survives_a_restart()
 
         fs::remove_dir_all(&run_dir).unwrap();
         let gone = finish(&mut engine, &id);
+        // Without the exit record a signal cannot be told from a status of 128 or more.
+        let told = match signal {
+            Some(_) => format!(
+                "ended with code {recorded}; its exit record is gone, so what stopped it is unknown"
+            ),
+            None => cause.into(),
+        };
         assert_eq!(
-            (gone.run_dir_gone, gone.outcome, gone.exit_code),
-            (true, outcome, Some(recorded))
+            (
+                gone.run_dir_gone,
+                gone.outcome,
+                gone.exit_code,
+                gone.signal,
+                gone.cause
+            ),
+            (true, outcome, Some(recorded), None, told)
         );
     }
 }
@@ -143,6 +156,44 @@ fn a_cancel_names_who_asked_when_the_ledger_says() {
         assert_eq!(
             (found.outcome, found.cause.as_str(), found.signal),
             (Outcome::Cancelled, cause, Some(15))
+        );
+    }
+
+    let sim = Sim::new("", None);
+    sim.declaration(ONE_STEP);
+    let mut engine = sim.open();
+    let gate = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.tick(&mut engine, 1);
+    cancel(
+        &mut engine,
+        &gate,
+        CallerInfo {
+            pid: Some(4121),
+            client: Some("aspc".into()),
+            ..CallerInfo::default()
+        },
+    );
+    sim.tick(&mut engine, 1);
+    // A second cancel changes nothing, so it must not take over the name.
+    cancel(
+        &mut engine,
+        &gate,
+        CallerInfo {
+            client: Some("dashboard".into()),
+            ..CallerInfo::default()
+        },
+    );
+    end(&sim, 1000, None, Some(15));
+    sim.tick(&mut engine, 1);
+    for reopened in [false, true] {
+        if reopened {
+            drop(engine);
+            engine = sim.open();
+        }
+        let found = finish(&mut engine, &gate);
+        assert_eq!(
+            (found.outcome, found.cause.as_str()),
+            (Outcome::Cancelled, "cancelled by aspc (pid 4121)")
         );
     }
 
@@ -395,4 +446,266 @@ fn a_gate_lists_at_most_twenty_failed_shards_and_counts_the_rest() {
             )
         );
     }
+}
+
+const ONE_STEP: &str = "version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n";
+
+fn gate_of(sim: &Sim, declaration: &str, guard: Guard) -> (Engine, RequestId) {
+    sim.declaration(declaration);
+    let mut engine = sim.open();
+    let id = engine.submit_gate(sim.gate(guard)).unwrap();
+    sim.tick(&mut engine, 1);
+    (engine, id)
+}
+
+const CGROUPS: CgroupSupport = CgroupSupport {
+    controllers: Controllers {
+        cpu: true,
+        memory: true,
+        pids: true,
+    },
+    can_create_child: true,
+};
+
+#[test]
+fn a_failed_shard_is_explained_by_its_own_job_not_by_its_guard_re_run() {
+    for (guard_code, guard_cause) in [(0, None), (3, Some("the command exited with code 3"))] {
+        let sim = Sim::new("", None);
+        for unit in ["one.case", "two.case"] {
+            fs::write(sim.repo.join(unit), "").unwrap();
+        }
+        let (mut engine, id) = gate_of(
+            &sim,
+            "version = 1\n[steps.unit]\nrun = 'test {units}'\nunits = ['*.case']\nshards = 2\n\
+             [gates]\ndefault = ['unit']\n",
+            Guard::Report,
+        );
+        end(&sim, 1000, None, Some(9));
+        sim.tick(&mut engine, 1);
+        end(&sim, 1001, Some(0), None);
+        sim.tick(&mut engine, 1);
+        sim.tick(&mut engine, 1);
+        let guard = sim.spawner.spawns().pop().unwrap().pid;
+        assert_eq!(guard, 1002);
+        end(&sim, guard, Some(guard_code), None);
+        sim.tick(&mut engine, 1);
+
+        let found = finish(&mut engine, &id);
+        let own = &found.shards[0];
+        assert_eq!(
+            (own.cause.as_str(), own.signal, own.exit_code),
+            ("killed by SIGKILL", Some(9), Some(137))
+        );
+        assert!(own.log.as_ref().unwrap().ends_with("unit-1.log"));
+        assert_eq!(
+            found.shards.get(1).map(|shard| shard.cause.as_str()),
+            guard_cause
+        );
+    }
+}
+
+#[test]
+fn a_shard_killed_for_memory_says_whether_its_limit_was_reached() {
+    const OVER: &str = "over its memory limit: the kernel killed this step for memory";
+    const NOT_OVER: &str = "killed for memory: the kernel killed this step because the machine";
+    // A kill under the limit is retried when the config allows it, one at the limit is not.
+    for (reached, retries, attempts, cause) in
+        [(1, 0, 1, OVER), (0, 0, 1, NOT_OVER), (0, 1, 2, NOT_OVER)]
+    {
+        let sim = Sim::new(
+            &format!(
+                "[memory]\nmode = 'shadow'\nunstated_ceiling = '64MiB'\ncap_retries = {retries}\n\
+                 [enforcement]\nconflicts = []\n"
+            ),
+            Some(CGROUPS),
+        );
+        let (mut engine, id) = gate_of(
+            &sim,
+            "version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n",
+            Guard::Off,
+        );
+        let groups = sim.groups.clone().unwrap();
+        for _ in 0..attempts {
+            let pid = sim.spawner.spawns().pop().unwrap().pid;
+            for leaf in groups.leaves().into_keys() {
+                groups.script_usage(
+                    &leaf,
+                    [CgroupUsage {
+                        events_oom: reached,
+                        events_oom_kill: 1,
+                        memory_peak: Some(64 << 20),
+                        ..CgroupUsage::default()
+                    }],
+                );
+            }
+            end(&sim, pid, None, Some(9));
+            sim.tick(&mut engine, 1);
+            sim.tick(&mut engine, 1);
+        }
+
+        let found = finish(&mut engine, &id);
+        let shard = &found.shards[0];
+        assert_eq!(shard.outcome, Outcome::ResourceInterrupted);
+        assert!(shard.cause.starts_with(cause), "{}", shard.cause);
+    }
+}
+
+#[test]
+fn a_shard_refused_after_a_restart_says_why() {
+    let sim = Sim::new("[profiles.desk]\nmax_threads = 1\n", None);
+    let (mut engine, _) = started(&sim);
+    sim.declaration(ONE_STEP);
+    let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.tick(&mut engine, 1);
+    drop(engine);
+    let mut engine = sim.open();
+    sim.tick(&mut engine, 1);
+
+    assert_eq!(
+        finish(&mut engine, &id).shards[0].cause,
+        "refused before it started: launch environment lost on restart, resubmit the request"
+    );
+}
+
+#[test]
+fn a_shard_stopped_too_often_for_memory_says_airspace_stopped_it() {
+    let sim = Sim::new(
+        "[memory]\nmode = 'enforce'\n[queue]\nmax_requeues = 0\n\
+         [pressure]\nwindow = '100ms'\nstop_windows = 2\nresume_windows = 1\n[stop]\ngrace = '10ms'\n",
+        None,
+    );
+    let pressure = |engine: &mut Engine, total_us: u64, ms: u64| {
+        let mut snapshot = Sim::snapshot(0, GIB);
+        snapshot.psi_memory.some = Some(PressureLine {
+            avg10: 50.0,
+            total_us,
+        });
+        snapshot.psi_memory.full = Some(PressureLine {
+            avg10: 0.0,
+            total_us: 0,
+        });
+        sim.host.set_snapshot(snapshot);
+        sim.tick(engine, ms);
+    };
+    let mut engine = sim.open();
+    sim.tick(&mut engine, 1);
+    sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    sim.tick(&mut engine, 2_001);
+    sim.tick(&mut engine, 1);
+    sim.declaration(
+        "version = 1\n[steps.unit]\nrun = 'true'\nrerunnable = true\n[gates]\ndefault = ['unit']\n",
+    );
+    let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.tick(&mut engine, 1);
+    for pid in sim.spawner.running() {
+        sim.host
+            .set_start_token(pid, Some(FakeSpawner::start_token_for(pid)));
+        sim.host.set_session_usage(
+            pid,
+            SessionUsage {
+                processes: 1,
+                rss_bytes: 32 * 1024,
+                cpu_usec: 0,
+            },
+        );
+    }
+    pressure(&mut engine, 0, 100);
+    pressure(&mut engine, 50_000, 100);
+    pressure(&mut engine, 100_000, 100);
+    assert_eq!(sim.spawner.signals(), [(1001, Signal::TERM)]);
+    end(&sim, 1001, Some(137), None);
+    pressure(&mut engine, 105_500, 1);
+
+    let found = finish(&mut engine, &id);
+    assert_eq!(
+        (found.shards[0].outcome, found.shards[0].cause.as_str()),
+        (
+            Outcome::ResourceInterrupted,
+            "stopped by airspace for memory"
+        )
+    );
+}
+
+#[test]
+fn a_step_stopped_at_its_time_limit_says_so() {
+    for (code, signal) in [(None, Some(15)), (Some(0), None)] {
+        let sim = Sim::new("", None);
+        let (mut engine, id) = gate_of(
+            &sim,
+            "version = 1\n[steps.unit]\nrun = 'true'\ntimeout = '1s'\n[gates]\ndefault = ['unit']\n",
+            Guard::Off,
+        );
+        sim.tick(&mut engine, 1_000);
+        end(&sim, 1000, code, signal);
+        sim.tick(&mut engine, 1);
+
+        assert_eq!(
+            finish(&mut engine, &id).shards[0].cause,
+            "stopped by airspace at its time limit"
+        );
+    }
+}
+
+#[test]
+fn a_command_that_could_not_be_launched_was_refused_before_it_started() {
+    const CAUSE: &str = "refused before it started: it could not be launched, and the record does \
+                         not hold the error";
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    sim.spawner.fail_next_spawn("no such program");
+    let (run, _) = sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    assert_eq!(finish(&mut engine, &run).cause, CAUSE);
+
+    sim.declaration(ONE_STEP);
+    sim.spawner.fail_next_spawn("no such program");
+    let gate = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.tick(&mut engine, 1);
+    assert_eq!(finish(&mut engine, &gate).shards[0].cause, CAUSE);
+}
+
+#[test]
+fn a_prove_failed_by_an_earlier_run_does_not_say_its_record_is_missing() {
+    let sim = Sim::new("", None);
+    sim.declaration(
+        "version = 1\n[steps.unit]\nrun = 'test {units}'\nunits = ['*.case']\n\
+         [gates]\ndefault = ['unit']\n",
+    );
+    fs::write(sim.repo.join("one.case"), "").unwrap();
+    let mut engine = sim.open();
+    let added = Request::SerialAdd {
+        repo: sim.repo.display().to_string(),
+        step: "unit".into(),
+        unit: "one.case".into(),
+        reason: "interference".into(),
+        evidence: None,
+        note: None,
+    };
+    engine
+        .control(Message::Request(added), CallerKind::Local)
+        .unwrap();
+    let id = engine
+        .submit_prove(Request::SerialProve {
+            submission_token: None,
+            repo: sim.repo.display().to_string(),
+            step: "unit".into(),
+            unit: "one.case".into(),
+            runs: 2,
+            seed: Some(12),
+            label: None,
+            client: None,
+        })
+        .unwrap();
+    engine.attach(id.clone(), None).unwrap();
+    for code in [7, 0] {
+        sim.tick(&mut engine, 1);
+        sim.finish(sim.spawner.spawns().pop().unwrap().pid, code);
+    }
+    sim.tick(&mut engine, 1);
+
+    assert_eq!(
+        finish(&mut engine, &id).cause,
+        "earlier shard runs that failed: 1"
+    );
 }
