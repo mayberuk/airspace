@@ -114,7 +114,7 @@ fn real_advisory_runs_two_steps_and_preserves_both_logs() {
 #[test]
 fn enforcement_starts_when_the_conflicting_socket_closes_beside_a_running_advisory_job() {
     let root = tempfile::tempdir().unwrap();
-    let socket = root.path().join("conflict.sock");
+    let (_folder, socket) = sim_support::socket_path(&root.path().join("conflict.sock"));
     let listener = UnixListener::bind(&socket).unwrap();
     let sim = Sim::new(
         &format!(

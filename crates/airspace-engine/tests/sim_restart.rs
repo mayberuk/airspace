@@ -463,7 +463,7 @@ fn with_a_ready_holder_an_advisory_job_set_in_the_config_has_a_leaf_without_limi
 #[test]
 fn with_a_ready_holder_a_job_beside_another_scheduler_has_a_leaf_without_limits() {
     let folder = tempfile::tempdir().unwrap();
-    let socket = folder.path().join("other.sock");
+    let (_open, socket) = sim_support::socket_path(&folder.path().join("other.sock"));
     let _listener = UnixListener::bind(&socket).unwrap();
     let config = format!(
         "[enforcement]\nconflicts = [{{name = 'other', socket = '{}'}}]\n",

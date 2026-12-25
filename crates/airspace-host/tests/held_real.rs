@@ -10,6 +10,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod support;
+
 use airspace_host::fake::{FakeRelease, FakeSpawner};
 use airspace_host::{
     Capture, Channel, ExitRecord, HeldRequest, HeldShim, HostError, HostProbe as _, JobStdio,
@@ -613,7 +615,8 @@ fn an_input_path_longer_than_a_socket_address_works() {
 #[test]
 fn a_socket_left_by_an_earlier_shim_is_replaced_and_any_other_file_is_kept() {
     let (host, job) = (host(), Job::new());
-    drop(UnixListener::bind(job.input()).unwrap());
+    let (_folder, input) = support::socket_path(&job.input());
+    drop(UnixListener::bind(input).unwrap());
     let left = fs::metadata(job.input()).unwrap();
     assert!(left.file_type().is_socket());
     job.start(&host, job.captured("cat"));

@@ -123,7 +123,8 @@ fn read_output(files: &FollowFiles) -> [String; 2] {
 /// Stands in for the shim's end of a run's input.
 fn input_socket(sim: &Sim, spawn: usize) -> UnixListener {
     let capture = sim.spawner.spawns()[spawn].capture.clone().unwrap();
-    let listener = UnixListener::bind(capture.input).unwrap();
+    let (_folder, input) = sim_support::socket_path(&capture.input);
+    let listener = UnixListener::bind(input).unwrap();
     listener.set_nonblocking(true).unwrap();
     listener
 }

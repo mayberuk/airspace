@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod support;
+
 use airspace_host::{
     FdStore, ProtectedFile, Slot, StoreFdError, protected_memory, take_listen_fds,
 };
@@ -36,6 +38,7 @@ type Messages = Arc<Mutex<Vec<(String, Vec<u64>)>>>;
 struct Manager {
     dir: tempfile::TempDir,
     socket: PathBuf,
+    _folder: fs::File,
     messages: Messages,
     worker: Option<JoinHandle<()>>,
     _one: MutexGuard<'static, ()>,
@@ -50,7 +53,7 @@ impl Manager {
     fn with_barrier(answer: bool) -> Self {
         let one = lock(&ONE_TOOL);
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("notify.sock");
+        let (folder, socket) = support::socket_path(&dir.path().join("notify.sock"));
         let receiver = UnixDatagram::bind(&socket).unwrap();
         let messages = Messages::default();
         let worker = thread::spawn({
@@ -76,6 +79,7 @@ impl Manager {
         let manager = Self {
             dir,
             socket,
+            _folder: folder,
             messages,
             worker: Some(worker),
             _one: one,
@@ -348,7 +352,7 @@ fn fill_queue(socket: &std::path::Path) {
 #[test]
 fn a_notify_socket_that_is_not_read_leaves_the_store_unconfirmed() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("notify.sock");
+    let (_folder, socket) = support::socket_path(&dir.path().join("notify.sock"));
     let receiver = UnixDatagram::bind(&socket).unwrap();
     let store = FdStore::from_env(|name| match name {
         "NOTIFY_SOCKET" => Some(socket.clone().into()),

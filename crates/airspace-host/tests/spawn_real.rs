@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod support;
+
 use airspace_host::{
     Capture, ExitRecord, FdStore, HeldRequest, HostError, HostProbe, JobStdio, LinuxHost,
     PortProbe, ShimProgram, Signal, SpawnRequest, Spawned, Spawner, StoreFdError, Systemctl,
@@ -132,7 +134,7 @@ fn wait_for_job_process(host: &LinuxHost, sid: u32) {
 }
 
 fn limit_of_the_store_tool(dir: &Path) -> String {
-    let socket = dir.join("notify.sock");
+    let (_folder, socket) = support::socket_path(&dir.join("notify.sock"));
     let receiver = UnixDatagram::bind(&socket).unwrap();
     // With no room for them the kernel closes the passed descriptors, which passes the barrier.
     thread::spawn(move || while receiver.recv(&mut [0; 512]).is_ok() {});

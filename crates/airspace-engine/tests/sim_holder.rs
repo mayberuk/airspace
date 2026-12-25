@@ -145,7 +145,7 @@ fn every_change_of_the_holder_decides_only_how_the_next_job_starts() {
 #[test]
 fn a_run_with_a_stated_size_waits_for_a_limit_and_names_what_prevents_it() {
     let folder = tempfile::tempdir().unwrap();
-    let socket = folder.path().join("other.sock");
+    let (_open, socket) = sim_support::socket_path(&folder.path().join("other.sock"));
     let conflict = format!(
         "[enforcement]\nrecheck = '1s'\nconflicts = [{{name = 'other', socket = '{}'}}]\n",
         socket.display()

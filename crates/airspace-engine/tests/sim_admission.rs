@@ -295,7 +295,8 @@ fn reattach_replays_the_log_then_relays_live_output_and_new_stdin() {
         ])
     );
     assert_eq!((spawn.affinity, spawn.cgroup_procs), (None, None));
-    let listener = UnixListener::bind(spawn.capture.unwrap().input).unwrap();
+    let (_folder, input) = sim_support::socket_path(&spawn.capture.unwrap().input);
+    let listener = UnixListener::bind(input).unwrap();
     let write = |channel, bytes: &[u8]| assert!(sim.spawner.push_output(1000, channel, bytes));
 
     write(Channel::Stdout, b"before\n");

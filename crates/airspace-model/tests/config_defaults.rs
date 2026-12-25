@@ -168,7 +168,7 @@ priority = {}
 
 [dashboard]
 enabled = true
-listen = "127.0.0.1:7461"
+listen = "127.0.0.1:7461" # // airspace-lint: allow fixed-port parsed, never bound
 lan = ""
 token_file = "auto"
 
@@ -334,7 +334,7 @@ priority = { "team.tools" = "high" }
 
 [dashboard]
 enabled = false
-listen = "[::1]:8541"
+listen = "[::1]:8541" # // airspace-lint: allow fixed-port parsed, never bound
 lan = "192.168.1.20:8541"
 token_file = "/state/custom token"
 
@@ -530,7 +530,7 @@ headroom_threads = 3
 desktop_cushion = "3GiB"
 [dashboard]
 enabled = false
-listen = "[::1]:80"
+listen = "[::1]:80" # // airspace-lint: allow fixed-port parsed, never bound
 lan = "192.168.1.20:7461"
 token_file = "/state/token"
 [enforcement]

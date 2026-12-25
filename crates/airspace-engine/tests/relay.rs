@@ -122,6 +122,7 @@ fn run_loop_relays_new_input_and_output_before_the_next_sample() {
         .unwrap()
         .input
         .clone();
+    let (_folder, socket) = sim_support::socket_path(&socket);
     let listener = UnixListener::bind(socket).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
