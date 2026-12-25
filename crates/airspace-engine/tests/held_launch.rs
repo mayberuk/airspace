@@ -590,6 +590,25 @@ fn a_run_that_is_launched_again_offers_its_new_input_and_no_second_log() {
 }
 
 #[test]
+fn an_old_client_is_answered_when_a_relaunch_cannot_be_recorded() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    sim.spawner.set_next_release(FakeRelease::Lost);
+    let (_, follower) = start(&sim, &mut engine, false);
+    let not_launched = ExitRecord {
+        exit_code: None,
+        not_launched: true,
+        ..exit_record(false)
+    };
+    assert!(sim.spawner.finish(1000, not_launched));
+    sim.tick(&mut engine, 1);
+    engine.ledger_mut().fail_next_append("job_started");
+    sim.tick(&mut engine, 100);
+    assert_eq!(sim.spawner.spawns().len(), 2);
+    assert_eq!(outcome(&follower.events), (Outcome::Error, 70));
+}
+
+#[test]
 fn a_result_waits_for_the_exit_record_and_lost_output_is_told_to_followers_only() {
     for lost in [false, true] {
         let sim = Sim::new("", None);

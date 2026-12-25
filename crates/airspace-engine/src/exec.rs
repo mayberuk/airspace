@@ -695,6 +695,9 @@ impl Engine {
         self.memory.release(id);
         self.remove_job_tmpdir(&job);
         let released = self.release_instances(&mut job);
+        for client in &mut self.requests.get_mut(&request).unwrap().clients {
+            client.abandon();
+        }
         self.abandon_request(&request, reason);
         left.and(released)
     }

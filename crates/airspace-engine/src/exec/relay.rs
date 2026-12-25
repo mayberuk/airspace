@@ -195,6 +195,14 @@ impl Client {
         }
     }
 
+    /// Closes the descriptors of a run whose command never ran. No job is left to pump them, so the
+    /// client could not otherwise be answered.
+    pub(crate) fn abandon(&mut self) {
+        if let Output::Relayed(_) = self.output {
+            self.output = Output::None;
+        }
+    }
+
     /// Whether a finished run's client has all its output.
     pub(crate) fn drained(&self) -> bool {
         match &self.output {
