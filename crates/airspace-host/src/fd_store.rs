@@ -137,7 +137,13 @@ impl FdStore {
             )?;
             Ok(())
         };
-        send().map_err(StoreFdError::Send)
+        send().map_err(|err| match err.kind() {
+            // The write timeout: the manager is not reading its socket.
+            io::ErrorKind::WouldBlock => {
+                StoreFdError::Unconfirmed("systemd took no message in time".into())
+            }
+            _ => StoreFdError::Send(err),
+        })
     }
 
     /// Returns once systemd has read every message sent before this one.
@@ -145,7 +151,12 @@ impl FdStore {
         let unconfirmed =
             |err: Errno| StoreFdError::Unconfirmed(format!("barrier: {}", io::Error::from(err)));
         let (read, write) = pipe_with(PipeFlags::CLOEXEC).map_err(unconfirmed)?;
-        self.send("BARRIER=1", Some(write.as_fd()))?;
+        // The message before this one is already queued, so its fate is unknown, not unsent.
+        self.send("BARRIER=1", Some(write.as_fd()))
+            .map_err(|err| match err {
+                StoreFdError::Send(err) => StoreFdError::Unconfirmed(format!("barrier: {err}")),
+                other => other,
+            })?;
         drop(write);
         if wait_readable(read.as_fd(), Instant::now() + BARRIER_LIMIT).map_err(unconfirmed)? {
             Ok(())

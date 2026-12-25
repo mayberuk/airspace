@@ -4,7 +4,8 @@ use std::fs::{self, File};
 use std::io::IoSliceMut;
 use std::mem::MaybeUninit;
 use std::net::TcpListener;
-use std::os::fd::{IntoRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, IntoRawFd as _, OwnedFd};
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,8 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use airspace_host::{
-    Capture, ExitRecord, HeldRequest, HostError, HostProbe, JobStdio, LinuxHost, PortProbe,
-    ShimProgram, Signal, SpawnRequest, Spawned, Spawner, raise_file_limit,
+    Capture, ExitRecord, FdStore, HeldRequest, HostError, HostProbe, JobStdio, LinuxHost,
+    PortProbe, ShimProgram, Signal, SpawnRequest, Spawned, Spawner, StoreFdError, Systemctl,
+    UnitManager as _, raise_file_limit,
 };
 use airspace_model::CpuList;
 use jiff::Timestamp;
@@ -129,6 +131,29 @@ fn wait_for_job_process(host: &LinuxHost, sid: u32) {
     }
 }
 
+fn limit_of_the_store_tool(dir: &Path) -> String {
+    let socket = dir.join("notify.sock");
+    let receiver = UnixDatagram::bind(&socket).unwrap();
+    // With no room for them the kernel closes the passed descriptors, which passes the barrier.
+    thread::spawn(move || while receiver.recv(&mut [0; 512]).is_ok() {});
+    let tool = dir.join("systemd-analyze");
+    let seen = dir.join("analyze.limit");
+    let script = format!("#!/bin/sh\nulimit -Sn >'{}'\n", seen.display());
+    fs::write(&tool, script).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+    let store = FdStore::from_env(|name| match name {
+        "NOTIFY_SOCKET" => Some(socket.clone().into()),
+        "FDSTORE" => Some("8".into()),
+        "PATH" => Some(dir.into()),
+        _ => None,
+    })
+    .unwrap();
+    let file = fs::File::open(&tool).unwrap();
+    let stored = store.store("x", file.as_fd(), 1);
+    assert!(matches!(stored, Err(StoreFdError::Refused)), "{stored:?}");
+    fs::read_to_string(seen).unwrap().trim().to_owned()
+}
+
 #[test]
 fn a_command_keeps_the_open_file_limit_the_daemon_was_started_with() {
     const NAME: &str = "a_command_keeps_the_open_file_limit_the_daemon_was_started_with";
@@ -192,6 +217,19 @@ fn a_command_keeps_the_open_file_limit_the_daemon_was_started_with() {
         held.log_lines().contains(&expected),
         "hold: {:?}",
         held.log_lines()
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("systemctl");
+    fs::write(&script, "ulimit -Sn >\"$0.limit\"\n").unwrap();
+    let manager = Systemctl::with_program("/bin/sh", vec![script.into()], Duration::from_secs(10));
+    manager.start("x.service").unwrap();
+    let seen = fs::read_to_string(dir.path().join("systemctl.limit")).unwrap();
+    assert_eq!(seen.trim(), "512", "systemctl");
+    assert_eq!(
+        limit_of_the_store_tool(dir.path()),
+        "512",
+        "systemd-analyze"
     );
 
     let old = raise_file_limit(u64::MAX).unwrap();

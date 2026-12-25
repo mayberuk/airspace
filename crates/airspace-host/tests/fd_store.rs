@@ -329,6 +329,51 @@ fn a_barrier_that_does_not_close_leaves_the_store_unconfirmed() {
     );
 }
 
+/// Sends from new sockets until the receiver's queue takes nothing more; one socket alone can run
+/// out of send buffer first.
+fn fill_queue(socket: &std::path::Path) {
+    loop {
+        let sender = UnixDatagram::unbound().unwrap();
+        sender.set_nonblocking(true).unwrap();
+        let mut sent = 0;
+        while sender.send_to(b"x", socket).is_ok() {
+            sent += 1;
+        }
+        if sent == 0 {
+            return;
+        }
+    }
+}
+
+#[test]
+fn a_notify_socket_that_is_not_read_leaves_the_store_unconfirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("notify.sock");
+    let receiver = UnixDatagram::bind(&socket).unwrap();
+    let store = FdStore::from_env(|name| match name {
+        "NOTIFY_SOCKET" => Some(socket.clone().into()),
+        "FDSTORE" => Some("8".into()),
+        _ => None,
+    })
+    .unwrap();
+    let (file, inode) = a_file();
+    let unconfirmed = |case: &str| {
+        let started = Instant::now();
+        let result = store.store("x", file.as_fd(), inode);
+        let waited = started.elapsed();
+        assert!(
+            matches!(result, Err(StoreFdError::Unconfirmed(_))),
+            "{case}: {result:?}"
+        );
+        assert!(waited < Duration::from_secs(10), "{case}: {waited:?}");
+    };
+
+    fill_queue(&socket);
+    unconfirmed("no room for the file");
+    receiver.recv(&mut [0; 8]).unwrap();
+    unconfirmed("room for the file but not for the barrier");
+}
+
 #[test]
 fn only_short_lowercase_names_are_sent() {
     let mut manager = Manager::start();

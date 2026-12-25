@@ -16,6 +16,7 @@ use rustix::fs::{FlockOperation, Mode, OFlags, flock, fstat};
 
 use crate::cgroup::{CgroupFs, LeafName, is_gone};
 use crate::shim::place_in_group;
+use crate::spawn::keep_starting_file_limit;
 use crate::traits::{
     CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, HostError, LeafId, LeafSettings,
 };
@@ -135,16 +136,17 @@ impl Systemctl {
 
     fn ask(&self, args: &[&str]) -> Result<String, ManagerError> {
         let failed = |err: io::Error| ManagerError::Failed(err.to_string());
-        let mut child = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        command
             .args(&self.args)
             .arg("--user")
             .args(args)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(failed)?;
+            .stderr(Stdio::piped());
+        keep_starting_file_limit(&mut command);
+        let mut child = command.spawn().map_err(failed)?;
         let asked = Instant::now();
         let status = loop {
             match child.try_wait().map_err(failed)? {
@@ -289,6 +291,7 @@ fn move_child(procs: OwnedFd) -> io::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     place_in_group(&mut child, procs);
+    keep_starting_file_limit(&mut child);
     let status = child.status()?;
     if status.success() {
         Ok(())

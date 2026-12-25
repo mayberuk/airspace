@@ -40,8 +40,8 @@ pub struct FileLimit {
 }
 
 /// Raises this process's soft open-file limit to `at_least`, or to the hard limit if that is
-/// lower, and returns the pair it replaced. Every command started afterwards gets the first soft
-/// limit back.
+/// lower, and returns the pair it replaced. Every command this crate starts afterwards gets the
+/// first soft limit back.
 pub fn raise_file_limit(at_least: u64) -> Result<FileLimit, HostError> {
     let current = getrlimit(Resource::Nofile);
     let old = FileLimit {

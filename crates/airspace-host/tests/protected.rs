@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::{AsFd, FromRawFd as _, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::process::ExitStatusExt as _;
 use std::process::Command;
 
 use airspace_host::{ProtectedError, ProtectedFile, Slot, protected_memory};
@@ -322,6 +323,37 @@ fn under_memlock_limit(test: &str, kib: u32) {
     );
 }
 
+/// Whether pages stay charged after they are unmapped while their file is open. A kernel that
+/// charges only a live mapping adds nothing up across calls, so it cannot refuse the calls below.
+#[allow(unsafe_code)]
+fn charge_outlives_the_mapping(len: usize) -> bool {
+    let (_read, write) = rustix::pipe::pipe().unwrap();
+    let touch = || {
+        let fd = memfd_secret().unwrap();
+        rustix::fs::ftruncate(&fd, len as u64).unwrap();
+        // SAFETY: a new mapping, read only by the kernel, which reports a page it cannot have.
+        unsafe {
+            let base = mmap(
+                std::ptr::null_mut(),
+                len,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::SHARED,
+                &fd,
+                0,
+            )
+            .unwrap();
+            let had = (0..len)
+                .step_by(rustix::param::page_size())
+                .all(|at| libc::write(write.as_raw_fd(), base.byte_add(at), 1) == 1);
+            munmap(base, len).unwrap();
+            (fd, had)
+        }
+    };
+    let (_first, had) = touch();
+    assert!(had, "one file does not fit the limit");
+    !touch().1
+}
+
 #[test]
 fn a_write_over_the_locked_memory_limit_is_refused_and_leaves_the_slot_as_it_was() {
     const NAME: &str =
@@ -333,6 +365,11 @@ fn a_write_over_the_locked_memory_limit_is_refused_and_leaves_the_slot_as_it_was
         let _budget = budget(LockExclusive);
         // The largest payload takes 2 MiB, which leaves sixteen pages of 4 KiB.
         under_memlock_limit(NAME, 2048 + 64);
+        return;
+    }
+    if !charge_outlives_the_mapping(1536 * 1024) {
+        eprintln!("skipped: the kernel charges locked memory only while it is mapped");
+        println!("child ran");
         return;
     }
     let file = ProtectedFile::create(&vec![9; MAX_PAYLOAD], 8).unwrap();
@@ -375,6 +412,66 @@ fn no_locked_memory_is_said_so() {
         assert!(error.to_string().contains("no locked memory"), "{error}");
     }
     println!("child ran");
+}
+
+/// Writes over the slot of the file on stdin from a buffer whose second page cannot be read.
+#[allow(unsafe_code)]
+fn die_while_writing() {
+    let fd = io::stdin().as_fd().try_clone_to_owned().unwrap();
+    let file = ProtectedFile::from_fd(fd).unwrap();
+    let page = rustix::param::page_size();
+    // SAFETY: a new anonymous mapping; the copy out of its unreadable page ends this process.
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0), 0);
+        let base = libc::mmap(
+            std::ptr::null_mut(),
+            2 * page,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(base, libc::MAP_FAILED);
+        assert_eq!(
+            libc::mprotect(base.byte_add(page), page, libc::PROT_NONE),
+            0
+        );
+        let bytes = std::slice::from_raw_parts(base.cast::<u8>(), 2 * page);
+        let written = file.write_slot(0, bytes);
+        println!("the write returned: {written:?}");
+    }
+}
+
+#[test]
+fn a_writer_that_dies_part_of_the_way_leaves_the_slot_incomplete() {
+    if skipped() {
+        return;
+    }
+    if std::env::var_os(CHILD).is_some() {
+        die_while_writing();
+        return;
+    }
+    let _budget = budget(LockShared);
+    let file = ProtectedFile::create(b"p", 1).unwrap();
+    file.write_slot(0, b"old").unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "a_writer_that_dies_part_of_the_way_leaves_the_slot_incomplete",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .stdin(file.as_fd().try_clone_to_owned().unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGSEGV),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(matches!(file.read_slot(0).unwrap(), Slot::Incomplete));
 }
 
 /// Makes `memfd_secret` fail with `errno` for the calling thread, which keeps the filter for the
