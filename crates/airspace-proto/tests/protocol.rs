@@ -5,8 +5,8 @@ use airspace_proto::{
     AcceptedState, EnforcementState, ExitCode, GateState, Guard, JobKind, MAX_LINE_BYTES,
     MemoryMode, Message, NeedKind, NewWork, Outcome, PressureState, Priority, ProfileSource,
     Request, RequestOptions, Response, RunResult, ServerFacts, Severity, ShardState, StepState,
-    WaitEvent, is_write, read_frame, read_line, remote_allowed, server_hello, server_hello_with,
-    write_line, write_request,
+    WaitEvent, check_reason, is_write, read_frame, read_line, remote_allowed, server_hello,
+    server_hello_with, write_line, write_request,
 };
 use serde_json::{Value, json};
 
@@ -64,6 +64,12 @@ const REQUESTS: &[RequestCase] = request_cases![
     (Status, r#"{"type":"status"}"#, false, true),
     (Queue, r#"{"type":"queue"}"#, false, true),
     (Why, r#"{"type":"why","id":"r-1"}"#, false, true),
+    (
+        StatusPage,
+        r#"{"type":"status_page","section":"queued","after":"j-1","limit":20}"#,
+        false,
+        true,
+    ),
     (Doctor, r#"{"type":"doctor"}"#, false, true),
     (ProfileList, r#"{"type":"profile_list"}"#, false, true),
     (
@@ -378,6 +384,13 @@ fn responses_and_events_round_trip_and_ignore_extensions() {
         json!({"type":"error","code":"token_required","message":"token required"}),
         json!({"type":"queue","entries":[queued]}),
         json!({"type":"why","id":"g-1","waits":[wait]}),
+        json!({"type":"why","id":"g-1","waits":[],"finish":{"outcome":"failed","cause":"1 of 2 shards failed",
+            "exit_code":1,"signal":null,"log":null,"run_dir":"/runs/g-1","run_dir_gone":true,
+            "started_at":"2026-12-11T21:40:00Z","ended_at":"2026-12-11T21:40:05Z",
+            "shards":[{"step":"unit","shard":2,"outcome":"failed","cause":"killed by SIGKILL",
+                "exit_code":null,"signal":9,"log":"/logs/2","run_dir":"/runs/g-1",
+                "started_at":null,"ended_at":null}],"more_shards":3}}),
+        json!({"type":"status_page","section":"gates","rows":[{"id":"g-1"}],"next":"g-1"}),
         json!({"type":"doctor","checks":[{"name":"psi","ok":false,"detail":"missing"}]}),
         json!({"type":"serial","repo":"/abs","entries":[serial_entry],"proposals":[proposal]}),
         json!({"type":"token","token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}),
@@ -411,7 +424,9 @@ fn assert_response_variant_and_extensions(document: &Value) {
         Message::Response(Response::Applied { .. }) => ("applied", &[""]),
         Message::Response(Response::Error { .. }) => ("error", &[""]),
         Message::Response(Response::Queue { .. }) => ("queue", &["", "/entries/0/need"]),
-        Message::Response(Response::Why { .. }) => ("why", &["", "/waits/0"]),
+        Message::Response(Response::Why { finish: None, .. }) => ("why", &["", "/waits/0"]),
+        Message::Response(Response::Why { .. }) => ("why", &["", "/finish", "/finish/shards/0"]),
+        Message::Response(Response::StatusPage { .. }) => ("status_page", &[""]),
         Message::Response(Response::Doctor(_)) => ("doctor", &["", "/checks/0"]),
         Message::Response(Response::Serial(_)) => ("serial", &["", "/entries/0", "/proposals/0"]),
         Message::Response(Response::Token { .. }) => ("token", &[""]),
@@ -998,6 +1013,7 @@ const STORED_FIELDS: &[(&str, &[&str])] = &[
     ("gate_detail", &["id"]),
     ("log", &["id", "step", "shard", "offset", "max_bytes"]),
     ("history", &["days"]),
+    ("status_page", &["section", "after", "limit"]),
 ];
 
 /// The names serde lists when it refuses an unknown one, which include fields that are left
@@ -1259,6 +1275,53 @@ fn hello_carries_the_daemons_facts_only_when_it_has_some() {
     ));
 }
 
+#[test]
+fn a_status_page_takes_a_limit_of_1_to_200_and_a_known_section() {
+    let page = |fields: Value| {
+        let mut document = json!({"type":"status_page"});
+        document
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        decode(&document)
+    };
+    for limit in [1, 200] {
+        assert!(matches!(
+            page(json!({"limit":limit})),
+            Ok(Message::Request(Request::StatusPage { section: None, after: None, limit: sent }))
+                if sent == limit
+        ));
+    }
+    for section in ["running", "queued", "gates", "serial"] {
+        round_trip(&json!({"type":"status_page","section":section,"limit":20}));
+    }
+    for refused in [
+        json!({"limit":0}),
+        json!({"limit":201}),
+        json!({"limit":20,"section":"holds"}),
+        json!({}),
+    ] {
+        assert!(page(refused.clone()).is_err(), "{refused}");
+    }
+}
+
+#[test]
+fn a_reason_is_1_to_200_characters_without_control_characters() {
+    let length = Err("a reason is 1 to 200 characters");
+    let control = Err("a reason cannot hold control characters");
+    for (reason, expected) in [
+        ("x".to_owned(), Ok(())),
+        ("é".repeat(200), Ok(())),
+        (String::new(), length),
+        ("é".repeat(201), length),
+        ("two\nlines".into(), control),
+        ("tab\there".into(), control),
+        ("escape\u{1b}[31m".into(), control),
+    ] {
+        assert_eq!(check_reason(&reason), expected, "{reason:?}");
+    }
+}
+
 fn decode(document: &Value) -> std::io::Result<Message> {
     read_line(&mut format!("{document}\n").as_bytes())?
         .ok_or_else(|| std::io::Error::from(ErrorKind::UnexpectedEof))
@@ -1276,4 +1339,25 @@ fn round_trip(document: &Value) -> Message {
         Some(message.clone())
     );
     message
+}
+
+#[test]
+fn status_facts_carry_the_full_counts_and_who_holds() {
+    let sent = json!({"notes":[],"totals":{"running":21,"queued":0,"gates":1,"serial":2},
+        "held":[{"purpose":null,"by":"held by aspc (pid 4121) 1 min ago"},
+            {"purpose":"bench","by":"held by dashboard (pid 7) 2 min ago: x"}]});
+    let facts: airspace_proto::StatusFacts = serde_json::from_value(sent.clone()).unwrap();
+    assert_eq!(
+        facts.totals,
+        Some(airspace_proto::StatusTotals {
+            running: 21,
+            queued: 0,
+            gates: 1,
+            serial: 2
+        })
+    );
+    assert_eq!(facts.held.len(), 2);
+    let mut again = serde_json::to_value(facts).unwrap();
+    again["notes"] = json!([]);
+    assert_eq!(again, sent);
 }

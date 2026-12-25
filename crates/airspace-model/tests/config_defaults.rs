@@ -641,7 +641,7 @@ mod workspace {
         ),
         (
             "airspace-host",
-            "airspace-model jiff rustix serde serde_json",
+            "airspace-model jiff libc rustix serde serde_json",
             "tempfile",
         ),
         ("airspace-lint", "airspace-proto globset", "tempfile"),
@@ -847,7 +847,7 @@ use_try_shorthand = true
                     ("airspace-engine", "rustix") => "workspace = true\nfeatures = ['event', 'fs']",
                     ("airspace-host", "rustix") => {
                         r#"workspace = true
-features = ["event", "fs", "net", "pipe", "process", "rand", "thread", "time"]"#
+features = ["event", "fs", "mm", "net", "param", "pipe", "process", "rand", "thread", "time"]"#
                     }
                     ("airspace-server" | "airspaced", "rustix") => {
                         "workspace = true\nfeatures = ['event', 'net', 'process']"

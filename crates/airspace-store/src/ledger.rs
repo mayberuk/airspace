@@ -1,4 +1,5 @@
 use std::borrow::Borrow;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +16,17 @@ use crate::{
 };
 
 pub(crate) const LEDGER: &str = "ledger.jsonl";
+/// The `result` of a control that was not refused.
+pub const APPLIED: &str = "applied";
+
+/// Who asked for a control, as far as the daemon can tell.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CallerInfo {
+    pub uid: Option<u32>,
+    pub pid: Option<u32>,
+    pub client: Option<String>,
+    pub reason: Option<String>,
+}
 const VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -126,6 +138,19 @@ pub enum LedgerRecord {
         ts: Timestamp,
         op: String,
         caller: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// `applied`, or the error that refused it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
     },
     InstanceCreated {
         ts: Timestamp,
@@ -160,6 +185,11 @@ pub struct Ledger {
     path: PathBuf,
     file: File,
     torn_lines: u64,
+    /// The last applied control of each operation on each target.
+    applied: BTreeMap<(String, String), LedgerRecord>,
+    /// The caller of the control being applied. While set, whoever set it writes the one row, so
+    /// the engine's own audit writes none. It lives here to pass callers that take no argument.
+    pub requester: Option<CallerInfo>,
 }
 
 impl Ledger {
@@ -184,7 +214,12 @@ impl Ledger {
         }
 
         let mut records = Vec::new();
-        let torn_lines = if let Some(offset) = scan(&file, |record| records.push(record), Err)? {
+        let mut applied = BTreeMap::new();
+        let visit = |record| {
+            index_control(&mut applied, &record);
+            records.push(record);
+        };
+        let torn_lines = if let Some(offset) = scan(&file, visit, Err)? {
             file.set_len(offset)?;
             file.sync_all()?;
             1
@@ -196,6 +231,8 @@ impl Ledger {
                 path,
                 file,
                 torn_lines,
+                applied,
+                requester: None,
             },
             records,
         ))
@@ -212,7 +249,13 @@ impl Ledger {
             rec: record.borrow(),
         })?;
         append_line(&mut self.file, &frame, |file| file.sync_all())?;
+        index_control(&mut self.applied, record.borrow());
         Ok(())
+    }
+
+    /// The last applied `op` on `target`, a `Control` record.
+    pub fn last_applied(&self, op: &str, target: &str) -> Option<&LedgerRecord> {
+        self.applied.get(&(op.to_owned(), target.to_owned()))
     }
 
     /// Keeps the previous ledger and returns its path when the size exceeds the limit.
@@ -256,6 +299,28 @@ impl Ledger {
         self.file = new_file;
         sync_parent(&self.path)?;
         Ok(Some(archive))
+    }
+}
+
+fn index_control(applied: &mut BTreeMap<(String, String), LedgerRecord>, record: &LedgerRecord) {
+    if let LedgerRecord::Control {
+        op,
+        target: Some(target),
+        result: Some(result),
+        ..
+    } = record
+        && result == APPLIED
+    {
+        applied.insert((op.clone(), target.clone()), record.clone());
+    }
+}
+
+/// Reads the active ledger without the writer's lock, passing over frames that do not decode.
+pub fn read_records(state_dir: &Path, visit: impl FnMut(LedgerRecord)) -> Result<(), StoreError> {
+    match File::open(state_dir.join(LEDGER)) {
+        Ok(file) => visit_history_records(file, visit),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 

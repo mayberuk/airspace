@@ -960,3 +960,144 @@ fn busy_local_engine_rechecks_the_daemon_socket() {
         )
     );
 }
+
+fn printed_json(output: &Output) -> Value {
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn why_prints_the_cause_first_and_the_log_path_last() {
+    let why = json!({"type":"why","id":"g-1","waits":[],"finish":{
+        "outcome":"failed","cause":"1 of 3 shards failed","exit_code":1,"signal":null,"log":null,
+        "run_dir":"/runs/g-1","run_dir_gone":true,"started_at":null,"ended_at":null,
+        "shards":[{"step":"unit","shard":2,"outcome":"failed","cause":"killed by SIGKILL",
+            "exit_code":null,"signal":9,"log":"/logs/2","run_dir":"/runs/g-1",
+            "started_at":null,"ended_at":null}],"more_shards":4}});
+    let run = json!({"type":"why","id":"r-1","waits":[],"finish":{
+        "outcome":"failed","cause":"the command exited with code 3","exit_code":3,"signal":null,
+        "log":"/runs/r-1/log","run_dir":"/runs/r-1","started_at":null,"ended_at":null}});
+    for (id, reply, cause, parts, last) in [
+        (
+            "g-1",
+            why,
+            "1 of 3 shards failed",
+            &[
+                "exit 1",
+                "run /runs/g-1 (gone)",
+                "shard unit 2: killed by SIGKILL",
+                "signal 9",
+                "log /logs/2",
+                "4 more failed shards",
+            ][..],
+            None,
+        ),
+        (
+            "r-1",
+            run,
+            "the command exited with code 3",
+            &["exit 3", "run /runs/r-1\n"][..],
+            Some("log /runs/r-1/log"),
+        ),
+    ] {
+        let output = scripted(&["why", id], |mut peer| {
+            peer.hello(None);
+            peer.expect(&json!({"type":"why","id":id}));
+            peer.send(reply);
+        });
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let shown = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(shown.lines().next(), Some(cause), "{shown}");
+        for part in parts {
+            assert!(shown.contains(part), "{part:?}: {shown}");
+        }
+        if let Some(last) = last {
+            assert_eq!(shown.lines().next_back(), Some(last), "{shown}");
+        }
+    }
+}
+
+#[test]
+fn a_daemon_with_status_pages_is_asked_for_the_short_or_the_full_form() {
+    let pages = || Some(json!({"status_pages":true}));
+    let short = json!({"type":"status_page","limit":20});
+    for (args, request) in [
+        (&["status", "--json"][..], short),
+        (
+            &["status", "--json", "--full"][..],
+            json!({"type":"status"}),
+        ),
+        (&["status", "--full"][..], json!({"type":"status"})),
+        (&["status", "--line"][..], json!({"type":"status"})),
+        (&["top", "--once"][..], json!({"type":"status"})),
+        (&["status"][..], json!({"type":"status"})),
+    ] {
+        let output = scripted(args, |mut peer| {
+            peer.hello(pages());
+            peer.expect(&request);
+            peer.send(status_with_work());
+        });
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        if args.contains(&"--json") {
+            assert_eq!(printed_json(&output), status_with_work(), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn a_section_is_printed_as_one_document_from_every_page() {
+    let fixture = Fixture::new();
+    let listener = fixture.listen();
+    let rows: Vec<Value> = (1..=3).map(|n| json!({"job":format!("j-{n}")})).collect();
+    let output = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for (after, page, next) in [
+                (None, &rows[..2], Some("j-2")),
+                (Some("j-2"), &rows[2..], None),
+            ] {
+                let mut peer = Peer::accept(&listener);
+                peer.hello(Some(json!({"status_pages":true})));
+                let mut request = json!({"type":"status_page","section":"queued","limit":200});
+                if let Some(after) = after {
+                    request["after"] = json!(after);
+                }
+                peer.expect(&request);
+                peer.send(json!({"type":"status_page","section":"queued","rows":page,"next":next}));
+            }
+        });
+        fixture.output(&["status", "--section", "queued"])
+    });
+    assert_eq!(
+        printed_json(&output),
+        json!({"type":"status_page","section":"queued","rows":rows,"next":null})
+    );
+}
+
+#[test]
+fn a_daemon_without_status_pages_has_its_full_answer_printed() {
+    for args in [
+        &["status", "--json"][..],
+        &["status", "--section", "gates"][..],
+    ] {
+        let output = scripted(args, |mut peer| {
+            peer.request();
+            peer.send(status_with_work());
+        });
+        assert_eq!(printed_json(&output), status_with_work(), "{args:?}");
+    }
+}
+
+#[test]
+fn the_status_forms_exclude_one_another() {
+    let fixture = Fixture::new();
+    for args in [
+        &["status", "--full", "--line"][..],
+        &["status", "--full", "--section", "gates"][..],
+        &["status", "--section", "gates", "--line"][..],
+        &["status", "--section", "holds"][..],
+    ] {
+        let output = fixture.output(args);
+        assert_eq!(output.status.code(), Some(64), "{args:?}: {output:?}");
+        assert_eq!(output.stdout, b"", "{args:?}");
+    }
+}

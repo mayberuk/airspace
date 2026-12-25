@@ -572,7 +572,9 @@ fn owned(keys: Vec<&str>) -> Vec<String> {
 fn status_has_every_documented_key_and_the_advisory_reason() {
     let fixture = Fixture::new();
     let _daemon = fixture.daemon();
-    let status = fixture.status();
+    let output = fixture.aspc(&["status", "--json", "--full"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let status = json(&String::from_utf8(output.stdout).unwrap());
 
     assert_eq!(owned(status.keys()), sorted(&STATUS_KEYS));
     assert_eq!(owned(status["host"].keys()), sorted(&HOST_KEYS));

@@ -1,7 +1,9 @@
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use airspace_decl::{SerialFile, set_machine_key};
@@ -12,9 +14,10 @@ use airspace_model::{
 };
 use airspace_proto::{
     ActiveProfileDoc, HistoryDoc, Message, PendingProposal, ProfileDoc, ProfilesDoc, Request,
-    Response, SerialDoc, SerialProposal,
+    Response, SerialDoc, SerialProposal, check_reason,
 };
 use airspace_store::history::summarise_before;
+use airspace_store::ledger::{APPLIED, CallerInfo};
 use airspace_store::{LedgerRecord, read_or_mint_token, token_path};
 use jiff::Timestamp;
 
@@ -24,6 +27,8 @@ use crate::requests::bad;
 use crate::{CallerKind, Engine, EngineError};
 
 pub(crate) const STARTS: &str = "";
+/// What the start hold's ledger rows name as their target.
+pub(crate) const STARTS_TARGET: &str = "starts";
 
 pub struct HistorySource {
     state_dir: PathBuf,
@@ -68,10 +73,107 @@ impl Engine {
         message: Message,
         caller: CallerKind,
     ) -> Result<Message, EngineError> {
+        let info = self
+            .ledger
+            .requester
+            .take()
+            .unwrap_or_else(|| self.own_caller());
+        self.control_as(message, caller, info)
+    }
+
+    /// [`Engine::control`], recording who asked when the request is a control.
+    pub fn control_as(
+        &mut self,
+        message: Message,
+        caller: CallerKind,
+        info: CallerInfo,
+    ) -> Result<Message, EngineError> {
         self.refresh_time();
         let Message::Request(request) = message else {
             return Err(bad("expected a request"));
         };
+        let Some((op, target)) = control_of(&request) else {
+            return self.answer(request, caller);
+        };
+        self.ledger.requester = Some(info.clone());
+        let reply = info
+            .reason
+            .as_deref()
+            .map_or(Ok(()), |reason| check_reason(reason).map_err(bad))
+            .and_then(|()| self.answer(request, caller));
+        self.ledger.requester = None;
+        self.record_control(op, target, caller, info, reply.as_ref().err())?;
+        reply
+    }
+
+    /// [`Engine::cancel_and_wait`], recording who asked.
+    pub fn cancel_and_wait_as(
+        &mut self,
+        request: Request,
+        caller: CallerKind,
+        info: CallerInfo,
+    ) -> Result<Receiver<Message>, EngineError> {
+        let Request::CancelSubmission {
+            submission_token,
+            fingerprint,
+        } = &request
+        else {
+            self.ledger.requester = Some(info);
+            let reply = self.cancel_and_wait(request, caller);
+            self.ledger.requester = None;
+            return reply;
+        };
+        if let Some(Err(refusal)) = info.reason.as_deref().map(check_reason) {
+            let refusal = bad(refusal);
+            self.record_control("cancel", None, caller, info, Some(&refusal))?;
+            return Err(refusal);
+        }
+        let id = self.submission_id(submission_token, Some(fingerprint)).ok();
+        // A cancel that came too late is answered with the result, so only the row says so.
+        let late = id.as_ref().and_then(|id| self.check_active(id).err());
+        self.ledger.requester = Some(info.clone());
+        let reply = self.cancel_and_wait(request, caller);
+        self.ledger.requester = None;
+        let refusal = reply.as_ref().err().or(late.as_ref());
+        self.record_control("cancel", id.map(|id| id.0), caller, info, refusal)?;
+        reply
+    }
+
+    fn own_caller(&self) -> CallerInfo {
+        if !self.deps.in_process {
+            return CallerInfo::default();
+        }
+        CallerInfo {
+            uid: fs::metadata("/proc/self").ok().map(|own| own.uid()),
+            pid: Some(std::process::id()),
+            client: Some("aspc".into()),
+            reason: None,
+        }
+    }
+
+    fn record_control(
+        &mut self,
+        op: &str,
+        target: Option<String>,
+        caller: CallerKind,
+        info: CallerInfo,
+        refusal: Option<&EngineError>,
+    ) -> Result<(), EngineError> {
+        let result = refusal.map_or_else(|| APPLIED.into(), ToString::to_string);
+        self.append(LedgerRecord::Control {
+            ts: self.time.wall,
+            op: op.into(),
+            caller: caller.name().into(),
+            target,
+            uid: info.uid,
+            pid: info.pid,
+            client: info.client,
+            reason: info.reason.filter(|reason| check_reason(reason).is_ok()),
+            result: Some(result),
+        })
+    }
+
+    fn answer(&mut self, request: Request, caller: CallerKind) -> Result<Message, EngineError> {
         request.validate().map_err(bad)?;
         if caller == CallerKind::Remote
             && !airspace_proto::remote_allowed(&Message::Request(request.clone()))
@@ -101,33 +203,37 @@ impl Engine {
             Request::Queue {} => Response::Queue {
                 entries: self.queue(),
             },
-            Request::Why { id } => Response::Why {
-                waits: self.why(RequestId(id.clone()))?,
-                id,
-            },
+            Request::Why { id } => {
+                let request = RequestId(id.clone());
+                Response::Why {
+                    waits: self.why(request.clone())?,
+                    finish: self.finish_of(&request)?,
+                    id,
+                }
+            }
+            Request::StatusPage {
+                section,
+                after,
+                limit,
+            } => self.status_page(section, after.as_deref(), limit)?,
             Request::Doctor {} => Response::Doctor(self.doctor_facts()),
             Request::DashboardToken { rotate } => {
                 let token = read_or_mint_token(
                     &token_path(&self.deps.config.dashboard, &self.deps.state_dir),
                     rotate,
                 )?;
-                self.audit("dashboard_token", caller)?;
                 Response::Token { token }
             }
             Request::Cancel { id } => {
                 self.cancel_as(&RequestId(id), caller)?;
                 applied("cancel", "request cancelled")
             }
-            request => self.write_control(request, caller)?,
+            request => self.write_control(request)?,
         };
         Ok(Message::Response(response))
     }
 
-    fn write_control(
-        &mut self,
-        request: Request,
-        caller: CallerKind,
-    ) -> Result<Response, EngineError> {
+    fn write_control(&mut self, request: Request) -> Result<Response, EngineError> {
         let now = self.time.wall;
         let (op, detail) = match request {
             Request::ProfileUse {
@@ -216,7 +322,6 @@ impl Engine {
             | Request::SerialDismiss { .. } => self.write_serial(request)?,
             _ => return Err(bad("request requires a streaming handler")),
         };
-        self.audit(op, caller)?;
         Ok(applied(op, &detail))
     }
 
@@ -269,10 +374,19 @@ impl Engine {
     }
 
     pub(crate) fn audit(&mut self, op: &str, caller: CallerKind) -> Result<(), EngineError> {
+        if self.ledger.requester.is_some() {
+            return Ok(());
+        }
         self.append(LedgerRecord::Control {
             ts: self.time.wall,
             op: op.into(),
             caller: caller.name().into(),
+            target: None,
+            uid: None,
+            pid: None,
+            client: None,
+            reason: None,
+            result: None,
         })
     }
 
@@ -625,4 +739,24 @@ fn applied(op: &str, detail: &str) -> Response {
         op: op.into(),
         detail: detail.into(),
     }
+}
+
+/// The operation and target a control's ledger row names; none for a query or a submission.
+fn control_of(request: &Request) -> Option<(&'static str, Option<String>)> {
+    let (op, target) = match request {
+        Request::Cancel { id } => ("cancel", id.clone()),
+        Request::ProfileUse { name, .. } => ("profile_use", name.clone()),
+        Request::HoldStarts { .. } => ("hold_starts", STARTS_TARGET.into()),
+        Request::ReleaseStarts {} => ("release_starts", STARTS_TARGET.into()),
+        Request::HoldThreads { purpose, .. } => ("hold_threads", purpose.clone()),
+        Request::ReleaseThreads { purpose } => ("release_threads", purpose.clone()),
+        Request::Limit { id, .. } => ("limit", id.clone()),
+        Request::ConfigSet { key, .. } => ("config_set", key.clone()),
+        Request::SerialAdd { unit, .. } => ("serial_add", unit.clone()),
+        Request::SerialRemove { unit, .. } => ("serial_remove", unit.clone()),
+        Request::SerialDismiss { unit, .. } => ("serial_dismiss", unit.clone()),
+        Request::DashboardToken { .. } => return Some(("dashboard_token", None)),
+        _ => return None,
+    };
+    Some((op, Some(target)))
 }

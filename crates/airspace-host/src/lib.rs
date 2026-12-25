@@ -3,10 +3,12 @@
 mod capture;
 mod cgroup;
 pub mod fake;
+mod fd_store;
 mod held;
 mod holder;
 mod output_log;
 mod procfs;
+mod protected;
 mod shim;
 mod spawn;
 mod traits;
@@ -21,13 +23,16 @@ use airspace_model::HostFacts;
 
 pub use capture::connect_input;
 pub use cgroup::CgroupFs;
+pub use fd_store::{FdStore, StoreFdError, take_listen_fds};
 pub use held::HeldShim;
 pub use holder::{
     HolderGroups, HolderHost, HolderId, HolderState, ManagerError, Systemctl, UnitFacts,
     UnitManager, own_service,
 };
 pub use output_log::{Channel, IndexRecord, LogFollower};
+pub use protected::{ProtectedError, ProtectedFile, Slot, Zeroing, protected_memory};
 pub use shim::{shim_main, stop_marker};
+pub use spawn::{FileLimit, raise_file_limit};
 pub use traits::*;
 
 #[must_use]

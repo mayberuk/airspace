@@ -206,7 +206,7 @@ fn main() {
     let level = |terminal: bool| airspace_term::detect(env_var, terminal);
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
-        Err(_) if matches!(cli.command, Verb::Status { line: true }) => PathBuf::new(),
+        Err(_) if matches!(cli.command, Verb::Status { line: true, .. }) => PathBuf::new(),
         Err(error) => fail(&Failure::new(
             ExitCode::Internal,
             format!("working directory: {error}"),
@@ -281,9 +281,9 @@ fn dispatch(ctx: &Ctx, command: Verb) -> Done {
         Verb::Run(args) => run(ctx, args),
         Verb::Gate(args) => gate(ctx, args),
         Verb::Attach(args) => attach(ctx, args),
-        Verb::Cancel { id } => cancel(ctx, id),
-        Verb::Status { line: true } => render::status_line(ctx),
-        Verb::Status { line: false } => render::status(ctx),
+        Verb::Cancel { id, reason } => cancel(ctx, id, reason),
+        Verb::Status { line: true, .. } => render::status_line(ctx),
+        Verb::Status { full, section, .. } => render::status(ctx, full, section),
         Verb::Queue => render::queue(ctx),
         Verb::Why { id } => render::why(ctx, id),
         Verb::Check(args) => render::check(ctx, args.repo.as_deref()),
@@ -292,7 +292,11 @@ fn dispatch(ctx: &Ctx, command: Verb) -> Done {
         Verb::Profile(args) => profile_cmd::profile(ctx, args.command),
         Verb::Hold(command) => control_cmd::hold(ctx, command),
         Verb::Release(command) => control_cmd::release(ctx, command),
-        Verb::Limit { id, threads } => control_cmd::limit(ctx, id, &threads),
+        Verb::Limit {
+            id,
+            threads,
+            reason,
+        } => control_cmd::limit(ctx, id, &threads, reason),
         Verb::Config(cli::ConfigCommand::Set { key, value }) => {
             control_cmd::config_set(ctx, key, value)
         }
@@ -309,11 +313,13 @@ fn dispatch(ctx: &Ctx, command: Verb) -> Done {
     }
 }
 
-fn cancel(ctx: &Ctx, id: String) -> Done {
+fn cancel(ctx: &Ctx, id: String, reason: Option<String>) -> Done {
+    control_cmd::check(reason.as_deref())?;
     let Connect::Ready(mut conn) = ctx.connect()? else {
         return Err(ctx.unreachable("cancel needs a running daemon"));
     };
-    let response = client::check(client::round_trip(&mut conn, Request::Cancel { id })?)?;
+    let request = Request::Cancel { id };
+    let response = client::check(control_cmd::send_control(&mut conn, request, reason)?)?;
     if !matches!(&response, Response::Applied { op, .. } if op == "cancel") {
         return Err(Failure::new(
             ExitCode::OutcomeUnknown,

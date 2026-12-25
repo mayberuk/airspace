@@ -8,7 +8,8 @@ publish.workspace = true
 [dependencies]
 airspace-model = { path = "../airspace-model" }
 jiff.workspace = true
-rustix = { workspace = true, features = ["event", "fs", "net", "pipe", "process", "rand", "thread", "time"] }
+libc.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "mm", "net", "param", "pipe", "process", "rand", "thread", "time"] }
 serde.workspace = true
 serde_json.workspace = true
 

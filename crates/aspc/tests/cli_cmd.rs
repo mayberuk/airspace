@@ -395,7 +395,7 @@ fn status_json_prints_each_running_argv_as_the_daemon_sent_it() {
         assert_eq!(request, json!({"type": "status"}));
         peer.send(&status_doc("0.0.9"));
     })]);
-    let output = daemon.aspc(&["--json", "status"]);
+    let output = daemon.aspc(&["--json", "status", "--full"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("daemon version 0.0.9 differs"),

@@ -1,43 +1,121 @@
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use airspace_decl::set_machine_key;
+use airspace_engine::{CallerInfo, CallerKind};
 use airspace_model::{parse_duration, parse_until};
-use airspace_proto::{ExitCode, Request, Response};
+use airspace_proto::{ExitCode, Message, Request, RequestOptions, Response, check_reason};
 use airspace_store::{read_or_mint_token, token_path};
 use jiff::ZonedDateTime;
 use rustix::fs::{FlockOperation, flock};
 
 use crate::cli::{HoldCommand, ReleaseCommand};
-use crate::client::{self, Connect};
+use crate::client::{self, Conn, Connect};
+use crate::local::Backend;
 use crate::{Ctx, Done, Failure, local};
 
+/// Refuses a reason the daemon would not take, before anything is sent.
+pub fn check(reason: Option<&str>) -> Result<(), Failure> {
+    reason.map_or(Ok(()), |reason| {
+        check_reason(reason).map_err(|error| Failure::usage(format!("--reason: {error}")))
+    })
+}
+
+/// Sends a control with its reason, which a daemon that cannot record it is not given.
+pub fn send_control(
+    conn: &mut Conn,
+    request: Request,
+    reason: Option<String>,
+) -> Result<Response, Failure> {
+    if reason.is_some() && !conn.supports("reason") {
+        eprintln!("aspc: this daemon cannot record a reason; it was not sent");
+        return client::round_trip(conn, request);
+    }
+    if reason.is_none() {
+        return client::round_trip(conn, request);
+    }
+    let options = RequestOptions {
+        reason,
+        ..RequestOptions::default()
+    };
+    conn.send_request(&request, &options)
+        .map_err(|error| client::lost(&error))?;
+    match conn.recv() {
+        Ok(Some(Message::Response(response))) => Ok(response),
+        Ok(_) => Err(Failure::new(
+            ExitCode::OutcomeUnknown,
+            "daemon closed the connection without a reply",
+        )),
+        Err(error) => Err(client::lost(&error)),
+    }
+}
+
+/// [`Ctx::request`] for a control that carries `--reason`.
+pub fn request_control(
+    ctx: &Ctx,
+    request: Request,
+    reason: Option<String>,
+) -> Result<Response, Failure> {
+    match local::backend(ctx)? {
+        Backend::Daemon(mut conn) => client::check(send_control(&mut conn, request, reason)?),
+        Backend::Local(mut engine) => {
+            let info = CallerInfo {
+                uid: fs::metadata("/proc/self").ok().map(|own| own.uid()),
+                pid: Some(std::process::id()),
+                client: Some("aspc".into()),
+                reason,
+            };
+            let reply = engine
+                .control_as(Message::Request(request), CallerKind::Local, info)
+                .map_err(|error| local::engine_failure(&error))?;
+            let Message::Response(response) = reply else {
+                return Err(Failure::new(
+                    ExitCode::Internal,
+                    "engine answered with a request",
+                ));
+            };
+            let response = client::check(response)?;
+            eprintln!(
+                "aspc: no daemon; applied in-process to {}",
+                ctx.paths.state_dir.display()
+            );
+            Ok(response)
+        }
+    }
+}
+
 pub fn hold(ctx: &Ctx, command: HoldCommand) -> Done {
-    let request = match command {
-        HoldCommand::Starts { for_, until } => {
+    let (request, reason) = match command {
+        HoldCommand::Starts {
+            for_,
+            until,
+            reason,
+        } => {
             let (for_ms, until) = hold_end(for_.as_deref(), until.as_deref())?;
-            Request::HoldStarts { for_ms, until }
+            (Request::HoldStarts { for_ms, until }, reason)
         }
         HoldCommand::Threads {
             threads,
             purpose,
             for_,
             until,
+            reason,
         } => {
             check_purpose(&purpose)?;
             let (for_ms, until) = hold_end(for_.as_deref(), until.as_deref())?;
-            Request::HoldThreads {
+            let request = Request::HoldThreads {
                 purpose,
                 threads,
                 for_ms,
                 until,
-            }
+            };
+            (request, reason)
         }
     };
-    live_write(ctx, "hold", request)
+    live_write(ctx, "hold", request, reason)
 }
 
 fn hold_end(
@@ -63,14 +141,14 @@ fn hold_end(
 }
 
 pub fn release(ctx: &Ctx, command: ReleaseCommand) -> Done {
-    let request = match command {
-        ReleaseCommand::Starts => Request::ReleaseStarts {},
-        ReleaseCommand::Threads { purpose } => {
+    let (request, reason) = match command {
+        ReleaseCommand::Starts { reason } => (Request::ReleaseStarts {}, reason),
+        ReleaseCommand::Threads { purpose, reason } => {
             check_purpose(&purpose)?;
-            Request::ReleaseThreads { purpose }
+            (Request::ReleaseThreads { purpose }, reason)
         }
     };
-    live_write(ctx, "release", request)
+    live_write(ctx, "release", request, reason)
 }
 
 fn check_purpose(purpose: &str) -> Result<(), Failure> {
@@ -80,7 +158,7 @@ fn check_purpose(purpose: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-pub fn limit(ctx: &Ctx, id: String, threads: &str) -> Done {
+pub fn limit(ctx: &Ctx, id: String, threads: &str, reason: Option<String>) -> Done {
     let threads = if threads == "none" {
         None
     } else {
@@ -90,14 +168,15 @@ pub fn limit(ctx: &Ctx, id: String, threads: &str) -> Done {
                 .map_err(|_| Failure::usage("--threads expects a thread count or none"))?,
         )
     };
-    live_write(ctx, "limit", Request::Limit { id, threads })
+    live_write(ctx, "limit", Request::Limit { id, threads }, reason)
 }
 
-fn live_write(ctx: &Ctx, verb: &str, request: Request) -> Done {
+fn live_write(ctx: &Ctx, verb: &str, request: Request, reason: Option<String>) -> Done {
+    check(reason.as_deref())?;
     let Connect::Ready(mut conn) = ctx.connect()? else {
         return Err(ctx.unreachable(&format!("{verb} needs a running daemon")));
     };
-    let response = client::check(client::round_trip(&mut conn, request)?)?;
+    let response = client::check(send_control(&mut conn, request, reason)?)?;
     applied(ctx, &response, "")
 }
 

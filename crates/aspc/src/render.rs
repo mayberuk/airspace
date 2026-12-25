@@ -10,13 +10,15 @@ use airspace_decl::{SerialFile, load_repo};
 use airspace_gate::{GateOptions, GatePlan, GateSource, ShardKind};
 use airspace_model::{CpuList, HostFacts, MachineConfig};
 use airspace_proto::{
-    DoctorCheck, DoctorDoc, EnforcementState, ExitCode, JobKind, Message, PROTOCOL, ProfileSource,
-    QueueEntry, Request, Response, StatusDoc, WaitRecord, read_line, write_line,
+    DoctorCheck, DoctorDoc, EnforcementState, ExitCode, Finish, JobKind, MAX_STATUS_PAGE, Message,
+    PROTOCOL, ProfileSource, QueueEntry, Request, Response, StatusDoc, StatusSection, WaitRecord,
+    read_line, write_line,
 };
 use airspace_term::{Level, LineInput, Role, paint, render_line};
 use rustix::fs::{Mode, OFlags};
 use serde::Serialize;
 
+use crate::cli::Section;
 use crate::client::{self, CLIENT_VERSION, Connect, DeadlineStream};
 use crate::output::print_out;
 use crate::{Ctx, Done, Failure, decl_failure, local};
@@ -168,7 +170,13 @@ fn status_error(message: Option<Message>) -> StatusError {
     }
 }
 
-pub fn status(ctx: &Ctx) -> Done {
+/// Rows of each list in `status --json`.
+const SHORT_ROWS: u32 = 20;
+
+pub fn status(ctx: &Ctx, full: bool, section: Option<Section>) -> Done {
+    if section.is_some() || (ctx.json && !full) {
+        return status_parts(ctx, section);
+    }
     let (response, daemon) = ctx.request_from(Request::Status {})?;
     let Response::Status(doc) = response else {
         return Err(unexpected("status"));
@@ -195,6 +203,65 @@ pub fn status(ctx: &Ctx) -> Done {
         serial.as_ref(),
         ctx.out_level,
     ))?;
+    Ok(ExitCode::Success)
+}
+
+/// The short document, or one whole list fetched page by page.
+fn status_parts(ctx: &Ctx, section: Option<Section>) -> Done {
+    let section = section.map(|section| match section {
+        Section::Running => StatusSection::Running,
+        Section::Queued => StatusSection::Queued,
+        Section::Gates => StatusSection::Gates,
+        Section::Serial => StatusSection::Serial,
+    });
+    let page = |after| Request::StatusPage {
+        section,
+        after,
+        limit: if section.is_some() {
+            MAX_STATUS_PAGE
+        } else {
+            SHORT_ROWS
+        },
+    };
+    let mut response = match local::backend(ctx)? {
+        local::Backend::Daemon(mut conn) => {
+            let request = if conn.server.status_pages {
+                page(None)
+            } else {
+                Request::Status {}
+            };
+            client::check(client::round_trip(&mut conn, request)?)?
+        }
+        local::Backend::Local(mut engine) => {
+            client::check(local::control(&mut engine, page(None))?)?
+        }
+    };
+    let mut all = Vec::new();
+    loop {
+        match response {
+            Response::Status(doc) => {
+                print_out(&status_json(&doc)?)?;
+                break;
+            }
+            Response::StatusPage {
+                section: listed,
+                rows,
+                next,
+            } => {
+                all.extend(rows);
+                let Some(after) = next else {
+                    ctx.print_json(&Response::StatusPage {
+                        section: listed,
+                        rows: all,
+                        next: None,
+                    })?;
+                    break;
+                };
+                response = ctx.request(page(Some(after)))?;
+            }
+            _ => return Err(unexpected("status")),
+        }
+    }
     Ok(ExitCode::Success)
 }
 
@@ -273,22 +340,31 @@ pub fn render_status(
         format!("{:?}", doc.memory_model).to_lowercase(),
         format!("{:?}", doc.pressure).to_lowercase(),
     );
+    let held = |purpose: Option<&str>| {
+        doc.facts
+            .held
+            .iter()
+            .find(|held| held.purpose.as_deref() == purpose)
+            .map_or_else(String::new, |held| format!(" · {}", held.by))
+    };
     if let Some(starts) = &doc.holds.starts {
         let until = starts.until.as_deref().unwrap_or("released");
         let _ = writeln!(
             text,
-            "{}  starts held until {until}",
-            paint("hold", Role::Waiting, level)
+            "{}  starts held until {until}{}",
+            paint("hold", Role::Waiting, level),
+            held(None)
         );
     }
     for hold in &doc.holds.threads {
         let _ = writeln!(
             text,
-            "{}  {} threads for {} until {}",
+            "{}  {} threads for {} until {}{}",
             paint("hold", Role::Waiting, level),
             hold.threads,
             hold.purpose,
-            hold.until
+            hold.until,
+            held(Some(&hold.purpose))
         );
     }
     render_running(&mut text, doc, level);
@@ -418,15 +494,52 @@ pub fn queue(ctx: &Ctx) -> Done {
 
 pub fn why(ctx: &Ctx, id: String) -> Done {
     let response = ctx.request(Request::Why { id })?;
-    let Response::Why { waits, .. } = &response else {
+    let Response::Why { waits, finish, .. } = &response else {
         return Err(unexpected("why"));
     };
     if ctx.json {
         ctx.print_json(&response)?;
     } else {
-        print_block(&render_waits(waits, ctx.out_level))?;
+        print_block(&render_why(waits, finish.as_deref(), ctx.out_level))?;
     }
     Ok(ExitCode::Success)
+}
+
+/// The cause comes first and the log path last, each where a reader of a long history finds it.
+fn render_why(waits: &[WaitRecord], finish: Option<&Finish>, level: Level) -> String {
+    let Some(finish) = finish else {
+        return render_waits(waits, level);
+    };
+    let gone = if finish.run_dir_gone { " (gone)" } else { "" };
+    let mut text = format!("{}\n{}\n", finish.cause, finish_facts(finish));
+    let _ = writeln!(text, "run {}{gone}", finish.run_dir);
+    for shard in &finish.shards {
+        let step = shard.step.as_deref().unwrap_or("-");
+        let number = shard.shard.unwrap_or_default();
+        let _ = writeln!(text, "shard {step} {number}: {}", shard.cause);
+        let _ = writeln!(text, "  {}", finish_facts(shard));
+        if let Some(log) = &shard.log {
+            let _ = writeln!(text, "  log {log}");
+        }
+    }
+    if finish.more_shards > 0 {
+        let _ = writeln!(text, "{} more failed shards", finish.more_shards);
+    }
+    text.push_str(&render_waits(waits, level));
+    if let Some(log) = &finish.log {
+        let _ = writeln!(text, "log {log}");
+    }
+    text
+}
+
+fn finish_facts(finish: &Finish) -> String {
+    let outcome = serde_json::to_value(finish.outcome).unwrap_or_default();
+    let mut facts = vec![format!("outcome {}", outcome.as_str().unwrap_or_default())];
+    facts.extend(finish.exit_code.map(|code| format!("exit {code}")));
+    facts.extend(finish.signal.map(|signal| format!("signal {signal}")));
+    facts.extend(finish.started_at.as_ref().map(|at| format!("started {at}")));
+    facts.extend(finish.ended_at.as_ref().map(|at| format!("ended {at}")));
+    facts.join(" · ")
 }
 
 fn render_waits(waits: &[WaitRecord], level: Level) -> String {

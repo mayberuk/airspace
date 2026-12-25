@@ -7,6 +7,7 @@ use jiff::ZonedDateTime;
 use std::fmt::Write as _;
 
 use crate::cli::ProfileCommand;
+use crate::control_cmd;
 use crate::{Ctx, Done, Failure, millis};
 
 pub fn profile(ctx: &Ctx, command: Option<ProfileCommand>) -> Done {
@@ -35,7 +36,13 @@ pub fn profile(ctx: &Ctx, command: Option<ProfileCommand>) -> Done {
             }
             Ok(ExitCode::Success)
         }
-        ProfileCommand::Use { name, for_, until } => {
+        ProfileCommand::Use {
+            name,
+            for_,
+            until,
+            reason,
+        } => {
+            control_cmd::check(reason.as_deref())?;
             let for_ms = for_
                 .as_deref()
                 .map(|text| {
@@ -52,11 +59,12 @@ pub fn profile(ctx: &Ctx, command: Option<ProfileCommand>) -> Done {
                         .map_err(|error| Failure::usage(format!("--until {text}: {error}")))
                 })
                 .transpose()?;
-            let response = ctx.request(Request::ProfileUse {
+            let request = Request::ProfileUse {
                 name,
                 for_ms,
                 until,
-            })?;
+            };
+            let response = control_cmd::request_control(ctx, request, reason)?;
             if ctx.json {
                 ctx.print_json(&response)?;
             } else if let Response::Applied { detail, .. } = &response {

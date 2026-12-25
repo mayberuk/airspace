@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+const REASON_HELP: &str = "Why, shown to whoever finds the change (1 to 200 characters)";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "aspc",
@@ -31,12 +33,22 @@ pub enum Command {
     /// Re-attach to a queued, running or finished request.
     Attach(AttachArgs),
     /// Cancel a request; running jobs are stopped.
-    Cancel { id: String },
+    Cancel {
+        id: String,
+        #[arg(long, value_name = "TEXT", help = REASON_HELP)]
+        reason: Option<String>,
+    },
     /// Host use, active profile, holds, running jobs and the queue.
     Status {
         /// Print the one-line status segment.
         #[arg(long)]
         line: bool,
+        /// Print every row and every argument, as one JSON document.
+        #[arg(long, conflicts_with_all = ["line", "section"])]
+        full: bool,
+        /// Print every row of one list as one JSON document.
+        #[arg(long, value_name = "NAME", conflicts_with = "line")]
+        section: Option<Section>,
     },
     /// The ordered queue.
     Queue,
@@ -62,6 +74,8 @@ pub enum Command {
         id: String,
         #[arg(long, value_name = "N|none")]
         threads: String,
+        #[arg(long, value_name = "TEXT", help = REASON_HELP)]
+        reason: Option<String>,
     },
     /// Edit machine configuration.
     #[command(subcommand)]
@@ -292,6 +306,8 @@ pub enum ProfileCommand {
         for_: Option<String>,
         #[arg(long, value_name = "TIME")]
         until: Option<String>,
+        #[arg(long, value_name = "TEXT", help = REASON_HELP)]
+        reason: Option<String>,
     },
 }
 
@@ -302,6 +318,8 @@ pub enum HoldCommand {
         for_: Option<String>,
         #[arg(long, value_name = "TIME")]
         until: Option<String>,
+        #[arg(long, value_name = "TEXT", help = REASON_HELP)]
+        reason: Option<String>,
     },
     Threads {
         #[arg(value_parser = clap::value_parser!(u32).range(1..))]
@@ -317,13 +335,30 @@ pub enum HoldCommand {
         for_: Option<String>,
         #[arg(long, value_name = "TIME")]
         until: Option<String>,
+        #[arg(long, value_name = "TEXT", help = REASON_HELP)]
+        reason: Option<String>,
     },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ReleaseCommand {
-    Starts,
-    Threads { purpose: String },
+    Starts {
+        #[arg(long, value_name = "TEXT", help = REASON_HELP)]
+        reason: Option<String>,
+    },
+    Threads {
+        purpose: String,
+        #[arg(long, value_name = "TEXT", help = REASON_HELP)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum Section {
+    Running,
+    Queued,
+    Gates,
+    Serial,
 }
 
 #[derive(Debug, Subcommand)]

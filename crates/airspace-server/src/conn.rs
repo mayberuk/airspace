@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
+use airspace_engine::CallerInfo;
 use airspace_proto::{
     GateFinishedSummary, LedgerRecordRef, MAX_LINE_BYTES, Message, Outcome, Request, RequestFrame,
     Response, ServerFacts, Severity, TruncatedGateResult, read_frame, server_hello_with,
@@ -23,7 +24,7 @@ const HANGUP_CHECK: Duration = Duration::from_millis(50);
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 // A client sends an option only when `hello` lists it, so a name belongs here once the daemon
 // acts on that option.
-pub(crate) const SUPPORTED_OPTIONS: &[&str] = &["caller_env"];
+pub(crate) const SUPPORTED_OPTIONS: &[&str] = &["caller_env", "reason"];
 
 struct Conn {
     stream: UnixStream,
@@ -43,13 +44,14 @@ pub(crate) fn serve(
         pending: Vec::new(),
         fds: None,
     };
-    if !socket_peercred(&conn.stream).is_ok_and(|cred| cred.uid.as_raw() == peer_uid) {
+    let cred = socket_peercred(&conn.stream).ok();
+    let Some(cred) = cred.filter(|cred| cred.uid.as_raw() == peer_uid) else {
         let _ = conn.send(&error_message(
             "forbidden",
             "peer uid differs from the daemon's",
         ));
         return;
-    }
+    };
     if conn.stream.set_read_timeout(Some(REQUEST_TIMEOUT)).is_err() {
         return;
     }
@@ -60,7 +62,11 @@ pub(crate) fn serve(
         let _ = conn.send(&error_message("bad_request", "expected hello"));
         return;
     };
-    let reply = server_hello_with(proto, SERVER_VERSION, std::process::id(), facts.clone());
+    let facts = ServerFacts {
+        status_pages: true,
+        ..facts.clone()
+    };
+    let reply = server_hello_with(proto, SERVER_VERSION, std::process::id(), facts);
     let skew = matches!(reply, Message::Response(Response::Error { .. }));
     if conn.send(&reply).is_err() || skew {
         return;
@@ -74,7 +80,14 @@ pub(crate) fn serve(
     };
     let submission =
         matches!(&request, Message::Request(request) if request.submission_token().is_some());
-    let dispatched = match handle.dispatch_with(Caller::Local, request, options, conn.fds.take()) {
+    let info = CallerInfo {
+        uid: Some(cred.uid.as_raw()),
+        pid: u32::try_from(cred.pid.as_raw_nonzero().get()).ok(),
+        client: Some("aspc".into()),
+        reason: options.reason.clone(),
+    };
+    let fds = conn.fds.take();
+    let dispatched = match handle.dispatch_with(Caller::Local, info, request, options, fds) {
         Ok(dispatched) => dispatched,
         Err(error) => {
             let _ = conn.send(&error_message(
@@ -171,11 +184,14 @@ impl Conn {
                         matches!(&message, Message::Response(reply) if reply.ends_follow());
                     let mut line = Vec::new();
                     if write_line(&mut line, &message).is_err() {
+                        let detail = if matches!(&message, Message::Response(Response::Status(_))) {
+                            "daemon reply exceeds the 1 MiB frame limit; read it in parts with \
+                             `aspc status --json --section running|queued|gates|serial`"
+                        } else {
+                            "daemon reply exceeds the 1 MiB frame limit"
+                        };
                         let Some(summary) = summarize(message, ledger) else {
-                            let _ = self.send(&error_message(
-                                "result_truncated",
-                                "daemon reply exceeds the 1 MiB frame limit",
-                            ));
+                            let _ = self.send(&error_message("result_truncated", detail));
                             return false;
                         };
                         if self.send(&summary).is_err() {

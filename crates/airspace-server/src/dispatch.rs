@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-use airspace_engine::{CallerKind, Engine, EngineError, GateLint, HistorySource, Stdio};
+use airspace_engine::{
+    CallerInfo, CallerKind, Engine, EngineError, GateLint, HistorySource, Stdio,
+};
 use airspace_model::RequestId;
 use airspace_proto::{Message, Request, RequestOptions, Response, is_write, remote_allowed};
 use airspace_store::{read_or_mint_token, token_matches};
@@ -51,6 +53,7 @@ enum Command {
     },
     Serve {
         caller: CallerKind,
+        info: Box<CallerInfo>,
         request: Box<Request>,
         options: RequestOptions,
         lint: Option<Result<GateLint, EngineError>>,
@@ -102,6 +105,7 @@ fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool
                 }
                 Ok(Command::Serve {
                     caller,
+                    info,
                     request,
                     options,
                     lint,
@@ -114,34 +118,35 @@ fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool
                         } => Some(submission_token.clone()),
                         request => request.submission_token().map(str::to_owned),
                     };
-                    let dispatched = match serve(engine, caller, *request, &options, stdio, lint) {
-                        Ok((events, Some(id))) => {
-                            generation += 1;
-                            attachments.insert(id.clone(), generation);
-                            Dispatched {
+                    let dispatched =
+                        match serve(engine, caller, *info, *request, &options, stdio, lint) {
+                            Ok((events, Some(id))) => {
+                                generation += 1;
+                                attachments.insert(id.clone(), generation);
+                                Dispatched {
+                                    events,
+                                    attachment: Some(Attachment { id, generation }),
+                                }
+                            }
+                            Ok((events, None)) => Dispatched {
                                 events,
-                                attachment: Some(Attachment { id, generation }),
-                            }
-                        }
-                        Ok((events, None)) => Dispatched {
-                            events,
-                            attachment: None,
-                        },
-                        Err(error) => {
-                            let code = if matches!(error, EngineError::Internal(_))
-                                && token
-                                    .is_some_and(|token| engine.submission_id(&token, None).is_ok())
-                            {
-                                "outcome_unknown"
-                            } else {
-                                error.code()
-                            };
-                            Dispatched {
-                                events: single(error_message(code, error.to_string())),
                                 attachment: None,
+                            },
+                            Err(error) => {
+                                let code = if matches!(error, EngineError::Internal(_))
+                                    && token.is_some_and(|token| {
+                                        engine.submission_id(&token, None).is_ok()
+                                    }) {
+                                    "outcome_unknown"
+                                } else {
+                                    error.code()
+                                };
+                                Dispatched {
+                                    events: single(error_message(code, error.to_string())),
+                                    attachment: None,
+                                }
                             }
-                        }
-                    };
+                        };
                     let _ = reply.send(dispatched);
                 }
                 Ok(Command::Detach(attachment)) => {
@@ -165,6 +170,7 @@ fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool
 fn serve(
     engine: &mut Engine,
     caller: CallerKind,
+    info: CallerInfo,
     request: Request,
     options: &RequestOptions,
     stdio: Option<Stdio>,
@@ -183,7 +189,7 @@ fn serve(
     } else {
         match request {
             Request::Cancel { .. } | Request::CancelSubmission { .. } => {
-                return Ok((engine.cancel_and_wait(request, caller)?, None));
+                return Ok((engine.cancel_and_wait_as(request, caller, info)?, None));
             }
             Request::AttachSubmission {
                 submission_token,
@@ -215,7 +221,7 @@ fn serve(
             Request::SubmitRepro { .. } => (engine.submit_repro_with(request, options)?, None),
             Request::Attach { id } => (RequestId(id), stdio),
             request => {
-                let reply = engine.control(Message::Request(request), caller)?;
+                let reply = engine.control_as(Message::Request(request), caller, info)?;
                 return Ok((single(reply), None));
             }
         }
@@ -266,7 +272,13 @@ impl EngineHandle {
         deadline: Instant,
     ) -> Result<Receiver<Message>, ServeError> {
         let options = RequestOptions::default();
-        let dispatched = self.dispatch_request(caller, request, options, None, Some(deadline))?;
+        // Only the dashboard reaches the engine as a remote caller.
+        let info = CallerInfo {
+            client: matches!(caller, Caller::Remote { .. }).then(|| "dashboard".into()),
+            ..CallerInfo::default()
+        };
+        let dispatched =
+            self.dispatch_request(caller, info, request, options, None, Some(deadline))?;
         if let Some(attachment) = dispatched.attachment {
             self.done(attachment);
         }
@@ -276,16 +288,18 @@ impl EngineHandle {
     pub(crate) fn dispatch_with(
         &self,
         caller: Caller,
+        info: CallerInfo,
         request: Message,
         options: RequestOptions,
         stdio: Option<Stdio>,
     ) -> Result<Dispatched, ServeError> {
-        self.dispatch_request(caller, request, options, stdio, None)
+        self.dispatch_request(caller, info, request, options, stdio, None)
     }
 
     fn dispatch_request(
         &self,
         caller: Caller,
+        info: CallerInfo,
         request: Message,
         options: RequestOptions,
         stdio: Option<Stdio>,
@@ -365,6 +379,7 @@ impl EngineHandle {
         let (reply, dispatched) = mpsc::channel();
         self.send(Command::Serve {
             caller,
+            info: Box::new(info),
             request: Box::new(request),
             options,
             lint,

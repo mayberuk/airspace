@@ -201,6 +201,39 @@ pub enum Request {
     History {
         days: u32,
     },
+    /// Without a section, the status reply with each list cut to `limit` rows; with one, the
+    /// rows of that list that follow `after`.
+    StatusPage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section: Option<StatusSection>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+        limit: u32,
+    },
+}
+
+pub const MAX_STATUS_PAGE: u32 = 200;
+pub const MAX_REASON_CHARS: usize = 200;
+
+/// Both sides of the socket check a control's reason with this.
+pub fn check_reason(reason: &str) -> Result<(), &'static str> {
+    let length = reason.chars().count();
+    if length == 0 || length > MAX_REASON_CHARS {
+        return Err("a reason is 1 to 200 characters");
+    }
+    if reason.chars().any(char::is_control) {
+        return Err("a reason cannot hold control characters");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusSection {
+    Running,
+    Queued,
+    Gates,
+    Serial,
 }
 
 pub const MAX_LOG_BYTES: u32 = 524_288;
@@ -331,6 +364,9 @@ impl Request {
             Self::Log { max_bytes, .. } if *max_bytes > MAX_LOG_BYTES => {
                 Err("max_bytes exceeds the log read limit")
             }
+            Self::StatusPage { limit, .. } if !(1..=MAX_STATUS_PAGE).contains(limit) => {
+                Err("status_page takes a limit of 1 to 200")
+            }
             _ => Ok(()),
         }
     }
@@ -413,7 +449,8 @@ pub fn remote_allowed(message: &Message) -> bool {
         | Request::SerialProve { .. }
         | Request::GateDetail { .. }
         | Request::Log { .. }
-        | Request::History { .. } => true,
+        | Request::History { .. }
+        | Request::StatusPage { .. } => true,
     }
 }
 
@@ -447,6 +484,15 @@ pub enum Response {
     Why {
         id: String,
         waits: Vec<WaitRecord>,
+        /// Set once the run or gate has finished.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish: Option<Box<Finish>>,
+    },
+    StatusPage {
+        section: StatusSection,
+        rows: Vec<serde_json::Value>,
+        /// The `after` of the next page; none on the last.
+        next: Option<String>,
     },
     Doctor(DoctorDoc),
     Profiles(ProfilesDoc),
@@ -850,12 +896,67 @@ pub struct StatusFacts {
     /// Plain sentences that `status` prints under its first line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// How long each list is in full, on a status cut short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totals: Option<StatusTotals>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<HeldBy>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StatusTotals {
+    pub running: u32,
+    pub queued: u32,
+    pub gates: u32,
+    pub serial: u32,
+}
+
+/// Who holds the starts, or the threads of one purpose.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HeldBy {
+    /// None for the hold on starts.
+    pub purpose: Option<String>,
+    pub by: String,
 }
 
 impl StatusFacts {
     fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// How a run, gate or shard ended, as the ledger and the run folder record it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Finish {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard: Option<u32>,
+    pub outcome: Outcome,
+    /// One plain sentence.
+    pub cause: String,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    /// None for a gate, whose shards each have one.
+    pub log: Option<String>,
+    pub run_dir: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub run_dir_gone: bool,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    /// A gate's failed shards, at most 20.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shards: Vec<Finish>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more_shards: u32,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

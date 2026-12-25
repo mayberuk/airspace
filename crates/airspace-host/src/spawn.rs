@@ -8,13 +8,13 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(target_os = "linux")]
 use airspace_model::CpuList;
 use rustix::io::FdFlags;
 use rustix::net::{AddressFamily, SocketFlags, SocketType};
-use rustix::process::Pid;
+use rustix::process::{Pid, Resource, Rlimit, getrlimit, setrlimit};
 #[cfg(target_os = "linux")]
 use rustix::thread::CpuSet;
 
@@ -28,6 +28,54 @@ use crate::traits::{
     ExitRecord, HeldRequest, HostError, HostProbe, JobStdio, PortProbe, Signal, SpawnRequest,
     Spawned, Spawner,
 };
+
+/// The soft limit this process had before [`raise_file_limit`] first changed it.
+static STARTING_FILE_LIMIT: OnceLock<u64> = OnceLock::new();
+
+/// The open-file limits of a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileLimit {
+    pub soft: u64,
+    pub hard: u64,
+}
+
+/// Raises this process's soft open-file limit to `at_least`, or to the hard limit if that is
+/// lower, and returns the pair it replaced. Every command started afterwards gets the first soft
+/// limit back.
+pub fn raise_file_limit(at_least: u64) -> Result<FileLimit, HostError> {
+    let current = getrlimit(Resource::Nofile);
+    let old = FileLimit {
+        soft: current.current.unwrap_or(u64::MAX),
+        hard: current.maximum.unwrap_or(u64::MAX),
+    };
+    // Recorded before the change, so that no launch can see the raised limit without it.
+    STARTING_FILE_LIMIT.get_or_init(|| old.soft);
+    let raised = Rlimit {
+        current: Some(at_least.min(old.hard).max(old.soft)),
+        maximum: current.maximum,
+    };
+    setrlimit(Resource::Nofile, raised)
+        .map_err(|err| HostError::io("open-file limit", err.into()))?;
+    Ok(old)
+}
+
+/// Puts the starting soft limit back in a child before exec, for programs that use `select`.
+#[allow(unsafe_code)]
+pub(crate) fn keep_starting_file_limit(command: &mut Command) {
+    let Some(&soft) = STARTING_FILE_LIMIT.get() else {
+        return;
+    };
+    // SAFETY: the closure runs between fork and exec and makes only raw system calls.
+    unsafe {
+        command.pre_exec(move || {
+            let limit = Rlimit {
+                current: Some(soft),
+                maximum: getrlimit(Resource::Nofile).maximum,
+            };
+            Ok(setrlimit(Resource::Nofile, limit)?)
+        });
+    }
+}
 
 impl Spawner for LinuxHost {
     fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError> {
@@ -299,4 +347,6 @@ fn place_in_session(
             Ok(())
         });
     }
+    // After the closure above, whose descriptor numbers may be above the starting limit.
+    keep_starting_file_limit(command);
 }

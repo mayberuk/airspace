@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 
 use airspace_host::{
     Capture, ExitRecord, HeldRequest, HostError, HostProbe, JobStdio, LinuxHost, PortProbe,
-    ShimProgram, Signal, SpawnRequest, Spawned, Spawner,
+    ShimProgram, Signal, SpawnRequest, Spawned, Spawner, raise_file_limit,
 };
 use airspace_model::CpuList;
 use jiff::Timestamp;
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+use rustix::process::{Resource, getrlimit};
 
 const SHIM_MARKER: &str = "__shim";
 
@@ -126,6 +127,77 @@ fn wait_for_job_process(host: &LinuxHost, sid: u32) {
         assert!(Instant::now() < deadline, "the command never started");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn a_command_keeps_the_open_file_limit_the_daemon_was_started_with() {
+    const NAME: &str = "a_command_keeps_the_open_file_limit_the_daemon_was_started_with";
+    const CHILD: &str = "AIRSPACE_FILE_LIMIT_CHILD";
+    // The limit belongs to the whole process, so it is changed in one of its own.
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"ulimit -Sn 512 && exec "$@""#, "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("child ran"),
+            "{text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let limit = || getrlimit(Resource::Nofile);
+    let hard = limit().maximum.unwrap();
+    assert!(
+        hard > 4096,
+        "a hard limit of {hard} leaves nothing to raise"
+    );
+
+    let old = raise_file_limit(1024).unwrap();
+    assert_eq!((old.soft, old.hard), (512, hard));
+    assert_eq!(limit().current, Some(1024));
+    let old = raise_file_limit(4096).unwrap();
+    assert_eq!((old.soft, old.hard), (1024, hard));
+    assert_eq!(limit().current, Some(4096));
+    raise_file_limit(600).unwrap();
+    assert_eq!(limit().current, Some(4096), "the limit was lowered");
+
+    let host = host();
+    let script = "echo soft=$(ulimit -Sn) hard=$(ulimit -Hn)";
+    let expected = format!("soft=512 hard={hard}");
+    let spawned = Job::new();
+    host.spawn(spawned.request(script)).unwrap();
+    wait_exit(&host, &spawned.exit_file());
+    assert!(
+        spawned.log_lines().contains(&expected),
+        "spawn: {:?}",
+        spawned.log_lines()
+    );
+
+    let held = Job::new();
+    let shim = host
+        .hold(HeldRequest {
+            spawn: held.request(script),
+            capture: None,
+            extra: Vec::new(),
+        })
+        .unwrap();
+    shim.release(None).unwrap();
+    wait_exit(&host, &held.exit_file());
+    assert!(
+        held.log_lines().contains(&expected),
+        "hold: {:?}",
+        held.log_lines()
+    );
+
+    let old = raise_file_limit(u64::MAX).unwrap();
+    assert_eq!((old.soft, old.hard), (4096, hard));
+    assert_eq!(limit().current, Some(hard), "past the hard limit");
+    println!("child ran");
 }
 
 #[test]

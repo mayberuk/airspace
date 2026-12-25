@@ -380,7 +380,7 @@ fn hello_with_protocol_one_answers_the_protocol_range_version_and_pid() {
             "type": "hello", "proto": 1, "min_proto": 1, "submission_tokens": true, "submission_fingerprints": true,
             "repro_env_guard": true, "server_version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
             "server": {"commit": airspace_build::COMMIT, "state_dir": fixture.state,
-                "options": ["caller_env"]},
+                "options": ["caller_env", "reason"], "status_pages": true},
         })
     );
 }
@@ -393,9 +393,8 @@ fn options_the_daemon_does_not_take_are_refused_by_name_and_nothing_is_accepted(
     submit["submission_token"] = json!("t-1");
     for (options, named) in [
         (json!({"follow": true}), "follow"),
-        (json!({"reason": "r"}), "reason"),
         (json!({"rejoin_ms": 1}), "rejoin_ms"),
-        (json!({"follow": true, "reason": "r"}), "follow, reason"),
+        (json!({"follow": true, "rejoin_ms": 1}), "follow, rejoin_ms"),
         (json!({"max_cores": 2}), "`max_cores`"),
     ] {
         let reply =
@@ -1224,4 +1223,100 @@ fn oversized_read_only_reply_is_a_truncation_not_an_unknown_outcome() {
     let reply = fixture.ask(&json!({"type":"gate_detail", "id":id}));
     assert_eq!(reply["type"], "error");
     assert_eq!(reply["code"], "result_truncated");
+}
+
+#[test]
+fn a_control_row_names_the_caller_from_the_socket_and_the_sent_reason() {
+    let fixture = Fixture::new();
+    let _running = fixture.start();
+    let hold = json!({"type": "hold_starts", "for_ms": null, "until": null});
+    let last_control = || {
+        let ledger = fs::read_to_string(fixture.state.join("ledger.jsonl")).unwrap();
+        let mut row = ledger
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["rec"].take())
+            .rfind(|record| record["type"] == "control")
+            .unwrap();
+        row.as_object_mut().unwrap().remove("ts");
+        row
+    };
+
+    let refused = fixture.ask(
+        &json!({"type": "with_options", "options": {"reason": "a\nb"},
+        "request": hold}),
+    );
+    assert_eq!(refused["code"], "bad_request", "{refused}");
+    assert_eq!(
+        fixture.ask(&json!({"type": "status"}))["holds"]["starts"],
+        Value::Null
+    );
+    let row = last_control();
+    assert_eq!(row.get("reason"), None);
+    assert!(
+        row["result"]
+            .as_str()
+            .unwrap()
+            .contains("control characters"),
+        "{row}"
+    );
+
+    let applied = fixture.ask(
+        &json!({"type": "with_options", "options": {"reason": "testing"},
+        "request": hold}),
+    );
+    assert_eq!(applied["type"], "applied", "{applied}");
+    assert_eq!(
+        last_control(),
+        json!({"type": "control", "op": "hold_starts", "caller": "local", "target": "starts",
+            "uid": rustix::process::getuid().as_raw(), "pid": std::process::id(),
+            "client": "aspc", "reason": "testing", "result": "applied"})
+    );
+}
+
+#[test]
+fn a_status_over_one_frame_is_named_and_can_still_be_read_in_pages() {
+    let fixture = Fixture::new();
+    let _running = fixture.start();
+    let mut request = fixture.run_request(false);
+    request["argv"] = json!(["cat", "x".repeat(600 * 1024)]);
+    let pipes: Vec<_> = (0..2).map(|_| ClientPipes::new()).collect();
+    let _owners: Vec<_> = pipes
+        .iter()
+        .map(|pipes| {
+            let mut owner = fixture.client();
+            owner.send_with(&request, pipes.fds());
+            owner.recv_until("accepted");
+            owner
+        })
+        .collect();
+    wait_for("both jobs", || {
+        (fixture.jobs.fake.running().len() == 2).then_some(())
+    });
+
+    let full = fixture.ask(&json!({"type": "status"}));
+    assert_eq!(full["code"], "result_truncated", "{full}");
+    let message = full["message"].as_str().unwrap();
+    assert!(message.contains("--section"), "{message}");
+
+    let short = fixture.ask(&json!({"type": "status_page", "limit": 1}));
+    assert_eq!(short["type"], "status");
+    assert_eq!(short["running"].as_array().unwrap().len(), 1);
+    assert_eq!(short["facts"]["totals"]["running"], 2);
+
+    let first = fixture.ask(&json!({"type": "status_page", "section": "running", "limit": 1}));
+    let second = fixture.ask(&json!({"type": "status_page", "section": "running",
+        "after": first["next"], "limit": 1}));
+    assert_eq!(first["next"], first["rows"][0]["job"]);
+    assert_eq!(second["next"], Value::Null);
+    assert_ne!(first["rows"][0]["job"], second["rows"][0]["job"]);
+
+    for refused in [
+        json!({"type": "status_page", "section": "holds", "limit": 20}),
+        json!({"type": "status_page", "limit": 0}),
+        json!({"type": "status_page", "limit": 201}),
+    ] {
+        assert_eq!(fixture.ask(&refused)["code"], "bad_request", "{refused}");
+    }
+    let ledger = fs::read_to_string(fixture.state.join("ledger.jsonl")).unwrap();
+    assert!(!ledger.contains("status_page"));
 }
