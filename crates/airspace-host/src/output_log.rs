@@ -1,7 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
 use rustix::io::Errno;
@@ -71,19 +71,16 @@ impl LogWriter {
     pub(crate) fn open(log: &Path, index: &Path) -> Self {
         let append = |path: &Path| {
             OpenOptions::new()
+                .read(true)
                 .append(true)
                 .create(true)
                 .mode(0o600)
                 .open(path)
         };
         let open = || -> io::Result<Files> {
-            let log = append(log)?;
-            let end = log.metadata()?.len();
-            Ok(Files {
-                log,
-                index: append(index)?,
-                end,
-            })
+            let (log, index) = (append(log)?, append(index)?);
+            let end = cut_to_last_record(&log, &index)?;
+            Ok(Files { log, index, end })
         };
         Self { files: open().ok() }
     }
@@ -99,6 +96,35 @@ impl LogWriter {
     pub(crate) fn lost(&self) -> bool {
         self.files.is_none()
     }
+}
+
+/// Cuts off what a killed writer left after its last whole record and returns where that record
+/// ends. A record covers everything since the one before, so appending after such a tail would
+/// credit it to the new writer's channel.
+fn cut_to_last_record(log: &File, index: &File) -> io::Result<u64> {
+    let indexed = index.metadata()?.len();
+    let whole = indexed - indexed % RECORD as u64;
+    let end = match whole.checked_sub(RECORD as u64) {
+        Some(last) => {
+            let mut bytes = [0; RECORD];
+            index.read_exact_at(&mut bytes, last)?;
+            IndexRecord::decode(bytes)
+                .ok_or(io::ErrorKind::InvalidData)?
+                .end
+        }
+        None => 0,
+    };
+    let length = log.metadata()?.len();
+    if end > length {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    if indexed > whole {
+        index.set_len(whole)?;
+    }
+    if length > end {
+        log.set_len(end)?;
+    }
+    Ok(end)
 }
 
 impl Files {

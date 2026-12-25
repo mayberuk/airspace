@@ -1,9 +1,13 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 
-use airspace_host::{Channel, HostError, LogFollower};
+use airspace_host::fake::FakeSpawner;
+use airspace_host::{
+    Capture, Channel, HeldRequest, HostError, JobStdio, LogFollower, SpawnRequest, Spawner as _,
+};
 
 struct Output {
     dir: tempfile::TempDir,
@@ -58,6 +62,87 @@ fn next(follower: &mut LogFollower) -> Option<(Channel, Vec<u8>)> {
     let mut buf = b"left from before".to_vec();
     let channel = follower.next_chunk(&mut buf).unwrap();
     channel.map(|channel| (channel, buf))
+}
+
+/// Opens the output as a new command's writer does and has that command write `new` to stderr.
+/// Returns whether it was stored.
+fn write_after(output: &Output) -> bool {
+    let fake = FakeSpawner::new();
+    let held = fake
+        .hold(HeldRequest {
+            spawn: SpawnRequest {
+                command: "true".into(),
+                cwd: output.dir.path().to_path_buf(),
+                env: BTreeMap::new(),
+                stdio: JobStdio::Log(output.dir.path().join("unused.log")),
+                exit_file: output.dir.path().join("exit.json"),
+                affinity: None,
+                cgroup_procs: None,
+                shim_procs: None,
+            },
+            capture: Some(Capture {
+                log: output.log(),
+                index: output.index(),
+                input: output.dir.path().join("input"),
+            }),
+            extra: Vec::new(),
+        })
+        .unwrap();
+    fake.push_output(held.spawned.pid, Channel::Stderr, b"new")
+}
+
+#[test]
+fn bytes_left_without_a_whole_record_are_not_credited_to_the_next_writer() {
+    let torn = record(1, 7);
+    let cases: [(&str, &[u8]); 3] = [
+        ("no record", &[]),
+        ("a torn record", &torn[..15]),
+        ("a torn channel", &torn[..1]),
+    ];
+    for (name, left) in cases {
+        let output = Output::new();
+        output.add_data(b"outlost");
+        output.add_index(&record(1, 3));
+        output.add_index(left);
+        assert!(write_after(&output), "{name}");
+        let mut follower = output.follow();
+        assert_eq!(
+            next(&mut follower),
+            Some((Channel::Stdout, b"out".to_vec())),
+            "{name}"
+        );
+        assert_eq!(
+            next(&mut follower),
+            Some((Channel::Stderr, b"new".to_vec())),
+            "{name}"
+        );
+        assert_eq!(next(&mut follower), None, "{name}");
+    }
+}
+
+#[test]
+fn bytes_with_no_record_at_all_are_not_credited_to_the_next_writer() {
+    let output = Output::new();
+    output.add_data(b"lost");
+    assert!(write_after(&output));
+    let mut follower = output.follow();
+    assert_eq!(
+        next(&mut follower),
+        Some((Channel::Stderr, b"new".to_vec()))
+    );
+    assert_eq!(next(&mut follower), None);
+}
+
+#[test]
+fn an_index_that_cannot_be_continued_is_left_alone() {
+    for (name, bad) in [("past the data", record(1, 9)), ("malformed", record(0, 3))] {
+        let output = Output::new();
+        output.add_data(b"abcdef");
+        output.add_index(&bad);
+        assert!(!write_after(&output), "{name}");
+        assert_eq!(fs::read(output.log()).unwrap(), b"abcdef", "{name}");
+        assert_eq!(fs::read(output.index()).unwrap(), bad, "{name}");
+    }
 }
 
 #[test]
