@@ -17,10 +17,10 @@ use airspace_gate::{
 use airspace_model::{JobId, JobKind, JobSpec, RequestId, RequestKind, ThreadRange, fingerprint};
 use airspace_proto::{
     AcceptedState, GateResult, Guard, LintFinding, Message, Outcome, Request, RequestOptions,
-    Response, RunResult, ShardState, write_line,
+    ResourceInterruption, Response, RunResult, ShardState, write_line,
 };
 use airspace_sched::{ResourceKind, ResourceUse};
-use airspace_store::{LedgerRecord, RequestResult, RunManifest};
+use airspace_store::{Ledger, LedgerRecord, RequestResult, RunManifest};
 use jiff::Timestamp;
 use rustix::fs::{Mode, OFlags};
 
@@ -313,14 +313,75 @@ impl Engine {
             self.time.wall,
         )?;
         let spec = self.run_spec(&id);
-        self.enqueue(Job::new(
+        let queued = self.enqueue(Job::new(
             spec,
             None,
             Vec::new(),
             self.time.wall,
             self.time.ms,
-        ))?;
-        Ok(id)
+        ));
+        self.or_abandon(id, queued)
+    }
+
+    /// The ledger, for tests that inject write failures.
+    #[doc(hidden)]
+    pub fn ledger_mut(&mut self) -> &mut Ledger {
+        &mut self.ledger
+    }
+
+    fn or_abandon(
+        &mut self,
+        id: RequestId,
+        submitted: Result<(), EngineError>,
+    ) -> Result<RequestId, EngineError> {
+        let Err(error) = submitted else {
+            return Ok(id);
+        };
+        let reason = format!("the submission could not be recorded: {error}");
+        self.abandon_request(&id, reason);
+        Err(EngineError::Internal(error.to_string()))
+    }
+
+    pub(crate) fn drop_unstarted_jobs(&mut self, id: &RequestId) {
+        let jobs: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                job.spec.request == *id && job.running.is_none() && job.finished.is_none()
+            })
+            .map(|job| job.spec.id.clone())
+            .collect();
+        for job in jobs {
+            self.scheduler.remove(&job);
+            self.jobs.remove(&job);
+        }
+    }
+
+    /// Ends a request that was accepted but not queued in full, so that no `attach` waits for it.
+    /// None of its jobs may have started.
+    pub(crate) fn abandon_request(&mut self, id: &RequestId, reason: String) {
+        let request = self.requests.get_mut(id).unwrap();
+        request.client = None;
+        request.stdio = None;
+        self.drop_unstarted_jobs(id);
+        let result = if self.requests[id].gate.is_some() {
+            let mut result = self.gate_result(id, Outcome::Error, 70);
+            result.resource_interruptions.push(ResourceInterruption {
+                step: String::new(),
+                shard: 0,
+                kind: "submission".into(),
+                detail: reason,
+            });
+            RequestResult::Gate(result)
+        } else {
+            let mut result = self.run_result(id, Outcome::Error, 70, 0, 0);
+            result.reason = Some(reason);
+            RequestResult::Run(result)
+        };
+        if self.finish_request(id, result.clone()).is_err() {
+            // Unrecorded, so the next start finds no finish and closes it again.
+            self.mark_finished(id, result);
+        }
     }
 
     pub fn submit_gate(&mut self, request: Request) -> Result<RequestId, EngineError> {
@@ -453,8 +514,8 @@ impl Engine {
         if let Some(state) = self.requests.get_mut(&id) {
             state.caller_env = caller_env;
         }
-        self.dispatch_shards(&id)?;
-        Ok(id)
+        let dispatched = self.dispatch_shards(&id);
+        self.or_abandon(id, dispatched)
     }
 
     pub(crate) fn refresh_time(&mut self) {
@@ -1473,6 +1534,18 @@ impl Engine {
             ts: self.time.wall,
             result: result.clone(),
         })?;
+        self.mark_finished(id, result);
+        if !self
+            .jobs
+            .values()
+            .any(|job| job.spec.request == *id && job.relay.is_some())
+        {
+            self.deliver_result(id)?;
+        }
+        Ok(())
+    }
+
+    fn mark_finished(&mut self, id: &RequestId, result: RequestResult) {
         let waiters = std::mem::take(&mut self.requests.get_mut(id).unwrap().cancel_waiters);
         let terminal = waiters
             .iter()
@@ -1487,14 +1560,6 @@ impl Engine {
         request.finished = Some(self.time.wall);
         request.stdio = None;
         self.controls.gate_limits.remove(id);
-        if !self
-            .jobs
-            .values()
-            .any(|job| job.spec.request == *id && job.relay.is_some())
-        {
-            self.deliver_result(id)?;
-        }
-        Ok(())
     }
 
     pub(crate) fn deliver_result(&mut self, id: &RequestId) -> Result<(), EngineError> {

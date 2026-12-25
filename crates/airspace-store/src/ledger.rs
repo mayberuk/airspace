@@ -222,6 +222,8 @@ pub struct Ledger {
     /// The caller of the control being applied. While set, whoever set it writes the one row, so
     /// the engine's own audit writes none. It lives here to pass callers that take no argument.
     pub requester: Option<CallerInfo>,
+    /// Injected failures: a record kind and how many of its appends succeed first.
+    failures: Vec<(&'static str, usize)>,
 }
 
 impl Ledger {
@@ -268,6 +270,7 @@ impl Ledger {
                 applied,
                 offsets,
                 requester: None,
+                failures: Vec::new(),
             },
             records,
         ))
@@ -278,7 +281,40 @@ impl Ledger {
         self.torn_lines
     }
 
+    /// For tests: the next append of a `kind` record fails and writes nothing.
+    #[doc(hidden)]
+    pub fn fail_next_append(&mut self, kind: &'static str) {
+        self.fail_append_after(kind, 0);
+    }
+
+    /// For tests: like `fail_next_append`, after `earlier` appends of that kind succeed.
+    #[doc(hidden)]
+    pub fn fail_append_after(&mut self, kind: &'static str, earlier: usize) {
+        self.failures.push((kind, earlier));
+    }
+
+    fn injected_failure(&mut self, record: &LedgerRecord) -> Result<(), StoreError> {
+        if self.failures.is_empty() {
+            return Ok(());
+        }
+        let value = serde_json::to_value(record)?;
+        let Some(index) = self
+            .failures
+            .iter()
+            .position(|(kind, _)| value["type"] == *kind)
+        else {
+            return Ok(());
+        };
+        if let Some(earlier) = self.failures[index].1.checked_sub(1) {
+            self.failures[index].1 = earlier;
+            return Ok(());
+        }
+        let (kind, _) = self.failures.remove(index);
+        Err(io::Error::other(format!("injected append failure for {kind}")).into())
+    }
+
     pub fn append(&mut self, record: impl Borrow<LedgerRecord>) -> Result<(), StoreError> {
+        self.injected_failure(record.borrow())?;
         let frame = json_line(&Frame {
             v: VERSION,
             rec: record.borrow(),

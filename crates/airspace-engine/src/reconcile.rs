@@ -227,6 +227,8 @@ impl Engine {
                     request.result = Some(result);
                     request.finished = Some(ts);
                     self.controls.gate_limits.remove(&id);
+                    // A submission that failed part way leaves queued records that nothing closes.
+                    self.drop_unstarted_jobs(&id);
                 }
             }
             LedgerRecord::ProfileSet {
@@ -387,17 +389,12 @@ impl Engine {
                     self.enqueue_shard(&id, shard)?;
                 }
             }
-            if self.requests[&id].gate.is_none()
-                && !self.jobs.values().any(|job| job.spec.request == id)
-            {
-                let spec = self.run_spec(&id);
-                self.enqueue(Job::new(
-                    spec,
-                    None,
-                    Vec::new(),
-                    self.time.wall,
-                    self.time.ms,
-                ))?;
+            if !self.jobs.values().any(|job| job.spec.request == id) {
+                self.abandon_request(
+                    &id,
+                    "the daemon stopped before this request's job was recorded".into(),
+                );
+                continue;
             }
             let cancel = match fs::read(self.run_dir(&id).join("cancel.json")) {
                 Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
