@@ -251,9 +251,11 @@ done
 
 start_job r-killed 0
 leaf=$(leaf_of r-killed)
-record=$state/runs/r-killed/$(basename "$leaf").exit.json
+job=$(basename "$leaf")
+# Exactly one match: two names on two lines are not a file.
+killed_record() { record=$(compgen -G "$state/runs/r-killed/$job.*.exit") && [ -s "$record" ]; }
 echo 1 >"$leaf/cgroup.kill"
-wait_until "an exit record after the group was killed" test -s "$record"
+wait_until "an exit record after the group was killed" killed_record
 grep -q '"exit_code":null,"signal":9' "$record" || fail "the exit record says $(<"$record")"
 checks=$((checks + 1))
 leaf_is_gone() { [ -z "$(leaf_of r-killed)" ]; }
@@ -265,8 +267,8 @@ echo 4096 >"$(leaf_of r-limit)/memory.max"
 status=0
 wait "${clients[-1]}" || status=$?
 expect_eq "exit code of a run killed at its limit ($(<"$work/r-limit.out"))" 71 "$status"
-grep -q "memory_cap: the kernel killed this run for memory; its limit was 576MiB (stated --mem 64MiB)" \
-  "$work/r-limit.out" || fail "the run killed at its limit says $(<"$work/r-limit.out")"
+grep -q "memory_cap: the kernel killed this run for memory at a lower limit set inside the run; it had not reached its limit of 576MiB (stated --mem 64MiB)" \
+  "$work/r-limit.out" || fail "the run killed below its limit says $(<"$work/r-limit.out")"
 checks=$((checks + 1))
 
 # hold_job ID CODE ARGS: one process, which ends with CODE when it is released.

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -7,7 +6,8 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use airspace_engine::{
-    CallerInfo, CallerKind, Engine, EngineError, GateLint, HistorySource, Stdio,
+    CallerInfo, CallerKind, Engine, EngineError, FollowFiles, Follower, GateLint, HistorySource,
+    Stdio,
 };
 use airspace_model::RequestId;
 use airspace_proto::{Message, Request, RequestOptions, Response, is_write, remote_allowed};
@@ -34,16 +34,28 @@ pub struct EngineHandle {
     history_workers: Arc<Mutex<HistoryWorkers>>,
 }
 
-// Identifies one streaming attachment, so a stale disconnect cannot detach a newer client.
+// Names one client of a request, so that its disconnect leaves the others attached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Attachment {
     id: RequestId,
-    generation: u64,
+    client: u64,
 }
 
 pub(crate) struct Dispatched {
     pub(crate) events: Receiver<Message>,
+    /// Holds one for each `output` event.
+    pub(crate) files: Option<Receiver<FollowFiles>>,
     pub(crate) attachment: Option<Attachment>,
+}
+
+impl Dispatched {
+    fn unattached(events: Receiver<Message>) -> Self {
+        Self {
+            events,
+            files: None,
+            attachment: None,
+        }
+    }
 }
 
 enum Command {
@@ -90,8 +102,6 @@ pub(crate) fn spawn_engine(
 }
 
 fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool) -> ServeError {
-    let mut attachments = BTreeMap::new();
-    let mut generation = 0;
     loop {
         if let Err(error) = engine.run_loop(stop) {
             return ServeError::Engine(error);
@@ -120,18 +130,7 @@ fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool
                     };
                     let dispatched =
                         match serve(engine, caller, *info, *request, &options, stdio, lint) {
-                            Ok((events, Some(id))) => {
-                                generation += 1;
-                                attachments.insert(id.clone(), generation);
-                                Dispatched {
-                                    events,
-                                    attachment: Some(Attachment { id, generation }),
-                                }
-                            }
-                            Ok((events, None)) => Dispatched {
-                                events,
-                                attachment: None,
-                            },
+                            Ok(dispatched) => dispatched,
                             Err(error) => {
                                 let code = if matches!(error, EngineError::Internal(_))
                                     && token.is_some_and(|token| {
@@ -141,24 +140,19 @@ fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool
                                 } else {
                                     error.code()
                                 };
-                                Dispatched {
-                                    events: single(error_message(code, error.to_string())),
-                                    attachment: None,
-                                }
+                                Dispatched::unattached(single(error_message(
+                                    code,
+                                    error.to_string(),
+                                )))
                             }
                         };
                     let _ = reply.send(dispatched);
                 }
                 Ok(Command::Detach(attachment)) => {
-                    if attachments.get(&attachment.id) == Some(&attachment.generation) {
-                        attachments.remove(&attachment.id);
-                        let _ = engine.detach(attachment.id);
-                    }
+                    let _ = engine.leave(&attachment.id, attachment.client);
                 }
                 Ok(Command::Done(attachment)) => {
-                    if attachments.get(&attachment.id) == Some(&attachment.generation) {
-                        attachments.remove(&attachment.id);
-                    }
+                    engine.stop_counting(&attachment.id, attachment.client);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return ServeError::EngineStopped,
@@ -175,21 +169,22 @@ fn serve(
     options: &RequestOptions,
     stdio: Option<Stdio>,
     lint: Option<Result<GateLint, EngineError>>,
-) -> Result<(Receiver<Message>, Option<RequestId>), EngineError> {
-    if matches!(request, Request::SubmitRun { .. }) && stdio.is_none() {
+) -> Result<Dispatched, EngineError> {
+    if matches!(request, Request::SubmitRun { .. }) && stdio.is_some() == options.follow {
         return Err(EngineError::BadRequest(
-            "submit_run requires three descriptors".into(),
+            "submit_run requires three descriptors, or none with `follow`".into(),
         ));
     }
     let (id, stdio) = if let Some(id) = engine.existing_submission_with(&request, options)? {
         if let Some(events) = engine.queued_retry(&id) {
-            return Ok((events, None));
+            return Ok(Dispatched::unattached(events));
         }
         (id, stdio)
     } else {
         match request {
             Request::Cancel { .. } | Request::CancelSubmission { .. } => {
-                return Ok((engine.cancel_and_wait_as(request, caller, info)?, None));
+                let events = engine.cancel_and_wait_as(request, caller, info)?;
+                return Ok(Dispatched::unattached(events));
             }
             Request::AttachSubmission {
                 submission_token,
@@ -199,15 +194,12 @@ fn serve(
                 if fingerprint.is_some()
                     && let Some(events) = engine.queued_retry(&id)
                 {
-                    return Ok((events, None));
+                    return Ok(Dispatched::unattached(events));
                 }
                 let stdio = stdio.filter(|_| engine.is_run(&id));
                 (id, stdio)
             }
-            Request::SubmitRun { .. } => (
-                engine.submit_run_with(request, options, stdio.unwrap())?,
-                None,
-            ),
+            Request::SubmitRun { .. } => (engine.submit_run_with(request, options, stdio)?, None),
             Request::SubmitGate { .. } => {
                 let id = match lint {
                     Some(lint) => engine.submit_linted_gate_with(request, options, lint?)?,
@@ -226,12 +218,20 @@ fn serve(
             }
             request => {
                 let reply = engine.control_as(Message::Request(request), caller, info)?;
-                return Ok((single(reply), None));
+                return Ok(Dispatched::unattached(single(reply)));
             }
         }
     };
-    let events = engine.attach(id.clone(), stdio)?;
-    Ok((events, Some(id)))
+    let Follower {
+        client,
+        events,
+        files,
+    } = engine.attach_with(id.clone(), options, stdio)?;
+    Ok(Dispatched {
+        events,
+        files: Some(files),
+        attachment: Some(Attachment { id, client }),
+    })
 }
 
 const HISTORY_WORKERS: usize = 2;
@@ -310,10 +310,7 @@ impl EngineHandle {
         deadline: Option<Instant>,
     ) -> Result<Dispatched, ServeError> {
         let refused = |code: &str, message: &str| {
-            Ok(Dispatched {
-                events: single(error_message(code, message)),
-                attachment: None,
-            })
+            Ok(Dispatched::unattached(single(error_message(code, message))))
         };
         let caller = match caller {
             Caller::Local => CallerKind::Local,
@@ -348,10 +345,8 @@ impl EngineHandle {
             }
             Request::History { days } => {
                 let deadline = deadline.unwrap_or_else(|| Instant::now() + HISTORY_TIMEOUT);
-                return Ok(Dispatched {
-                    events: single(self.history_reply(*days, deadline)),
-                    attachment: None,
-                });
+                let reply = self.history_reply(*days, deadline);
+                return Ok(Dispatched::unattached(single(reply)));
             }
             Request::DashboardToken { rotate } => {
                 let reply = match read_or_mint_token(&self.token_file, *rotate) {
@@ -361,10 +356,7 @@ impl EngineHandle {
                         format!("dashboard token {}: {error}", self.token_file.display()),
                     ),
                 };
-                return Ok(Dispatched {
-                    events: single(reply),
-                    attachment: None,
-                });
+                return Ok(Dispatched::unattached(single(reply)));
             }
             _ => {}
         }

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -16,7 +17,7 @@ use airspace_store::{
 use jiff::{SignedDuration, Timestamp};
 
 use crate::enforce::Enforcement;
-use crate::exec::{HookProcess, Job, Running, StopReason, stated_limit_size};
+use crate::exec::{HookProcess, Job, RecordedExits, Running, StopReason, stated_limit_size};
 use crate::reconcile::{WAIT_LOG, load_waits};
 use crate::requests::RequestState;
 use crate::sampler::Sampler;
@@ -56,6 +57,7 @@ pub struct Engine {
     pub(crate) used_jobs: BTreeSet<JobId>,
     pub(crate) reconciling_until: u64,
     pub(crate) replaying: bool,
+    pub(crate) last_client: u64,
     _lock: StateDirLock,
 }
 
@@ -150,7 +152,8 @@ pub(crate) fn add_ms(ts: Timestamp, ms: u64) -> Option<Timestamp> {
 }
 
 impl Engine {
-    pub fn open(deps: EngineDeps) -> Result<Self, EngineError> {
+    pub fn open(mut deps: EngineDeps) -> Result<Self, EngineError> {
+        deps.spawner = Arc::new(RecordedExits(deps.spawner));
         if deps.in_process {
             refuse_claimed(&deps.state_dir)?;
         }
@@ -212,6 +215,7 @@ impl Engine {
             used_jobs: BTreeSet::new(),
             reconciling_until: 0,
             replaying: false,
+            last_client: 0,
             _lock: lock,
         };
         engine.reconcile(records, &unreadable_runs)?;
@@ -376,6 +380,10 @@ impl Engine {
             let mut rejected = false;
             for candidate in plan.candidates {
                 let id = candidate.job.clone();
+                // A start that could not be recorded ends its whole request.
+                if !self.jobs.contains_key(&id) {
+                    continue;
+                }
                 if let Some(wait) = self.candidate_wait(candidate, reconciling)? {
                     self.scheduler.remove(&id);
                     deferred.insert(id, wait);
@@ -397,13 +405,16 @@ impl Engine {
             remaining.push((wait.job, reason, None, need));
         }
         for (id, (reason, detail)) in deferred {
-            let job = &self.jobs[&id];
+            let Some(job) = self.jobs.get(&id) else {
+                continue;
+            };
             if job.ready_at.is_none() {
                 self.scheduler
                     .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
             }
             remaining.push((id, reason, Some(detail), None));
         }
+        remaining.retain(|(id, ..)| self.jobs.contains_key(id));
         remaining.sort_by_key(|(id, ..)| positions.get(id).copied());
         let depth = count(remaining.len());
         for (index, (id, reason, detail, need)) in remaining.into_iter().enumerate() {

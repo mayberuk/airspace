@@ -2,32 +2,48 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: install.sh [--enable] [--dry-run]" >&2
+  echo "usage: install.sh [--enable] [--dry-run] [--bundle DIR]" >&2
 }
 
 enable=0
 dry_run=0
-for arg in "$@"; do
-  case "$arg" in
+bundle=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --enable) enable=1 ;;
     --dry-run) dry_run=1 ;;
+    --bundle)
+      if [ -z "${2:-}" ]; then
+        usage
+        exit 64
+      fi
+      bundle=$2
+      shift
+      ;;
     -h | --help)
       usage
       exit 0
       ;;
     *)
-      echo "install.sh: unknown argument '$arg'" >&2
+      echo "install.sh: unknown argument '$1'" >&2
       usage
       exit 64
       ;;
   esac
+  shift
 done
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # The unit's ExecStart is %h/.local/bin/airspaced, so PREFIX is for tests and staging, not relocation.
 bindir=${PREFIX:-$HOME/.local}/bin
 unitdir=${SYSTEMD_USER_DIR:-$HOME/.config/systemd/user}
-release=${CARGO_TARGET_DIR:-$root/target}/release
+libdir=${AIRSPACE_LIB_DIR:-$HOME/.local/lib/airspace}
+unit=${AIRSPACE_UNIT:-airspace.service}
+if [[ ! $unit =~ ^[A-Za-z0-9._@-]+\.service$ ]]; then
+  echo "install.sh: AIRSPACE_UNIT must be a service unit name" >&2
+  exit 64
+fi
+holder=${unit%.service}-jobs.service
 
 run() {
   printf '+'
@@ -38,15 +54,131 @@ run() {
   fi
 }
 
-run cargo build --release --locked --manifest-path "$root/Cargo.toml" -p aspc -p airspaced
-run install -D -m 0755 "$release/aspc" "$bindir/aspc"
-run install -D -m 0755 "$release/airspaced" "$bindir/airspaced"
-run install -D -m 0644 "$root/packaging/airspace.service" "$unitdir/airspace.service"
-# Running jobs live in this unit, so a changed file could only take effect at the next boot.
-if [ ! -e "$unitdir/airspace-jobs.service" ]; then
-  run install -D -m 0644 "$root/packaging/airspace-jobs.service" "$unitdir/airspace-jobs.service"
+built=
+pending_links=0
+finish() {
+  local status=$?
+  if [ "$pending_links" -eq 1 ]; then
+    run systemctl --user stop "$unit" || true
+    run rm -f -- "$bindir/aspc" "$bindir/airspaced" "$libdir/current"
+    echo "install.sh: airspaced did not start, so the links were removed" >&2
+    status=1
+  fi
+  if [ -n "$built" ]; then
+    rm -f -- "$built/bin/aspc" "$built/bin/airspaced" "$built/units/airspace.service" \
+      "$built/units/airspace-jobs.service" "$built/install.sh" "$built/uninstall.sh" \
+      "$built/MANIFEST.json"
+  fi
+  exit "$status"
+}
+trap finish EXIT
+
+if [ -n "$bundle" ]; then
+  if ! bundle=$(cd "$bundle" && pwd); then
+    exit 64
+  fi
+else
+  if [ ! -f "$root/packaging/bundle.sh" ]; then
+    echo "install.sh: there is no checkout here to build from; pass --bundle DIR" >&2
+    exit 64
+  fi
+  if [ "$dry_run" -eq 1 ]; then
+    bundle=BUNDLE
+  else
+    bundle=$(mktemp -d)
+    built=$bundle
+  fi
+  run bash "$root/packaging/bundle.sh" "$bundle"
 fi
+
+# A binary that is a file, or a link that leads elsewhere, is an install this script did not
+# finish making and must not replace.
+installed=0
+if [ -e "$libdir/current" ] || [ -L "$libdir/current" ]; then
+  installed=1
+fi
+for file in "$bindir/aspc" "$bindir/airspaced"; do
+  if [ -L "$file" ]; then
+    if [[ $(readlink "$file") != "$libdir/current/"* ]]; then
+      installed=1
+    fi
+  elif [ -e "$file" ]; then
+    installed=1
+  fi
+done
+
+printf '+ %q import %q\n' "$bundle/bin/aspc" "$bundle"
+if [ "$dry_run" -eq 1 ]; then
+  version=COMMIT
+else
+  version=$("$bundle/bin/aspc" import "$bundle")
+fi
+
+if [ "$installed" -eq 1 ]; then
+  if [ "$enable" -eq 1 ]; then
+    echo "install.sh: --enable is ignored, as an install already exists" >&2
+  fi
+  # A plain install's aspc is too old to know the upgrade command.
+  client=aspc
+  if [ ! -L "$libdir/current" ]; then
+    client=$libdir/$version/bin/aspc
+  fi
+  echo "imported $version; to switch to it, run: $client upgrade --when-safe"
+  exit 0
+fi
+
+if [ "$dry_run" -eq 0 ] && ! command -v systemctl >/dev/null; then
+  echo "install.sh: systemctl is missing, so airspaced cannot be started; nothing was linked" >&2
+  exit 1
+fi
+
+install_unit() {
+  run install -D -m 0644 "$libdir/$version/units/$1" "$unitdir/$2"
+  if [ "$unit" != airspace.service ]; then
+    run sed -i "s/airspace-jobs\.service/$holder/g" "$unitdir/$2"
+  fi
+}
+
+# Replaces by rename, so an interrupted change leaves the old link or the new one.
+link() {
+  local new
+  new=$(dirname "$2")/.$(basename "$2").new
+  run ln -sfn "$1" "$new"
+  run mv -T "$new" "$2"
+}
+
+daemon_answers() {
+  local try
+  if [ "$dry_run" -eq 1 ]; then
+    return 0
+  fi
+  # A simple service counts as started before the daemon has opened its socket.
+  for ((try = 0; try < 150; try++)); do
+    if "$bindir/aspc" --no-local queue >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+
+install_unit airspace.service "$unit"
+# Running jobs live in this unit, so a changed file could only take effect at the next boot.
+if [ ! -e "$unitdir/$holder" ]; then
+  install_unit airspace-jobs.service "$holder"
+fi
+run mkdir -p "$bindir" "$libdir"
+pending_links=1
+# These dangle until `current` exists, which makes that one rename the activation.
+link "$libdir/current/bin/aspc" "$bindir/aspc"
+link "$libdir/current/bin/airspaced" "$bindir/airspaced"
+link "$version" "$libdir/current"
 run systemctl --user daemon-reload
+run systemctl --user restart "$unit"
+if ! daemon_answers; then
+  exit 1
+fi
+pending_links=0
 if [ "$enable" -eq 1 ]; then
-  run systemctl --user enable --now airspace.service
+  run systemctl --user enable "$unit"
 fi

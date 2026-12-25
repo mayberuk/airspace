@@ -48,12 +48,16 @@ fn placed(sim: &Sim, spawn: &FakeSpawn) -> String {
     groups.leaf_of(leaf).unwrap()
 }
 
-fn start_record(sim: &Sim) -> serde_json::Value {
+fn start_records(sim: &Sim) -> Vec<serde_json::Value> {
     sim.rows("ledger.jsonl")
         .into_iter()
         .map(|row| row["rec"].clone())
-        .find(|record| record["type"] == "job_started")
-        .unwrap()
+        .filter(|record| record["type"] == "job_started")
+        .collect()
+}
+
+fn start_record(sim: &Sim) -> serde_json::Value {
+    start_records(sim).remove(0)
 }
 
 #[test]
@@ -600,10 +604,17 @@ fn a_running_setup_keeps_its_group_across_a_restart() {
     );
 }
 
-/// Fails to make a job's group, or else makes it and then cannot open the shims group.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlaceFault {
+    NoLeaf,
+    NoShimsGroup,
+    /// The holder stops once the job's group exists.
+    HolderStops,
+}
+
 struct Unplaceable {
     groups: FakeCgroups,
-    fail_create: bool,
+    fault: PlaceFault,
 }
 
 impl Cgroups for Unplaceable {
@@ -616,7 +627,7 @@ impl Cgroups for Unplaceable {
     }
 
     fn create_leaf(&self, leaf: &LeafId, settings: &LeafSettings) -> Result<CgroupLeaf, HostError> {
-        if self.fail_create {
+        if self.fault == PlaceFault::NoLeaf {
             return Err(HostError::NoHolder("no leaf".into()));
         }
         self.groups.create_leaf(leaf, settings)
@@ -655,7 +666,11 @@ impl Cgroups for Unplaceable {
     }
 
     fn adopt(&self, name: &str, group: &HolderId) -> bool {
-        self.groups.adopt(name, group)
+        let adopted = self.groups.adopt(name, group);
+        if self.fault == PlaceFault::HolderStops {
+            self.groups.set_holder(HolderState::NotActive);
+        }
+        adopted
     }
 
     fn sweep(&self, keep: &BTreeSet<String>) -> Result<Vec<String>, HostError> {
@@ -663,7 +678,9 @@ impl Cgroups for Unplaceable {
     }
 
     fn shim_procs(&self) -> Option<Arc<OwnedFd>> {
-        self.groups.shim_procs().filter(|_| self.fail_create)
+        self.groups
+            .shim_procs()
+            .filter(|_| self.fault != PlaceFault::NoShimsGroup)
     }
 
     fn leftovers(&self) -> Vec<(u32, String)> {
@@ -677,11 +694,21 @@ impl Cgroups for Unplaceable {
 
 #[test]
 fn a_command_that_cannot_be_placed_is_not_run_and_waits_for_another_try() {
-    for fail_create in [true, false] {
+    for (fault, why) in [
+        (PlaceFault::NoLeaf, "no leaf"),
+        (
+            PlaceFault::NoShimsGroup,
+            "the job group changed while the job was placed",
+        ),
+        (
+            PlaceFault::HolderStops,
+            "the job group is not ready any more",
+        ),
+    ] {
         let sim = Sim::new(ENFORCED, Some(DELEGATED));
         let groups = Arc::new(Unplaceable {
             groups: FakeCgroups::new(DELEGATED),
-            fail_create,
+            fault,
         });
         groups
             .groups
@@ -695,12 +722,7 @@ fn a_command_that_cannot_be_placed_is_not_run_and_waits_for_another_try() {
         let (_, events) = sim.submit_run(&mut engine, 1, 1);
         sim.tick(&mut engine, 1);
         let queue = engine.queue();
-        assert_eq!(queue.len(), 1, "{fail_create}");
-        let why = if fail_create {
-            "no leaf"
-        } else {
-            "the job group changed while the job was placed"
-        };
+        assert_eq!(queue.len(), 1, "{fault:?}");
         assert!(queue[0].detail.ends_with(why), "{}", queue[0].detail);
         let finished = |message| {
             matches!(
@@ -708,8 +730,19 @@ fn a_command_that_cannot_be_placed_is_not_run_and_waits_for_another_try() {
                 Message::Response(Response::RunFinished { .. } | Response::Started { .. })
             )
         };
-        assert!(!events.try_iter().any(finished), "{fail_create}");
-        assert!(sim.spawner.spawns().is_empty(), "{fail_create}");
-        assert!(groups.groups.leaves().is_empty(), "{fail_create}");
+        assert!(!events.try_iter().any(finished), "{fault:?}");
+        assert!(sim.spawner.spawns().is_empty(), "{fault:?}");
+        assert!(start_records(&sim).is_empty(), "{fault:?}");
+        if fault != PlaceFault::HolderStops {
+            assert!(groups.groups.leaves().is_empty(), "{fault:?}");
+            continue;
+        }
+        // Without its holder the next try starts the job outside any group.
+        sim.tick(&mut engine, 100);
+        assert_eq!(sim.spawner.running(), [1000]);
+        assert_eq!(start_records(&sim).len(), 1);
+        sim.finish(1000, 0);
+        sim.tick(&mut engine, 1);
+        assert_eq!(outcome(&events), (Outcome::Passed, 0));
     }
 }

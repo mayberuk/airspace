@@ -64,6 +64,9 @@ pub enum LedgerRecord {
         request: Box<Request>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fingerprint: Option<String>,
+        /// How long the request waits for its client to come back, when the client chose that.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rejoin_ms: Option<u64>,
     },
     JobQueued {
         ts: Timestamp,

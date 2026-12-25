@@ -1,12 +1,12 @@
-use std::collections::{BTreeMap, VecDeque};
+pub(crate) mod relay;
+
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{
-    DirBuilderExt, FileExt, MetadataExt as _, OpenOptionsExt, PermissionsExt as _,
-};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt as _, OpenOptionsExt, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,8 +14,9 @@ use std::time::Duration;
 use airspace_decl::{render, shell_quote};
 use airspace_gate::{InterruptKind, Program, ShardEnv, ShardKind, ShardOutcome, ShardSpec};
 use airspace_host::{
-    CgroupLeaf, CgroupUsage, Cgroups, ExitRecord, HolderId, HolderState, HostError, JobStdio,
-    LeafId, LeafSettings, MemoryLimits, NOT_LAUNCHED, Signal, SpawnRequest, StartToken,
+    Capture, CgroupLeaf, CgroupUsage, Cgroups, ExitRecord, HeldRequest, HeldShim, HolderId,
+    HolderState, HostError, JobStdio, LeafId, LeafSettings, MemoryLimits, NOT_LAUNCHED, Signal,
+    SpawnRequest, Spawned, Spawner, StartToken,
 };
 use airspace_memory::{
     CapVerdict, Estimate, Growth, Usage, cap_for, estimate, retry_allowed, retry_estimate,
@@ -29,15 +30,19 @@ use airspace_sched::{Candidate, Grant, Lease, ResourceUse};
 use airspace_store::ledger::JobGroup;
 use airspace_store::{JobStartToken, LedgerRecord, RequestResult};
 use jiff::Timestamp;
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::event::{Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::rand::{GetRandomFlags, getrandom};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{elapsed, millis};
 use crate::requests::{MISSING_ENV, safe_component};
-use crate::{Engine, EngineError, Stdio};
+use crate::{Engine, EngineError};
+use relay::{Client, InputSocket, RunOf, index_path, poll_clients, pump_clients};
 
+/// The extensions of the files that one launch of a job has to itself.
+const EXIT: &str = "exit";
+const INPUT: &str = "sock";
 /// Opens the reason of a job that was killed for memory.
 pub(crate) const LIMIT_REASON: &str = "memory_cap:";
 /// Opens the reason of such a run that ended unseen while the daemon was down.
@@ -55,6 +60,10 @@ const JOB_TMP_RANDOM: usize = 8;
 /// 32 characters, so a random byte picks each of them equally often.
 const JOB_TMP_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 const JOB_TMP_RETRIES: u32 = 16;
+/// 80 random bits.
+const NONCE: usize = 16;
+/// How long new output or a new input socket can go unnoticed, since neither wakes a poll.
+const OUTPUT_CHECK: Duration = Duration::from_millis(20);
 /// Swap for a job under the ceiling. With none, its memory cannot be swapped out and the pressure
 /// lands on everything else.
 const CEILING_SWAP: u64 = 8 << 30;
@@ -78,7 +87,6 @@ pub(crate) struct Job {
     pub(crate) estimate_ms: Option<u64>,
     pub(crate) granted_threads: Option<u32>,
     pub(crate) log: Option<PathBuf>,
-    pub(crate) relay: Option<Relay>,
     pub(crate) cap: Option<u64>,
     /// The configured ceiling, when it is what set `cap`.
     pub(crate) ceiling: Option<u64>,
@@ -123,7 +131,6 @@ impl Job {
             estimate_ms: None,
             granted_threads: None,
             log: None,
-            relay: None,
             cap: None,
             ceiling: None,
             retry_prior: None,
@@ -188,6 +195,12 @@ pub(crate) struct Watch {
 }
 
 impl Running {
+    /// Where the shim takes input; `None` for one that was started without its output captured.
+    fn input_socket(&self) -> Option<PathBuf> {
+        let captured = self.exit.extension() == Some(OsStr::new(EXIT));
+        captured.then(|| self.exit.with_extension(INPUT))
+    }
+
     fn count_ooms(&mut self, usage: &CgroupUsage) {
         self.oom_kills = self.oom_kills.max(usage.events_oom_kill);
         self.limit_ooms = self.limit_ooms.max(usage.events_oom);
@@ -287,6 +300,52 @@ pub(crate) struct LaunchRecord {
     /// Absent in records of jobs whose folder is under the per-daemon root instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tmpdir: Option<PathBuf>,
+    /// Differs between two launches of one job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) nonce: Option<String>,
+    /// The name of this launch's exit record. Absent in records of jobs that have only one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) exit: Option<String>,
+}
+
+/// The exit record of the launch that `<job>.launch.json` in `dir` describes.
+pub(crate) fn exit_path(dir: &Path, job: &str, record: Option<&LaunchRecord>) -> PathBuf {
+    record
+        .and_then(|record| record.exit.as_deref())
+        .filter(|name| safe_component(name))
+        .map_or_else(
+            || dir.join(format!("{job}.exit.json")),
+            |name| dir.join(name),
+        )
+}
+
+/// Finds a job's last exit record under the fixed name `<job>.exit.json`.
+pub(crate) struct RecordedExits(pub(crate) Arc<dyn Spawner>);
+
+impl Spawner for RecordedExits {
+    fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError> {
+        self.0.spawn(request)
+    }
+
+    fn hold(&self, request: HeldRequest) -> Result<HeldShim, HostError> {
+        self.0.hold(request)
+    }
+
+    fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
+        self.0.signal_session(sid, signal)
+    }
+
+    fn read_exit(&self, exit_file: &Path) -> Result<Option<ExitRecord>, HostError> {
+        let named = exit_file.file_name().and_then(OsStr::to_str);
+        let job = named.and_then(|name| name.strip_suffix(".exit.json"));
+        if let (Some(dir), Some(job)) = (exit_file.parent(), job)
+            && let Ok(bytes) = fs::read(dir.join(format!("{job}.launch.json")))
+            && let Ok(record) = serde_json::from_slice(&bytes)
+        {
+            return self.0.read_exit(&exit_path(dir, job, Some(&record)));
+        }
+        self.0.read_exit(exit_file)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -412,10 +471,11 @@ impl Engine {
         estimate: Estimate,
     ) -> Result<Option<(airspace_model::WaitReason, String)>, EngineError> {
         let id = candidate.job.clone();
-        let request = &self.requests[&self.jobs[&id].spec.request];
-        if self.jobs[&id].spec.kind == JobKind::Run
-            && request.stdio.is_none()
-            && self.jobs[&id].relay.is_none()
+        let job = &self.jobs[&id];
+        let request = &self.requests[&job.spec.request];
+        if job.spec.kind == JobKind::Run
+            && job.requeued_start.is_none()
+            && !request.clients.iter().any(Client::takes_output)
         {
             if request.fail_fast && !request.fail_fast_pending {
                 self.jobs
@@ -447,7 +507,7 @@ impl Engine {
 
     /// Why a job that did not enter its group is not started right now.
     pub(crate) fn launch_wait(&self, id: &JobId) -> Option<(airspace_model::WaitReason, String)> {
-        let relaunch = self.jobs[id].relaunch.as_ref()?;
+        let relaunch = self.jobs.get(id)?.relaunch.as_ref()?;
         (self.time.ms < relaunch.at).then(|| {
             let detail = format!(
                 "it could not enter its group and is tried again: {}",
@@ -608,6 +668,7 @@ impl Engine {
         {
             Ok(()) => Ok(()),
             Err(LaunchError::NotLaunched(why)) => self.requeue_launch(id, why),
+            Err(LaunchError::Unrecorded(error)) => self.abandon_launch(id, &error),
             Err(LaunchError::Failed(error)) => {
                 if self.jobs[id].running.is_some() {
                     return Err(error);
@@ -616,6 +677,26 @@ impl Engine {
                 self.finish_process(id, None, Some((Outcome::Error, 125, explanation)))
             }
         }
+    }
+
+    /// Ends the request of a job that must not run, because no later daemon would know that it did.
+    fn abandon_launch(&mut self, id: &JobId, error: &EngineError) -> Result<(), EngineError> {
+        let reason = format!("the start could not be recorded: {error}");
+        let request = self.jobs[id].spec.request.clone();
+        let others_started = self.jobs.values().any(|job| {
+            job.spec.request == request && job.spec.id != *id && job.reservation.is_some()
+        });
+        if others_started {
+            return self.finish_process(id, None, Some((Outcome::ResourceInterrupted, 71, reason)));
+        }
+        let left = self.leave_wait(id);
+        let mut job = self.jobs.remove(id).unwrap();
+        self.scheduler.on_finished(id);
+        self.memory.release(id);
+        self.remove_job_tmpdir(&job);
+        let released = self.release_instances(&mut job);
+        self.abandon_request(&request, reason);
+        left.and(released)
     }
 
     /// Queues a job again whose command never ran.
@@ -646,6 +727,10 @@ impl Engine {
         self.jobs.insert(id.clone(), job);
         self.memory.release(id);
         self.remove_job_tmpdir(&self.jobs[id]);
+        let request = &self.jobs[id].spec.request;
+        for client in &mut self.requests.get_mut(request).unwrap().clients {
+            client.relaunch();
+        }
         self.clear_start(id);
         self.shard_event(id, ShardState::Queued, None, None, None);
         Ok(())
@@ -687,7 +772,8 @@ impl Engine {
         let tmpdir = create_job_tmpdir(&std::env::temp_dir(), random_tmp_name)?;
         let mut unrecorded = UnrecordedTmpdir(Some(tmpdir.clone()));
         let log = self.log_path(job);
-        let exit = dir.join(format!("{id}.exit.json"));
+        let nonce = random_name(NONCE)?;
+        let exit = format!("{id}.{nonce}.{EXIT}");
         let mut env = job.spec.env.clone();
         let caller_env = &self.requests[&job.spec.request].caller_env;
         let (command, ports) = job_command(job, &tmpdir, candidate, caller_env, &mut env)?;
@@ -735,13 +821,15 @@ impl Engine {
             log: log.clone(),
             instances: job.instances.clone(),
             tmpdir: Some(tmpdir),
+            nonce: Some(nonce),
+            exit: Some(exit.clone()),
         };
         let spawn = SpawnRequest {
             command,
             cwd: job.spec.cwd.clone(),
             env,
             stdio: JobStdio::Log(log.clone()),
-            exit_file: exit,
+            exit_file: dir.join(exit),
             affinity: candidate.affinity.clone(),
             cgroup_procs: None,
             shim_procs: None,
@@ -910,84 +998,76 @@ impl Engine {
         Ok(())
     }
 
-    fn spawn_job(&mut self, id: &JobId, mut launch: Launch) -> Result<(), LaunchError> {
-        let request_id = self.jobs[id].spec.request.clone();
-        let result = self.spawn_job_inner(id, &request_id, &mut launch);
+    fn spawn_job(&mut self, id: &JobId, launch: Launch) -> Result<(), LaunchError> {
+        let leaf = launch.leaf.clone();
+        let result = self.spawn_job_inner(id, launch);
         if result.is_err()
             && self.jobs[id].running.is_none()
-            && let Some(leaf) = launch.leaf
+            && let Some(leaf) = leaf
         {
             self.discard_leaf(leaf);
         }
         result
     }
 
-    fn spawn_job_inner(
-        &mut self,
-        id: &JobId,
-        request_id: &airspace_model::RequestId,
-        launch: &mut Launch,
-    ) -> Result<(), LaunchError> {
-        let log = &launch.record.log;
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(log)?;
-        let stdio = self.requests.get_mut(request_id).unwrap().stdio.take();
-        let mut relay = self.jobs.get_mut(id).unwrap().relay.take();
-        let descriptors = match (&mut relay, stdio) {
-            (Some(kept), stdio) => {
-                if let Some(stdio) = stdio {
-                    kept.attach(stdio);
-                }
-                Some(kept.relaunch()?)
-            }
-            (None, Some(stdio)) => {
-                let (new, descriptors) = Relay::new(log, stdio)?;
-                relay = Some(new);
-                Some(descriptors)
-            }
-            (None, None) => None,
+    fn spawn_job_inner(&mut self, id: &JobId, launch: Launch) -> Result<(), LaunchError> {
+        let Launch {
+            record,
+            spawn,
+            leaf,
+            group,
+        } = launch;
+        let request_id = self.jobs[id].spec.request.clone();
+        let exit = spawn.exit_file.clone();
+        create_log(&record.log)?;
+        let capture = if self.jobs[id].shard.is_none() {
+            let index = index_path(&record.log);
+            create_log(&index)?;
+            Some(Capture {
+                log: record.log.clone(),
+                index,
+                input: exit.with_extension(INPUT),
+            })
+        } else {
+            None
         };
-        if let Some([stdin, stdout, stderr]) = descriptors {
-            launch.spawn.stdio = JobStdio::Handed {
-                stdin,
-                stdout,
-                stderr,
-            };
+        if leaf.is_some() && self.ready_holder().is_none() {
+            return Err(LaunchError::NotLaunched(
+                "the job group is not ready any more".into(),
+            ));
         }
-        let spawn = std::mem::replace(&mut launch.spawn.stdio, JobStdio::Log(log.clone()));
-        let exit = launch.spawn.exit_file.clone();
-        // A record left by a launch that did not happen would end this one at once.
-        remove_if_present(&exit)?;
-        let spawned = self.deps.spawner.spawn(SpawnRequest {
-            command: std::mem::take(&mut launch.spawn.command),
-            cwd: std::mem::take(&mut launch.spawn.cwd),
-            env: std::mem::take(&mut launch.spawn.env),
-            stdio: spawn,
-            exit_file: exit.clone(),
-            affinity: launch.spawn.affinity.take(),
-            cgroup_procs: launch.spawn.cgroup_procs.take(),
-            shim_procs: launch.spawn.shim_procs.take(),
+        let held = self.deps.spawner.hold(HeldRequest {
+            spawn,
+            capture,
+            extra: Vec::new(),
         });
-        let spawned = match spawned {
-            Ok(spawned) => spawned,
-            Err(error) if launch.leaf.is_some() && error.is_group_refusal() => {
-                self.jobs.get_mut(id).unwrap().relay = relay;
+        let held = match held {
+            Ok(held) => held,
+            Err(error) if leaf.is_some() && error.is_group_refusal() => {
                 return Err(LaunchError::NotLaunched(error.to_string()));
             }
             Err(error) => return Err(error.into()),
         };
-        let boot_id = spawned.start_token.boot_id.clone();
-        let starttime = spawned.start_token.starttime;
+        let Spawned { pid, start_token } = held.spawned.clone();
+        self.append(LedgerRecord::JobStarted {
+            ts: self.time.wall,
+            job: id.clone(),
+            pid,
+            start_token: JobStartToken {
+                boot_id: start_token.boot_id.clone(),
+                starttime: start_token.starttime,
+            },
+            leaf: leaf.as_ref().map(PathBuf::from),
+            group: group.clone(),
+        })
+        .map_err(LaunchError::Unrecorded)?;
         let job = self.jobs.get_mut(id).unwrap();
         job.running = Some(Running {
-            pid: spawned.pid,
-            token: spawned.start_token,
-            leaf: launch.leaf.clone(),
-            group: launch.group.clone(),
-            advisory: launch.record.advisory,
+            pid,
+            token: start_token,
+            leaf,
+            group,
+            advisory: record.advisory,
             exit,
             started: self.time.wall,
             resident: 0,
@@ -999,33 +1079,29 @@ impl Engine {
             watch: Watch::default(),
         });
         job.started = Some(self.time.wall);
-        job.estimate_ms = launch.record.estimate_ms;
-        job.log = Some(log.clone());
-        job.relay = relay;
-        job.cap = launch.record.cap;
-        job.ceiling = launch.record.ceiling;
-        self.append(LedgerRecord::JobStarted {
-            ts: self.time.wall,
-            job: id.clone(),
-            pid: spawned.pid,
-            start_token: JobStartToken { boot_id, starttime },
-            leaf: launch.leaf.as_ref().map(PathBuf::from),
-            group: launch.group.clone(),
-        })?;
+        job.estimate_ms = record.estimate_ms;
+        job.log = Some(record.log);
+        job.cap = record.cap;
+        job.ceiling = record.ceiling;
+        if let Err(error) = held.release(None) {
+            // It counts as running until its exit record or its group says otherwise.
+            eprintln!("airspace: warning: {error}");
+        }
         self.admit_wait(id)?;
         self.requests
-            .get_mut(request_id)
+            .get_mut(&request_id)
             .unwrap()
             .started
             .get_or_insert(self.time.wall);
         self.emit(
-            request_id,
+            &request_id,
             airspace_proto::Response::Started {
                 id: request_id.to_string(),
                 job: id.to_string(),
-                pid: spawned.pid,
+                pid,
             },
         );
+        self.start_clients(&request_id);
         self.shard_event(id, ShardState::Running, None, None, None);
         Ok(())
     }
@@ -1125,6 +1201,8 @@ impl Engine {
 enum LaunchError {
     /// The command could not enter its group and did not run; the text says why.
     NotLaunched(String),
+    /// The ledger did not take the start, so the held command was dropped.
+    Unrecorded(EngineError),
     Failed(EngineError),
 }
 
@@ -1296,7 +1374,11 @@ pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
 }
 
 fn random_tmp_name() -> io::Result<String> {
-    let mut bytes = [0_u8; JOB_TMP_RANDOM];
+    Ok(format!("{JOB_TMP_PREFIX}{}", random_name(JOB_TMP_RANDOM)?))
+}
+
+fn random_name(length: usize) -> io::Result<String> {
+    let mut bytes = vec![0_u8; length];
     let mut filled = 0;
     while filled < bytes.len() {
         match getrandom(&mut bytes[filled..], GetRandomFlags::empty()) {
@@ -1306,10 +1388,19 @@ fn random_tmp_name() -> io::Result<String> {
             Err(error) => return Err(error.into()),
         }
     }
-    let random = bytes
+    Ok(bytes
         .iter()
-        .map(|byte| char::from(JOB_TMP_ALPHABET[usize::from(*byte) % JOB_TMP_ALPHABET.len()]));
-    Ok(JOB_TMP_PREFIX.chars().chain(random).collect())
+        .map(|byte| char::from(JOB_TMP_ALPHABET[usize::from(*byte) % JOB_TMP_ALPHABET.len()]))
+        .collect())
+}
+
+fn create_log(path: &Path) -> io::Result<()> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .map(drop)
 }
 
 /// A new folder directly under `root`, never an existing one. Not under the state directory: tools
@@ -1973,8 +2064,8 @@ impl Engine {
         }
 
         let mut job = self.jobs.remove(id).unwrap();
-        if let Some(relay) = &mut job.relay {
-            relay.finish();
+        for client in &mut self.requests.get_mut(&request_id).unwrap().clients {
+            client.finish();
         }
         self.release_instances(&mut job)?;
         job.running = None;
@@ -2549,15 +2640,31 @@ impl Engine {
     pub(crate) fn poll_relays(&mut self) -> Result<bool, EngineError> {
         let mut progress = false;
         let mut drained = Vec::new();
-        for job in self.jobs.values_mut() {
-            if let Some(relay) = &mut job.relay {
-                progress |= relay.pump()?;
-                if relay.drained() {
-                    job.relay = None;
-                    if job.finished.is_some() {
-                        drained.push(job.spec.request.clone());
-                    }
-                }
+        for job in self.jobs.values().filter(|job| job.shard.is_none()) {
+            let id = &job.spec.request;
+            let request = self.requests.get_mut(id).unwrap();
+            if request.clients.is_empty() {
+                continue;
+            }
+            let running = job.running.as_ref();
+            let path = running.and_then(Running::input_socket);
+            let leaf = running.and_then(|running| running.leaf.as_deref());
+            let groups = self.deps.cgroups.as_ref();
+            let command_entered = || {
+                leaf.zip(groups)
+                    .is_none_or(|(leaf, groups)| groups.leaf_populated(leaf) != Some(false))
+            };
+            let input = path.as_deref().map(|path| InputSocket {
+                path,
+                command_entered: &command_entered,
+            });
+            let run = RunOf {
+                id,
+                job: job.spec.id.as_str(),
+            };
+            progress |= pump_clients(&mut request.clients, run, input.as_ref());
+            if request.result.is_some() && request.clients.iter().any(Client::drained) {
+                drained.push(id.clone());
             }
         }
         for request in drained {
@@ -2568,27 +2675,31 @@ impl Engine {
 
     pub(crate) fn service_relays(&mut self, remaining: Duration) -> Result<bool, EngineError> {
         let mut fds = Vec::new();
-        for relay in self.jobs.values().filter_map(|job| job.relay.as_ref()) {
-            relay.poll_fds(&mut fds);
+        let mut busy = false;
+        for job in self.jobs.values().filter(|job| job.shard.is_none()) {
+            let running = job.running.as_ref();
+            let takes_input = running.is_some_and(|running| running.input_socket().is_some());
+            let clients = &self.requests[&job.spec.request].clients;
+            busy |= poll_clients(clients, takes_input, &mut fds);
         }
-        if fds.is_empty() {
+        if !busy {
             std::thread::park_timeout(remaining);
             return Ok(false);
         }
-        // A thread unpark cannot interrupt poll, so bound how long shutdown can wait.
-        let timeout = remaining.min(Duration::from_millis(20));
+        // A thread unpark cannot interrupt poll, so this also bounds how long shutdown can wait.
+        let timeout = remaining.min(OUTPUT_CHECK);
         let timeout = Timespec {
             tv_sec: 0,
             tv_nsec: timeout.subsec_nanos().into(),
         };
         match poll(&mut fds, Some(&timeout)) {
-            Ok(count) if count > 0 => {
-                if !self.poll_relays()? {
+            Ok(count) => {
+                if !self.poll_relays()? && count > 0 {
                     // A terminal can report writable while flow control prevents a write.
                     std::thread::park_timeout(remaining.min(Duration::from_millis(1)));
                 }
             }
-            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(rustix::io::Errno::INTR) => {}
             Err(error) => return Err(io::Error::from(error).into()),
         }
         Ok(true)
@@ -2635,297 +2746,6 @@ fn stop_detail(reason: StopReason) -> &'static str {
         StopReason::Timeout => TIMEOUT,
         StopReason::NotAttached => "not_attached",
     }
-}
-
-const RELAY_CHUNK: usize = 4096;
-const RELAY_ROUNDS: usize = 64;
-
-pub(crate) struct Relay {
-    input: Option<OwnedFd>,
-    /// The command's end of `input`, so that what the client sent waits for another launch.
-    command_input: Option<OwnedFd>,
-    outputs: [Option<OwnedFd>; 2],
-    log: Option<File>,
-    replay: File,
-    written: u64,
-    client: Option<RelayClient>,
-    pending_input: Vec<u8>,
-    finishing: bool,
-}
-
-struct RelayClient {
-    descriptors: Stdio,
-    replay_at: u64,
-    replay_end: u64,
-    pending: [VecDeque<u8>; 2],
-}
-
-impl Relay {
-    fn new(path: &Path, client: Stdio) -> io::Result<(Self, Stdio)> {
-        let (stdin, input) = io::pipe()?;
-        fcntl_setfl(&input, fcntl_getfl(&input)? | OFlags::NONBLOCK)?;
-        let mut relay = Self::replay(path, client)?;
-        relay.input = Some(input.into());
-        relay.command_input = Some(stdin.into());
-        relay.log = Some(OpenOptions::new().append(true).open(path)?);
-        relay.finishing = false;
-        let descriptors = relay.command_stdio()?;
-        Ok((relay, descriptors))
-    }
-
-    /// The descriptors for a second start of a command that never ran.
-    fn relaunch(&mut self) -> io::Result<Stdio> {
-        while self.pump_job_output(0)? || self.pump_job_output(1)? {}
-        self.command_stdio()
-    }
-
-    fn command_stdio(&mut self) -> io::Result<Stdio> {
-        let Some(stdin) = &self.command_input else {
-            return Err(io::Error::other("the command's input is closed"));
-        };
-        let stdin = stdin.try_clone()?;
-        let (out, stdout) = io::pipe()?;
-        let (err, stderr) = io::pipe()?;
-        for fd in [out.as_fd(), err.as_fd()] {
-            fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
-        }
-        self.outputs = [Some(out.into()), Some(err.into())];
-        Ok([stdin, stdout.into(), stderr.into()])
-    }
-
-    pub(crate) fn replay(path: &Path, client: Stdio) -> io::Result<Self> {
-        let history = File::open(path)?;
-        let mut relay = Self {
-            input: None,
-            command_input: None,
-            outputs: [None, None],
-            log: None,
-            written: history.metadata()?.len(),
-            replay: history,
-            client: None,
-            pending_input: Vec::new(),
-            finishing: true,
-        };
-        relay.attach(client);
-        Ok(relay)
-    }
-
-    pub(crate) fn attach(&mut self, descriptors: Stdio) {
-        self.pending_input.clear();
-        self.client = Some(RelayClient {
-            descriptors,
-            replay_at: 0,
-            replay_end: self.written,
-            pending: [VecDeque::new(), VecDeque::new()],
-        });
-    }
-
-    pub(crate) fn detach(&mut self) {
-        self.client = None;
-        self.pending_input.clear();
-    }
-
-    fn finish(&mut self) {
-        self.finishing = true;
-        self.input = None;
-        self.command_input = None;
-        self.pending_input.clear();
-    }
-
-    fn drained(&self) -> bool {
-        self.finishing
-            && self.outputs.iter().all(Option::is_none)
-            && self.client.as_ref().is_none_or(|client| {
-                client.replay_at == client.replay_end
-                    && client.pending.iter().all(VecDeque::is_empty)
-            })
-    }
-
-    fn pump(&mut self) -> io::Result<bool> {
-        let mut moved = false;
-        for _ in 0..RELAY_ROUNDS {
-            let mut progress = self.pump_job_output(0)?;
-            progress |= self.pump_job_output(1)?;
-            match self.pump_client() {
-                Ok(moved) => progress |= moved,
-                Err(_) => self.detach(),
-            }
-            if !progress {
-                break;
-            }
-            moved = true;
-        }
-        Ok(moved)
-    }
-
-    fn pump_job_output(&mut self, channel: usize) -> io::Result<bool> {
-        let Some(fd) = &self.outputs[channel] else {
-            return Ok(false);
-        };
-        let mut bytes = [0; RELAY_CHUNK];
-        let size = match rustix::io::read(fd, &mut bytes) {
-            Ok(size) => size,
-            // A descendant may still hold the write end after the shim reports exit.
-            Err(rustix::io::Errno::AGAIN) if self.finishing => 0,
-            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-        if size == 0 {
-            self.outputs[channel] = None;
-        } else {
-            self.log.as_mut().unwrap().write_all(&bytes[..size])?;
-            self.written = self.written.saturating_add(size as u64);
-            if let Some(client) = &mut self.client {
-                client.pending[channel].extend(&bytes[..size]);
-            }
-        }
-        Ok(true)
-    }
-
-    fn pump_client(&mut self) -> io::Result<bool> {
-        let Some(client) = &mut self.client else {
-            return Ok(false);
-        };
-        let mut progress = pump_client_input(client, &mut self.input, &mut self.pending_input)?;
-        progress |= client.pump_output(0, &self.replay)?;
-        progress |= client.pump_output(1, &self.replay)?;
-        Ok(progress)
-    }
-
-    fn poll_fds<'a>(&'a self, fds: &mut Vec<PollFd<'a>>) {
-        for fd in self.outputs.iter().flatten() {
-            fds.push(PollFd::new(fd, PollFlags::IN));
-        }
-        if let Some(client) = &self.client {
-            if let Some(input) = &self.input {
-                fds.push(if self.pending_input.is_empty() {
-                    PollFd::new(&client.descriptors[0], PollFlags::IN)
-                } else {
-                    PollFd::new(input, PollFlags::OUT)
-                });
-            }
-            for channel in 0..self.outputs.len() {
-                if client.has_output(channel) {
-                    fds.push(PollFd::new(
-                        &client.descriptors[channel + 1],
-                        PollFlags::OUT,
-                    ));
-                }
-            }
-        }
-    }
-}
-
-impl RelayClient {
-    fn has_output(&self, channel: usize) -> bool {
-        (channel == 0 && self.replay_at < self.replay_end) || !self.pending[channel].is_empty()
-    }
-
-    fn pump_output(&mut self, channel: usize, replay: &File) -> io::Result<bool> {
-        let fd = &self.descriptors[channel + 1];
-        if !self.has_output(channel) || !ready(fd, PollFlags::OUT)? {
-            return Ok(false);
-        }
-        if channel == 0 && self.replay_at < self.replay_end {
-            let mut bytes = [0; RELAY_CHUNK];
-            let max = (self.replay_end - self.replay_at).min(RELAY_CHUNK as u64);
-            let read =
-                replay.read_at(&mut bytes[..usize::try_from(max).unwrap()], self.replay_at)?;
-            if read == 0 {
-                self.replay_at = self.replay_end;
-                return Ok(true);
-            }
-            let written = write_client(fd, &bytes[..read])?;
-            self.replay_at += written as u64;
-            return Ok(written > 0);
-        }
-        let pending = &mut self.pending[channel];
-        let (bytes, _) = pending.as_slices();
-        let written = write_client(fd, &bytes[..bytes.len().min(RELAY_CHUNK)])?;
-        pending.drain(..written);
-        Ok(written > 0)
-    }
-}
-
-fn ready(fd: impl AsFd, want: PollFlags) -> io::Result<bool> {
-    let mut fds = [PollFd::new(&fd, want)];
-    let timeout = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    match poll(&mut fds, Some(&timeout)) {
-        Ok(_) => Ok(fds[0]
-            .revents()
-            .intersects(want | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)),
-        Err(rustix::io::Errno::INTR) => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn pump_client_input(
-    client: &RelayClient,
-    input: &mut Option<OwnedFd>,
-    pending: &mut Vec<u8>,
-) -> io::Result<bool> {
-    let Some(writer) = input.as_ref() else {
-        return Ok(false);
-    };
-    let mut progress = false;
-    let fd = &client.descriptors[0];
-    if pending.is_empty() && ready(fd, PollFlags::IN)? {
-        let mut bytes = [0; RELAY_CHUNK];
-        match with_nonblocking(fd, || rustix::io::read(fd, &mut bytes)) {
-            Ok(0) => {
-                *input = None;
-                return Ok(true);
-            }
-            Ok(n) => {
-                pending.extend_from_slice(&bytes[..n]);
-                progress = true;
-            }
-            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    if !pending.is_empty() {
-        match rustix::io::write(writer, pending) {
-            Ok(n) => {
-                pending.drain(..n);
-                progress |= n > 0;
-            }
-            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
-            Err(rustix::io::Errno::PIPE) => {
-                *input = None;
-                pending.clear();
-                progress = true;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(progress)
-}
-
-fn write_client(fd: &OwnedFd, bytes: &[u8]) -> io::Result<usize> {
-    match with_nonblocking(fd, || rustix::io::write(fd, bytes)) {
-        Ok(written) => Ok(written),
-        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => Ok(0),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn with_nonblocking(
-    fd: &OwnedFd,
-    operation: impl FnOnce() -> rustix::io::Result<usize>,
-) -> rustix::io::Result<usize> {
-    let flags = fcntl_getfl(fd)?;
-    if flags.contains(OFlags::NONBLOCK) {
-        return operation();
-    }
-    // Passed descriptors share their file status flags with the caller.
-    fcntl_setfl(fd, flags | OFlags::NONBLOCK)?;
-    let result = operation();
-    fcntl_setfl(fd, flags)?;
-    result
 }
 
 #[cfg(test)]

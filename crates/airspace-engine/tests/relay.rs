@@ -4,17 +4,20 @@ use std::ffi::{c_char, c_int, c_void};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use airspace_engine::{Engine, Stdio};
-use airspace_host::fake::FakeSpawner;
-use airspace_host::{ExitRecord, HostError, JobStdio, Signal, SpawnRequest, Spawned, Spawner};
+use airspace_host::fake::{FAKE_FIRST_PID, FakeSpawner};
+use airspace_host::{
+    Channel, ExitRecord, HeldRequest, HeldShim, HostError, Signal, SpawnRequest, Spawned, Spawner,
+};
 use airspace_model::RequestId;
 use airspace_proto::{Message, Outcome, Response};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -24,28 +27,21 @@ use rustix::pipe::pipe;
 use sim_support::Sim;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
+const PID: u32 = FAKE_FIRST_PID;
 
-struct RunPipes {
+/// Reports each look at an exit record.
+struct Polled {
     spawner: Arc<FakeSpawner>,
-    job: Mutex<Option<Stdio>>,
-    polled: Option<Sender<()>>,
+    polled: Sender<()>,
 }
 
-impl Spawner for RunPipes {
+impl Spawner for Polled {
     fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError> {
-        if let JobStdio::Handed {
-            stdin,
-            stdout,
-            stderr,
-        } = &request.stdio
-        {
-            self.job.lock().unwrap().replace([
-                stdin.try_clone().unwrap(),
-                stdout.try_clone().unwrap(),
-                stderr.try_clone().unwrap(),
-            ]);
-        }
-        self.spawner.spawn(request)
+        panic!("a run is held first, not spawned: {request:?}")
+    }
+
+    fn hold(&self, request: HeldRequest) -> Result<HeldShim, HostError> {
+        self.spawner.hold(request)
     }
 
     fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
@@ -53,32 +49,21 @@ impl Spawner for RunPipes {
     }
 
     fn read_exit(&self, path: &Path) -> Result<Option<ExitRecord>, HostError> {
-        if let Some(polled) = &self.polled {
-            let _ = polled.send(());
-        }
+        let _ = self.polled.send(());
         self.spawner.read_exit(path)
     }
 }
 
-impl RunPipes {
-    fn launch(
-        sim: &Sim,
-        client: Stdio,
-        polled: Option<Sender<()>>,
-    ) -> (Engine, RequestId, [File; 3]) {
-        let spawner = Arc::new(Self {
-            spawner: sim.spawner.clone(),
-            job: Mutex::new(None),
-            polled,
-        });
-        let mut engine = sim.open_with_spawner(spawner.clone()).unwrap();
-        let id = engine
-            .submit_run(sim.run(1, 1, false, true), client)
-            .unwrap();
-        sim.tick(&mut engine, 1);
-        let pipes = spawner.job.lock().unwrap().take().unwrap().map(File::from);
-        (engine, id, pipes)
-    }
+fn launch(sim: &Sim, engine: &mut Engine, client: Stdio) -> RequestId {
+    let request = sim.run(1, 1, false, true);
+    let id = engine.submit_run(request, client).unwrap();
+    sim.tick(engine, 1);
+    assert_eq!(sim.spawner.running(), [PID]);
+    id
+}
+
+fn write(sim: &Sim, channel: Channel, bytes: &[u8]) {
+    assert!(sim.spawner.push_output(PID, channel, bytes));
 }
 
 #[test]
@@ -96,11 +81,11 @@ fn backpressured_terminal_does_not_hold_up_admission() {
     set_nonblocking(&slave, false);
 
     let [input, _, error] = sim.stdio();
-    let (mut engine, _, [_job_in, mut job_out, _job_err]) =
-        RunPipes::launch(&sim, [input, slave.into(), error], None);
+    let mut engine = sim.open();
+    launch(&sim, &mut engine, [input, slave.into(), error]);
     let (next, _events) = sim.submit_run(&mut engine, 1, 1);
     // Terminal newline expansion makes the write exceed the space left in the output queue.
-    job_out.write_all(&[b'\n'; 4096]).unwrap();
+    write(&sim, Channel::Stdout, &[b'\n'; 4096]);
 
     let (done, tick) = mpsc::channel();
     let worker = thread::spawn(move || {
@@ -125,8 +110,19 @@ fn run_loop_relays_new_input_and_output_before_the_next_sample() {
     let (client_out, output_writer) = pipe().unwrap();
     let [_, _, error] = sim.stdio();
     let (notify, polled) = mpsc::channel();
-    let (mut engine, _, [mut job_in, mut job_out, _job_err]) =
-        RunPipes::launch(&sim, [client_in, output_writer, error], Some(notify));
+    let spawner = Polled {
+        spawner: sim.spawner.clone(),
+        polled: notify,
+    };
+    let mut engine = sim.open_with_spawner(Arc::new(spawner)).unwrap();
+    launch(&sim, &mut engine, [client_in, output_writer, error]);
+    let socket = sim.spawner.spawns()[0]
+        .capture
+        .as_ref()
+        .unwrap()
+        .input
+        .clone();
+    let listener = UnixListener::bind(socket).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
     let worker = thread::spawn(move || engine.run_loop(&stopping));
@@ -136,10 +132,10 @@ fn run_loop_relays_new_input_and_output_before_the_next_sample() {
     let mut got_output = false;
     let mut output = File::from(client_out);
     if first_poll.is_ok() {
-        // Both descriptors become ready after the loop has already polled the running job.
+        // Both arrive after the loop has already polled the running job.
         File::from(input_writer).write_all(b"i").unwrap();
-        job_out.write_all(b"o").unwrap();
-        got_input = ready(&job_in, PollFlags::IN);
+        write(&sim, Channel::Stdout, b"o");
+        got_input = ready(&listener, PollFlags::IN);
         got_output = ready(&output, PollFlags::IN);
     }
     stop.store(true, Ordering::Release);
@@ -152,9 +148,12 @@ fn run_loop_relays_new_input_and_output_before_the_next_sample() {
         (true, true),
         "stdin and stdout must both move before the next host sample"
     );
+    let (mut job_in, _) = listener.accept().unwrap();
+    job_in.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut frame = [0; 5];
+    job_in.read_exact(&mut frame).unwrap();
+    assert_eq!(&frame, b"\x01\0\0\0i");
     let mut byte = [0];
-    job_in.read_exact(&mut byte).unwrap();
-    assert_eq!(&byte, b"i");
     output.read_exact(&mut byte).unwrap();
     assert_eq!(&byte, b"o");
 }
@@ -164,16 +163,16 @@ fn run_finished_preserves_pending_output_and_reattach_replay() {
     let sim = Sim::new("", None);
     let original = sim.dir.path().join("original-stdout");
     let [input, _, error] = sim.stdio();
-    let (mut engine, id, [_job_in, mut job_out, mut job_err]) = RunPipes::launch(
+    let mut engine = sim.open();
+    let id = launch(
         &sim,
+        &mut engine,
         [input, File::create(&original).unwrap().into(), error],
-        None,
     );
     let block = [b'h'; 4096];
     let history = block.repeat(8);
     for _ in 0..8 {
-        assert!(ready(&job_out, PollFlags::OUT), "job output pipe stalled");
-        job_out.write_all(&block).unwrap();
+        write(&sim, Channel::Stdout, &block);
         sim.tick(&mut engine, 1);
     }
     let history_len = u64::try_from(history.len()).unwrap();
@@ -202,10 +201,9 @@ fn run_finished_preserves_pending_output_and_reattach_replay() {
         )
         .unwrap();
 
-    job_out.write_all(b"stdout tail").unwrap();
-    job_err.write_all(b"stderr tail").unwrap();
-    drop((job_out, job_err));
-    sim.finish(sim.spawner.spawns()[0].pid, 0);
+    write(&sim, Channel::Stdout, b"stdout tail");
+    write(&sim, Channel::Stderr, b"stderr tail");
+    sim.finish(PID, 0);
     sim.tick(&mut engine, 1);
 
     let mut reader = File::from(reader);

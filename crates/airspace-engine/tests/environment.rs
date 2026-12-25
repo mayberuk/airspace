@@ -263,6 +263,7 @@ fn rotated_and_archived_ledgers_omit_nested_environments() {
         id: airspace_model::RequestId("r-explicit".into()),
         fingerprint: request.submission_fingerprint(),
         request: Box::new(request),
+        rejoin_ms: None,
     };
     let (mut ledger, _) = airspace_store::Ledger::open(&sim.state).unwrap();
     ledger.append(&row).unwrap();

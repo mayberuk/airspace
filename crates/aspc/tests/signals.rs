@@ -259,9 +259,8 @@ fn local_gate_returns_recorded_success_after_sigterm() {
     loop {
         if let Some(exit) = fs::read_dir(&run).unwrap().find_map(|entry| {
             let file = entry.unwrap().path();
-            file.to_str()
-                .unwrap()
-                .ends_with(".exit.json")
+            file.extension()
+                .is_some_and(|extension| extension == "exit")
                 .then_some(file)
         }) {
             let exit: serde_json::Value = serde_json::from_slice(&fs::read(exit).unwrap()).unwrap();

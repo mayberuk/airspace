@@ -1,9 +1,14 @@
 mod sim_support;
 
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use airspace_host::{CgroupSupport, Controllers};
+use airspace_host::{
+    CgroupSupport, Controllers, ExitRecord, HostError, Signal, SpawnRequest, Spawned, Spawner,
+};
 use airspace_proto::{EnforcementState, Guard, Outcome};
+use serde_json::{Value, json};
 use sim_support::{Sim, outcome};
 
 #[test]
@@ -134,4 +139,68 @@ default = ["unit"]
     sim.tick(&mut engine, 1);
     assert_eq!(sim.spawner.running(), [setup.pid]);
     assert_eq!(sim.spawner.signals(), []);
+}
+
+/// Has one exit record and starts nothing.
+struct OneExit(PathBuf);
+
+impl Spawner for OneExit {
+    fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError> {
+        panic!("nothing may start: {request:?}")
+    }
+
+    fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
+        panic!("unexpected signal {signal:?} for {sid}")
+    }
+
+    fn read_exit(&self, exit_file: &Path) -> Result<Option<ExitRecord>, HostError> {
+        Ok((exit_file == self.0).then(|| ExitRecord {
+            exit_code: Some(17),
+            signal: None,
+            ended_at: sim_support::EPOCH.parse().unwrap(),
+            max_rss_kib: 1,
+            not_launched: false,
+            output_lost: false,
+        }))
+    }
+}
+
+#[test]
+fn an_adopted_job_ends_by_the_exit_file_its_launch_record_names() {
+    let failed = (Outcome::Failed, 17);
+    let lost = (Outcome::Error, 70);
+    for (recorded, written, expected) in [
+        (Some("{job}.0a1b.exit"), "{job}.0a1b.exit", failed),
+        (Some("{job}.0a1b.exit"), "{job}.ffff.exit", lost),
+        (Some("{job}.0a1b.exit"), "{job}.exit.json", lost),
+        // A daemon that recorded no name used the fixed one.
+        (None, "{job}.exit.json", failed),
+        // A name never leads out of the run's folder.
+        (Some("../{job}.exit"), "../{job}.exit", lost),
+    ] {
+        let sim = Sim::new("", None);
+        let mut engine = sim.open();
+        let (id, _) = sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, 1);
+        drop(engine);
+        let job = sim.spawner.spawns()[0].env["AIRSPACE_JOB_ID"].clone();
+        let dir = sim.state.join("runs").join(id.as_str());
+        let path = dir.join(format!("{job}.launch.json"));
+        let mut launch: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let fields = launch.as_object_mut().unwrap();
+        assert!(fields.remove("nonce").is_some());
+        assert!(fields.remove("exit").is_some());
+        if let Some(name) = recorded {
+            fields.insert("nonce".into(), json!("0a1b"));
+            fields.insert("exit".into(), json!(name.replace("{job}", &job)));
+        }
+        fs::write(&path, launch.to_string()).unwrap();
+
+        let exit = dir.join(written.replace("{job}", &job));
+        let mut engine = sim.open_with_spawner(Arc::new(OneExit(exit))).unwrap();
+        sim.host.set_start_token(1000, None);
+        let events = engine.attach(id, None).unwrap();
+        sim.tick(&mut engine, 1);
+        assert_eq!(outcome(&events), expected, "{recorded:?} {written}");
+    }
 }

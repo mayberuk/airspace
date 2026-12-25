@@ -2,7 +2,7 @@ use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use airspace_engine::CallerInfo;
@@ -12,11 +12,10 @@ use airspace_proto::{
     write_line,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::Errno;
-use rustix::net::{SendFlags, send, sockopt::socket_peercred};
+use rustix::net::sockopt::socket_peercred;
 
-use crate::dispatch::{Caller, EngineHandle, error_message};
-use crate::fds::recv_with_fds;
+use crate::dispatch::{Caller, Dispatched, EngineHandle, error_message};
+use crate::fds::{recv_with_fds, send_descriptors};
 
 // Bounds how long a silent peer can hold a connection thread before its request arrives.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -24,7 +23,7 @@ const HANGUP_CHECK: Duration = Duration::from_millis(50);
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 // A client sends an option only when `hello` lists it, so a name belongs here once the daemon
 // acts on that option.
-pub(crate) const SUPPORTED_OPTIONS: &[&str] = &["caller_env", "reason"];
+pub(crate) const SUPPORTED_OPTIONS: &[&str] = &["caller_env", "reason", "follow", "rejoin_ms"];
 
 struct Conn {
     stream: UnixStream,
@@ -101,7 +100,7 @@ pub(crate) fn serve(
             return;
         }
     };
-    let finished = conn.stream_events(&dispatched.events, ledger);
+    let finished = conn.stream_events(&dispatched, ledger);
     if let Some(attachment) = dispatched.attachment {
         if finished {
             handle.done(attachment);
@@ -176,9 +175,9 @@ impl Conn {
     }
 
     // True when the stream ended with its terminal or single reply, false when the client left.
-    fn stream_events(&mut self, events: &Receiver<Message>, ledger: &Path) -> bool {
+    fn stream_events(&mut self, dispatched: &Dispatched, ledger: &Path) -> bool {
         loop {
-            match events.recv_timeout(HANGUP_CHECK) {
+            match dispatched.events.recv_timeout(HANGUP_CHECK) {
                 Ok(message) => {
                     let terminal =
                         matches!(&message, Message::Response(reply) if reply.ends_follow());
@@ -197,7 +196,7 @@ impl Conn {
                         if self.send(&summary).is_err() {
                             return false;
                         }
-                    } else if self.send_line(&line).is_err() {
+                    } else if self.send_event(&message, &line, dispatched).is_err() {
                         return false;
                     }
                     if terminal {
@@ -225,22 +224,27 @@ impl Conn {
             && fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR)
     }
 
-    fn send(&mut self, message: &Message) -> io::Result<()> {
-        let mut line = Vec::new();
-        write_line(&mut line, message)?;
-        self.send_line(&line)
+    fn send_event(
+        &self,
+        message: &Message,
+        line: &[u8],
+        dispatched: &Dispatched,
+    ) -> io::Result<()> {
+        if !matches!(message, Message::Response(Response::Output { .. })) {
+            return send_descriptors(&self.stream, line, &[]);
+        }
+        let files = dispatched.files.as_ref();
+        let files = files.and_then(|files| files.try_recv().ok());
+        let files = files.ok_or_else(|| io::Error::other("an output event without its files"))?;
+        let fds = [Some(&files.log), Some(&files.index), files.input.as_ref()];
+        let fds: Vec<_> = fds.into_iter().flatten().map(AsFd::as_fd).collect();
+        send_descriptors(&self.stream, line, &fds)
     }
 
-    fn send_line(&mut self, mut rest: &[u8]) -> io::Result<()> {
-        while !rest.is_empty() {
-            match send(&self.stream, rest, SendFlags::NOSIGNAL) {
-                Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(sent) => rest = &rest[sent..],
-                Err(Errno::INTR) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
+    fn send(&self, message: &Message) -> io::Result<()> {
+        let mut line = Vec::new();
+        write_line(&mut line, message)?;
+        send_descriptors(&self.stream, &line, &[])
     }
 }
 

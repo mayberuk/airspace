@@ -407,6 +407,9 @@ fn responses_and_events_round_trip_and_ignore_extensions() {
             "lint":[finding],"proposals":[proposal],"result":result}),
         json!({"type":"queued","id":"g-1","position":1,"of":2,"reason":"cpu","detail":"busy"}),
         json!({"type":"started","id":"r-1","job":"j-1","pid":1234}),
+        json!({"type":"output","id":"r-1","job":"j-1","input":true}),
+        json!({"type":"output","id":"r-1","job":"j-1","input":false}),
+        json!({"type":"output_lost","id":"r-1","job":"j-1"}),
         json!({"type":"shard","id":"g-1","step":"unit","shard":6,"of":6,"state":"retrying","units":["a"],"log":"/logs/6"}),
         json!({"type":"shard","id":"g-1","step":"unit","shard":6,"of":6,"state":"failed","units":["a"],"log":"/logs/6","duration_ms":10,"exit_code":1,"reason":"memory"}),
         json!({"type":"preempted","id":"r-1","reason":"pressure"}),
@@ -444,6 +447,11 @@ fn assert_response_variant_and_extensions(document: &Value) {
         }
         Message::Response(Response::Queued { .. }) => ("queued", &[""]),
         Message::Response(Response::Started { .. }) => ("started", &[""]),
+        Message::Response(Response::Output { input, .. }) => {
+            assert_eq!(document["input"], input);
+            ("output", &[""])
+        }
+        Message::Response(Response::OutputLost { .. }) => ("output_lost", &[""]),
         Message::Response(Response::Shard { .. }) => ("shard", &[""]),
         Message::Response(Response::Preempted { .. }) => ("preempted", &[""]),
         Message::Response(Response::RunFinished { .. }) => ("run_finished", &[""]),
@@ -1360,4 +1368,16 @@ fn status_facts_carry_the_full_counts_and_who_holds() {
     let mut again = serde_json::to_value(facts).unwrap();
     again["notes"] = json!([]);
     assert_eq!(again, sent);
+}
+
+#[test]
+fn replies_about_output_do_not_end_a_follow() {
+    let (id, job) = ("r-1".to_owned(), "j-1".to_owned());
+    let output = Response::Output {
+        id: id.clone(),
+        job: job.clone(),
+        input: true,
+    };
+    assert!(!output.ends_follow());
+    assert!(!Response::OutputLost { id, job }.ends_follow());
 }

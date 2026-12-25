@@ -17,7 +17,7 @@ use crate::control::STARTS;
 use crate::engine::{elapsed, millis};
 use crate::exec::{
     Finished, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, LaunchRecord, ProcessState, Running,
-    SetupRecord, Watch, lost,
+    SetupRecord, Watch, exit_path, lost,
 };
 use crate::requests::{MISSING_ENV, safe_component};
 use crate::{Engine, EngineError};
@@ -145,6 +145,7 @@ impl Engine {
                 id,
                 request,
                 fingerprint,
+                rejoin_ms,
             } => {
                 let retained = replay.completed.get(&id).is_none_or(|finished| {
                     elapsed(*finished, self.time.wall)
@@ -159,7 +160,7 @@ impl Engine {
                 } else {
                     self.restore_gate(&id, &request, ts, finished)?
                 };
-                self.insert_request(id.clone(), fingerprint, *request, gate, None, ts)?;
+                self.insert_request(id.clone(), fingerprint, *request, gate, rejoin_ms, ts)?;
                 if !retained {
                     self.requests.get_mut(&id).unwrap().expired = true;
                 }
@@ -585,6 +586,7 @@ impl Engine {
             .as_ref()
             .map_or(job.spec.threads.min, |record| record.threads);
         let request = job.spec.request.clone();
+        let exit = exit_path(&dir, id.as_str(), record.as_ref());
         let job = self.jobs.get_mut(id).unwrap();
         job.started = Some(ts);
         job.log = Some(log);
@@ -601,7 +603,7 @@ impl Engine {
             leaf: leaf.and_then(|path| path.into_os_string().into_string().ok()),
             group,
             advisory,
-            exit: dir.join(format!("{id}.exit.json")),
+            exit,
             started: ts,
             resident: 0,
             peak: 0,

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Stub bodies are quoted so that they expand when the stub runs.
+# shellcheck disable=SC2016
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -30,6 +32,7 @@ run_script() {
   shift
   status=0
   env -u CARGO_TARGET_DIR -u AIRSPACE_STATE_DIR -u XDG_CONFIG_HOME -u XDG_STATE_HOME \
+    -u AIRSPACE_LIB_DIR -u AIRSPACE_UNIT \
     "${state_env[@]}" HOME="$work/home" PREFIX="$work/prefix" SYSTEMD_USER_DIR="$work/units" \
     STUB_CALLS="$work/calls" PATH="$work/stubs:$PATH" \
     bash "$pkg/$script" "$@" >"$work/out" 2>"$work/err" || status=$?
@@ -53,16 +56,26 @@ expect_untouched() {
   fi
 }
 
-install_head="+ cargo build --release --locked --manifest-path $root/Cargo.toml -p aspc -p airspaced
-+ install -D -m 0755 $root/target/release/aspc $work/prefix/bin/aspc
-+ install -D -m 0755 $root/target/release/airspaced $work/prefix/bin/airspaced
-+ install -D -m 0644 $root/packaging/airspace.service $work/units/airspace.service"
-holder_step="+ install -D -m 0644 $root/packaging/airspace-jobs.service $work/units/airspace-jobs.service"
-reload_step="+ systemctl --user daemon-reload"
-install_plan="$install_head
+lib=$work/home/.local/lib/airspace
+build_step="+ bash $root/packaging/bundle.sh BUNDLE"
+import_step="+ BUNDLE/bin/aspc import BUNDLE"
+unit_step="+ install -D -m 0644 $lib/COMMIT/units/airspace.service $work/units/airspace.service"
+holder_step="+ install -D -m 0644 $lib/COMMIT/units/airspace-jobs.service $work/units/airspace-jobs.service"
+link_steps="+ mkdir -p $work/prefix/bin $lib
++ ln -sfn $lib/current/bin/aspc $work/prefix/bin/.aspc.new
++ mv -T $work/prefix/bin/.aspc.new $work/prefix/bin/aspc
++ ln -sfn $lib/current/bin/airspaced $work/prefix/bin/.airspaced.new
++ mv -T $work/prefix/bin/.airspaced.new $work/prefix/bin/airspaced
++ ln -sfn COMMIT $lib/.current.new
++ mv -T $lib/.current.new $lib/current
++ systemctl --user daemon-reload
++ systemctl --user restart airspace.service"
+install_plan="$build_step
+$import_step
+$unit_step
 $holder_step
-$reload_step"
-enable_step="+ systemctl --user enable --now airspace.service"
+$link_steps"
+enable_step="+ systemctl --user enable airspace.service"
 
 run_script install.sh --dry-run
 expect_eq "install --dry-run exits 0" 0 "$status"
@@ -82,14 +95,212 @@ expect_untouched "install --enable --dry-run"
 
 touch "$work/units/airspace-jobs.service"
 run_script install.sh --dry-run
-expect_eq "install leaves an installed holder unit alone" "$install_head
-$reload_step" "$out"
+expect_eq "install leaves an installed holder unit alone" "$build_step
+$import_step
+$unit_step
+$link_steps" "$out"
 rm -f -- "$work/units/airspace-jobs.service"
 
-run_script install.sh --bogus --dry-run
-expect_eq "install rejects an unknown flag with 64" 64 "$status"
-expect_eq "install prints no plan for an unknown flag" "" "$out"
-expect_untouched "install --bogus"
+for bad in "--bogus" "--bundle"; do
+  run_script install.sh --dry-run "$bad"
+  expect_eq "install rejects '$bad' with 64" 64 "$status"
+  expect_eq "install prints no plan for '$bad'" "" "$out"
+  expect_untouched "install $bad"
+done
+
+state_env=(AIRSPACE_UNIT='../x.service')
+for script_name in install.sh uninstall.sh; do
+  run_script "$script_name" --dry-run
+  expect_eq "$script_name rejects a unit name with a path with 64" 64 "$status"
+  expect_eq "$script_name prints no plan for it" "" "$out"
+  expect_untouched "$script_name with a bad unit name"
+done
+state_env=()
+
+run_script install.sh --dry-run --bundle "$work/no-such-bundle"
+expect_eq "install rejects a missing bundle folder with 64" 64 "$status"
+expect_eq "install prints no plan for a missing bundle" "" "$out"
+expect_untouched "install with a missing bundle"
+
+# Real installs from a stand-in bundle, on a PATH that holds no cargo.
+tools=$work/tools
+mkdir -p "$tools"
+for tool in bash env sh cp mkdir ln mv rm readlink dirname basename install sed touch mktemp cat; do
+  ln -s "$(command -v "$tool")" "$tools/$tool"
+done
+stub() {
+  printf '#!/bin/sh\n%s\n' "$2" >"$1"
+  chmod +x "$1"
+}
+stub "$tools/sleep" ':'
+stub "$tools/systemctl" 'echo "systemctl $*" >>"$STUB_CALLS"
+case "$*" in *"$STUB_FAIL"*) exit 1 ;; esac'
+
+# Its aspc copies the bundle into the layout, and answers or not as the daemon would.
+make_bundle() {
+  mkdir -p "$1/bin" "$1/units"
+  stub "$1/bin/aspc" 'case "$1" in
+  import)
+    [ -z "$STUB_IMPORT_STATUS" ] || exit "$STUB_IMPORT_STATUS"
+    mkdir -p "$AIRSPACE_LIB_DIR"
+    cp -r "$2" "$AIRSPACE_LIB_DIR/COMMIT"
+    echo COMMIT ;;
+  *)
+    echo "aspc $*" >>"$STUB_CALLS"
+    exit "$STUB_DAEMON_STATUS" ;;
+esac'
+  stub "$1/bin/airspaced" ':'
+  cp "$pkg/airspace.service" "$pkg/airspace-jobs.service" "$1/units/"
+}
+
+# A fresh machine under $work/case; `stub_env` shapes what the stand-ins do.
+new_machine() {
+  machine=$(mktemp -d "$work/case.XXXXXX")
+  make_bundle "$machine/bundle"
+  stub_env=()
+}
+install_on_machine() {
+  status=0
+  env -i "${stub_env[@]}" HOME="$machine/home" PREFIX="$machine/prefix" \
+    SYSTEMD_USER_DIR="$machine/units" AIRSPACE_LIB_DIR="$machine/lib" \
+    STUB_CALLS="$machine/calls" STUB_FAIL="${stub_fail:-nothing-fails}" \
+    STUB_DAEMON_STATUS="${stub_daemon:-0}" PATH="${machine_path:-$tools}" \
+    "$tools/bash" "${script:-$pkg/install.sh}" "$@" >"$work/out" 2>"$work/err" || status=$?
+  out=$(<"$work/out")
+}
+links_of() {
+  local path
+  for path in "$machine/prefix/bin/aspc" "$machine/prefix/bin/airspaced" "$machine/lib/current"; do
+    if [ -L "$path" ]; then
+      echo "${path#"$machine"/} -> $(readlink "$path")"
+    elif [ -e "$path" ]; then
+      echo "${path#"$machine"/} is a file"
+    fi
+  done
+}
+calls() {
+  if [ -e "$machine/calls" ]; then cat "$machine/calls"; fi
+}
+all_links() {
+  echo "prefix/bin/aspc -> $machine/lib/current/bin/aspc
+prefix/bin/airspaced -> $machine/lib/current/bin/airspaced
+lib/current -> COMMIT"
+}
+started="systemctl --user daemon-reload
+systemctl --user restart airspace.service
+aspc --no-local queue"
+
+new_machine
+install_on_machine --bundle "$machine/bundle"
+expect_eq "a first install exits 0" 0 "$status"
+expect_eq "a first install links the new version" "$(all_links)" "$(links_of)"
+expect_eq "a first install starts the daemon it linked and enables nothing" "$started" "$(calls)"
+for unit in airspace.service airspace-jobs.service; do
+  expect_eq "a first install writes $unit" "$(<"$pkg/$unit")" "$(<"$machine/units/$unit")"
+done
+
+new_machine
+install_on_machine --enable --bundle "$machine/bundle"
+expect_eq "--enable also starts it at login" "$started
+systemctl --user enable airspace.service" "$(calls)"
+
+new_machine
+stub_daemon=69 install_on_machine --enable --bundle "$machine/bundle"
+expect_eq "a daemon that never answers exits 1" 1 "$status"
+expect_eq "a daemon that never answers leaves no link" "" "$(links_of)"
+expect_eq "a daemon that never answers is asked for 30 seconds, then stopped" \
+  "150 systemctl --user stop airspace.service" \
+  "$(grep -c '^aspc --no-local queue$' "$machine/calls") $(tail -n 1 "$machine/calls")"
+grep -qF "the links were removed" "$work/err" || fail "the removal of the links is not reported"
+
+for failing in "restart airspace.service" "daemon-reload"; do
+  new_machine
+  stub_fail=$failing install_on_machine --bundle "$machine/bundle"
+  expect_eq "a failed $failing exits 1" 1 "$status"
+  expect_eq "a failed $failing leaves no link" "" "$(links_of)"
+done
+
+new_machine
+stub "$machine/mv" 'case "$3" in */lib/current) exit 1 ;; esac
+exec /usr/bin/mv "$@"'
+machine_path=$machine:$tools install_on_machine --bundle "$machine/bundle"
+expect_eq "a failed link change exits 1" 1 "$status"
+expect_eq "a failed link change takes back the earlier links" "" "$(links_of)"
+
+new_machine
+mkdir -p "$machine/prefix/bin" "$machine/lib"
+ln -s "$machine/lib/current/bin/aspc" "$machine/prefix/bin/aspc"
+ln -s OLDER "$machine/lib/.current.new"
+install_on_machine --bundle "$machine/bundle"
+expect_eq "an install interrupted between links is finished" 0 "$status"
+expect_eq "the finished install has every link" "$(all_links)" "$(links_of)"
+
+new_machine
+mkdir "$machine/no-systemctl"
+for tool in "$tools"/*; do
+  [ "${tool##*/}" = systemctl ] || cp -P "$tool" "$machine/no-systemctl/"
+done
+machine_path=$machine/no-systemctl install_on_machine --bundle "$machine/bundle"
+expect_eq "a missing systemctl exits 1" 1 "$status"
+expect_eq "a missing systemctl links nothing" "" "$(links_of)"
+grep -qF "systemctl is missing" "$work/err" || fail "a missing systemctl is not named"
+
+new_machine
+stub_env=(STUB_IMPORT_STATUS=65)
+install_on_machine --bundle "$machine/bundle"
+expect_eq "a refused import keeps its exit code" 65 "$status"
+expect_eq "a refused import links and starts nothing" "" "$(links_of)$(calls)"
+
+for existing in plain-aspc plain-daemon foreign-link current-link; do
+  new_machine
+  mkdir -p "$machine/prefix/bin" "$machine/lib/OLDER"
+  case $existing in
+    plain-aspc) echo old >"$machine/prefix/bin/aspc" ;;
+    plain-daemon) echo old >"$machine/prefix/bin/airspaced" ;;
+    foreign-link) ln -s /opt/airspace/aspc "$machine/prefix/bin/aspc" ;;
+    current-link) ln -s OLDER "$machine/lib/current" ;;
+  esac
+  before=$(links_of)
+  install_on_machine --enable --bundle "$machine/bundle"
+  expect_eq "$existing: exits 0" 0 "$status"
+  client=$machine/lib/COMMIT/bin/aspc
+  [ "$existing" != current-link ] || client=aspc
+  expect_eq "$existing: ends with the upgrade command" \
+    "imported COMMIT; to switch to it, run: $client upgrade --when-safe" "${out##*$'\n'}"
+  expect_eq "$existing: changes no link" "$before" "$(links_of)"
+  expect_eq "$existing: starts and enables nothing" "" "$(calls)"
+  [ ! -e "$machine/units" ] || fail "$existing: wrote a unit"
+  grep -qF -- "--enable is ignored" "$work/err" || fail "$existing: --enable is dropped silently"
+done
+
+new_machine
+stub_env=(AIRSPACE_UNIT=trial.service)
+install_on_machine --bundle "$machine/bundle"
+expect_eq "a renamed unit pulls in its own holder" "Wants=trial-jobs.service
+After=trial-jobs.service" "$(grep trial "$machine/units/trial.service")"
+[ -e "$machine/units/trial-jobs.service" ] || fail "the renamed holder is not installed"
+grep -qF "restart trial.service" "$machine/calls" || fail "the renamed unit is not started"
+
+# Without --bundle the script builds one, imports it and removes the copy it built.
+new_machine
+mkdir -p "$machine/checkout/packaging"
+cp "$pkg/install.sh" "$machine/checkout/packaging/"
+printf '%s\n' "$(declare -f stub make_bundle)" "pkg=$pkg" 'make_bundle "$1"' \
+  >"$machine/checkout/packaging/bundle.sh"
+ln -s "$(command -v chmod)" "$machine/chmod"
+mkdir "$machine/tmp"
+stub_env=(TMPDIR="$machine/tmp")
+machine_path=$tools:$machine script=$machine/checkout/packaging/install.sh install_on_machine
+expect_eq "a build and install exits 0" 0 "$status"
+expect_eq "a build and install links the new version" "$(all_links)" "$(links_of)"
+expect_eq "the built bundle's files are removed" "" "$(find "$machine/tmp" -type f)"
+
+new_machine
+mkdir -p "$machine/lib/COMMIT"
+cp "$pkg/install.sh" "$machine/lib/COMMIT/"
+script=$machine/lib/COMMIT/install.sh install_on_machine
+expect_eq "building without a checkout is refused with 64" 64 "$status"
+grep -qF -- "--bundle DIR" "$work/err" || fail "the refusal does not name --bundle"
 
 uninstall_plan="+ systemctl --user stop airspace.service
 + systemctl --user disable airspace.service
@@ -154,6 +365,52 @@ for bad in '' 'relative\n' '/srv/a\n/srv/b\n' '/srv/a\n\n'; do
   [ -e "$work/prefix/bin/aspc" ] || fail "uninstall removed a binary for '$bad'"
   [ ! -s "$work/calls" ] || fail "uninstall called a real tool for '$bad'"
 done
+
+commit=0123456789abcdef0123456789abcdef01234567
+versions=$work/home/.local/lib/airspace
+lay_out() {
+  local name
+  for name in "$commit" "$commit-dirty" legacy-0123abcd not-a-version; do
+    mkdir -p "$versions/$name/bin" "$versions/$name/units" "$versions/$name/saved/trial.service.d"
+    touch "$versions/$name"/{MANIFEST.json,install.sh,uninstall.sh,bin/aspc,bin/airspaced} \
+      "$versions/$name"/units/{airspace.service,airspace-jobs.service} \
+      "$versions/$name"/saved/{machine.toml,trial.service,trial.service.d/10.conf}
+  done
+  ln -sfn "$commit" "$versions/current"
+  ln -sfn legacy-0123abcd "$versions/previous"
+  touch "$work/units/trial.service" "$work/units/trial-jobs.service"
+}
+state_env=(AIRSPACE_UNIT=trial.service)
+rm -f -- "$work/home/.config/airspace/state-dir" "$work/calls"
+
+lay_out
+run_script uninstall.sh --dry-run
+expect_eq "a dry run of the layout exits 0" 0 "$status"
+expect_eq "a dry run removes no version file" 40 "$(find "$versions" -type f | wc -l)"
+[ -L "$versions/current" ] || fail "a dry run removed a link"
+
+# A shim of a job that outlived the daemon still runs from its version.
+cp "$(command -v sleep)" "$versions/$commit-dirty/bin/aspc"
+chmod +x "$versions/$commit-dirty/bin/aspc"
+"$versions/$commit-dirty/bin/aspc" 30 &
+shim=$!
+kill -0 "$shim" || fail "the stand-in shim did not start"
+run_script uninstall.sh
+expect_eq "uninstall of the layout exits 0" 0 "$status"
+expect_eq "uninstall keeps a version that runs and a folder that is not a version" \
+  "20" "$(find "$versions" -type f | wc -l)"
+expect_eq "only the version that runs and the other folder keep files" \
+  "$versions/$commit-dirty
+$versions/not-a-version" \
+  "$(find "$versions" -type f | sed -E "s|($versions/[^/]+)/.*|\1|" | sort -u)"
+grep -qF "keeping $versions/$commit-dirty" "$work/err" || fail "the kept version is not reported"
+expect_eq "uninstall removes current and previous" "" "$(find "$versions" -type l)"
+[ ! -e "$work/units/trial.service" ] || fail "uninstall left the service unit"
+[ -e "$work/units/trial-jobs.service" ] || fail "uninstall removed the holder unit"
+grep -qF "systemctl --user stop trial.service" "$work/calls" || fail "uninstall stopped another unit"
+kill "$shim"
+wait "$shim" 2>/dev/null || true
+state_env=()
 
 service_unit="[Unit]
 Description=airspace scheduler daemon

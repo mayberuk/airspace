@@ -523,6 +523,18 @@ pub enum Response {
         job: String,
         pid: u32,
     },
+    /// Comes with read-only descriptors for the run's log and index, and with a connection to its
+    /// input when `input` is true. The input can come later, in another one of these.
+    Output {
+        id: String,
+        job: String,
+        input: bool,
+    },
+    /// Some of the run's output could not be stored and is in neither its log nor its index.
+    OutputLost {
+        id: String,
+        job: String,
+    },
     Shard {
         id: String,
         step: String,

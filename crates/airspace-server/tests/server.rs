@@ -13,7 +13,8 @@ use airspace_decl::GoLister;
 use airspace_engine::{Engine, EngineDeps};
 use airspace_host::fake::{FakeClock, FakeHost, FakePorts, FakeSpawner};
 use airspace_host::{
-    Clock as _, ExitRecord, HostError, JobStdio, Signal, SpawnRequest, Spawned, Spawner,
+    Channel, Clock as _, ExitRecord, HeldRequest, HeldShim, HostError, Signal, SpawnRequest,
+    Spawned, Spawner,
 };
 use airspace_model::{CounterIds, CpuList, HostFacts, HostSnapshot, MachineConfig, PressureSample};
 use airspace_server::{
@@ -53,26 +54,28 @@ impl GoLister for NoGo {
 struct Jobs {
     fake: FakeSpawner,
     host: Arc<FakeHost>,
-    stdio: Mutex<BTreeMap<u32, [File; 3]>>,
+    /// The shims' ends of the captured jobs' input.
+    inputs: Mutex<BTreeMap<u32, UnixListener>>,
 }
 
 impl Spawner for Jobs {
     fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError> {
-        let handed = match &request.stdio {
-            JobStdio::Handed {
-                stdin,
-                stdout,
-                stderr,
-            } => Some([stdin, stdout, stderr].map(|fd| File::from(fd.try_clone().unwrap()))),
-            JobStdio::Log(_) => None,
-        };
         let spawned = self.fake.spawn(request)?;
         self.host
             .set_start_token(spawned.pid, Some(spawned.start_token.clone()));
-        if let Some(handed) = handed {
-            self.stdio.lock().unwrap().insert(spawned.pid, handed);
-        }
         Ok(spawned)
+    }
+
+    fn hold(&self, request: HeldRequest) -> Result<HeldShim, HostError> {
+        let capture = request.capture.clone();
+        let held = self.fake.hold(request)?;
+        let Spawned { pid, start_token } = held.spawned.clone();
+        self.host.set_start_token(pid, Some(start_token));
+        if let Some(capture) = capture {
+            let listener = UnixListener::bind(capture.input).unwrap();
+            self.inputs.lock().unwrap().insert(pid, listener);
+        }
+        Ok(held)
     }
 
     fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
@@ -132,7 +135,7 @@ impl Fixture {
             jobs: Arc::new(Jobs {
                 fake: FakeSpawner::new(),
                 host,
-                stdio: Mutex::new(BTreeMap::new()),
+                inputs: Mutex::new(BTreeMap::new()),
             }),
             _dir: dir,
         }
@@ -203,8 +206,15 @@ impl Fixture {
         wait_for("a spawned job", || self.jobs.fake.running().last().copied())
     }
 
-    fn job_stdio(&self, pid: u32) -> [File; 3] {
-        self.jobs.stdio.lock().unwrap().remove(&pid).unwrap()
+    fn job_input(&self, pid: u32) -> UnixStream {
+        let listener = self.jobs.inputs.lock().unwrap().remove(&pid).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (input, _) = wait_for("the input owner", || listener.accept().ok());
+        input
+    }
+
+    fn print(&self, pid: u32, channel: Channel, bytes: &[u8]) {
+        assert!(self.jobs.fake.push_output(pid, channel, bytes));
     }
 
     fn finish(&self, pid: u32, code: i32) {
@@ -380,7 +390,7 @@ fn hello_with_protocol_one_answers_the_protocol_range_version_and_pid() {
             "type": "hello", "proto": 1, "min_proto": 1, "submission_tokens": true, "submission_fingerprints": true,
             "repro_env_guard": true, "server_version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
             "server": {"commit": airspace_build::COMMIT, "state_dir": fixture.state,
-                "options": ["caller_env", "reason"], "status_pages": true},
+                "options": ["caller_env", "reason", "follow", "rejoin_ms"], "status_pages": true},
         })
     );
 }
@@ -392,10 +402,9 @@ fn options_the_daemon_does_not_take_are_refused_by_name_and_nothing_is_accepted(
     let mut submit = fixture.run_request(false);
     submit["submission_token"] = json!("t-1");
     for (options, named) in [
-        (json!({"follow": true}), "follow"),
-        (json!({"rejoin_ms": 1}), "rejoin_ms"),
-        (json!({"follow": true, "rejoin_ms": 1}), "follow, rejoin_ms"),
         (json!({"max_cores": 2}), "`max_cores`"),
+        (json!({"follow": true, "max_cores": 2}), "`max_cores`"),
+        (json!({"follow": true, "rejoin_ms": 1_800_001}), "1800000"),
     ] {
         let reply =
             fixture.ask(&json!({"type": "with_options", "options": options, "request": submit}));
@@ -409,7 +418,7 @@ fn options_the_daemon_does_not_take_are_refused_by_name_and_nothing_is_accepted(
     }
 
     let mut client = fixture.raw();
-    client.send(&json!({"type": "with_options", "options": {"follow": true},
+    client.send(&json!({"type": "with_options", "options": {"max_cores": 2},
         "request": {"type": "hello", "proto": 1, "client": "test", "client_version": "0"}}));
     assert_eq!(client.recv().unwrap()["code"], "bad_request");
     assert_eq!(client.recv(), None);
@@ -489,8 +498,9 @@ fn every_planned_submission_runs_with_the_callers_home_and_path_it_was_sent_with
         );
 
         fixture.finish(pid, 0);
-        // The retry took the event stream over from the first connection.
-        retry.recv_until("gate_finished");
+        for client in [&mut owner, &mut retry] {
+            client.recv_until("gate_finished");
+        }
         if kind == "gate" {
             original = id.as_str().unwrap().to_owned();
         }
@@ -613,7 +623,7 @@ fn status_and_queue_answer_their_documents_with_the_queued_request() {
 }
 
 #[test]
-fn submit_run_runs_the_command_on_the_three_passed_descriptors_in_order() {
+fn submit_run_relays_the_command_over_the_three_passed_descriptors_in_order() {
     let fixture = Fixture::new();
     let _running = fixture.start();
     let mut pipes = ClientPipes::new();
@@ -621,16 +631,16 @@ fn submit_run_runs_the_command_on_the_three_passed_descriptors_in_order() {
     client.send_with(&fixture.run_request(false), pipes.fds());
     assert_eq!(client.recv_until("accepted")["type"], "accepted");
     let pid = fixture.running_pid();
-    let [mut job_in, mut job_out, mut job_err] = fixture.job_stdio(pid);
+    let mut job_in = fixture.job_input(pid);
 
-    job_out.write_all(b"to stdout\n").unwrap();
-    job_err.write_all(b"to stderr\n").unwrap();
+    fixture.print(pid, Channel::Stdout, b"to stdout\n");
+    fixture.print(pid, Channel::Stderr, b"to stderr\n");
     pipes.stdin.write_all(b"from stdin\n").unwrap();
     assert_eq!(read_within(&mut pipes.stdout, 10), b"to stdout\n");
     assert_eq!(read_within(&mut pipes.stderr, 10), b"to stderr\n");
-    assert_eq!(read_within(&mut job_in, 11), b"from stdin\n");
+    assert_eq!(read_within(&mut job_in, 15), b"\x0b\0\0\0from stdin\n");
 
-    drop((job_in, job_out, job_err));
+    fixture.print(pid, Channel::Stdout, b"last");
     fixture.finish(pid, 0);
     let finished = client.recv_until("run_finished");
     assert_eq!(
@@ -638,6 +648,7 @@ fn submit_run_runs_the_command_on_the_three_passed_descriptors_in_order() {
         (&json!("passed"), &json!(0))
     );
     assert_eq!(client.recv(), None);
+    assert_eq!(read_within(&mut pipes.stdout, 4), b"last");
 }
 
 #[test]
@@ -657,6 +668,12 @@ fn submit_run_without_exactly_three_descriptors_is_refused() {
         assert_eq!(reply["code"], "bad_request", "{} descriptors", fds.len());
         assert_eq!(client.recv(), None);
     }
+    let follow = json!({"type": "with_options", "options": {"follow": true},
+        "request": fixture.run_request(false)});
+    let mut client = fixture.client();
+    client.send_with(&follow, pipes.fds());
+    assert_eq!(client.recv().expect("a refusal")["code"], "bad_request");
+    assert_eq!(client.recv(), None);
     assert_eq!(fixture.jobs.fake.spawns().len(), 0);
 
     let mut client = fixture.client();
@@ -722,10 +739,8 @@ fn a_client_that_disconnects_and_attaches_within_client_grace_resumes_the_stream
     fixture.ask(&json!({"type": "release_starts"}));
 
     let pid = fixture.running_pid();
-    let [job_in, mut job_out, job_err] = fixture.job_stdio(pid);
-    job_out.write_all(b"resumed\n").unwrap();
+    fixture.print(pid, Channel::Stdout, b"resumed\n");
     assert_eq!(read_within(&mut second.stdout, 8), b"resumed\n");
-    drop((job_in, job_out, job_err));
     fixture.finish(pid, 0);
     let finished = client.recv_until("run_finished");
     assert_eq!(
@@ -739,13 +754,25 @@ fn a_client_that_disconnects_and_attaches_within_client_grace_resumes_the_stream
 }
 
 #[test]
-fn a_disconnected_request_not_attached_within_client_grace_is_cancelled() {
+fn a_disconnected_request_is_cancelled_after_client_grace_or_its_own_rejoin_time() {
+    for (options, limit) in [
+        (json!({}), 30),
+        (json!({"rejoin_ms": 5000}), 5),
+        (json!({"rejoin_ms": 60_000}), 60),
+    ] {
+        assert_cancelled_after(&options, limit * 1000);
+    }
+}
+
+fn assert_cancelled_after(options: &Value, limit_ms: u64) {
     let fixture = Fixture::new();
     let _running = fixture.start();
     fixture.ask(&json!({"type": "hold_starts", "for_ms": null, "until": null}));
     let pipes = ClientPipes::new();
     let mut client = fixture.client();
-    client.send_with(&fixture.run_request(false), pipes.fds());
+    let submit = json!({"type": "with_options", "options": options,
+        "request": fixture.run_request(false)});
+    client.send_with(&submit, pipes.fds());
     let id = client.recv_until("accepted")["id"]
         .as_str()
         .unwrap()
@@ -755,16 +782,16 @@ fn a_disconnected_request_not_attached_within_client_grace_is_cancelled() {
     wait_for("the detach", || {
         fixture.ledger_has("detached", &id).then_some(())
     });
-    fixture.clock.advance(Duration::from_secs(31));
+    let waiting = |status: &Value| status["queued"].as_array().unwrap().len();
+    fixture.clock.advance(Duration::from_millis(limit_ms - 1));
+    for _ in 0..3 {
+        assert_eq!(waiting(&fixture.ask(&json!({"type": "status"}))), 1);
+    }
+    fixture.clock.advance(Duration::from_millis(1));
 
     // Polled through status, since an attach would itself end the detached state.
     wait_for("the cancellation", || {
-        let status = fixture.ask(&json!({"type": "status"}));
-        status["queued"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-            .then_some(())
+        (waiting(&fixture.ask(&json!({"type": "status"}))) == 0).then_some(())
     });
     let mut client = fixture.client();
     client.send(&json!({"type": "attach", "id": id}));

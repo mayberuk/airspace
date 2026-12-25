@@ -4,7 +4,9 @@ mod cli;
 mod client;
 mod control_cmd;
 mod hook;
+mod import_cmd;
 mod interrupt;
+mod layout;
 mod lint_cmd;
 mod local;
 mod output;
@@ -308,6 +310,7 @@ fn dispatch(ctx: &Ctx, command: Verb) -> Done {
         Verb::Report { days } => report_cmd::report(ctx, days),
         Verb::Repro(args) => repro_cmd::repro(ctx, args),
         Verb::Doctor => render::doctor(ctx),
+        Verb::Import { dir } => import_cmd::import(ctx, &dir),
         Verb::Version => render::version(ctx),
         Verb::Hook(HookCommand::PreToolUse) => Ok(ExitCode::Success),
     }

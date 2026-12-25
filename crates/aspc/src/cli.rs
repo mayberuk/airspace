@@ -102,6 +102,11 @@ pub enum Command {
     Repro(ReproArgs),
     /// Check the host, the daemon and the configuration.
     Doctor,
+    /// Verify a bundle and copy it into the versioned install; nothing active changes.
+    Import {
+        /// A folder made by packaging/bundle.sh.
+        dir: PathBuf,
+    },
     /// Claude Code hook bodies.
     #[command(subcommand)]
     Hook(HookCommand),

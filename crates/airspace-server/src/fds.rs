@@ -1,6 +1,7 @@
 use std::io::{self, ErrorKind, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 
 use rustix::io::Errno;
 use rustix::net::{
@@ -23,9 +24,32 @@ pub fn send_with_fds(
             "descriptors travel as exactly three beside at least one byte",
         ));
     }
+    send_some(socket, bytes, fds)
+}
+
+/// Sends all of `line` with up to three descriptors attached to its first byte.
+pub fn send_descriptors(
+    socket: &UnixStream,
+    line: &[u8],
+    fds: &[BorrowedFd<'_>],
+) -> io::Result<()> {
+    if fds.len() > STDIO_FDS || line.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "at most three descriptors travel beside at least one byte",
+        ));
+    }
+    let mut sent = send_some(socket.as_fd(), line, fds)?;
+    while sent < line.len() {
+        sent += send_some(socket.as_fd(), &line[sent..], &[])?;
+    }
+    Ok(())
+}
+
+fn send_some(socket: BorrowedFd<'_>, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(STDIO_FDS))];
     let mut control = SendAncillaryBuffer::new(&mut space);
-    if !control.push(SendAncillaryMessage::ScmRights(fds)) {
+    if !fds.is_empty() && !control.push(SendAncillaryMessage::ScmRights(fds)) {
         return Err(io::Error::other("descriptor buffer too small"));
     }
     loop {
@@ -79,4 +103,41 @@ pub fn recv_with_fds(
 
 fn refused(message: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_descriptors_sends_a_whole_line_with_up_to_three_descriptors() {
+        let file = tempfile::tempfile().unwrap();
+        let (left, right) = UnixStream::pair().unwrap();
+        for (line, count) in [(&b"x\n"[..], 4), (b"", 1), (b"", 0)] {
+            let error = send_descriptors(&left, line, &vec![file.as_fd(); count]).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{count} descriptors");
+        }
+        // Longer than a socket holds, so it takes more than one call.
+        let line = [vec![b'x'; 1 << 20], b"\n".to_vec()].concat();
+        let expected = line.clone();
+        let sender = std::thread::spawn(move || {
+            for count in [3, 0] {
+                send_descriptors(&left, &line, &vec![file.as_fd(); count]).unwrap();
+            }
+        });
+        for passed in [true, false] {
+            let mut read = Vec::new();
+            let mut first = true;
+            while read.len() < expected.len() {
+                let mut buf = vec![0; expected.len() - read.len()];
+                let (count, fds) = recv_with_fds(right.as_fd(), &mut buf).unwrap();
+                assert_eq!(fds.is_some(), passed && first);
+                first = false;
+                read.extend_from_slice(&buf[..count]);
+            }
+            let complete = read == expected;
+            assert!(complete);
+        }
+        sender.join().unwrap();
+    }
 }

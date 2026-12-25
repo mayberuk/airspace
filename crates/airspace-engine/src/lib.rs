@@ -1,5 +1,8 @@
 #![deny(unsafe_code)]
 
+#[cfg(test)]
+extern crate self as airspace_engine;
+
 mod control;
 mod enforce;
 mod engine;
@@ -24,7 +27,8 @@ use jiff::tz::TimeZone;
 pub use airspace_store::ledger::CallerInfo;
 pub use control::HistorySource;
 pub use engine::Engine;
-pub use requests::GateLint;
+pub use exec::relay::FollowFiles;
+pub use requests::{Follower, GateLint};
 
 pub type Stdio = [OwnedFd; 3];
 
