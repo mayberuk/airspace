@@ -219,7 +219,11 @@ fn serve(
                 (engine.submit_prove_as_with(request, options, caller)?, None)
             }
             Request::SubmitRepro { .. } => (engine.submit_repro_with(request, options)?, None),
-            Request::Attach { id } => (RequestId(id), stdio),
+            Request::Attach { id } => {
+                let id = RequestId(id);
+                let stdio = stdio.filter(|_| engine.is_run(&id));
+                (id, stdio)
+            }
             request => {
                 let reply = engine.control_as(Message::Request(request), caller, info)?;
                 return Ok((single(reply), None));
