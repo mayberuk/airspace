@@ -26,6 +26,9 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 use serde_json::{Value, json};
 
+#[path = "../../airspace-host/tests/support/mod.rs"]
+mod host_support;
+
 const GIB: u64 = 1 << 30;
 const EPOCH: &str = "2026-12-11T00:00:00Z";
 const WAIT: Duration = Duration::from_secs(5);
@@ -72,7 +75,8 @@ impl Spawner for Jobs {
         let Spawned { pid, start_token } = held.spawned.clone();
         self.host.set_start_token(pid, Some(start_token));
         if let Some(capture) = capture {
-            let listener = UnixListener::bind(capture.input).unwrap();
+            let (_folder, short) = host_support::socket_path(&capture.input);
+            let listener = UnixListener::bind(short).unwrap();
             self.inputs.lock().unwrap().insert(pid, listener);
         }
         Ok(held)
