@@ -256,6 +256,24 @@ fn a_kill_from_outside_the_run_does_not_blame_its_limit() {
 }
 
 #[test]
+fn a_kill_at_a_limit_the_run_lowered_itself_does_not_advise_a_larger_size() {
+    let sim = sim("shadow");
+    let mut engine = sim.open();
+    let (_, events) = start_run(&sim, &mut engine, Some(8 * GIB));
+    assert_eq!(memory_limits(&sim), [Some(limit(10 * GIB))]);
+    script_kill(&sim, &leaf(&sim), OWN_LIMIT_KILL, GIB);
+    kill_group(&sim, &mut engine);
+    assert_eq!(
+        finished(&events),
+        stopped(
+            "memory_cap: the kernel killed this run for memory at a lower limit set inside the \
+             run; it had not reached its limit of 10GiB (stated --mem 8GiB); it used 1GiB at its \
+             peak"
+        )
+    );
+}
+
+#[test]
 fn a_limit_cut_short_by_the_machine_advises_no_larger_size() {
     let sim = sim("shadow");
     let mut engine = sim.open();

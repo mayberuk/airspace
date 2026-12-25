@@ -1717,11 +1717,8 @@ impl Engine {
             readable_size(cap),
             readable_size(stated)
         );
-        if job.running.as_ref().is_some_and(|run| run.limit_ooms == 0) {
-            return format!(
-                "{LIMIT_REASON} the kernel killed this run because the machine, or a cgroup \
-                 above the run, ran out of memory; the run had not reached its limit of {sizes}"
-            );
+        if let Some(reason) = short_of_limit(job, cap, &format!("limit of {sizes}")) {
+            return reason;
         }
         let mut estimate = self.job_estimate(job);
         estimate.bytes = stated;

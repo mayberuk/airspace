@@ -378,15 +378,6 @@ fn index_control(applied: &mut BTreeMap<(String, String), LedgerRecord>, record:
     }
 }
 
-/// Reads the active ledger without the writer's lock, passing over frames that do not decode.
-pub fn read_records(state_dir: &Path, visit: impl FnMut(LedgerRecord)) -> Result<(), StoreError> {
-    match File::open(state_dir.join(LEDGER)) {
-        Ok(file) => visit_history_records(file, visit),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
 fn scan(
     file: impl io::Read,
     mut visit: impl FnMut(u64, LedgerRecord),
