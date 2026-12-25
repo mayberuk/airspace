@@ -1260,9 +1260,11 @@ fn attach(ctx: &Ctx, args: cli::AttachArgs) -> Done {
             true,
         )
     } else {
+        // The id shape says nothing about the request kind (custom run ids
+        // carry no prefix), so always offer stdio and let the daemon drop
+        // it for gates; json_events self-corrects from Accepted.run.
         let id = args.id.unwrap();
-        let run = id.starts_with("r-");
-        (Request::Attach { id }, run.then(StdHandles::new), !run)
+        (Request::Attach { id }, Some(StdHandles::new()), true)
     };
     let options = Follow {
         serial: SerialWrite::Unclaimed,

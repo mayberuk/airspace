@@ -21,8 +21,12 @@ enabled = false
 [enforcement]
 mode = 'advisory'
 conflicts = [{ name = 'fake-scheduler', socket = 'CONFLICT_SOCKET' }]
+[queue]
+ready_hold = '15s'
 [profiles.gaming]
 max_threads = 8
+[profiles.one]
+max_threads = 1
 ";
 
 const REPO: &str = "version = 1
@@ -952,6 +956,38 @@ fn fail_fast_exits_75_while_a_capacity_one_resource_is_held_and_attach_returns_t
         "{report:?}"
     );
     assert_eq!(holder.exit_code(), Some(0));
+}
+
+#[test]
+fn attach_supplies_stdio_to_a_queued_run_with_a_custom_id() {
+    let fixture = Fixture::new();
+    let _daemon = fixture.daemon();
+    let used = fixture.aspc(&["profile", "use", "one"]);
+    assert_eq!(used.status.code(), Some(0), "{used:?}");
+
+    let mut occupier = fixture.spawn_aspc(&["run", "--threads", "1", "--", "sleep", "2"]);
+    fixture.wait_status("the occupier", |status| {
+        status["running"].items().len() == 1
+    });
+
+    let queued = fixture.aspc(&[
+        "run",
+        "--fail-fast",
+        "--id",
+        "custom1",
+        "--threads",
+        "1",
+        "--",
+        "echo",
+        "custom-ran",
+    ]);
+    assert_eq!(queued.status.code(), Some(75), "{queued:?}");
+    assert_eq!(stdout_of(&queued), "custom1\n");
+
+    let attached = fixture.aspc(&["attach", "custom1"]);
+    assert_eq!(attached.status.code(), Some(0), "{attached:?}");
+    assert!(stdout_of(&attached).contains("custom-ran"), "{attached:?}");
+    assert_eq!(occupier.exit_code(), Some(0));
 }
 
 #[test]
