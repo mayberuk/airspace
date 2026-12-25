@@ -43,8 +43,8 @@ fn status_segment(paths: &local::Paths, status: &StatusDoc, level: Level) -> Str
     let config = (status.profile.source == ProfileSource::Set)
         .then(|| status_config(paths, status))
         .flatten();
-    let default_profile = config.as_ref().map_or_else(
-        || match status.profile.source {
+    let default_profile = config.as_ref().map_or(
+        match status.profile.source {
             ProfileSource::Default => status.profile.name.as_str(),
             ProfileSource::Set => "desk",
         },
