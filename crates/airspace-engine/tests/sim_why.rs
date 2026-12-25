@@ -343,6 +343,51 @@ fn a_memory_limit_and_a_run_lost_in_a_restart_say_what_the_record_holds() {
 }
 
 #[test]
+fn a_memory_kill_is_never_reported_as_a_plain_signal_whatever_set_the_limit() {
+    let estimate_only = "mode = 'enforce'\nunstated_ceiling = 'off'";
+    let estimate_under_ceiling =
+        "mode = 'enforce'\nunknown_estimate = '1GiB'\nunstated_ceiling = '10GiB'";
+    let configured_ceiling = "mode = 'shadow'\nunstated_ceiling = '64MiB'";
+    for memory in [estimate_only, estimate_under_ceiling, configured_ceiling] {
+        let sim = Sim::new(
+            &format!("[memory]\n{memory}\n[enforcement]\nconflicts = []\n"),
+            Some(CgroupSupport {
+                controllers: Controllers {
+                    cpu: true,
+                    memory: true,
+                    pids: true,
+                },
+                can_create_child: true,
+            }),
+        );
+        let mut engine = sim.open();
+        sim.tick(&mut engine, 1);
+        let (id, _) = sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, 1);
+        let groups = sim.groups.as_ref().unwrap();
+        let (leaf, state) = groups.leaves().into_iter().next().unwrap();
+        assert!(state.memory.is_some(), "no limit: {memory}");
+        groups.script_usage(
+            &leaf,
+            [CgroupUsage {
+                events_oom: 1,
+                events_oom_kill: 1,
+                ..CgroupUsage::default()
+            }],
+        );
+        end(&sim, 1000, None, Some(9));
+        sim.tick(&mut engine, 100);
+
+        let found = finish(&mut engine, &id);
+        assert_eq!(found.outcome, Outcome::ResourceInterrupted, "{memory}");
+        assert!(found.cause.contains("memory"), "{memory}: {}", found.cause);
+        drop(engine);
+        let found = finish(&mut sim.open(), &id);
+        assert!(found.cause.contains("memory"), "{memory}: {}", found.cause);
+    }
+}
+
+#[test]
 fn a_job_with_no_exit_record_names_no_other_cause() {
     let sim = Sim::new("", None);
     let (engine, id) = started(&sim);

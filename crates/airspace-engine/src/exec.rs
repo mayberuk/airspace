@@ -70,6 +70,8 @@ pub(crate) struct Job {
     pub(crate) reservation: Option<Candidate>,
     pub(crate) running: Option<Running>,
     pub(crate) started: Option<Timestamp>,
+    /// The start a requeue cleared, which a status page cursor may still stand on.
+    pub(crate) requeued_start: Option<Timestamp>,
     pub(crate) finished: Option<Finished>,
     pub(crate) estimate_ms: Option<u64>,
     pub(crate) granted_threads: Option<u32>,
@@ -114,6 +116,7 @@ impl Job {
             reservation: None,
             running: None,
             started: None,
+            requeued_start: None,
             finished: None,
             estimate_ms: None,
             granted_threads: None,
@@ -606,7 +609,7 @@ impl Engine {
         let job = self.jobs.get_mut(id).unwrap();
         job.running = None;
         job.reservation = None;
-        job.started = None;
+        job.requeued_start = job.started.take().or(job.requeued_start);
         job.estimate_ms = None;
         job.granted_threads = None;
         job.log = None;

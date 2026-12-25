@@ -287,7 +287,7 @@ impl Engine {
             StatusSection::Running => {
                 if let Some(after) = after {
                     let last = cursor_job(after)?;
-                    if last.started.is_none() {
+                    if last.started.or(last.requeued_start).is_none() {
                         return Err(bad(format!("after: job {after} never ran")));
                     }
                     let last = running_key(last);
@@ -1311,7 +1311,8 @@ fn running_key(job: &Job) -> (Reverse<Option<Timestamp>>, (usize, String)) {
         .running
         .as_ref()
         .map(|running| running.started)
-        .or(job.started);
+        .or(job.started)
+        .or(job.requeued_start);
     (Reverse(started), id_order(&job.spec.id))
 }
 
@@ -1520,6 +1521,10 @@ fn cause(end: &Ending<'_>) -> String {
         Outcome::Cancelled => return cancelled_cause(end.cancelled_by),
         Outcome::Deadline => return DEADLINE.into(),
         Outcome::Preempted => return STOPPED_FOR_MEMORY.into(),
+        // A kill at an estimate's limit is recorded with no reason; neither is a machine-wide one.
+        Outcome::ResourceInterrupted if end.started && reason.is_none() => {
+            return "killed for memory; the record does not hold the limit".into();
+        }
         _ => {}
     }
     if let Some(reason) = reason.filter(|_| !end.started) {

@@ -3,6 +3,7 @@ mod sim_support;
 use std::fs;
 
 use airspace_engine::{CallerKind, Engine, EngineError};
+use airspace_host::ExitRecord;
 use airspace_proto::{Guard, Message, Request, Response, StatusDoc, StatusSection, StatusTotals};
 use sim_support::{Sim, control};
 
@@ -172,6 +173,41 @@ fn running_rows_come_newest_first_and_a_page_survives_the_row_it_follows() {
     assert_eq!(
         page(&mut engine, StatusSection::Running, Some("j-0006"), 2).unwrap(),
         (vec!["j-0004".to_owned(), "j-0002".to_owned()], None)
+    );
+}
+
+#[test]
+fn a_running_page_continues_after_a_row_that_went_back_to_the_queue() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    for _ in 0..4 {
+        submit_true(&sim, &mut engine);
+    }
+    let (_, next) = page(&mut engine, StatusSection::Running, None, 2).unwrap();
+    assert_eq!(next.as_deref(), Some("j-0006"));
+
+    let not_launched = ExitRecord {
+        exit_code: None,
+        signal: None,
+        ended_at: sim_support::EPOCH.parse().unwrap(),
+        max_rss_kib: 0,
+        not_launched: true,
+        output_lost: false,
+    };
+    assert!(sim.spawner.finish(1002, not_launched));
+    sim.host.set_start_token(1002, None);
+    sim.tick(&mut engine, 1);
+    assert_eq!(queued_jobs(&engine), ["j-0006"]);
+
+    let rest = (vec!["j-0004".to_owned(), "j-0002".to_owned()], None);
+    assert_eq!(
+        page(&mut engine, StatusSection::Running, next.as_deref(), 2).unwrap(),
+        rest
+    );
+    drop(engine);
+    assert_eq!(
+        page(&mut sim.open(), StatusSection::Running, next.as_deref(), 2).unwrap(),
+        rest
     );
 }
 
