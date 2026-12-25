@@ -373,21 +373,18 @@ impl Engine {
         })
     }
 
-    pub(crate) fn audit(&mut self, op: &str, caller: CallerKind) -> Result<(), EngineError> {
+    /// Records an applied control, unless the entry point that took it records it.
+    pub(crate) fn audit(
+        &mut self,
+        op: &str,
+        target: &RequestId,
+        caller: CallerKind,
+    ) -> Result<(), EngineError> {
         if self.ledger.requester.is_some() {
             return Ok(());
         }
-        self.append(LedgerRecord::Control {
-            ts: self.time.wall,
-            op: op.into(),
-            caller: caller.name().into(),
-            target: None,
-            uid: None,
-            pid: None,
-            client: None,
-            reason: None,
-            result: None,
-        })
+        let info = self.own_caller();
+        self.record_control(op, Some(target.to_string()), caller, info, None)
     }
 
     fn end_time(

@@ -20,7 +20,7 @@ use jiff::Timestamp;
 
 use crate::control::{STARTS_TARGET, profile_source};
 use crate::engine::{count, elapsed};
-use crate::exec::{HookAction, Job, LIMIT_REASON, LOST, LOST_UNPROVEN};
+use crate::exec::{HookAction, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, TIMEOUT};
 use crate::requests::{Gate, RequestState, bad, proto_outcome};
 use crate::{Engine, EngineError};
 
@@ -156,6 +156,7 @@ impl Engine {
                     started: trail.is_some_and(|trail| trail.started.is_some()),
                     exit_code,
                     exit: exit.as_ref(),
+                    run_dir_gone,
                     cancelled_by: cancelled_by.as_deref(),
                     unlaunched: trail.is_some_and(Trail::unlaunched),
                 }),
@@ -1373,12 +1374,13 @@ const FINISH_SHARDS: usize = 20;
 const LOST_MARK: &str = "lost:";
 const NO_EXIT_RECORD: &str = "ended without an exit record";
 const DEADLINE: &str = "past its deadline";
+const TIME_LIMIT: &str = "stopped by airspace at its time limit";
 const STOPPED_FOR_MEMORY: &str = "stopped by airspace for memory";
 /// The status a step stopped at its timeout is recorded with.
 const TIMED_OUT: i32 = 124;
 /// The status of a job whose launch failed.
 const NOT_LAUNCHABLE: i32 = 125;
-/// What the gate says of a memory kill at a limit the job does not state.
+/// What gates recorded by older programs say of a memory kill at an estimate's limit.
 const UNSTATED_LIMIT: &str = "shard hit its memory cap";
 
 /// What the ledger holds about one job.
@@ -1444,7 +1446,7 @@ fn gate_finish(
         Outcome::Failed if failed_jobs > 0 => {
             format!("earlier shard runs that failed: {failed_jobs}")
         }
-        _ => NO_EXIT_RECORD.into(),
+        _ => "the record does not say why".into(),
     };
     finish.started_at = trails
         .values()
@@ -1489,7 +1491,8 @@ fn gate_finish(
                     .filter(|i| i.step == step.step && i.shard == shard.shard)
                     .nth(earlier);
                 if let Some(interruption) = interruption {
-                    finish.cause = interrupted_cause(interruption, finish.cause);
+                    finish.cause =
+                        interrupted_cause(interruption, finish.started_at.is_some(), finish.cause);
                 }
             }
             finish
@@ -1504,6 +1507,7 @@ struct Ending<'a> {
     started: bool,
     exit_code: Option<i32>,
     exit: Option<&'a ExitRecord>,
+    run_dir_gone: bool,
     cancelled_by: Option<&'a str>,
     unlaunched: bool,
 }
@@ -1521,10 +1525,7 @@ fn cause(end: &Ending<'_>) -> String {
         Outcome::Cancelled => return cancelled_cause(end.cancelled_by),
         Outcome::Deadline => return DEADLINE.into(),
         Outcome::Preempted => return STOPPED_FOR_MEMORY.into(),
-        // A kill at an estimate's limit is recorded with no reason; neither is a machine-wide one.
-        Outcome::ResourceInterrupted if end.started && reason.is_none() => {
-            return "killed for memory; the record does not hold the limit".into();
-        }
+        Outcome::Failed if reason == Some(TIMEOUT) => return TIME_LIMIT.into(),
         _ => {}
     }
     if let Some(reason) = reason.filter(|_| !end.started) {
@@ -1544,19 +1545,25 @@ fn cause(end: &Ending<'_>) -> String {
             .and_then(status)
             .is_some_and(|own| own != TIMED_OUT)
     {
-        return "stopped by airspace at its time limit".into();
+        return TIME_LIMIT.into();
     }
     if let Some(signal) = end.exit.and_then(|exit| exit.signal) {
         return format!("killed by {}", signal_name(signal));
     }
-    let ran = matches!(end.outcome, Outcome::Passed | Outcome::Failed)
-        && (end.started || end.exit.is_some());
-    match end.exit.and_then(|exit| exit.exit_code).or(end.exit_code) {
+    if let Some(code) = end.exit.and_then(|exit| exit.exit_code) {
+        return format!("the command exited with code {code}");
+    }
+    let ran = matches!(end.outcome, Outcome::Passed | Outcome::Failed) && end.started;
+    let lost = reason != end.reason || end.outcome == Outcome::Error;
+    match end.exit_code {
         // Only the exit record tells a signal or a time limit from the command's own status.
-        Some(code) if ran && end.exit.is_none() && (code == TIMED_OUT || code > 128) => format!(
+        Some(code) if ran && (code == TIMED_OUT || code > 128) => format!(
             "ended with code {code}; its exit record is gone, so what stopped it is unknown"
         ),
         Some(code) if ran => format!("the command exited with code {code}"),
+        _ if end.run_dir_gone && !lost => {
+            "its exit record is gone, so what stopped it is unknown".into()
+        }
         _ => NO_EXIT_RECORD.into(),
     }
 }
@@ -1568,27 +1575,33 @@ fn cancelled_cause(by: Option<&str>) -> String {
     )
 }
 
-/// The engine opens every memory kill with [`LIMIT_REASON`], also one the job's limit did not
-/// cause; those say the job had not reached it.
 fn memory_cause(detail: &str) -> String {
     let detail = detail.trim();
-    if detail.contains("had not reached its ") {
-        format!("killed for memory: {detail}")
-    } else {
+    let over = detail == UNSTATED_LIMIT
+        || ["its limit was ", "its ceiling was "]
+            .iter()
+            .any(|limit| detail.contains(limit));
+    if over {
         format!("over its memory limit: {detail}")
+    } else {
+        format!("killed for memory: {detail}")
     }
 }
 
-fn interrupted_cause(interruption: &ResourceInterruption, otherwise: String) -> String {
+fn interrupted_cause(
+    interruption: &ResourceInterruption,
+    started: bool,
+    otherwise: String,
+) -> String {
     let detail = &interruption.detail;
-    // With cap retries off, a shard killed for memory is recorded as kind `setup`.
+    // A kill for memory that is not retried can be recorded as kind `setup`.
     if let Some(limit) = detail.strip_prefix(LIMIT_REASON) {
         return memory_cause(limit);
     }
     match interruption.kind.as_str() {
         "memory_cap" | "memory_ceiling" => memory_cause(detail),
         "setup" if detail == UNSTATED_LIMIT => memory_cause(detail),
-        "setup" | "environment" => format!("refused before it started: {detail}"),
+        "setup" | "environment" if !started => format!("refused before it started: {detail}"),
         "pressure" => STOPPED_FOR_MEMORY.into(),
         _ => otherwise,
     }

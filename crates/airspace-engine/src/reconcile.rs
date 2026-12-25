@@ -641,11 +641,10 @@ impl Engine {
         let code = finish.code;
         let outcome = finish.outcome;
         let missing = finish.reason.as_deref() == Some(MISSING_ENV);
-        // Only a step under a ceiling is told why. Told and not queued again, it is not run again.
-        let told = finish
-            .reason
-            .clone()
-            .filter(|told| told.starts_with(LIMIT_REASON));
+        let told = finish.reason.clone();
+        let for_memory = told
+            .as_ref()
+            .is_some_and(|told| told.starts_with(LIMIT_REASON));
         let unproven = finish.reason.as_deref() == Some(LOST_UNPROVEN);
         let was_lost = unproven || [finish.reason.as_deref(), reason].contains(&Some(LOST));
         job.finished = Some(finish);
@@ -681,12 +680,12 @@ impl Engine {
                 (Outcome::ResourceInterrupted, _) => ShardOutcome::Interrupted {
                     kind: match reason {
                         Some("memory_cap") => InterruptKind::MemoryCap,
-                        None if told.is_some() => InterruptKind::MemoryCeiling,
+                        None if for_memory => InterruptKind::MemoryCeiling,
                         _ => InterruptKind::Setup,
                     },
                     detail: told
                         .or_else(|| reason.map(str::to_owned))
-                        .unwrap_or_else(|| "resource setup failed".into()),
+                        .unwrap_or_else(|| "the record does not say why".into()),
                 },
                 _ => ShardOutcome::Failed(code),
             };

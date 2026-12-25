@@ -38,13 +38,15 @@ use crate::engine::{elapsed, millis};
 use crate::requests::{MISSING_ENV, safe_component};
 use crate::{Engine, EngineError, Stdio};
 
-/// Opens the reason of a job with a stated size or a ceiling that was killed for memory.
+/// Opens the reason of a job that was killed for memory.
 pub(crate) const LIMIT_REASON: &str = "memory_cap:";
 /// Opens the reason of such a run that ended unseen while the daemon was down.
 const LOST_REASON: &str = "lost:";
 /// The finish reasons of a lost shard, by which a replay knows whether it may run again.
 pub(crate) const LOST: &str = "lost";
 pub(crate) const LOST_UNPROVEN: &str = "lost_unproven";
+/// The finish reason of a step stopped at its time limit.
+pub(crate) const TIMEOUT: &str = "timeout";
 /// The pause after a launch that did not happen, doubled each time up to the second one.
 const RELAUNCH_MS: u64 = 100;
 const RELAUNCH_MAX_MS: u64 = 30_000;
@@ -324,6 +326,53 @@ fn ceiling_limit(job: &Job) -> Option<(u64, u64)> {
 
 fn limited(job: &Job) -> bool {
     stated_limit(job).is_some() || ceiling_limit(job).is_some()
+}
+
+fn job_noun(job: &Job) -> &'static str {
+    if job.shard.is_some() { "step" } else { "run" }
+}
+
+/// The reason of a memory kill that came before the job reached `limit`, which `cap` bytes set.
+fn short_of_limit(job: &Job, cap: u64, limit: &str) -> Option<String> {
+    let what = job_noun(job);
+    let running = job.running.as_ref()?;
+    let peak = running.peak;
+    let used = if peak > 0 {
+        format!("; it used {} at its peak", readable_size(peak))
+    } else {
+        String::new()
+    };
+    if running.limit_ooms == 0 {
+        return Some(format!(
+            "{LIMIT_REASON} the kernel killed this {what} because the machine, or a cgroup above \
+             the {what}, ran out of memory; the {what} had not reached its {limit}{used}"
+        ));
+    }
+    // The group counts a kill at any limit inside it, such as one the job lowered for itself.
+    // The kernel kills within a charge batch of a limit, well inside this 1/64.
+    (1..cap - cap / 64).contains(&peak).then(|| {
+        format!(
+            "{LIMIT_REASON} the kernel killed this {what} for memory at a lower limit set inside \
+             the {what}; it had not reached its {limit}{used}"
+        )
+    })
+}
+
+fn estimate_kill_reason(job: &Job) -> String {
+    let what = job_noun(job);
+    let Some(cap) = job.cap else {
+        return format!(
+            "{LIMIT_REASON} the kernel killed this {what} for memory; no limit of its own is \
+             recorded"
+        );
+    };
+    let limit = readable_size(cap);
+    short_of_limit(job, cap, &format!("limit of {limit}")).unwrap_or_else(|| {
+        format!(
+            "{LIMIT_REASON} the kernel killed this {what} for memory; its limit was {limit}, set \
+             from its memory estimate"
+        )
+    })
 }
 
 /// `format_size` prints raw bytes for a size that is not round.
@@ -1606,38 +1655,31 @@ impl Engine {
         Some((Outcome::Error, 70, detail))
     }
 
-    fn kill_reason(&self, job: &Job) -> Option<String> {
+    fn kill_reason(&self, job: &Job) -> String {
         if let Some((stated, cap)) = stated_limit(job) {
-            return Some(self.stated_kill_reason(job, stated, cap));
+            self.stated_kill_reason(job, stated, cap)
+        } else if let Some((configured, cap)) = ceiling_limit(job) {
+            self.ceiling_kill_reason(job, configured, cap)
+        } else {
+            estimate_kill_reason(job)
         }
-        ceiling_limit(job).map(|(configured, cap)| self.ceiling_kill_reason(job, configured, cap))
     }
 
     fn ceiling_kill_reason(&self, job: &Job, configured: u64, cap: u64) -> String {
-        let what = if job.shard.is_some() { "step" } else { "run" };
         let ceiling = readable_size(cap);
-        let running = job.running.as_ref();
-        let peak = running.map_or(0, |run| run.peak);
-        let used = if peak > 0 {
-            format!("; it used {} at its peak", readable_size(peak))
+        if let Some(reason) = short_of_limit(job, cap, &format!("ceiling of {ceiling}")) {
+            return reason;
+        }
+        let what = job_noun(job);
+        let peak = job.running.as_ref().map_or(0, |run| run.peak);
+        let peaked = if peak > 0 {
+            format!(
+                "; its memory peaked at {}, swap not counted",
+                readable_size(peak)
+            )
         } else {
             String::new()
         };
-        if running.is_some_and(|run| run.limit_ooms == 0) {
-            return format!(
-                "{LIMIT_REASON} the kernel killed this {what} because the machine, or a cgroup \
-                 above the {what}, ran out of memory; the {what} had not reached its ceiling of \
-                 {ceiling}{used}"
-            );
-        }
-        // The group counts a kill at any limit inside it, such as one the job lowered for itself.
-        // The kernel kills within a charge batch of a limit, well inside this 1/64.
-        if peak < cap - cap / 64 {
-            return format!(
-                "{LIMIT_REASON} the kernel killed this {what} for memory at a lower limit set \
-                 inside the {what}; it had not reached its ceiling of {ceiling}{used}"
-            );
-        }
         let swap = readable_size(CEILING_SWAP);
         let cut = cap < configured;
         let most = if cut {
@@ -1665,9 +1707,7 @@ impl Engine {
         };
         format!(
             "{LIMIT_REASON} the kernel killed this {what} for memory; it states no size, so its \
-             ceiling was {ceiling}{most} plus {swap} of swap; its memory peaked at {}, swap not \
-             counted{advice}",
-            readable_size(peak)
+             ceiling was {ceiling}{most} plus {swap} of swap{peaked}{advice}"
         )
     }
 
@@ -1903,8 +1943,15 @@ impl Engine {
         let told = lost_mark(&shard_outcome)
             .filter(|_| job.shard.is_some())
             .or_else(|| {
+                let cut_short = matches!(
+                    shard_outcome,
+                    ShardOutcome::Interrupted { .. } | ShardOutcome::TimedOut
+                );
                 reason.as_deref().filter(|r| {
-                    *r == MISSING_ENV || r.starts_with(LIMIT_REASON) || r.starts_with(LOST_REASON)
+                    job.shard.is_some() && cut_short
+                        || *r == MISSING_ENV
+                        || r.starts_with(LIMIT_REASON)
+                        || r.starts_with(LOST_REASON)
                 })
             })
             .map(str::to_owned);
@@ -2125,9 +2172,6 @@ impl Engine {
             .filter(|running| running.oom_kills > 0 && !ended_itself && !unproven)
         {
             let reason = self.kill_reason(job);
-            let detail = reason
-                .clone()
-                .unwrap_or_else(|| "shard hit its memory cap".into());
             let retry = retry_allowed(
                 u32::from(job.shard.as_ref().is_some_and(|shard| shard.raise_memory)),
                 &self.deps.config.memory,
@@ -2139,8 +2183,10 @@ impl Engine {
             } else {
                 InterruptKind::Setup
             };
-            let shard = ShardOutcome::Interrupted { kind, detail };
-            let reason = reason.unwrap_or_else(|| "memory_cap".into());
+            let shard = ShardOutcome::Interrupted {
+                kind,
+                detail: reason.clone(),
+            };
             return (Outcome::ResourceInterrupted, 71, shard, Some(reason));
         }
         let Some(exit) = exit else {
@@ -2589,7 +2635,7 @@ fn stop_detail(reason: StopReason) -> &'static str {
         StopReason::Pressure => "pressure",
         StopReason::Cancelled => "cancelled",
         StopReason::Deadline => "deadline",
-        StopReason::Timeout => "timeout",
+        StopReason::Timeout => TIMEOUT,
         StopReason::NotAttached => "not_attached",
     }
 }

@@ -388,7 +388,7 @@ impl Engine {
             return Ok(id);
         }
         let id = self.submit_planned(request, options, None)?;
-        self.audit("serial_prove", caller)?;
+        self.audit("serial_prove", &id, caller)?;
         Ok(id)
     }
 
@@ -1202,10 +1202,10 @@ impl Engine {
     ) -> Result<(), EngineError> {
         self.refresh_time();
         self.check_active(id)?;
-        self.audit("cancel", caller)?;
         self.poll_completed_jobs(id)?;
         self.check_active(id)?;
-        self.cancel_request(id, StopReason::Cancelled)
+        self.cancel_request(id, StopReason::Cancelled)?;
+        self.audit("cancel", id, caller)
     }
 
     pub(crate) fn check_active(&self, id: &RequestId) -> Result<&RequestState, EngineError> {

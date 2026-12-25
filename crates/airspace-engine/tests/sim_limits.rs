@@ -298,7 +298,13 @@ fn without_a_stated_size_a_counted_kill_outranks_the_exit_record() {
     script_events(&sim, &[OWN_LIMIT_KILL]);
     sim.finish(1000, 0);
     sim.tick(&mut engine, 100);
-    assert_eq!(finished(&events), (Outcome::ResourceInterrupted, 71, None));
+    let (outcome, code, reason) = finished(&events);
+    assert_eq!((outcome, code), (Outcome::ResourceInterrupted, 71));
+    let reason = reason.unwrap();
+    assert!(
+        reason.starts_with("memory_cap: the kernel killed this run for memory; its limit was "),
+        "{reason}"
+    );
 }
 
 #[test]
@@ -715,7 +721,13 @@ fn enforce_mode_keeps_an_estimate_limit_tighter_than_the_ceiling() {
     assert_eq!(memory_limits(&sim), [Some(limit(GIB + 512 * MIB))]);
     script_events(&sim, &[OWN_LIMIT_KILL]);
     kill_group(&sim, &mut engine);
-    assert_eq!(finished(&events), (Outcome::ResourceInterrupted, 71, None));
+    assert_eq!(
+        finished(&events),
+        stopped(
+            "memory_cap: the kernel killed this run for memory; its limit was 1.5GiB, set from \
+             its memory estimate"
+        )
+    );
 }
 
 #[test]

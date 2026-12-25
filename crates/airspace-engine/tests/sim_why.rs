@@ -1,6 +1,7 @@
 mod sim_support;
 
 use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 
 use airspace_engine::{CallerInfo, CallerKind, Engine};
 use airspace_host::fake::FakeSpawner;
@@ -752,5 +753,218 @@ fn a_prove_failed_by_an_earlier_run_does_not_say_its_record_is_missing() {
     assert_eq!(
         finish(&mut engine, &id).cause,
         "earlier shard runs that failed: 1"
+    );
+}
+
+fn enforcing(memory: &str) -> Sim {
+    Sim::new(
+        &format!("[memory]\n{memory}\n[enforcement]\nconflicts = []\n[stop]\ngrace = '1s'\n"),
+        Some(CGROUPS),
+    )
+}
+
+fn kill_for_memory(sim: &Sim, pid: u32) {
+    let spawns = sim.spawner.spawns();
+    let spawn = spawns.iter().find(|spawn| spawn.pid == pid).unwrap();
+    let groups = sim.groups.as_ref().unwrap();
+    let leaf = groups
+        .leaf_of(spawn.cgroup_procs.as_ref().unwrap())
+        .unwrap();
+    groups.script_usage(
+        &leaf,
+        [CgroupUsage {
+            events_oom: 1,
+            events_oom_kill: 1,
+            ..CgroupUsage::default()
+        }],
+    );
+    end(sim, pid, None, Some(9));
+}
+
+/// Rewrites the ledger as a program that recorded no finish reason would have left it.
+fn forget_reasons(sim: &Sim) {
+    let mut text = String::new();
+    for mut row in sim.rows("ledger.jsonl") {
+        if row["rec"]["type"] == "job_finished" {
+            row["rec"].as_object_mut().unwrap().remove("reason");
+        }
+        text.push_str(&row.to_string());
+        text.push('\n');
+    }
+    fs::write(sim.state.join("ledger.jsonl"), text).unwrap();
+}
+
+/// `other` keeps the gate open after `unit` has ended.
+const TWO_STEPS: &str = "version = 1\n[steps.unit]\nrun = 'unit'\n[steps.other]\nrun = 'other'\n\
+                         [gates]\ndefault = ['unit', 'other']\n";
+/// 1 GiB of estimate and the 512 MiB of room every limit leaves above it.
+const BY_ESTIMATE: &str = "mode = 'enforce'\nunstated_ceiling = 'off'\nunknown_estimate = '1GiB'\n\
+                           cap_retries = 0";
+
+fn pid_of(sim: &Sim, command: &str) -> u32 {
+    let spawns = sim.spawner.spawns();
+    let spawn = spawns.iter().find(|spawn| spawn.command == command);
+    spawn.unwrap().pid
+}
+
+#[test]
+fn a_shard_with_no_exit_record_names_no_other_cause() {
+    for restart in [false, true] {
+        let sim = enforcing(BY_ESTIMATE);
+        let (engine, id) = gate_of(&sim, ONE_STEP, Guard::Off);
+        let running = (!restart).then_some(engine);
+        let groups = sim.groups.as_ref().unwrap();
+        let leaf = groups.leaves().into_keys().next().unwrap();
+        groups.set_leaf_populated(&leaf, Some(false));
+        assert!(sim.spawner.lose_shim(1000));
+        sim.host.set_start_token(1000, None);
+        let mut engine = running.unwrap_or_else(|| sim.open());
+        for _ in 0..3 {
+            sim.tick(&mut engine, 60_000);
+        }
+        for _ in 0..2 {
+            let shard = finish(&mut engine, &id).shards.remove(0);
+            assert_eq!(
+                (shard.outcome, shard.cause.as_str(), shard.signal),
+                (Outcome::ResourceInterrupted, NO_EXIT, None)
+            );
+            drop(engine);
+            engine = sim.open();
+        }
+    }
+}
+
+#[test]
+fn a_kill_at_an_estimates_limit_names_that_limit() {
+    let sim = enforcing(BY_ESTIMATE);
+    let mut engine = sim.open();
+    sim.tick(&mut engine, 1);
+    let (run, _) = sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    kill_for_memory(&sim, 1000);
+    sim.tick(&mut engine, 100);
+    sim.declaration(TWO_STEPS);
+    let gate = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.tick(&mut engine, 1);
+    kill_for_memory(&sim, pid_of(&sim, "unit"));
+    sim.tick(&mut engine, 100);
+    drop(engine);
+    // The gate is still open, so what its result says of the step comes from the ledger.
+    let mut engine = sim.open();
+    sim.finish(pid_of(&sim, "other"), 0);
+    sim.tick(&mut engine, 100);
+
+    let over = |what: &str| {
+        format!(
+            "over its memory limit: the kernel killed this {what} for memory; its limit was \
+             1.5GiB, set from its memory estimate"
+        )
+    };
+    assert_eq!(finish(&mut engine, &run).cause, over("run"));
+    assert_eq!(finish(&mut engine, &gate).shards[0].cause, over("step"));
+}
+
+#[test]
+fn a_step_that_ended_with_no_recorded_reason_is_told_only_by_its_exit_record() {
+    let sim = enforcing(BY_ESTIMATE);
+    let (mut engine, id) = gate_of(&sim, TWO_STEPS, Guard::Off);
+    kill_for_memory(&sim, pid_of(&sim, "unit"));
+    sim.tick(&mut engine, 100);
+    drop(engine);
+    forget_reasons(&sim);
+    let mut engine = sim.open();
+    sim.finish(pid_of(&sim, "other"), 0);
+    sim.tick(&mut engine, 100);
+
+    assert_eq!(
+        finish(&mut engine, &id).shards[0].cause,
+        "killed by SIGKILL"
+    );
+    fs::remove_dir_all(sim.state.join("runs").join(id.as_str())).unwrap();
+    assert_eq!(
+        finish(&mut engine, &id).shards[0].cause,
+        "its exit record is gone, so what stopped it is unknown"
+    );
+}
+
+#[test]
+fn a_step_stopped_at_its_time_limit_says_so_with_no_exit_record() {
+    let sim = enforcing(BY_ESTIMATE);
+    let (mut engine, id) = gate_of(
+        &sim,
+        "version = 1\n[steps.unit]\nrun = 'true'\ntimeout = '1s'\n[gates]\ndefault = ['unit']\n",
+        Guard::Off,
+    );
+    let groups = sim.groups.clone().unwrap();
+    let leaf = groups.leaves().into_keys().next().unwrap();
+    groups.set_leaf_populated(&leaf, Some(true));
+    assert!(sim.spawner.lose_shim(1000));
+    sim.host.set_start_token(1000, None);
+    sim.tick(&mut engine, 1);
+    sim.tick(&mut engine, 1_000);
+    groups.set_leaf_populated(&leaf, Some(false));
+    sim.tick(&mut engine, 1);
+
+    assert_eq!(
+        finish(&mut engine, &id).shards[0].cause,
+        "stopped by airspace at its time limit"
+    );
+}
+
+#[test]
+fn a_failed_setup_is_still_explained_after_a_restart() {
+    let sim = Sim::new("", None);
+    let (mut engine, id) = gate_of(
+        &sim,
+        "version = 1\n[resources.db]\nsetup = 'make {name}'\n[steps.unit]\nrun = 'unit'\n\
+         uses = ['db']\n[steps.other]\nrun = 'other'\n[gates]\ndefault = ['unit', 'other']\n",
+        Guard::Off,
+    );
+    let spawns = sim.spawner.spawns();
+    let setup = spawns
+        .iter()
+        .find(|spawn| spawn.command.starts_with("make "));
+    end(&sim, setup.unwrap().pid, Some(3), None);
+    sim.tick(&mut engine, 1);
+    drop(engine);
+    let mut engine = sim.open();
+    sim.finish(pid_of(&sim, "other"), 0);
+    sim.tick(&mut engine, 1);
+
+    assert_eq!(
+        finish(&mut engine, &id).shards[0].cause,
+        "refused before it started: setup hook exited 3"
+    );
+}
+
+#[test]
+fn a_cancel_inside_the_calling_process_names_that_process() {
+    let sim = Sim::new("", None);
+    sim.declaration(ONE_STEP);
+    let mut engine = Engine::open(airspace_engine::EngineDeps {
+        in_process: true,
+        ..sim.deps()
+    })
+    .unwrap();
+    let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.tick(&mut engine, 1);
+    engine.cancel(&id).unwrap();
+    end(&sim, 1000, None, Some(15));
+    sim.tick(&mut engine, 1);
+
+    let pid = std::process::id();
+    let rows = sim.rows("ledger.jsonl");
+    let row = rows.iter().find(|row| row["rec"]["type"] == "control");
+    let mut row = row.unwrap()["rec"].clone();
+    row.as_object_mut().unwrap().remove("ts");
+    assert_eq!(
+        row,
+        serde_json::json!({"type": "control", "op": "cancel", "caller": "local",
+            "target": id.to_string(), "uid": fs::metadata("/proc/self").unwrap().uid(), "pid": pid,
+            "client": "aspc", "result": "applied"})
+    );
+    assert_eq!(
+        finish(&mut engine, &id).cause,
+        format!("cancelled by aspc (pid {pid})")
     );
 }
