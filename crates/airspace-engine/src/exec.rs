@@ -1831,9 +1831,20 @@ impl Engine {
     }
 
     fn escalate(&self, running: &mut Running) -> Result<(), EngineError> {
-        let Some(stop) = running.stop.filter(|stop| !stop.killed) else {
+        let Some(stop) = running.stop else {
             return Ok(());
         };
+        if stop.killed {
+            // The command enters the group after the shim starts, so a kill can find it empty.
+            if !running.advisory
+                && !running.watch.shim_lost
+                && let Some((leaf, groups)) = running.leaf.as_ref().zip(self.deps.cgroups.as_ref())
+                && groups.leaf_populated(leaf) != Some(false)
+            {
+                let _ = groups.kill(leaf);
+            }
+            return Ok(());
+        }
         let grace = millis(self.deps.config.stop.grace);
         let killed = if running.watch.shim_lost {
             self.kill_leaf(running)

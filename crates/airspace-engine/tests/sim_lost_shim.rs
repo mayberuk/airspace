@@ -415,6 +415,47 @@ fn stopping_a_job_whose_shim_is_gone_kills_its_group() {
 }
 
 #[test]
+fn a_command_that_enters_its_group_after_a_cancel_is_killed() {
+    let (sim, groups) = sim(CONFIG);
+    let mut engine = sim.open();
+    let (id, events) = sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    let leaf = leaf_of(&sim, 1000);
+    groups.set_leaf_populated(&leaf, Some(false));
+    engine.cancel(id).unwrap();
+    assert_eq!(groups.kills(), [leaf.as_str()]);
+    sim.tick(&mut engine, 1);
+    assert_eq!(groups.kills(), [leaf.as_str()]);
+
+    groups.set_leaf_populated(&leaf, Some(true));
+    sim.tick(&mut engine, 1);
+    assert_eq!(groups.kills(), [leaf.as_str(), leaf.as_str()]);
+    sim.finish(1000, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Cancelled, 130));
+    assert_eq!(sim.spawner.signals(), NO_SIGNALS);
+}
+
+#[test]
+fn a_command_that_enters_its_group_after_its_timeout_is_killed() {
+    let (sim, groups) = sim(CONFIG);
+    let mut engine = sim.open();
+    let (_, events) = start_gate(&sim, &mut engine, ONE_STEP);
+    let leaf = leaf_of(&sim, 1000);
+    groups.set_leaf_populated(&leaf, Some(false));
+    sim.tick(&mut engine, 60_000);
+    assert_eq!(groups.kills(), [leaf.as_str()]);
+
+    groups.set_leaf_populated(&leaf, Some(true));
+    sim.tick(&mut engine, 1);
+    assert_eq!(groups.kills(), [leaf.as_str(), leaf.as_str()]);
+    sim.finish(1000, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Failed, 1));
+    assert_eq!(commands(&sim), ["unit"]);
+}
+
+#[test]
 fn a_stop_sent_before_the_shim_was_lost_is_repeated_through_the_group() {
     let (sim, groups) = sim(ADVISORY);
     let mut engine = sim.open();
