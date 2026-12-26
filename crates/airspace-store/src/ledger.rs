@@ -492,7 +492,14 @@ pub(crate) fn visit_history_records(
 #[derive(Debug)]
 #[must_use = "the state directory is locked only while the guard is held"]
 pub struct StateDirLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for StateDirLock {
+    fn drop(&mut self) {
+        // Closing alone keeps the lock while a child between fork and exec holds a copy of the file.
+        let _ = flock(&self.file, FlockOperation::Unlock);
+    }
 }
 
 pub fn lock_state_dir(state_dir: &Path) -> Result<StateDirLock, StoreError> {
@@ -513,10 +520,24 @@ fn lock(state_dir: &Path, operation: FlockOperation) -> Result<StateDirLock, Sto
         .open(state_dir.join("engine.lock"))?;
     loop {
         match flock(&file, operation) {
-            Ok(()) => return Ok(StateDirLock { _file: file }),
+            Ok(()) => return Ok(StateDirLock { file }),
             Err(Errno::INTR) => {}
             Err(Errno::WOULDBLOCK) => return Err(StoreError::EngineBusy),
             Err(error) => return Err(io::Error::from(error).into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lock_state_dir;
+
+    #[test]
+    fn a_dropped_lock_is_free_while_a_copy_of_its_descriptor_is_open() {
+        let state = tempfile::tempdir().unwrap();
+        let lock = lock_state_dir(state.path()).unwrap();
+        let _inherited = lock.file.try_clone().unwrap();
+        drop(lock);
+        drop(lock_state_dir(state.path()).unwrap());
     }
 }
