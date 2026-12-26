@@ -844,7 +844,9 @@ use_try_shorthand = true
                 assert_eq!(options["path"].as_str(), Some(path.as_str()));
             } else {
                 let options_expected = match (package, name.as_str()) {
-                    ("airspace-engine", "rustix") => "workspace = true\nfeatures = ['event', 'fs']",
+                    ("airspace-engine", "rustix") => {
+                        "workspace = true\nfeatures = ['event', 'fs', 'pipe']"
+                    }
                     ("airspace-host", "rustix") => {
                         r#"workspace = true
 features = ["event", "fs", "mm", "net", "param", "pipe", "process", "rand", "thread", "time"]"#
