@@ -433,15 +433,11 @@ class Checker:
             return
         text = full.read_text(encoding="utf-8", errors="replace")
         for file in pages:
-            url = self.url_of(file)
-            # The home URL is a prefix of every other URL, so the match has to end there.
-            named = any(
-                re.search(re.escape(form) + r"(?![\w/#?%-]|\.\w)", text) for form in (url, url + "index.md")
-            )
+            # The page's address is not enough: other pages link to it.
             copy = file.with_suffix(".md")
             body = copy.read_text(encoding="utf-8", errors="replace").strip() if copy.is_file() else ""
-            if not named and not (body and body in text):
-                self.report(full, f"does not hold {url}")
+            if not body or body not in text:
+                self.report(full, f"does not hold {self.url_of(file)}")
 
     def check_private_paths(self):
         for file in sorted(path for path in self.out.rglob("*") if path.is_file()):
@@ -452,6 +448,8 @@ class Checker:
                 text = data.decode("utf-8")
             except UnicodeDecodeError:
                 continue
+            # Line-break hints inside a path would hide it from the pattern.
+            text = text.replace("<wbr>", "")
             # Template escaping writes "/" as a character reference.
             if file.suffix in (".html", ".xml", ".svg"):
                 text = unescape(text)

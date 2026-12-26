@@ -113,6 +113,20 @@ def fenced(body: str, info: str) -> str:
     return f"{fence}{info}\n{body}\n{fence}"
 
 
+def toml_lines(lines: list[str]):
+    """(number, key, line) for each line that is not a comment, with the key it belongs to."""
+    key = quoted = ""
+    for number, line in enumerate(lines, 1):
+        if not quoted:
+            if line.lstrip().startswith("#"):
+                continue
+            assigned = re.match(r"\s*([\w-]+)\s*=", line)
+            key = assigned[1] if assigned else key
+        yield number, key, line
+        for mark in re.findall(r"\"\"\"|'''", line):
+            quoted = "" if mark == quoted else quoted or mark
+
+
 def anchor(heading: str, used: set[str]) -> str:
     """GitHub's anchor for a heading, so that links written for GitHub work on the site."""
     text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", heading)
@@ -400,11 +414,16 @@ class Stage:
         seen: collections.Counter = collections.Counter()
 
         # TOML parsing drops positions, so the line is found by searching the file again.
-        def report(needle, problem, occurrence=None):
+        def report(needle, problem, occurrence=None, keys=()):
+            if keys:
+                # A whole quoted value: "stat" is also part of "status", and ids repeat across keys.
+                pattern = rf"([\"']){re.escape(needle)}\1"
+            else:
+                pattern = re.escape(needle) + (r"(?![\w-])" if re.search(r"[\w-]$", needle) else "")
             found = [
                 number
-                for number, line in enumerate(lines, 1)
-                if needle in line and not line.lstrip().startswith("# ")
+                for number, key, line in toml_lines(lines)
+                if (not keys or key in keys) and re.search(pattern, line)
             ]
             if occurrence is None:
                 occurrence = seen[needle, problem]
@@ -425,7 +444,10 @@ class Stage:
             return page_text, field(True)
 
         def command(identifier):
-            return self.command(identifier, lambda problem: report(identifier, problem))
+            return self.command(
+                identifier,
+                lambda problem: report(identifier, problem, keys=("command", "commands")),
+            )
 
         def link(value):
             match = re.fullmatch(r"page:([^#]*)(#.*)?", value)
@@ -433,7 +455,10 @@ class Stage:
                 return value, value
             return tuple(
                 self.page_url(
-                    match[1], match[2] or "", copy, lambda problem: report(value, problem, 0)
+                    match[1],
+                    match[2] or "",
+                    copy,
+                    lambda problem: report(value, problem, 0, ("link",)),
                 )
                 for copy in (False, True)
             )
@@ -469,7 +494,7 @@ class Stage:
                 kind = "shot" if self.captures.get(name, {}).get("kind") == "image" else "capture"
                 for in_copy in (False, True):
                     figure = self.figure(
-                        kind, name, in_copy, lambda problem: report(name, problem, 0)
+                        kind, name, in_copy, lambda problem: report(name, problem, 0, ("captures",))
                     )
                     (copy if in_copy else entry["captures"]).append(figure)
             page["sections"].append(entry)

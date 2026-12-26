@@ -60,6 +60,28 @@ class Refusals(unittest.TestCase):
         self.assertEqual([p.name for p in out.iterdir()], ["keep.txt"])
         self.assertEqual((out / "keep.txt").read_text(), "mine")
 
+    def test_folder_holding_only_hidden_entries_is_left_alone(self):
+        out = temporary(self)
+        (out / ".env").write_text("mine")
+        result = run(BUILD, out)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual((out / ".env").read_text(), "mine")
+
+    def test_failed_build_can_be_run_again(self):
+        folder = temporary(self)
+        for label, status in (("Zola fails", 1), ("the finishing step fails", 0)):
+            with self.subTest(label):
+                zola = script(
+                    folder / f"zola-{status}",
+                    '[ "$1" = --version ] && { echo "zola 0.23.6"; exit 0; }\n'
+                    'while [ "$1" != --output-dir ]; do shift; done\n'
+                    f'mkdir -p "$2" && echo partial >"$2/partial.html"\nexit {status}',
+                )
+                out = folder / f"out-{status}"
+                for attempt in (1, 2):
+                    result = run(BUILD, out, env={"ZOLA": str(zola)})
+                    self.assertEqual(result.returncode, 1, f"attempt {attempt}: {result.stderr}")
+
     def test_repository_and_its_parents_are_refused(self):
         for out in (REPO, REPO.parent, pathlib.Path("/"), REPO / "site" / ".."):
             with self.subTest(out=out):
@@ -150,6 +172,32 @@ class Links(html.parser.HTMLParser):
         self.text.append(data)
 
 
+class Marks(html.parser.HTMLParser):
+    """The header's current links, and the classes of the shard pips and of the legend's pips."""
+
+    def __init__(self, text):
+        super().__init__()
+        self.current, self.pips, self.keyed = [], set(), set()
+        self.inside = []
+        self.feed(text)
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        classes = (values.get("class") or "").split()
+        if tag in ("nav", "ul"):
+            self.inside += [name for name in ("site-nav", "legend") if name in classes]
+        if tag == "a" and self.inside == ["site-nav"] and values.get("aria-current"):
+            self.current.append((values["href"], values["aria-current"]))
+        if tag == "use" and values.get("href") == "#pair":
+            self.pips.update(name for name in classes if name in ("queued", "live", "done"))
+        if tag == "rect" and "legend" in self.inside:
+            self.keyed.update(classes)
+
+    def handle_endtag(self, tag):
+        if (tag == "nav" and self.inside == ["site-nav"]) or (tag == "ul" and self.inside == ["legend"]):
+            self.inside = []
+
+
 class WholeSite(unittest.TestCase):
     """A copy of the real tree, with a line added to a document and a token added to a page."""
 
@@ -164,6 +212,7 @@ class WholeSite(unittest.TestCase):
             )
         with (repo / "docs/contract.md").open("a") as document:
             document.write("\nAdded line {{ units }} {% raw %} {# note #}.\n")
+            document.write("\nKept in `/var/lib/airspace-example/nested/settings.toml`.\n")
         with (repo / "site/content/get-started.md").open("a") as source:
             source.write("\n@cmd(run-mem)\n")
         cls.out = repo.parent / "out"
@@ -210,6 +259,36 @@ class WholeSite(unittest.TestCase):
         command = "aspc run --mem 8GiB -- cargo build"
         self.assertIn(command, "".join(self.parse("get-started/index.html").text))
         self.assertIn(f"```sh\n{command}\n```", (self.out / "get-started/index.md").read_text())
+
+    def marks(self, name):
+        return Marks((self.out / name).read_text(encoding="utf-8"))
+
+    def test_header_marks_the_page_or_the_section_holding_it(self):
+        for name, current in (
+            ("how-it-works/index.html", [(f"{BASE}how-it-works/", "page")]),
+            ("reference/index.html", [(f"{BASE}reference/", "page")]),
+            ("reference/contract/index.html", [(f"{BASE}reference/", "true")]),
+            ("gates/index.html", []),
+            ("index.html", []),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.marks(name).current, current)
+
+    def test_every_kind_of_shard_pip_is_in_the_legend(self):
+        marks = self.marks("index.html")
+        self.assertEqual(marks.pips, {"queued", "live", "done"})
+        self.assertLessEqual(marks.pips, marks.keyed)
+
+    def test_long_inline_paths_may_break_after_a_slash(self):
+        self.assertIn(
+            "/<wbr>var/<wbr>lib/<wbr>airspace-example/<wbr>nested/<wbr>settings.toml",
+            (self.out / "reference/contract/index.html").read_text(),
+        )
+
+    def test_command_token_on_the_home_page(self):
+        commands = tomllib.loads((REPO / "site/data/commands.toml").read_text())["command"]
+        run_text = next(entry["run"] for entry in commands if entry["id"] == "gate-unit")
+        self.assertIn(run_text, "".join(self.parse("index.html").text))
 
     def test_preview_url_replaces_the_public_one(self):
         self.assertIn(f"<loc>{BASE}</loc>", (self.out / "sitemap.xml").read_text())

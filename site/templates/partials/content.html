@@ -8,7 +8,7 @@
 {%- endfor %}
 {%- endset %}
 {#- Tables get their own scrolling region, and shell blocks the box and language name that the copy button looks for. #}
-{#- A browser may break a flag after its first hyphen, so hyphenated words in inline code are kept whole when they fit a phone's line. #}
+{#- A browser may break a flag after its first hyphen, so hyphenated words in inline code are kept whole when they fit a phone's line. Longer ones may break after a slash. #}
 {%- set marked %}
 {%- for chunk in body | split(pat="<code>") %}
 {%- if loop.first %}{{ chunk | safe }}
@@ -16,7 +16,7 @@
 {%- for piece in chunk | split(pat="</code>") %}
 {#- Captured output is marked up inside its code element, and splitting it would break its tags. #}
 {%- if loop.first and piece is containing(pat="<") %}{{ piece | safe }}
-{%- elif loop.first %}{% for word in piece | split(pat=" ") %}{% if not loop.first %} {% endif %}{% if word is containing(pat="-") and word | length <= 24 %}<span class="whole">{{ word | safe }}</span>{% else %}{{ word | safe }}{% endif %}{% endfor %}
+{%- elif loop.first %}{% for word in piece | split(pat=" ") %}{% if not loop.first %} {% endif %}{% if word is containing(pat="-") and word | length <= 24 %}<span class="whole">{{ word | safe }}</span>{% elif word | length > 24 %}{{ word | replace(from="/", to="/<wbr>") | safe }}{% else %}{{ word | safe }}{% endif %}{% endfor %}
 {%- else %}</code>{{ piece | safe }}
 {%- endif %}
 {%- endfor %}

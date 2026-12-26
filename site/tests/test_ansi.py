@@ -89,6 +89,7 @@ class ConvertTest(unittest.TestCase):
             ("true colour", "\x1b[38;2;1;2;3m", r"escape sequence '\x1b[38;2;1;2;3m'"),
             ("erase line", "\x1b[2K", r"escape sequence '\x1b[2K'"),
             ("cursor visibility", "\x1b[?25l", r"escape sequence '\x1b[?25l'"),
+            ("private cursor movement", "\x1b[?1A", r"escape sequence '\x1b[?1A'"),
             ("window title", "\x1b]0;t\x07", r"escape sequence '\x1b]'"),
             ("cut off", "\x1b[38;5\n", r"escape sequence '\x1b['"),
             ("backspace", "\x08", r"control character '\x08'"),

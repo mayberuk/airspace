@@ -101,7 +101,7 @@ def site_files():
 </urlset>
 """,
         "llms.txt": f"# airspace\n\n- [Home]({BASE}index.md)\n- [Install]({BASE}get-started/index.md)\n",
-        "llms-full.txt": f"Source: {BASE}\n\nHome text.\n\nSource: {BASE}get-started/\n\nInstall text.\n",
+        "llms-full.txt": f"{BASE}\n\n# airspace\n\n{BASE}get-started/\n\n# Install\n",
         "index.md": "# airspace\n",
         "get-started/index.md": "# Install\n",
     }
@@ -195,6 +195,8 @@ class CheckSiteTests(Sandbox):
             ("stylesheet url", "style.css", "font.woff2", "gone.woff2",
              ["style.css: gone.woff2 points to a missing file"]),
             ("style attribute", started, "<h1>", '<h1 style="background: url(gone.png)">',
+             [f"{started}: gone.png points to a missing file"]),
+            ("style element", started, "<h1>", "<style>h1 { background: url(gone.png) }</style><h1>",
              [f"{started}: gone.png points to a missing file"]),
             ("outside the prefix", started, 'href="../"', 'href="/other/"',
              [f"{started}: /other/ leaves the site's path prefix /airspace/"]),
@@ -375,9 +377,9 @@ class CheckSiteTests(Sandbox):
              [f"llms.txt: does not link {BASE}get-started/"]),
             ("dead llms.txt link", "llms.txt", "# airspace\n", f"# airspace\n[x]({BASE}gone.md)\n",
              [f"llms.txt: {BASE}gone.md points to a missing file"]),
-            ("page not in llms-full.txt", "llms-full.txt", f"Source: {BASE}get-started/\n", "",
-             [f"llms-full.txt: does not hold {BASE}get-started/"]),
-            ("home not in llms-full.txt", "llms-full.txt", f"Source: {BASE}\n", "",
+            ("page only linked from llms-full.txt", "llms-full.txt", "# Install\n",
+             f"[Install]({BASE}get-started/index.md)\n", [f"llms-full.txt: does not hold {BASE}get-started/"]),
+            ("home not in llms-full.txt", "llms-full.txt", "# airspace\n", "",
              [f"llms-full.txt: does not hold {BASE}"]),
         ])
         for name in ("sitemap.xml", "llms.txt", "llms-full.txt"):
@@ -393,9 +395,21 @@ class CheckSiteTests(Sandbox):
                 self.assert_problems(*expected)
                 self.write(name, data)
 
-    def test_llms_full_may_hold_the_markdown_copy_instead_of_its_address(self):
-        self.write("llms-full.txt", "# airspace\n\n# Install\n")
-        self.assert_problems()
+    def test_home_budget_counts_every_way_of_loading(self):
+        cases = [
+            ("icon", "index.html", "</head>", '<link rel="icon" href="big.bin">\n</head>'),
+            ("preload", "index.html", "</head>", '<link rel="preload" href="big.bin" as="fetch">\n</head>'),
+            ("string import", "style.css", "@font-face", '@import "big.bin";\n@font-face'),
+        ]
+        self.write("big.bin", b"x" * 300_000)
+        for label, name, old, new in cases:
+            with self.subTest(label):
+                original = (self.out / name).read_bytes()
+                self.edit(name, old, new)
+                result = self.run_check()
+                self.assertRegex(result.stderr,
+                                 r"^check: index\.html: loads [\d,]+ bytes, over the 300,000 byte budget\n$")
+                self.write(name, original)
 
     def test_byte_budgets(self):
         files = site_files()
@@ -422,11 +436,13 @@ class CheckSiteTests(Sandbox):
 
     def test_private_paths(self):
         cases = [
-            ("home", "index.md", "Logs are in /home/alice/logs.\n", "/home/alice"),
+            ("home", "llms.txt", self.read("llms.txt") + "Logs are in /home/alice/logs.\n", "/home/alice"),
             ("mac", "llms-full.txt", self.read("llms-full.txt") + "`/Users/bob`\n", "/Users/bob"),
             ("root", "style.css", self.read("style.css") + "/* /root/work */\n", "/root/work"),
             ("escaped", "get-started/index.html",
              self.read("get-started/index.html").replace("Home</a>", "&#x2F;home&#x2F;carol</a>"), "/home/carol"),
+            ("broken by line-break hints", "get-started/index.html",
+             self.read("get-started/index.html").replace("Home</a>", "/<wbr>home/<wbr>dave</a>"), "/home/dave"),
         ]
         for label, name, text, found in cases:
             with self.subTest(label):
@@ -434,7 +450,7 @@ class CheckSiteTests(Sandbox):
                 self.write(name, text)
                 self.assert_problems(f"{name}: holds the private path {found}")
                 self.write(name, original)
-        self.write("index.md", "Use /home/<user> or https://example.org/home/page.\n")
+        self.write("llms.txt", self.read("llms.txt") + "Use /home/<user> or https://example.org/home/page.\n")
         self.assert_problems()
 
     def test_no_built_site(self):
@@ -500,6 +516,14 @@ class CheckScriptTests(Sandbox):
         self.assertIn("AssertionError: planted 1", result.stderr)
         self.assertIn("check: get-started/index.html: ../gone/ points to a missing file\n", result.stderr)
         self.assertIn("validator-report\n", result.stdout)
+
+    def test_unit_failure_alone_fails(self):
+        self.installed_validator("exit 0")
+        (self.site / "tests").mkdir()
+        (self.site / "tests/test_planted.py").write_text(
+            "import unittest\nclass Planted(unittest.TestCase):\n    def test_fails(self):\n        self.fail()\n"
+        )
+        self.assertEqual(self.run_script(skip_unit=False).returncode, 1)
 
     def test_html_validate_error_alone_fails(self):
         self.installed_validator("echo validator-report; exit 1")

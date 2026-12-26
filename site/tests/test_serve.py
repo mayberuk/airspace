@@ -34,6 +34,8 @@ class ServeTest(unittest.TestCase):
         for name in ("a.woff2", "a.webp", "a.svg", "a.md", "a.txt", "a.css"):
             (root / name).write_bytes(TEXT)
         os.symlink(base / "secret.txt", root / "leak.txt")
+        (root / "linked").mkdir()
+        os.symlink(base / "secret.txt", root / "linked" / "index.html")
 
         cls.server = subprocess.Popen(
             [sys.executable, "-B", str(SERVE), str(root), "--port", "0", "--prefix", "/airspace/"],
@@ -132,6 +134,7 @@ class ServeTest(unittest.TestCase):
             "/airspace/get-started/../../secret.txt",
             "/airspace/../root-private/secret.txt",
             "/airspace/leak.txt",
+            "/airspace/linked/",
             "/airspace//etc/hostname",
         ):
             with self.subTest(path=path):

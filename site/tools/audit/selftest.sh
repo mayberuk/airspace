@@ -86,7 +86,10 @@ page "$work/public/index.html" https://example.org/airspace/ '' '<h1>Home</h1>'
 expect 2 "$work/public"
 says '^audit: build with AIRSPACE_SITE_URL=http://127.0.0.1:PORT/airspace/ first$'
 
-site "$work/clean" '' '' '' ''
+# The animation runs only where motion is allowed, so it fails unless the preference is emulated.
+site "$work/clean" '@media (prefers-reduced-motion: no-preference) {
+@keyframes pulse { to { opacity: 0.8 } }
+[id=pulse] { animation: pulse 1s infinite } }' '<p id="pulse">Waiting</p>' '' ''
 CHROME_PATH=$work/no-chrome
 export CHROME_PATH
 expect 2 "$work/clean"
@@ -108,11 +111,21 @@ site "$work/broken" \
   '@media (prefers-color-scheme: dark) { [id=faint] { color: rgb(51 51 51) } }
 @media (min-width: 1000px) { [id=long] { white-space: nowrap; font-size: 40px } }' \
   '<p id="faint">Readable only in the light scheme.</p>
-<p id="long">Run agent builds in the measured idle capacity</p>' \
+<p id="long">Run agent builds in the measured idle capacity</p>
+<script>
+if (innerWidth >= 1000) {
+  const picture = document.createElement("img");
+  picture.src = "data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==";
+  picture.width = picture.height = 10;
+  document.querySelector("main").append(picture);
+}
+</script>' \
   '[id=wide] { width: 500px; height: 8px; background: gray }
+@media (prefers-color-scheme: light) { [id=pale] { color: rgb(204 204 204) } }
 @keyframes pulse { to { opacity: 0.8 } }
 [id=pulse] { animation: pulse 1s infinite }' \
   "<div id=\"wide\"></div>
+<p id=\"pale\">Readable only in the dark scheme.</p>
 <p id=\"pulse\">Waiting</p>
 <img src=\"http://localhost:$port/airspace/missing.png\" alt=\"A missing picture\">
 <script>
@@ -121,7 +134,10 @@ console.error('planted console error');
 </script>"
 expect 1 "$work/broken" / get-started/ /airspace/nope/
 says '^audit: /airspace/: dark scheme: low contrast on .*faint'
-silent 'light scheme: low contrast'
+silent 'light scheme: low contrast on .*faint'
+says '^audit: /airspace/get-started/: light scheme: low contrast on .*pale'
+says '^audit: /airspace/: laptop accessibility [0-9]* (needs 95)'
+silent '^audit: /airspace/: phone accessibility'
 says '^audit: /airspace/get-started/: scrolls sideways at 390 pixels, at div#wide'
 silent 'sideways at 768'
 says '^audit: /airspace/: scrolls sideways at 1280 pixels with 200 percent text, at p#long'

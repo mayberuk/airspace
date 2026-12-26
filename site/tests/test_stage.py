@@ -2,12 +2,14 @@
 
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 
 STAGE = pathlib.Path(__file__).resolve().parents[1] / "tools" / "stage.py"
+CLI = pathlib.Path(__file__).resolve().parents[2] / "crates" / "aspc" / "src" / "cli.rs"
 BASE = "https://example.test/site/"
 REPO = "https://forge.test/me/proj"
 
@@ -233,6 +235,8 @@ class Errors(StageCase):
         cases = {
             "@cmd(nope)": "unknown command 'nope'",
             "Run @cmd(nope) now.": "unknown command 'nope'",
+            "A paragraph\nwith @cmd(nope) on its second line.": "unknown command 'nope'",
+            "A paragraph\nwith [x](page:nope) on its second line.": "unknown page 'nope'",
             "@capture(nope)": "unknown capture 'nope'",
             "See @shot(nope) here.": "unknown capture 'nope'",
             "See @capture(queue) here.": "@capture(queue) must be alone on its line",
@@ -248,8 +252,22 @@ class Errors(StageCase):
         for text, problem in cases.items():
             with self.subTest(text):
                 self.put("site/content/gates.md", f"First.\n\n{text}\n")
-                line = 4 if text.startswith("```") else 3
+                line = 4 if text.startswith(("```", "A paragraph")) else 3
                 self.assert_errors(f"site: site/content/gates.md:{line}: {problem}")
+
+    def test_every_aspc_subcommand_counts_as_spelled_out(self):
+        body = re.search(r"pub enum Command \{\n(.*?)\n\}", CLI.read_text(), re.DOTALL)[1]
+        names = [
+            re.sub(r"(?<!^)(?=[A-Z])", "-", variant).lower()
+            for variant in re.findall(r"^    ([A-Z]\w*)", body, re.MULTILINE)
+        ]
+        self.assertGreater(len(names), 20)
+        self.put("site/content/gates.md", "".join(f"Run aspc {name}.\n\n" for name in names))
+        self.assert_errors(*(
+            f"site: site/content/gates.md:{2 * index + 1}: "
+            f"'aspc {name}' is spelled out; write it as @cmd(id)"
+            for index, name in enumerate(names)
+        ))
 
     def test_prose_naming_the_program_is_not_a_command(self):
         self.put("site/content/gates.md", "`aspc` is the client; aspc running locally is fine.\n")
@@ -274,11 +292,20 @@ class Errors(StageCase):
                 'motto = "Motto"', 'motto = "aspc top"', 4,
                 "'aspc top' is spelled out; write it as @cmd(id)",
             ),
+            # Each of these also appears, as part of a longer text, on an earlier line.
+            ('commands = ["install"]', 'commands = ["stat"]', 10, "unknown command 'stat'"),
+            ('motto = "Motto"', 'motto = "[m](page:gat)"', 4, "unknown page 'gat'"),
+            ('commands = ["install"]', '#was ["nope"]\ncommands = ["nope"]', 11, "unknown command 'nope'"),
         ]
         for old, new, line, problem in cases:
             with self.subTest(new):
                 self.put("site/data/home.toml", home.replace(old, new))
                 self.assert_errors(f"site: site/data/home.toml:{line}: {problem}")
+
+    def test_an_unknown_command_that_is_also_a_section_id_names_its_own_line(self):
+        home = FILES["site/data/home.toml"].replace('id = "one"', 'id = "nope"')
+        self.put("site/data/home.toml", home.replace('commands = ["install"]', 'commands = [\n  "nope",\n]'))
+        self.assert_errors("site: site/data/home.toml:11: unknown command 'nope'")
 
     def test_the_same_home_error_twice_is_reported_twice(self):
         home = FILES["site/data/home.toml"].replace('"Motto"', '"@cmd(nope)"')
