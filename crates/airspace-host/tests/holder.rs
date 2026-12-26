@@ -1121,6 +1121,36 @@ fn starting_a_unit_asks_for_exactly_that() {
 }
 
 #[test]
+fn systemctl_is_not_given_the_daemons_notify_socket() {
+    const CHILD: &str = "AIRSPACE_NOTIFY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "systemctl_is_not_given_the_daemons_notify_socket",
+                "--exact",
+            ])
+            .env(CHILD, "1")
+            .env("NOTIFY_SOCKET", "/nonexistent/notify")
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && printed.contains("1 passed"),
+            "{printed}"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let seen = dir.path().join("seen");
+    let script = format!(
+        "printf %s \"${{NOTIFY_SOCKET-unset}}\" > '{}'\n",
+        seen.display()
+    );
+    systemctl(dir.path(), &script, HANG).start(HOLDER).unwrap();
+    assert_eq!(fs::read_to_string(&seen).unwrap(), "unset");
+}
+
+#[test]
 fn the_default_manager_is_an_absolute_path_with_two_seconds_to_answer() {
     let shown = format!("{:?}", Systemctl::default());
     assert!(shown.contains("\"/usr/bin/systemctl\""), "{shown}");

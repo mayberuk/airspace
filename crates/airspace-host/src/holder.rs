@@ -142,6 +142,7 @@ impl Systemctl {
             .arg("--user")
             .args(args)
             .env("LC_ALL", "C")
+            .env_remove("NOTIFY_SOCKET")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

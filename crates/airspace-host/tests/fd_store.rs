@@ -216,6 +216,38 @@ fn a_listed_file_is_stored_after_the_barrier_and_the_table() {
 }
 
 #[test]
+fn systemd_analyze_is_not_given_the_daemons_notify_socket() {
+    if std::env::var_os("AIRSPACE_NOTIFY_CHILD").is_none() {
+        let _one = lock(&ONE_TOOL);
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "systemd_analyze_is_not_given_the_daemons_notify_socket",
+                "--exact",
+            ])
+            .env("AIRSPACE_NOTIFY_CHILD", "1")
+            .env("NOTIFY_SOCKET", "/nonexistent/notify")
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && printed.contains("1 passed"),
+            "{printed}"
+        );
+        return;
+    }
+    let manager = Manager::start();
+    let (file, inode) = a_file();
+    manager.table(&table(&[("inputs-1", inode)]));
+    manager.tool("printf %s \"${NOTIFY_SOCKET-unset}\" >\"$dir/seen\"\ncat \"$dir/table\"");
+    manager
+        .store(8)
+        .store("inputs-1", file.as_fd(), inode)
+        .unwrap();
+    let seen = fs::read_to_string(manager.dir.path().join("seen")).unwrap();
+    assert_eq!(seen, "unset");
+}
+
+#[test]
 fn a_file_missing_from_the_table_is_full_only_at_capacity() {
     let manager = Manager::start();
     let (file, inode) = a_file();

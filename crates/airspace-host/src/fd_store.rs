@@ -187,6 +187,7 @@ impl FdStore {
             .env("SYSTEMD_COLORS", "0")
             // It would cut the columns to fit.
             .env_remove("COLUMNS")
+            .env_remove("NOTIFY_SOCKET")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
