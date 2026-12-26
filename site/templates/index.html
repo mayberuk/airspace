@@ -1,32 +1,30 @@
 {% extends "base.html" %}
 {% block page_id %}{{ section.extra.id }}{% endblock %}
+{% block main_class %}home{% endblock %}
 {% block main %}
 {%- set home = load_data(path="data/home.json") %}
+{%- set lede = home.hero.lede | split(pat="\n\n") %}
+<div class="hero wrap">
 <h1>{{ home.hero.title | markdown(inline=true) | safe }}</h1>
-{{ home.hero.lede | markdown | safe }}
-{{ home.hero.motto | markdown | safe }}
-<pre><code>{{ home.hero.command }}</code></pre>
-{% for part in home.sections %}
-<section id="{{ part.id }}">
-<h2>{{ part.title | markdown(inline=true) | safe }}</h2>
-{{ part.body | markdown | safe }}
-{% for item in part.items %}
-<h3>{% if item.link %}<a href="{{ item.link }}">{{ item.title | markdown(inline=true) | safe }}</a>{% else %}{{ item.title | markdown(inline=true) | safe }}{% endif %}</h3>
-{{ item.body | markdown | safe }}
-{% endfor %}
-{% for command in part.commands %}<pre><code>{{ command }}</code></pre>
-{% endfor %}
-{% for figure in part.captures %}{{ figure | safe }}
-{% endfor %}
-</section>
-{% endfor %}
+<div class="pitch">
+<div class="lede">{{ lede[0] | markdown | safe }}</div>
+<div class="command"><pre><code>{{ home.hero.command }}</code></pre></div>
+<div class="needs">{% for part in lede %}{% if not loop.first %}{{ part | markdown | safe }}{% endif %}{% endfor %}</div>
+<div class="motto">{% include "partials/mark.html" %}{{ home.hero.motto | markdown | safe }}</div>
+</div>
+{% include "partials/scope.html" %}
+</div>
+{% for part in home.sections %}{% if part.id != "install" %}{% include "partials/section.html" %}{% endif %}{% endfor %}
 {% if home.faq %}
-<section id="questions">
-<h2>Questions</h2>
-{% for faq in home.faq %}
+<section id="questions" class="wrap">
+<div class="intro"><h2>Questions</h2></div>
+<div class="questions">
+{% for faq in home.faq %}<div>
 <h3>{{ faq.question | markdown(inline=true) | safe }}</h3>
 {{ faq.answer | markdown | safe }}
-{% endfor %}
+</div>
+{% endfor %}</div>
 </section>
 {% endif %}
+{% for part in home.sections %}{% if part.id == "install" %}{% include "partials/section.html" %}{% endif %}{% endfor %}
 {% endblock %}

@@ -1,23 +1,178 @@
 [hero]
-title = "Run agent builds and tests on your machine's idle cores"
-lede = "airspace is a standalone, unprivileged Linux scheduler. It runs builds and tests as graphs of shards on the host's measured idle capacity, and records each wait with its reason."
-motto = "Nothing waits while a core sits idle."
-command = "status"
+title = "Run parallel coding agents without every test suite starting at once"
+lede = """
+airspace is a Linux scheduler that puts builds and tests on the cores that are idle, and says why anything waits.
+
+Linux with systemd 254 or later. [Read the script first](page:get-started#install)"""
+motto = "The goal: nothing waits while a core sits idle."
+command = "install"
 
 [[section]]
-id = "see-why"
-title = "See what is running and why something waits"
-body = "Ask for the host, the active profile and the queue, or why one entry is waiting."
-commands = ["status", "queue", "why"]
+id = "problems"
+title = "Three problems it is built for"
+body = ""
+
+[[section.item]]
+title = "Several agents start their test suites at once, and the machine stops responding"
+body = """
+airspace puts the jobs you send it in one queue. Each job starts when enough processor threads are measured idle, and at least one thread is left out for you.
+
+Two memory limits apply by default, each to a single job: the size you state with `--mem`, or a 36 GiB ceiling when you state none. They need control group (cgroup) enforcement, and they do not add up across jobs. Decisions for the whole machine start in record-only mode: airspace writes down what it would pause or stop, and does neither until you turn enforcement on.
+
+[Set memory limits](page:memory)"""
+
+[[section.item]]
+title = "The full test run takes too long"
+body = """
+List your test files in `airspace.toml` and airspace splits them into shards, which run side by side on idle threads. It uses the times of past runs to divide the work.
+
+[Split a test suite](page:gates)"""
+
+[[section.item]]
+title = "Tests fail under load and pass when run alone"
+body = """
+When a shard fails, airspace runs its test files again, each one alone. A file that then passes no longer fails the run. It is proposed for a serial lane, with the evidence, because it may still be a real race in your code.
+
+[Find load-only failures](page:troubleshooting)"""
+
+[[section]]
+id = "reasons"
+title = "Every wait has a reason"
+body = """
+Ask @cmd(status) and each waiting job names what it needs. Below, one shard waits for a database that another shard is using.
+
+@cmd(why) prints the full record for one job. These are the reasons you will meet most, and [the reference lists them all](page:contract#wait-reasons)."""
+captures = ["status"]
+
+[[section.item]]
+title = "`cpu`"
+body = "Fewer threads are idle than the job needs."
+
+[[section.item]]
+title = "`resource:database`"
+body = "The database, or another resource you named, is in use."
+
+[[section.item]]
+title = "`profile`"
+body = "The active profile limits what airspace may use."
+
+[[section.item]]
+title = "`hold`"
+body = "You asked airspace to hold new starts."
+
+[[section.item]]
+title = "`gate_limit`"
+body = "The gate has reached the thread limit you set for it."
+
+[[section]]
+id = "gates"
+title = "How a gate runs"
+body = "A gate is a named set of checks, such as a type check and the unit tests. You list its steps in `airspace.toml` and run it with one command, such as @cmd(gate-unit)."
+captures = ["guard"]
+
+[[section.item]]
+title = "Split the files"
+body = "The test files of a step are divided into shards."
+
+[[section.item]]
+title = "Run beside other work"
+body = "Each shard starts when enough threads are idle, next to whatever else is running."
+
+[[section.item]]
+title = "Re-run a failure alone"
+body = "The files of a failed shard run again, one by one. A file that passes alone does not fail the gate."
+
+[[section.item]]
+title = "Keep a serial lane"
+body = "Files that cannot run beside others wait until the other shards of the gate have finished."
+
+[[section]]
+id = "dashboard"
+title = "See the whole machine"
+body = "The dashboard shows what runs, what waits and which threads are free. Everything you can change there, you can also change from the command line. It listens on `127.0.0.1` by default. [Open the dashboard from another device](page:dashboard)"
+captures = ["now", "now-phone"]
+
+[[section]]
+id = "agents"
+title = "Use it with your agents"
+body = "Agents and people share one queue. [Set up your agent](page:agents)"
+
+[[section.item]]
+title = "Claude Code"
+body = """
+The plugin sends heavy commands, such as `cargo test` and `npm run build`, through airspace before they run. Your normal permission checks still apply.
+
+@cmd(claude-marketplace)
+
+@cmd(claude-plugin)"""
+
+[[section.item]]
+title = "Model Context Protocol (MCP) clients"
+body = """
+@cmd(mcp) is an MCP server. Add it to Claude Code or Codex:
+
+@cmd(claude-mcp)
+
+@cmd(codex-mcp)"""
+
+[[section.item]]
+title = "Any agent with a shell"
+body = """
+Tell the agent to put airspace in front of a command. The job runs in the same folder with the same environment, and exits with the command's own status.
+
+@cmd(run-test)"""
+
+[[section]]
+id = "before-you-install"
+title = "Before you install"
+body = "What airspace does not do, and what it asks of you."
+
+[[section.item]]
+title = "Linux only"
+body = "It does not run on macOS or Windows."
+
+[[section.item]]
+title = "systemd 254 or later"
+body = "airspace runs as two systemd user services."
+
+[[section.item]]
+title = "One machine"
+body = "It does not send work to other machines."
+
+[[section.item]]
+title = "Memory decisions are record-only at first"
+body = "Limits on single jobs apply where cgroup enforcement is available. Pausing or stopping work to protect the whole machine is off until you run @cmd(memory-enforce)."
+
+[[section.item]]
+title = "Splitting takes some setup"
+body = "It needs an `airspace.toml`, and tests that can run side by side. Without that file, a gate runs the command you give it as one job."
 
 [[faq]]
-question = "Does airspace need a daemon?"
-answer = "The daemon, `airspaced`, does the scheduling. Without it, a gate still runs inside `aspc` with advisory enforcement, and a single run starts directly and unmanaged, with a one-line note."
+question = "How is this different from a lock or a worker cap?"
+answer = "A lock runs one job and leaves the other cores idle. A worker cap is a fixed number for one tool, which does not know what else is running. airspace measures the whole machine, starts what fits and records a reason for each wait. [Compare the options](page:compare)"
 
 [[faq]]
-question = "Which systems does airspace run on?"
-answer = "Linux. It runs as two systemd user units and needs systemd 254 or later."
+question = "Do I have to change my repository?"
+answer = "Not to queue a command: @cmd(run-test) works in any folder. To split a test suite into shards you add an `airspace.toml` that lists the steps and test files."
 
 [[faq]]
-question = "Does airspace send anything over the network?"
-answer = "The command-line client talks to the daemon over a Unix socket that only your user can use. The dashboard listens on `127.0.0.1` by default, and access from your local network is off until you set it."
+question = "Does it need root?"
+answer = "No. It runs as your own user, in two systemd user services."
+
+[[faq]]
+question = "Does it work without the daemon?"
+answer = "In part: a gate still runs inside `aspc`, but its limits are advisory. A single job starts directly and unmanaged, and prints a note that says so. Add `--no-local` to refuse instead."
+
+[[faq]]
+question = "Can it stop my machine from running out of memory?"
+answer = "It does not promise that. The default limits cover one job at a time, so two large jobs can together use more than the machine has. With memory enforcement on, airspace also holds a job that does not fit, pauses new starts under memory pressure and can stop a job it started."
+
+[[faq]]
+question = "What does it send over the network?"
+answer = "The command-line client talks to the daemon over a Unix socket that only your user can use. The dashboard listens on `127.0.0.1` by default, and access from your local network is off until you set it. The commands you run can use the network as they always do."
+
+[[section]]
+id = "install"
+title = "Try it on your next test run"
+body = "The [Get started](page:get-started) page takes you from the install to a first job."
+commands = ["install"]

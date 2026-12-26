@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>airspace social card</title>
+<link rel="stylesheet" href="../static/css/tokens.css">
+<style>
+@font-face { font-family: "Inter"; src: url("../../crates/airspace-web/assets/fonts/inter-latin.woff2") format("woff2"); font-weight: 100 900; }
+body { margin: 0; width: 1200px; height: 630px; overflow: hidden; background: var(--ground); color: var(--ink); font-family: var(--sans); display: grid; grid-template-columns: 1fr 500px; }
+.copy { display: flex; flex-direction: column; justify-content: space-between; padding: 64px 0 64px 68px; }
+.brand { display: flex; align-items: center; gap: 16px; font-size: 36px; font-weight: 600; letter-spacing: -.02em; }
+.brand img { width: 52px; height: 52px; }
+h1 { margin: 0; font-size: 66px; line-height: 1.05; font-weight: 600; letter-spacing: -.034em; text-wrap: balance; }
+p { margin: 0; font-size: 25px; color: var(--ink-2); }
+svg { width: 430px; height: 430px; place-self: center; overflow: visible; }
+.idle { fill: var(--idle); }
+.other { fill: var(--mark-other); }
+.live { fill: var(--run); }
+.done { fill: var(--mark-pass); }
+circle { fill: none; stroke: var(--idle); stroke-width: 7; }
+.memory { stroke: var(--cushion); stroke-dasharray: 48 100; }
+text { fill: var(--ink); font-size: 30px; font-weight: 600; letter-spacing: -.02em; font-variant-numeric: tabular-nums; text-anchor: middle; }
+.unit { fill: var(--ink-3); font-size: 12px; font-weight: 400; letter-spacing: 0; }
+</style>
+</head>
+<body>
+<div class="copy">
+<div class="brand"><img src="../../packaging/icons/airspace-128.svg" alt="">airspace</div>
+<h1>Run parallel coding agents without every test suite starting at once</h1>
+<p>A Linux scheduler for builds and tests</p>
+</div>
+<svg viewBox="0 0 200 200">
+<defs><path id="seg" d="M101.77 8.02A92 92 0 0 1 116.21 9.44L113.39 25.19A76 76 0 0 0 101.46 24.01Z"/></defs>
+<g id="ring"></g>
+<circle cx="100" cy="100" r="62"/>
+<circle class="memory" cx="100" cy="100" r="62" pathLength="100" transform="rotate(-90 100 100)"/>
+<text x="100" y="104">17</text>
+<text class="unit" x="100" y="124">free</text>
+</svg>
+<script>
+// The same segments as the still frame in site/templates/partials/scope.html.
+const states = { done: [25], live: [27, 29, 1, 3, 6], other: [0, 4, 8, 9, 12, 13, 17, 21, 26, 30] };
+document.getElementById("ring").innerHTML = Array.from({ length: 32 }, (_, i) => {
+  const state = Object.keys(states).find((name) => states[name].includes(i)) ?? "idle";
+  return `<use class="${state}" href="#seg" transform="rotate(${i * 11.25} 100 100)"/>`;
+}).join("");
+</script>
+</body>
+</html>

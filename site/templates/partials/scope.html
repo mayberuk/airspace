@@ -1,0 +1,73 @@
+{#- Each shard leaves the strip, follows its track and lands on `segment`. The times are percentages
+    of the cycle; `count` in the centre moves at the same moments, so change them together. -#}
+{%- set shards = [
+    {"segment": 25, "track": "M50 33C50 67 21.8 145.1 69.6 159.6", "leave": 14, "land": 27, "done": 55},
+    {"segment": 27, "track": "M90 33C90 67 46.4 99 85.1 130.7", "leave": 18, "land": 31, "done": 63},
+    {"segment": 29, "track": "M130 33C130 67 86.8 65.8 110.4 109.9", "leave": 22, "land": 35, "done": 58},
+    {"segment": 1, "track": "M170 33C170 67 188.9 55.8 174.4 103.6", "leave": 26, "land": 39, "done": 67},
+    {"segment": 3, "track": "M210 33C210 67 235 80.4 203.3 119.1", "leave": 30, "land": 43, "done": 61},
+    {"segment": 6, "track": "M250 33C250 67 278.2 145.1 230.4 159.6", "leave": 34, "land": 47, "done": 70}
+] -%}
+{%- set count = [
+    {"at": 27, "row": 1}, {"at": 31, "row": 2}, {"at": 35, "row": 3}, {"at": 39, "row": 4}, {"at": 43, "row": 5}, {"at": 47, "row": 6},
+    {"at": 55, "row": 5}, {"at": 58, "row": 4}, {"at": 61, "row": 3}, {"at": 63, "row": 2}, {"at": 67, "row": 1}, {"at": 70, "row": 0}
+] -%}
+{%- set busy = [0, 4, 8, 9, 12, 13, 17, 21, 26, 30] -%}
+<figure class="scope">
+<svg class="scope-art" viewBox="16 0 268 278" role="img" aria-labelledby="scope-title scope-text">
+<title id="scope-title">Shards of a test gate filling idle processor threads</title>
+<desc id="scope-text">A ring of 32 segments, one for each processor thread. 10 are busy with other work. A gate of 12 test files splits into 6 shards, and each shard lands on an idle segment, which turns green while it runs and pale green when it passes. The number of free threads in the centre falls and rises with them.</desc>
+<defs>
+<path id="seg" d="M101.77 8.02A92 92 0 0 1 116.21 9.44L113.39 25.19A76 76 0 0 0 101.46 24.01Z"/>
+<g id="pair"><rect x="-13.5" y="-4" width="12" height="8" rx="2"/><rect x="1.5" y="-4" width="12" height="8" rx="2"/></g>
+<clipPath id="count-window"><rect x="60" y="79" width="80" height="30"/></clipPath>
+</defs>
+<style>
+@media (prefers-reduced-motion: no-preference) {
+@supports (offset-path: path("M0 0L1 1")) {
+{%- for shard in shards %}
+{%- set k = loop.index0 %}
+.shard-{{ k }} { offset-path: path("{{ shard.track }}"); animation-name: fly-{{ k }}; }
+.track-{{ k }} { animation-name: track-{{ k }}; }
+.pair-{{ k }} { animation-name: part-{{ k }}; }
+.live-{{ k }} { animation-name: live-{{ k }}; }
+.done-{{ k }} { animation-name: done-{{ k }}; }
+@keyframes fly-{{ k }} { 0%, {{ shard.leave - 1 }}% { offset-distance: 0%; transform: scale(1); opacity: 0; } {{ shard.leave }}% { offset-distance: 0%; transform: scale(1); opacity: 1; animation-timing-function: cubic-bezier(.5, 0, .3, 1); } {{ shard.land }}% { offset-distance: 100%; transform: scale(.5); opacity: 1; } {{ shard.land + 1 }}%, 100% { offset-distance: 100%; transform: scale(.5); opacity: 0; } }
+@keyframes track-{{ k }} { 0%, {{ shard.leave }}% { stroke-dashoffset: 1; opacity: 1; animation-timing-function: cubic-bezier(.5, 0, .3, 1); } {{ shard.land }}%, {{ shard.done }}% { stroke-dashoffset: 0; opacity: 1; } {{ shard.done + 3 }}%, 100% { stroke-dashoffset: 0; opacity: 0; } }
+@keyframes part-{{ k }} { 0%, 5%, 100% { transform: translateX({{ 25 - 10 * k }}px); } 13%, 96% { transform: none; } }
+@keyframes live-{{ k }} { 0%, {{ shard.land - 1 }}% { opacity: 0; } {{ shard.land + 1 }}%, {{ shard.done + 1 }}% { opacity: 1; } {{ shard.done + 2 }}%, 100% { opacity: 0; } }
+@keyframes done-{{ k }} { 0%, {{ shard.done }}% { opacity: 0; } {{ shard.done + 1 }}%, 95% { opacity: 1; } 98%, 100% { opacity: 0; } }
+{%- endfor %}
+@keyframes count { 0% { transform: none; }{% for step in count %}{% if loop.first %}{% set from = 0 %}{% else %}{% set from = count[loop.index0 - 1].row %}{% endif %} {{ step.at }}% { transform: translateY({{ from * -30 }}px); } {{ step.at + 1 }}% { transform: translateY({{ step.row * -30 }}px); }{% endfor %} 100% { transform: none; } }
+}
+}
+</style>
+<g class="gate">
+<text class="gate-name" x="36.5" y="9">orders-api <tspan>unit tests</tspan></text>
+<text class="state state-queued" x="263.5" y="9" text-anchor="end">queued</text>
+<text class="state state-running" x="263.5" y="9" text-anchor="end">running</text>
+<text class="state state-passed" x="263.5" y="9" text-anchor="end">passed</text>
+</g>
+{% for shard in shards %}<path class="track track-{{ loop.index0 }}" d="{{ shard.track }}" pathLength="1"/>
+{% endfor %}{% for shard in shards %}<g transform="translate({{ 50 + 40 * loop.index0 }} 22)"><g class="pair pair-{{ loop.index0 }}"><use class="queued" href="#pair"/><use class="live live-{{ loop.index0 }}" href="#pair"/><use class="done done-{{ loop.index0 }}" href="#pair"/></g></g>
+{% endfor %}<g transform="translate(50 84)">
+<circle class="ping" cx="100" cy="100" r="93"/>
+{% for i in range(end=32) %}<use class="{% if i in busy %}other{% else %}idle{% endif %}" href="#seg"{% if i %} transform="rotate({{ i * 11.25 }} 100 100)"{% endif %}/>
+{% endfor %}{% for shard in shards %}<g transform="rotate({{ shard.segment * 11.25 }} 100 100)"><use class="live live-{{ loop.index0 }}" href="#seg"/><use class="done done-{{ loop.index0 }}" href="#seg"/></g>
+{% endfor %}<circle class="arc-track" cx="100" cy="100" r="62"/>
+<circle class="memory" cx="100" cy="100" r="62" pathLength="100" transform="rotate(-90 100 100)"/>
+<g clip-path="url(#count-window)"><g class="count" text-anchor="middle">{% for n in [22, 21, 20, 19, 18, 17, 16] %}<text x="100" y="{{ 104 + 30 * loop.index0 }}">{{ n }}</text>{% endfor %}</g></g>
+<text class="unit" x="100" y="124" text-anchor="middle">free</text>
+</g>
+{% for shard in shards %}<use class="shard shard-{{ loop.index0 }}" href="#pair"/>
+{% endfor %}</svg>
+<ul class="legend">
+<li class="only-moving"><svg viewBox="-1 -1 14 10" aria-hidden="true"><rect class="queued" width="12" height="8" rx="2"/></svg>Test file, queued</li>
+<li><svg viewBox="91 7 18 18" aria-hidden="true"><use class="live" href="#seg" transform="rotate(-5.625 100 100)"/></svg>Shard running</li>
+<li><svg viewBox="91 7 18 18" aria-hidden="true"><use class="done" href="#seg" transform="rotate(-5.625 100 100)"/></svg>Shard passed</li>
+<li><svg viewBox="91 7 18 18" aria-hidden="true"><use class="other" href="#seg" transform="rotate(-5.625 100 100)"/></svg>Busy with other work</li>
+<li><svg viewBox="91 7 18 18" aria-hidden="true"><use class="idle" href="#seg" transform="rotate(-5.625 100 100)"/></svg>Idle thread</li>
+<li><svg viewBox="85 31 30 14" aria-hidden="true"><path class="memory" d="M86 39.6A62 62 0 0 1 114 39.6"/></svg>Memory in use</li>
+</ul>
+<figcaption>Illustration of one gate on a 32-thread machine. <label class="pause"><input type="checkbox">Pause</label></figcaption>
+</figure>

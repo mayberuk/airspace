@@ -1,23 +1,40 @@
 {%- set site = load_data(path="data/site.json") -%}
+{%- set current = page or section or {"path": ""} -%}
 <!DOCTYPE html>
 <html lang="en">
 <head>
 {% include "head.html" %}
 </head>
 <body data-page="{% block page_id %}{% endblock %}">
-<a href="#main">Skip to content</a>
-<header>
-<nav aria-label="Main">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+<div class="wrap">
+<a class="brand" href="{{ config.base_url }}">{% include "partials/mark.html" %}airspace</a>
+<nav class="site-nav" aria-label="Main">
 <ul>
-{% for item in site.pages %}<li><a href="{{ item.url }}">{{ item.nav }}</a></li>
-{% endfor %}</ul>
+{% for item in site.pages %}{% if item.id in ["get-started", "how-it-works", "agents", "compare", "reference"] %}<li><a href="{{ item.url }}"{% if item.path == current.path %} aria-current="page"{% endif %}>{{ item.nav }}</a></li>
+{% endif %}{% endfor %}</ul>
 </nav>
+<a class="repo" href="{{ config.extra.repo }}"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>GitHub</a>
+</div>
 </header>
-<main id="main">
+<main id="main" class="{% block main_class %}wrap doc{% endblock %}">
 {% block main %}{% endblock %}
 </main>
-<footer>
-<p><a href="{{ config.extra.repo }}">Source code</a>, under the <a href="https://www.gnu.org/licenses/agpl-3.0.html">GNU Affero General Public License</a>.</p>
+<footer class="site-footer">
+<div class="wrap">
+<div>
+<a class="brand" href="{{ config.base_url }}">{% include "partials/mark.html" %}airspace</a>
+<p>Free software under the <a href="https://www.gnu.org/licenses/agpl-3.0.html">GNU Affero General Public License</a>.</p>
+</div>
+<nav aria-label="All pages">
+<ul>
+{% for item in site.pages %}{% if item.id != "home" %}<li><a href="{{ item.url }}">{{ item.nav }}</a></li>
+{% endif %}{% endfor %}<li><a href="{{ config.extra.repo }}">Source code</a></li>
+<li><a href="{{ config.base_url }}llms.txt">llms.txt for agents</a></li>
+</ul>
+</nav>
+</div>
 </footer>
 </body>
 </html>

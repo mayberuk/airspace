@@ -50,3 +50,62 @@ Tokens inside code are left as written. Writing out an `aspc` subcommand in `con
 
 Highlighted code uses classes; the build writes `giallo-light.css` and `giallo-dark.css`, which no
 template links yet.
+
+## Styles
+
+Plain files with no build step: `static/css/tokens.css` holds every colour and size, `site.css` the
+styles all pages share, and `home.css` the home page. The one script, `static/js/copy.js`, adds copy
+buttons to commands. Pages are complete without it. The browser's `theme-color` in
+`templates/head.html` repeats the two surface colours, because a meta tag cannot read a token.
+
+`templates/partials/scope.html` draws the home page's illustration and holds its geometry and timing.
+Without an animation it is a complete still frame, which readers who prefer reduced motion get.
+
+`social/card.html` is the source of `static/social.png`. After changing it, take it again from the
+repository root:
+
+```sh
+node site/captures/shot.mjs --url "file://$PWD/site/social/card.html" \
+  --size 1200x630 --scale 1 --type png --out site/static/social.png
+```
+
+## Differences from DESIGN.md
+
+`DESIGN.md` describes the dashboard. The site follows it, with these additions.
+
+**Light theme.** The site follows the reader's system setting and has no switch.
+
+| Token | Light | Token | Light |
+| --- | --- | --- | --- |
+| ground | `#EEF3EC` | sage | `#3E6B50` |
+| surface | `#F7FAF5` | sage-ink | `#F7FAF5` |
+| raised | `#E3EBE1` | run | `#2C6E3A` |
+| well | `#E6EDE4` | pass | `#3A6B36` |
+| line | `#D3DDD1` | wait | `#7A5600` |
+| line-2 | `#B5C4B5` | pre | `#8A4B1C` |
+| ink | `#1E3326` | fail | `#A03A32` |
+| ink-2 | `#3F5647` | cushion | `#22655E` |
+| ink-3 | `#53695A` | idle | `#CFDACD` |
+| log-dim | `#5A6E60` | | |
+
+**Two fills for marks.** `mark-other` is work that is not the gate in the drawing: `#4C7A4A` dark,
+`#86A98A` light. `mark-pass` is a passed mark: the pass colour in dark, and `#B7DDAE` with a pass
+outline in light, where the text greens for running and passed look the same as areas.
+
+**A reading scale.** The dashboard's sizes suit dense rows. The site uses the same two families.
+
+| Role | Size | Weight | Line height |
+| --- | --- | --- | --- |
+| Home headline | 34 to 56 px | 600, -0.032em | 1.06 |
+| Section heading | 26 to 34 px | 600, -0.022em | 1.15 |
+| Lead | 18 to 20 px | 400 | 1.5 |
+| Item heading | 19 px | 600, -0.01em | 1.35 |
+| Body | 17 px | 400 | 1.6 |
+| Small | 15 px | 400 | 1.6 |
+| Caption, button | 14 px | 400, 500 | 1.5, 1 |
+| Command, log | 12 to 13 px mono | 400 | 1.6 |
+
+Text columns stop at 35rem, about 70 characters. Only the free count uses tabular numerals.
+
+**Motion.** The home page's scope has no sweep. In its place a gate splits, and its shards land on idle
+segments, run and pass, in a 12 second cycle that ends in one ping and a rest. A checkbox pauses it.

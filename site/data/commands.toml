@@ -291,3 +291,71 @@ status = "planned"
 id = "claude-plugin"
 run = "claude plugin install airspace@airspace"
 status = "planned"
+
+[[command]]
+id = "run-any"
+run = "aspc run -- COMMAND"
+verb = "run"
+status = "available"
+
+[[command]]
+id = "run-strict"
+run = "aspc run --no-fallback -- cargo test"
+verb = "run"
+status = "available"
+
+[[command]]
+id = "gate-fail-fast"
+run = "aspc gate unit --fail-fast"
+verb = "gate"
+status = "available"
+
+[[command]]
+id = "gate-client"
+run = "aspc gate unit --client codex"
+verb = "gate"
+status = "available"
+
+[[command]]
+id = "priority-set"
+run = "aspc config set profiles.desk.priority.codex high"
+verb = "config set"
+status = "available"
+
+[[command]]
+id = "status-line"
+run = "aspc status --line"
+verb = "status"
+status = "available"
+
+[[command]]
+id = "service-status"
+run = "systemctl --user status airspace.service"
+status = "available"
+
+[[command]]
+id = "service-start"
+run = "systemctl --user start airspace.service"
+status = "available"
+
+[[command]]
+id = "hook-off"
+run = "AIRSPACE_NO_ROUTE=1 cargo test"
+status = "available"
+
+[[command]]
+id = "install-read"
+run = "less install.sh"
+status = "planned"
+
+[[command]]
+id = "claude-mcp-submit"
+run = "claude mcp add airspace -- aspc mcp --allow-submit"
+verb = "mcp"
+status = "planned"
+
+[[command]]
+id = "codex-mcp-submit"
+run = "codex mcp add airspace -- aspc mcp --allow-submit"
+verb = "mcp"
+status = "planned"

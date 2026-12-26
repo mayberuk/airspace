@@ -1,0 +1,137 @@
+.queued { fill: var(--ground); stroke: var(--ink-3); stroke-width: 1; }
+.live { fill: var(--run); }
+.done { fill: var(--mark-pass); stroke: var(--mark-pass-edge); stroke-width: 1; }
+.other { fill: var(--mark-other); }
+.idle { fill: var(--idle); }
+.failed { fill: var(--fail); }
+.memory { fill: none; stroke: var(--cushion); stroke-width: 7; }
+
+.hero { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.75rem; padding-block: 1.75rem var(--section); }
+.hero h1 { font-size: var(--text-display); line-height: 1.06; letter-spacing: -.032em; }
+.pitch { min-width: 0; }
+.lede { font-size: var(--text-lead); line-height: 1.5; color: var(--ink-2); max-width: 34rem; }
+.hero .command { margin-top: 1.375rem; }
+.needs { margin-top: .75rem; color: var(--ink-3); font-size: var(--text-small); }
+.needs a { color: var(--ink-2); }
+.motto { display: flex; align-items: center; gap: .75rem; margin-top: 1.75rem; font-weight: 500; }
+.motto .mark { width: 2rem; height: 2rem; }
+
+.scope { margin: 0; min-width: 0; }
+.scope-art { display: block; width: 100%; height: auto; overflow: visible; }
+.scope text { font-family: var(--sans); fill: var(--ink); }
+.scope .gate-name { font-size: 9px; font-weight: 600; }
+.scope .gate-name tspan { font-weight: 400; fill: var(--ink-2); }
+.scope .state { font-size: 9px; }
+.scope .state-queued { fill: var(--ink-3); opacity: 0; }
+.scope .state-running { fill: var(--run); }
+.scope .state-passed { fill: var(--pass); opacity: 0; }
+.track { fill: none; stroke: var(--line-2); stroke-width: 1; stroke-dasharray: 1; }
+.arc-track { fill: none; stroke: var(--idle); stroke-width: 7; }
+.scope-art .memory { stroke-dasharray: 48 100; }
+.count { transform: translateY(-150px); }
+.count text { font-variant-numeric: tabular-nums; font-size: 30px; font-weight: 600; letter-spacing: -.02em; }
+.scope .unit { font-size: 12px; fill: var(--ink-3); }
+.shard, .ping { opacity: 0; }
+.shard { fill: var(--ground); stroke: var(--sage); stroke-width: 1.4; transform-box: view-box; transform-origin: 0 0; offset-rotate: auto -90deg; }
+.ping { fill: none; stroke: var(--pass); stroke-width: 1.5; transform-origin: 100px 100px; }
+.scope-art .live-0, .scope-art .done { opacity: 0; }
+.scope-art .done-0 { opacity: 1; }
+
+.legend { list-style: none; display: flex; flex-wrap: wrap; justify-content: center; gap: .375rem 1.25rem; margin: 1.25rem 0 0; padding: 0; color: var(--ink-2); font-size: var(--text-caption); line-height: 1.5; }
+.legend li { display: inline-flex; align-items: center; gap: .5rem; }
+.legend svg { width: .875rem; height: .875rem; overflow: visible; }
+.legend .only-moving { display: none; }
+.scope figcaption { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .25rem 1rem; margin-top: .625rem; color: var(--ink-3); font-size: var(--text-caption); }
+.pause { display: none; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .legend .only-moving { display: inline-flex; }
+  .pause { display: inline-flex; align-items: center; gap: .4375rem; min-height: 1.75rem; color: var(--ink-2); cursor: pointer; }
+  .pause input { appearance: none; width: 1rem; height: 1rem; margin: 0; border: 1px solid var(--ink-3); border-radius: 3px; display: grid; place-content: center; cursor: pointer; }
+  .pause input::before { content: ""; width: .625rem; height: .625rem; clip-path: polygon(12% 48%, 0 62%, 40% 98%, 100% 22%, 86% 8%, 38% 70%); }
+  .pause input:checked { background: var(--sage); border-color: var(--sage); }
+  .pause input:checked::before { background: var(--sage-ink); }
+  .scope-art { --cycle: 12s linear infinite; }
+  /* The names come from the drawing's own style element, which a more specific rule here would reset. */
+  .pair, .track, .shard, :where(.scope-art) .live, :where(.scope-art) .done { animation: 12s linear infinite; }
+  .count { animation: count var(--cycle); transform: none; }
+  .scope-art .memory { animation: memory var(--cycle); stroke-dasharray: 40 100; }
+  .state-queued { animation: state-queued var(--cycle); }
+  .state-running { animation: state-running var(--cycle); }
+  .state-passed { animation: state-passed var(--cycle); }
+  .ping { animation: ping var(--cycle); }
+  .scope:has(.pause input:checked) .scope-art * { animation-play-state: paused; }
+}
+@keyframes memory { 0%, 27%, 72%, 100% { stroke-dasharray: 40 100; } 47%, 55% { stroke-dasharray: 49 100; } }
+@keyframes state-queued { 0%, 26%, 100% { opacity: 1; } 27%, 97% { opacity: 0; } }
+@keyframes state-running { 0%, 26% { opacity: 0; } 27%, 71% { opacity: 1; } 72%, 100% { opacity: 0; } }
+@keyframes state-passed { 0%, 71% { opacity: 0; } 72%, 96% { opacity: 1; } 97%, 100% { opacity: 0; } }
+@keyframes ping {
+  0%, 71.9% { transform: scale(1); opacity: 0; }
+  72% { transform: scale(1); opacity: .9; animation-timing-function: cubic-bezier(.2, .8, .2, 1); }
+  87%, 100% { transform: scale(1.14); opacity: 0; }
+}
+
+.home > section { padding-block: 0 var(--section); }
+.intro { max-width: var(--measure); }
+.intro h2 { font-size: var(--text-section); line-height: 1.15; letter-spacing: -.022em; }
+.intro p { margin-top: 1rem; color: var(--ink-2); }
+.items { list-style: none; margin: 2rem 0 0; padding: 0; }
+.items p + p, .items p + .command, .items .command + p { margin-top: .875rem; }
+.items .command + .command { margin-top: .5rem; }
+.items .text { color: var(--ink-2); max-width: var(--measure); }
+.home .capture { margin-top: 2.5rem; }
+
+#problems .items > li, #agents .items > li { display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem 4rem; padding-block: 2rem; border-top: 1px solid var(--line); }
+#problems .items > li:last-child, #agents .items > li:last-child { border-bottom: 1px solid var(--line); }
+#problems h3 { font-size: clamp(1.25rem, 1.15rem + .5vw, 1.5rem); line-height: 1.3; letter-spacing: -.015em; }
+
+#reasons .items > li { display: grid; grid-template-columns: 11rem minmax(0, 1fr); gap: .125rem 1rem; padding-block: .75rem; border-top: 1px solid var(--line); }
+#reasons .items h3 { font-size: var(--text-small); font-weight: 400; line-height: 1.7; letter-spacing: 0; color: var(--wait); }
+#reasons .items h3 code { font-size: .9375em; }
+#reasons .items .text { font-size: var(--text-small); }
+
+#gates .items { display: grid; gap: 2rem 0; }
+.step-art { display: block; width: 100%; max-width: 24rem; height: auto; margin-bottom: 1rem; }
+.lane { fill: none; stroke: var(--line-2); stroke-width: 1; }
+.fence { fill: none; stroke: var(--ink-3); stroke-width: 1; }
+#gates .items .text { margin-top: .375rem; font-size: var(--text-small); }
+
+#dashboard [data-capture="now-phone"] { max-width: 24rem; margin-inline: auto; }
+#dashboard [data-capture="now"] { display: none; }
+
+#before-you-install { padding-bottom: 0; margin-bottom: var(--section); }
+#before-you-install .items > li { padding-block: 1rem; border-top: 1px solid var(--line); }
+#before-you-install .items .text { margin-top: .25rem; }
+
+.questions { display: grid; gap: 2.25rem; margin-top: 2rem; }
+.questions p { margin-top: .5rem; color: var(--ink-2); max-width: var(--measure); }
+
+#install .command { margin-top: 1.5rem; max-width: 40rem; }
+
+@media (max-width: 29.99em) {
+  :is(.hero, #install) .command { padding: .625rem .75rem .75rem; }
+  :is(.hero, #install) .command pre { flex-basis: 100%; }
+  :is(.hero, #install) .command button { flex: 1; min-height: 2.375rem; }
+  @media (scripting: enabled) {
+    :is(.hero, #install) .command:not(:has(button)) { padding-bottom: 3.625rem; }
+  }
+  .needs { font-size: var(--text-caption); }
+  .scope .gate-name, .scope .state { font-size: 11px; }
+  #reasons .items > li { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (min-width: 60em) {
+  .hero { grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); grid-template-rows: auto 1fr; column-gap: 3.5rem; padding-top: 4rem; }
+  .scope { grid-column: 2; grid-row: 1 / span 2; margin-top: -.75rem; }
+  #problems .items > li, #agents .items > li { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); }
+  #reasons { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); column-gap: 4rem; }
+  #reasons .items { margin-top: .25rem; }
+  #reasons .capture { grid-column: 1 / -1; }
+  #gates .items { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 2.75rem; }
+  #gates .items h3, #gates .items .text { padding-right: 1.75rem; }
+  #dashboard [data-capture="now"] { display: block; }
+  #dashboard [data-capture="now-phone"] { display: none; }
+  #before-you-install, #questions { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); column-gap: 4rem; }
+  #before-you-install .items, .questions { margin-top: 0; }
+}

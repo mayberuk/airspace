@@ -3,6 +3,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#F7FAF5" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#19221D" media="(prefers-color-scheme: dark)">
 <title>{{ meta.title }}</title>
 <meta name="description" content="{{ meta.description }}">
 <meta property="og:type" content="website">
@@ -55,6 +57,14 @@
 <script type="application/ld+json">{{ {"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": crumbs} | json_encode | replace(from="</", to="<\\/") | safe }}</script>
 {%- endif %}
 {%- endif %}
+<link rel="preload" href="{{ config.base_url }}fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="{{ config.base_url }}fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{{ config.base_url }}css/tokens.css">
+<link rel="stylesheet" href="{{ config.base_url }}css/site.css">
+{%- if meta.permalink and meta.extra.id == "home" %}
+<link rel="stylesheet" href="{{ config.base_url }}css/home.css">
+{%- endif %}
+<script src="{{ config.base_url }}js/copy.js" defer></script>
 <style>
 @font-face { font-family: "Inter"; src: url("{{ config.base_url }}fonts/inter-latin.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
 @font-face { font-family: "JetBrains Mono"; src: url("{{ config.base_url }}fonts/jetbrains-mono-latin.woff2") format("woff2"); font-weight: 100 800; font-display: swap; }

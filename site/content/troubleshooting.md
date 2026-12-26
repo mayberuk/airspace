@@ -1,1 +1,130 @@
-airspace records each wait with its reason. When work waits or a job fails, start with what the scheduler recorded about it.
+Find your symptom below.
+
+## Freeze: the machine stops responding when agents run tests
+
+**Confirm.** Look at what is running through airspace:
+
+@cmd(status)
+
+Heavy processes that are missing from that list started outside the queue.
+
+**Cause.** Each heavy tool sizes itself as if it had the machine to itself. By default, airspace only records when memory should have held a job back.
+
+**Fix.** [Connect every agent](page:agents) to the queue. Reserve more for the desktop with a [profile](page:machine-config), and set [memory sizes](page:memory). airspace cannot guarantee a responsive machine.
+
+## Out of memory: a job was killed, exit 71
+
+**Confirm.** The exit code is 71 and the reason begins `memory_cap:`, followed by text such as "the kernel killed this run for memory" and the limit that applied.
+
+**Cause.** The job reached its memory limit: the size you stated, or the ceiling for jobs that state none. Both apply under `cgroup` enforcement, even in record-only mode.
+
+**Fix.** State a larger size:
+
+@cmd(run-mem)
+
+In a gate, set `mem` on the step in `airspace.toml`. In the default record-only mode this removes the ceiling from that step; in enforce mode the step is limited by its memory estimate. If the machine ran out, or the limit is the most it allows, run less at once instead.
+
+## Flaky under load: tests fail in a gate and pass alone
+
+**Confirm.** When a parallel part of a gate fails, airspace runs its tests again alone, up to a limit. Look on the error stream for a `guard` line ending in `alone → passed`.
+
+**Cause.** Tests share a port, database, temporary path or global state, or your code has a real race.
+
+**Fix.** Give each part its own copy of the shared thing in [`airspace.toml`](page:gates). Where you cannot, choose to write it to the serial lane, the tests that run without neighbors:
+
+@cmd(gate-guard-write)
+
+## A job waits and nothing seems to run
+
+**Confirm.** Ask why, with the id from the queue message:
+
+@cmd(why)
+
+@capture(why)
+
+**Cause and fix.** Find the reason in this table.
+
+| Reason | What it means | What to do |
+| --- | --- | --- |
+| `cpu` | Fewer threads are idle than the job needs at least. | Wait, or ask for fewer threads. |
+| `memory` | Not enough memory; only in enforce mode. | Wait, or check the stated size. |
+| `resource:<name>` | A shared resource, or its block of ports, is full. | Wait, or raise its limit in `airspace.toml`. |
+| `profile` | The active profile's kept processors, thread limit or new-work rule holds it. | @cmd(profile-use) |
+| `hold` | New starts are held. | @cmd(release-starts) |
+| `held` | It would fit without threads held for a named purpose. | Release that hold, or wait. |
+| `gate_limit` | Its gate reached the thread limit set for it. | Wait, or raise the limit. |
+| `pressure` | Starts are paused for memory pressure; only in enforce mode. | Wait. |
+| `start_burst` | A large or unfamiliar job just started and is not yet measured. | Wait. |
+| `age_limit` | An older job has waited long and goes first. | Wait. |
+| `reconciling` | The daemon restarted and is taking stock. | Wait. |
+| `engine_busy` | With no daemon, another command holds the scheduler. | Start the daemon. |
+| `not_attached` | No caller attached to an admitted job. | Attach, or submit again. |
+
+## The command ran without a queue
+
+**Confirm.** A single command printed a one-line note on the error stream. This prints `airspace off` when no daemon answers:
+
+@cmd(status-line)
+
+**Cause.** No daemon answers. A single job then runs directly, without kernel limits. A gate runs inside the client, also without them, only if a daemon has never used the state folder. Once one has, the gate is refused with exit code 69 and `daemon_owned`.
+
+**Fix.** Check the service, then start it:
+
+@cmd(service-status)
+
+@cmd(service-start)
+
+To refuse to run without the queue:
+
+@cmd(run-strict)
+
+## The hook did nothing
+
+**Confirm.** Claude Code ran the command exactly as typed.
+
+**Cause.** `aspc` is not on `PATH`, the program is not on the heavy list, the command is in the background or uses a heredoc, or routing is switched off.
+
+**Fix.** Check the [cases the hook leaves alone](page:agents), or put airspace in front yourself. A `heavy` list in [machine settings](page:machine-config) replaces the built-in one.
+
+## Upgrade refuses to start
+
+**Confirm.** Run it and read the exit code:
+
+@cmd(upgrade)
+
+**Cause and fix.** Code 64 can mean no program is set up to hold back CI (continuous integration) jobs. On a machine with no CI runners only:
+
+@cmd(upgrade-no-ci)
+
+Code 75 means it was not safe in time, or another upgrade is running; try again later. Code 65 means the new version's files are damaged. It also refuses to run inside an airspace job. See [install layout and upgrade](page:contract#install-layout-and-upgrade).
+
+## The dashboard refuses changes
+
+**Confirm.** The dashboard will not accept an action.
+
+**Cause.** The browser has no token, or the token was replaced. Some actions are never allowed from a browser, even on the same machine, such as submitting work or changing dashboard settings.
+
+**Fix.** Print the token on the machine running airspace and paste it into the dashboard:
+
+@cmd(dashboard-token)
+
+See [the dashboard](page:dashboard) for access from other devices.
+
+## Timeout: a command stops before it finishes
+
+**Confirm.** Exit code 124 means a gate's deadline passed. Gate parts and your agent's tool have separate time limits.
+
+**Fix.** Raise the limit that fired, or [follow the request by id](page:agents).
+
+## Exit codes worth knowing
+
+| Code | Meaning |
+| --- | --- |
+| 1 | A test or build failed. |
+| 69 | The daemon could not be reached. |
+| 71 | Stopped for a resource such as memory. |
+| 72 | The outcome is unknown; attach again, do not restart. |
+| 75 | Not accepted yet or still queued; the error line says which. |
+| 76 | A single job was stopped because the machine was under pressure. |
+
+A command's own status can match these; see the [full table](page:contract#exit-codes).
