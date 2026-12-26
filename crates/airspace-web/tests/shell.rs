@@ -57,7 +57,7 @@ fn every_tab_marks_only_its_own_link_and_keeps_the_shell() {
             assert!(html.contains(&format!(r#"<a href="{path}""#)));
             assert!(html.contains(&format!(">{label}</a>")));
         }
-        assert!(html.contains(r#"<span class="host">devbox</span>"#));
+        assert!(html.contains(r#"<span class="host">workstation</span>"#));
         assert!(html.contains(r#"<svg class="mark""#));
         assert!(html.contains(r#"<footer class="echo""#));
         let command = match tab {

@@ -174,7 +174,7 @@ fn a_running_gate_row_shows_the_mock_values() {
     );
 
     let first = all[0];
-    assert!(first.contains("<b>cc-plugins</b>"));
+    assert!(first.contains("<b>tools</b>"));
     assert!(first.contains(r#"<span class="what">unit</span>"#));
     assert!(first.contains(r#"<code class="id"><a href="/gates/g-91c0">g-91c0</a></code>"#));
     assert!(first.contains("1.4 GiB · "));
@@ -188,7 +188,7 @@ fn a_running_gate_row_shows_the_mock_values() {
     assert!(first.contains(r#"<span class="say">5/9</span>"#));
 
     let second = all[1];
-    assert!(second.contains("<b>reviewdesk</b>"));
+    assert!(second.contains("<b>webapp</b>"));
     assert!(second.contains(r#"<span class="what">final</span>"#));
     assert!(second.contains("5.3 GiB · "));
     assert!(second.contains(">2m 14s</time>"));
@@ -302,7 +302,7 @@ fn a_run_row_shows_the_command_on_one_line_with_cancel_only() {
     let page = page(status_fixture());
     let running = region(&page, "running");
     let row = rows(&running)[2];
-    assert!(row.contains("<b>rucode</b>"));
+    assert!(row.contains("<b>api</b>"));
     assert!(row.contains(
         r#"<code class="what cmd" title="vp run check:changed">vp run check:changed</code>"#
     ));
@@ -363,7 +363,7 @@ fn waiting_rows_merge_consecutive_shards_and_draw_need_and_free_pips() {
     assert_eq!(all.len(), 2);
 
     let threads = all[0];
-    assert!(threads.contains("<b>cc-plugins</b>"));
+    assert!(threads.contains("<b>tools</b>"));
     assert!(threads.contains(r#"<span class="what">unit · shards 7–9</span>"#));
     assert!(threads.contains(r#"<span class="t next">next up</span>"#));
     assert!(threads.contains(r#"<span class="res">threads</span>"#));
@@ -378,7 +378,7 @@ fn waiting_rows_merge_consecutive_shards_and_draw_need_and_free_pips() {
     );
 
     let mysql = all[1];
-    assert!(mysql.contains("<b>reviewdesk</b>"));
+    assert!(mysql.contains("<b>webapp</b>"));
     assert!(mysql.contains(r#"<span class="what">check</span>"#));
     assert!(mysql.contains(r#"<span class="res">mysql</span>"#));
     assert_eq!(count(mysql, r#"<i class="free">"#), 0);
@@ -676,14 +676,14 @@ fn the_lane_offers_add_and_dismiss_for_a_pending_proposal() {
     let lane = region(&page, "lane");
     assert!(lane.contains(r#"<span class="n">3</span>"#));
     assert!(lane.contains("<code>./internal/gatesvc</code>"));
-    assert!(lane.contains("cc-plugins · "));
+    assert!(lane.contains("tools · "));
     assert!(lane.contains(r#"<span class="nw">g-8b12</span> 09:12"#));
 
     let add = only_control(&lane, "serial_add");
     assert_eq!(
         add.args,
         json!({
-            "repo": "/home/biruk/dev/cc-plugins",
+            "repo": "/home/sam/dev/tools",
             "step": "go",
             "unit": "./internal/gatesvc",
             "reason": "fails when run beside other shards; passes alone",
@@ -692,7 +692,7 @@ fn the_lane_offers_add_and_dismiss_for_a_pending_proposal() {
     );
     assert_eq!(
         add.command,
-        "aspc serial add --repo /home/biruk/dev/cc-plugins --step go --unit ./internal/gatesvc --reason 'fails when run beside other shards; passes alone' --evidence 'gate g-8b12: failed in parallel, passed alone'"
+        "aspc serial add --repo /home/sam/dev/tools --step go --unit ./internal/gatesvc --reason 'fails when run beside other shards; passes alone' --evidence 'gate g-8b12: failed in parallel, passed alone'"
     );
     assert!(add.write);
     assert!(lane.contains(">Add to lane</button>"));
@@ -700,11 +700,11 @@ fn the_lane_offers_add_and_dismiss_for_a_pending_proposal() {
     let dismiss = only_control(&lane, "serial_dismiss");
     assert_eq!(
         dismiss.args,
-        json!({"repo": "/home/biruk/dev/cc-plugins", "step": "go", "unit": "./internal/gatesvc"})
+        json!({"repo": "/home/sam/dev/tools", "step": "go", "unit": "./internal/gatesvc"})
     );
     assert_eq!(
         dismiss.command,
-        "aspc serial dismiss --repo /home/biruk/dev/cc-plugins --step go --unit ./internal/gatesvc"
+        "aspc serial dismiss --repo /home/sam/dev/tools --step go --unit ./internal/gatesvc"
     );
     assert!(dismiss.write);
     assert!(lane.contains(">Dismiss</button>"));
@@ -715,7 +715,7 @@ fn the_lane_lists_each_repos_entry_count_and_quotes_awkward_units() {
     let mut status = status_fixture();
     status.serial[0].proposals[0].unit = "it's a test".into();
     let lane = region(&page(status), "lane");
-    assert!(lane.contains(r#"<li><code>reviewdesk</code><span class="sub">2 in lane</span></li>"#));
+    assert!(lane.contains(r#"<li><code>webapp</code><span class="sub">2 in lane</span></li>"#));
     assert!(!lane.contains("0 in lane"));
     let add = only_control(&lane, "serial_add");
     assert!(add.command.contains(r#"--unit 'it'"'"'s a test' --reason"#));
@@ -782,7 +782,7 @@ fn the_page_is_served_with_its_four_regions() {
         assert_eq!(count(body, &format!(r#"data-region="{id}""#)), 1, "{id}");
     }
     assert!(body.contains(r#"<a href="/" aria-current="page">Now</a>"#));
-    assert!(body.contains("<b>cc-plugins</b>"));
+    assert!(body.contains("<b>tools</b>"));
     backend.assert_calls(&[Request::Status {}, Request::ProfileList {}]);
 }
 

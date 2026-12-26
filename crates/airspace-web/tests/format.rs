@@ -81,7 +81,7 @@ fn ratios_and_repo_names_keep_the_wire_values() {
         assert_eq!(fmt::ratio(used, total), expected);
     }
     for (path, expected) in [
-        ("/home/biruk/dev/cc-plugins", "cc-plugins"),
+        ("/home/sam/dev/tools", "tools"),
         ("repo/", "repo"),
         ("./repo", "repo"),
         ("a/b/../", ".."),

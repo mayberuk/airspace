@@ -104,14 +104,15 @@ fn no_file_resolves_every_published_default() {
     assert_eq!(c.sampler.rotate_bytes, 67_108_864);
     assert_eq!(c.enforcement.mode, EnforcementMode::Auto);
     assert_eq!(c.enforcement.recheck, Duration::from_secs(30));
-    assert_eq!(c.enforcement.conflicts.len(), 1);
-    assert_eq!(c.enforcement.conflicts[0].name, "dp-referee");
-    assert_eq!(
-        c.enforcement.conflicts[0].socket,
-        "$XDG_RUNTIME_DIR/dp-referee/dp-referee.sock"
-    );
+    assert_eq!(c.enforcement.conflicts, Vec::new());
     assert!(c.route.enabled);
     assert_eq!(c.route.heavy, Vec::<String>::new());
+    assert_eq!(c.route.extra, Vec::<String>::new());
+    assert_eq!(c.route.skip, Vec::<String>::new());
+    assert_eq!(c.client.pass_env, Vec::<String>::new());
+    assert_eq!(c.dashboard.hosts, Vec::<String>::new());
+    assert_eq!(c.logs.max_bytes, Some(1 << 30));
+    assert!((c.pressure.resume_full - 0.01).abs() < f64::EPSILON);
 }
 
 const PUBLISHED_DEFAULTS: &str = r#"
@@ -147,6 +148,7 @@ urgent_full = "2%"
 stop_some = "10%"
 stop_windows = 2
 resume_some = "2%"
+resume_full = "1%"
 resume_windows = 2
 
 [queue]
@@ -171,6 +173,7 @@ enabled = true
 listen = "127.0.0.1:7461" # // airspace-lint: allow fixed-port parsed, never bound
 lan = ""
 token_file = "auto"
+hosts = []
 
 [ports]
 range = "20000-29999"
@@ -199,11 +202,19 @@ rotate_bytes = "64MiB"
 [enforcement]
 mode = "auto"
 recheck = "30s"
-conflicts = [{ name = "dp-referee", socket = "$XDG_RUNTIME_DIR/dp-referee/dp-referee.sock" }]
+conflicts = []
 
 [route]
 enabled = true
 heavy = []
+extra = []
+skip = []
+
+[client]
+pass_env = []
+
+[logs]
+max_bytes = "1GiB"
 "#;
 
 #[test]
@@ -381,20 +392,90 @@ heavy = ["cargo test", "cargo build"]
 }
 
 #[test]
+fn overridden_lists_limits_and_the_full_stall_share_round_trip() {
+    let input = r#"
+[pressure]
+resume_full = "0.78125%"
+
+[dashboard]
+hosts = ["desk.lan", "desk.lan:8541"]
+
+[route]
+extra = ["make check"]
+skip = ["cargo build"]
+
+[client]
+pass_env = ["CARGO_HOME", "MY_AIRSPACE_DIR", "airspace_lower"]
+
+[logs]
+max_bytes = "80MiB"
+"#;
+    let facts = host(32, 60 << 30);
+    let config = MachineConfig::resolve(Some(input), &facts).unwrap();
+    assert!((config.pressure.resume_full - 0.007_812_5).abs() < f64::EPSILON);
+    assert_eq!(config.dashboard.hosts, ["desk.lan", "desk.lan:8541"]);
+    assert_eq!(config.route.extra, ["make check"]);
+    assert_eq!(config.route.skip, ["cargo build"]);
+    assert_eq!(
+        config.client.pass_env,
+        ["CARGO_HOME", "MY_AIRSPACE_DIR", "airspace_lower"]
+    );
+    assert_eq!(config.logs.max_bytes, Some(80 << 20));
+    let reparsed = MachineConfig::resolve(Some(&config.to_toml()), &facts).unwrap();
+    assert_eq!(reparsed, config);
+}
+
+#[test]
 fn automatically_computed_defaults_follow_host_capacity() {
-    for (threads, ram_gib, headroom, cushion, cutoff, unknown, shards) in [
-        (32, 60, 2, 4_509_715_660, 8_375_186_227, 4_509_715_660, 64),
-        (8, 20, 1, 2_147_483_648, 4_294_967_296, 1_503_238_553, 16),
-        (48, 100, 3, 7_516_192_768, 13_958_643_712, 7_516_192_768, 96),
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    for (threads, ram_gib, headroom, cushion, cutoff, unknown, ceiling, shards) in [
+        (1, 4, 0, 512 * MIB, GIB, 512 * MIB, 2_576_980_377, 2),
+        (2, 4, 1, 512 * MIB, GIB, 512 * MIB, 2_576_980_377, 4),
+        (8, 8, 1, GIB, 2 * GIB, GIB, 5_153_960_755, 16),
+        (
+            16,
+            16,
+            1,
+            2 * GIB,
+            4 * GIB,
+            1_202_590_842,
+            10_307_921_510,
+            32,
+        ),
+        (8, 20, 1, 2 * GIB, 4 * GIB, 1_503_238_553, 12 * GIB, 16),
+        (
+            32,
+            60,
+            2,
+            4_509_715_660,
+            8_375_186_227,
+            4_509_715_660,
+            36 * GIB,
+            64,
+        ),
+        (
+            48,
+            100,
+            3,
+            7_516_192_768,
+            13_958_643_712,
+            7_516_192_768,
+            60 * GIB,
+            96,
+        ),
     ] {
         let facts = host(threads, ram_gib << 30);
         let defaults = MachineConfig::resolve(None, &facts).unwrap();
-        let explicit = MachineConfig::resolve(Some(PUBLISHED_DEFAULTS), &facts).unwrap();
+        // The ceiling has no `auto` spelling, so the published file leaves it to the host.
+        let published = PUBLISHED_DEFAULTS.replace("unstated_ceiling = \"36GiB\"\n", "");
+        let explicit = MachineConfig::resolve(Some(&published), &facts).unwrap();
         assert_eq!(explicit, defaults);
         assert_eq!(defaults.cpu.headroom_threads, headroom);
         assert_eq!(defaults.memory.desktop_cushion, cushion);
         assert_eq!(defaults.memory.large_cutoff, cutoff);
         assert_eq!(defaults.memory.unknown_estimate, unknown);
+        assert_eq!(defaults.memory.unstated_ceiling, Some(ceiling));
         assert_eq!(defaults.gate.max_shards, shards);
         let desk = defaults.profile("desk").unwrap();
         assert_eq!(desk.max_threads, threads - headroom);
@@ -417,17 +498,62 @@ fn automatic_token_path_uses_the_state_directory() {
 }
 
 #[test]
-fn low_capacity_uses_absolute_floors_and_zero_threads_do_not_underflow() {
-    for threads in [0, 1, 15, 16, 31] {
-        let config = MachineConfig::resolve(None, host(threads, 0)).unwrap();
-        assert_eq!(config.cpu.headroom_threads, 1);
-        assert_eq!(config.memory.desktop_cushion, 2_147_483_648);
-        assert_eq!(config.memory.large_cutoff, 4_294_967_296);
-        assert_eq!(config.memory.unknown_estimate, 1_073_741_824);
-        assert_eq!(
-            config.profile("desk").unwrap().max_threads,
-            threads.saturating_sub(1)
+fn few_threads_keep_one_usable_and_zero_threads_do_not_underflow() {
+    for (threads, headroom, usable) in [
+        (0, 0, 0),
+        (1, 0, 1),
+        (2, 1, 1),
+        (15, 1, 14),
+        (16, 1, 15),
+        (31, 1, 30),
+        (32, 2, 30),
+    ] {
+        let config = MachineConfig::resolve(None, host(threads, 16 << 30)).unwrap();
+        assert_eq!(config.cpu.headroom_threads, headroom, "{threads} threads");
+        assert_eq!(config.profile("desk").unwrap().max_threads, usable);
+    }
+}
+
+#[test]
+fn list_settings_refuse_unusable_names_and_say_which_key() {
+    for (table, key, value) in [
+        ("client", "pass_env", r#"[""]"#),
+        ("client", "pass_env", r#"["HOME", "A=hunter2"]"#),
+        ("client", "pass_env", r#"["AIRSPACE_SOCKET"]"#),
+        ("client", "pass_env", r#"["AIRSPACE_"]"#),
+        ("route", "extra", r#"["make", ""]"#),
+        ("route", "skip", r#"[""]"#),
+        ("dashboard", "hosts", r#"[""]"#),
+    ] {
+        let raw = format!("[{table}]\n{key} = {value}\n");
+        let error = MachineConfig::resolve(Some(&raw), host(32, 60 << 30)).unwrap_err();
+        assert_eq!(error.line(), 2, "{error}");
+        assert!(
+            error.to_string().contains(&format!("{table}.{key}:")),
+            "{raw}: {error}"
         );
+        assert!(!error.to_string().contains("hunter2"), "{error}");
+    }
+}
+
+#[test]
+fn the_log_cap_takes_a_size_or_off_and_round_trips() {
+    let facts = host(32, 60 << 30);
+    for (value, expected) in [
+        ("\"12MiB\"", Some(12 << 20)),
+        ("4096", Some(4096)),
+        ("\"off\"", None),
+    ] {
+        let raw = format!("[logs]\nmax_bytes = {value}\n");
+        let config = MachineConfig::resolve(Some(&raw), facts.clone()).unwrap();
+        assert_eq!(config.logs.max_bytes, expected);
+        let rendered = MachineConfig::resolve(Some(&config.to_toml()), facts.clone()).unwrap();
+        assert_eq!(rendered.logs.max_bytes, expected);
+    }
+    for value in ["0", "\"none\""] {
+        let raw = format!("[logs]\nmax_bytes = {value}\n");
+        let error = MachineConfig::resolve(Some(&raw), facts.clone()).unwrap_err();
+        assert!(error.to_string().contains("max_bytes"), "{value}: {error}");
     }
 }
 
@@ -600,6 +726,7 @@ fn config_rejects_malformed_and_invalid_known_values() {
         ("[memory]\ndesktop_cushion = '3GB'\n", "desktop_cushion"),
         ("[memory]\nmode = 'other'\n", "mode"),
         ("[pressure]\npause_some = '101%'\n", "pause_some"),
+        ("[pressure]\nresume_full = '101%'\n", "resume_full"),
         ("[profile]\ndefault = 'unknown'\n", "unknown"),
         ("[profiles.gaming]\nkeep_cpus = '4-2'\n", "keep_cpus"),
         ("[profiles.gaming]\nnew_work = 'stop'\n", "new_work"),
@@ -701,6 +828,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 rust-version = "1.88"
+license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 blake3 = "=1.8.7"

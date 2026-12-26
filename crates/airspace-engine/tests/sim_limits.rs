@@ -518,10 +518,10 @@ fn a_stated_size_above_the_ceiling_keeps_its_own_limit_and_message() {
 
 #[test]
 fn a_ceiling_above_what_the_machine_can_give_is_cut_to_it() {
-    let sim = sim("shadow");
+    let sim = sim_with("shadow", "unstated_ceiling = '36GiB'");
     let mut engine = sim.open();
     let (_, events) = start_run(&sim, &mut engine, None);
-    // The default 36 GiB on the sim's 16 GiB of RAM, less the default profile's 2 GiB margin.
+    // 36 GiB on the sim's 16 GiB of RAM, less the default profile's 2 GiB margin.
     assert_eq!(memory_limits(&sim), [Some(under_ceiling(14 * GIB))]);
     script_kill(&sim, &leaf(&sim), OWN_LIMIT_KILL, 14 * GIB);
     kill_group(&sim, &mut engine);

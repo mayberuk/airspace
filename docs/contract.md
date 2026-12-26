@@ -1,6 +1,6 @@
 # Contract
 
-This is the published reference for airspace. Consumers (the cc-plugins, reviewdesk and rucode parts)
+This is the published reference for airspace. Consumers (the tools, webapp and api parts)
 build against it. Anything not stated here is not part of the contract. Human-readable output is for
 people and may change; scripts use `--json` or `--report`.
 
@@ -72,15 +72,15 @@ authority until the note is resolved.
   daemon's holder unit has `cpu memory pids`, the daemon can create groups there, and no entry of
   `[[enforcement.conflicts]]` is active; otherwise `advisory`, with the reason shown in `status` and
   `doctor`.
-- A conflict is active when its `socket` accepts a connection. Default entry: `name = "dp-referee"`,
-  `socket = "$XDG_RUNTIME_DIR/dp-referee/dp-referee.sock"`.
+- A conflict is active when its `socket` accepts a connection. The default list is empty.
 - The daemon rechecks every `[enforcement] recheck` (30 s) and upgrades advisory to cgroup for new
   jobs when the conflict clears; it never downgrades running jobs. airspace reads and writes job
   groups only under the `jobs/` group of its own verified holder unit (`agents.slice` and its
   children are never touched).
-- Cutover order for the cc-plugins part: run `packaging/install.sh --enable` (daemon starts
-  advisory because the referee answers); switch dp to `aspc`; stop and disable `dp-referee.service`;
-  `aspc doctor` then reports `enforcement: cgroup` within one recheck interval.
+- Cutover order from another scheduler: list its socket in `[[enforcement.conflicts]]`; run
+  `packaging/install.sh --enable` (daemon starts advisory because the other scheduler answers);
+  switch its clients to `aspc`; stop and disable `other-scheduler.service`; `aspc doctor` then reports
+  `enforcement: cgroup` within one recheck interval.
 
 ## aspc verbs
 Global flags on every verb: `--json`, `--socket <path>`. Durations use jiff's friendly format with
@@ -765,7 +765,7 @@ units   = ["scripts/**/*.test.ts", "go:./plugins/dispatch/dp/..."]
 uses    = ["mysql", "e2e-ports"]
 threads = "2..6"                  # per shard; the scheduler picks from measured idle
 mem     = "2GiB"                  # optional prior for the estimate; a step with it has no memory ceiling
-env     = { REVIEWDESK_E2E_PORT_BASE = "{port_base}" }
+env     = { WEBAPP_E2E_PORT_BASE = "{port_base}" }
 dir     = "."                     # relative to the repo root
 timeout = "20m"
 shards  = "auto"                  # "auto", N, or "A..B"
@@ -895,11 +895,9 @@ note     = "A parallel-only failure may be a real race in product code, not only
 | `global-chdir` | warning | `os.Chdir` or `process.chdir` in tests. |
 | `sleep-sync` | warning | A sleep of one second or more used for synchronisation (`time.Sleep`, `setTimeout`, `Bun.sleep`). |
 
-These six ids are a declared subset of dp test-policy's canonical catalog. `sleep-sync` is the
-airspace id for dp's `real-delay`. A test keeps `crates/airspace-lint/rule-ids.txt` in sync with the
-rule code. Add new rules to dp's catalog first. Run
-`sh crates/airspace-lint/catalog-drift.sh <path to catalog.json>` to compare the list with the catalog.
-Exit 0 means a match, 1 means drift, and 2 means the check could not run.
+These six ids are the stable public names of the rules, listed in
+`crates/airspace-lint/rule-ids.txt`. A test fails, naming the rule, when a rule in the code is not
+listed or a listed id is not a rule in the code.
 
 - Test files by default: `**/*_test.go`, `**/*.{test,spec}.{ts,tsx,js,jsx,mjs,cjs}`,
   `**/test_*.py`, `**/*_test.py`, `**/tests/**/*.rs`, `**/tests/**/*.sh`.
@@ -932,7 +930,7 @@ Exit 0 means a match, 1 means drift, and 2 means the check could not run.
   `priority` (a map from a client name or a repo directory's base name to `low`, `normal` or `high`;
   higher classes are ordered first within the round-robin; nothing is stopped for priority).
 - Example a user writes (from the design): `[profiles.gaming] keep_cpus = "0-7,16-23"`,
-  `max_threads = 12`, `margin = "8GiB"`, `new_work = "hold-heavy"`, `priority = { rucode = "low" }`.
+  `max_threads = 12`, `margin = "8GiB"`, `new_work = "hold-heavy"`, `priority = { api = "low" }`.
 - `aspc profile use NAME --for DUR` or `--until TIME` returns to `[profile] default` when the time
   passes; the active profile, its source and its end time are durable across daemon restarts.
 - Holds: `hold starts` stops new starts (running work continues) until released or until its time;
@@ -1029,7 +1027,7 @@ Every key is optional; `airspaced --print-config` prints the resolved table for 
 
 ## Claude Code plugin
 - Location: `plugin/` in this repository, manifest `plugin/.claude-plugin/plugin.json` with name
-  `airspace`. The cc-plugins marketplace lists it by git source (`git-subdir`, path `plugin`).
+  `airspace`. The `tools` marketplace lists it by git source (`git-subdir`, path `plugin`).
 - Hook: `plugin/hooks/hooks.json` registers one `PreToolUse` hook, matcher `Bash`, command
   `${CLAUDE_PLUGIN_ROOT}/hooks/route.sh`, timeout 5 s. `route.sh` exits 0 silently when `aspc` is not
   on PATH, else execs `aspc hook pre-tool-use`.
@@ -1047,7 +1045,7 @@ Every key is optional; `airspaced --print-config` prints the resolved table for 
   follows the command, or the line has a `${…}` or `$'…\'…'` that the hook cannot read as one word:
   a `${…}` with a blank, newline, quote, backslash, backquote or one of `|&;()<>` before its `}`, or
   no `}`; and `$'` with `\'` anywhere on the line.
-- Heavy executables (built-in list, carried from the referee hook): `go test|build|vet|install`;
+- Heavy executables (built-in list): `go test|build|vet|install`;
   `cargo build|test|check|clippy|nextest|bench`; `npm|pnpm|bun test` and
   `npm|pnpm|bun|yarn run test|build|lint|typecheck|type-check|check|e2e|compile` (with `:` suffixes);
   `yarn test`; `npx|pnpx|bunx jest|vitest|tsc|playwright|eslint|webpack`; `jest`, `vitest`, `tsc`,

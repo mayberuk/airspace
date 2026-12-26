@@ -55,7 +55,7 @@ units   = ["scripts/**/*.test.ts", "go:./plugins/dispatch/dp/..."]
 uses    = ["mysql", "e2e-ports"]
 threads = "2..6"                  # per shard; the scheduler picks from measured idle
 mem     = "2GiB"                  # optional prior for the memory estimate
-env     = { REVIEWDESK_E2E_PORT_BASE = "{port_base}" }
+env     = { WEBAPP_E2E_PORT_BASE = "{port_base}" }
 dir     = "."                     # relative to the repo root
 timeout = "20m"
 shards  = "auto"                  # "auto", N, or "A..B"
@@ -152,10 +152,7 @@ fn contracts_example_parses_every_declared_setting() {
     assert_eq!(unit.mem, Some(2 * 1024 * 1024 * 1024));
     assert_eq!(
         unit.env,
-        BTreeMap::from([(
-            "REVIEWDESK_E2E_PORT_BASE".to_owned(),
-            "{port_base}".to_owned()
-        )])
+        BTreeMap::from([("WEBAPP_E2E_PORT_BASE".to_owned(), "{port_base}".to_owned())])
     );
     assert_eq!(unit.dir, PathBuf::from("."));
     assert_eq!(unit.timeout, Some(Duration::from_secs(20 * 60)));

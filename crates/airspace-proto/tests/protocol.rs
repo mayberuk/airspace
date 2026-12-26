@@ -509,7 +509,7 @@ fn profiles_preserve_work_policies_priorities_and_expiry() {
             "type":"profiles","active":{"name":"gaming","source":"set","until":until,"set_at":"2026-12-11T21:40:00Z"},
             "default":"desk","profiles":[{"name":"gaming","builtin":false,"keep_cpus":"0-7,16-23",
                 "max_threads":12,"margin_bytes":8_589_934_592_u64,"new_work":wire_new_work,
-                "priority":{"rucode":"low","aspc":"normal","dp":"high"}}]
+                "priority":{"api":"low","aspc":"normal","dp":"high"}}]
         });
         let Message::Response(Response::Profiles(profiles)) = round_trip(&document) else {
             panic!("expected profiles response");
@@ -517,7 +517,7 @@ fn profiles_preserve_work_policies_priorities_and_expiry() {
         assert_eq!(profiles.active.until.as_deref(), until);
         let gaming = &profiles.profiles[0];
         assert_eq!(gaming.new_work, new_work);
-        assert_eq!(gaming.priority["rucode"], Priority::Low);
+        assert_eq!(gaming.priority["api"], Priority::Low);
         assert_eq!(gaming.priority["aspc"], Priority::Normal);
         assert_eq!(gaming.priority["dp"], Priority::High);
         assert_extensions(&document, &["", "/active", "/profiles/0"]);
@@ -663,7 +663,7 @@ fn status_preserves_running_argv_and_other_dashboard_fields() {
             "enforcement":{"state":"advisory","reason":"conflict"},"memory_model":"shadow","pressure":"open",
             "host":{"name":"workstation","threads":32,"busy_threads":31.5,"mem_total":1024,"mem_available":512,
                 "mem_used":512,"psi_mem_some_avg10":0.5,"psi_mem_full_avg10":null},
-            "running":[running,command,empty_shard_argv,empty_command_argv],"queued":[queued],"conflicts":[{"name":"dp-referee","active":true}],
+            "running":[running,command,empty_shard_argv,empty_command_argv],"queued":[queued],"conflicts":[{"name":"other-scheduler","active":true}],
             "sampled_at":"2026-12-11T21:40:00Z","free_threads":0,"kept_threads":0,"margin_bytes":512,
             "profile":{"name":"desk","source":"default","until":null},
             "holds":{"starts":{"until":null},"threads":[{"purpose":"build","threads":2,"until":"2026-12-11T21:50:00Z"}]},

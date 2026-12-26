@@ -1,7 +1,15 @@
 mod sim_support;
 
-use airspace_host::{ExitRecord, SessionUsage, Signal, StartToken};
-use airspace_model::PressureLine;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use airspace_engine::EngineDeps;
+use airspace_host::fake::FakeHost;
+use airspace_host::{
+    CpuTimes, ExitRecord, HostError, HostProbe, MemInfo, Pressure, SessionUsage, Signal, StartToken,
+};
+use airspace_model::{HostFacts, PressureLine};
 use airspace_proto::{Outcome, PressureState};
 use sim_support::{GIB, Sim, outcome};
 
@@ -252,8 +260,7 @@ fn cgroup_pressure_kills_one_rerunnable_shard_and_requeues_it() {
         }
     ));
     sim.host.set_start_token(1000, None);
-    sim.host.set_snapshot(Sim::snapshot(0, 16 * GIB));
-    sim.tick(&mut engine, 100);
+    stalled(&sim, &mut engine, 100_000, 0);
     sim.tick(&mut engine, 100);
     assert_eq!(groups.kills(), [leaf]);
     assert_eq!(
@@ -275,4 +282,91 @@ fn cgroup_pressure_kills_one_rerunnable_shard_and_requeues_it() {
     sim.finish(1001, 0);
     sim.tick(&mut engine, 1);
     assert_eq!(outcome(&events), (Outcome::Passed, 0));
+}
+
+fn stalled(sim: &Sim, engine: &mut airspace_engine::Engine, some_us: u64, full_us: u64) {
+    let mut snapshot = Sim::snapshot(0, 8 * GIB);
+    snapshot.psi_memory.some = Some(PressureLine {
+        avg10: 0.0,
+        total_us: some_us,
+    });
+    snapshot.psi_memory.full = Some(PressureLine {
+        avg10: 0.0,
+        total_us: full_us,
+    });
+    sim.host.set_snapshot(snapshot);
+    sim.tick(engine, 100);
+}
+
+#[test]
+fn a_full_stall_under_one_percent_reopens_admission_with_one_probe_start() {
+    let sim = Sim::new(&machine("enforce"), None);
+    let mut engine = sim.open();
+    stalled(&sim, &mut engine, 0, 0);
+    stalled(&sim, &mut engine, 7_000, 0);
+    assert_eq!(engine.status().pressure, PressureState::Paused);
+    sim.submit_run(&mut engine, 1, 1);
+    sim.submit_run(&mut engine, 1, 1);
+    assert_eq!(sim.spawner.spawns().len(), 0);
+    stalled(&sim, &mut engine, 8_000, 500);
+    assert_eq!(engine.status().pressure, PressureState::Open);
+    assert_eq!(sim.spawner.spawns().len(), 1);
+}
+
+/// The fake host with a memory pressure file that can be made unreadable.
+struct Unreadable {
+    host: Arc<FakeHost>,
+    broken: AtomicBool,
+}
+
+impl HostProbe for Unreadable {
+    fn facts(&self) -> Result<HostFacts, HostError> {
+        self.host.facts()
+    }
+    fn cpu_times(&self) -> Result<BTreeMap<u32, CpuTimes>, HostError> {
+        self.host.cpu_times()
+    }
+    fn meminfo(&self) -> Result<MemInfo, HostError> {
+        self.host.meminfo()
+    }
+    fn pressure(&self) -> Result<Pressure, HostError> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(HostError::InvalidRequest("pressure is unreadable".into()));
+        }
+        self.host.pressure()
+    }
+    fn start_token(&self, pid: u32) -> Result<Option<StartToken>, HostError> {
+        self.host.start_token(pid)
+    }
+    fn boot_id(&self) -> Result<String, HostError> {
+        self.host.boot_id()
+    }
+    fn session_usage(&self, sid: u32) -> Result<SessionUsage, HostError> {
+        self.host.session_usage(sid)
+    }
+}
+
+#[test]
+fn an_unreadable_pressure_file_keeps_ticking_and_restarts_the_calm_count() {
+    let sim = Sim::new(&machine("enforce"), None);
+    let host = Arc::new(Unreadable {
+        host: sim.host.clone(),
+        broken: AtomicBool::new(false),
+    });
+    let mut engine = airspace_engine::Engine::open(EngineDeps {
+        host: host.clone(),
+        ..sim.deps()
+    })
+    .unwrap();
+    stalled(&sim, &mut engine, 0, 0);
+    stalled(&sim, &mut engine, 7_000, 0);
+    assert_eq!(engine.status().pressure, PressureState::Paused);
+    host.broken.store(true, Ordering::SeqCst);
+    stalled(&sim, &mut engine, 7_000, 0);
+    assert_eq!(engine.status().pressure, PressureState::Paused);
+    host.broken.store(false, Ordering::SeqCst);
+    stalled(&sim, &mut engine, 7_000, 0);
+    assert_eq!(engine.status().pressure, PressureState::Paused);
+    stalled(&sim, &mut engine, 7_000, 0);
+    assert_eq!(engine.status().pressure, PressureState::Open);
 }

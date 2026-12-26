@@ -19,6 +19,7 @@ fn token_path_uses_state_directory_for_automatic_paths() {
         token_file: PathBuf::new(),
         session_absolute_timeout: Duration::from_secs(12 * 3600),
         session_idle_timeout: Duration::from_secs(3600),
+        hosts: Vec::new(),
     };
     assert_eq!(
         token_path(&config, state.path()),

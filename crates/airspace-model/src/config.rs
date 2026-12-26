@@ -35,6 +35,8 @@ pub struct MachineConfig {
     pub sampler: SamplerConfig,
     pub enforcement: EnforcementConfig,
     pub route: RouteConfig,
+    pub client: ClientConfig,
+    pub logs: LogsConfig,
 }
 
 impl MachineConfig {
@@ -55,7 +57,12 @@ impl MachineConfig {
         let raw = raw.unwrap_or_default();
         let table: MachineTable = toml::from_str(raw).map_err(|error| ConfigError {
             line: line_at(raw, error.span().map_or(0, |span| span.start)),
-            detail: error.to_string(),
+            // The full report quotes the source line, which for this key may hold a secret.
+            detail: if error.message().starts_with("client.pass_env:") {
+                error.message().to_owned()
+            } else {
+                error.to_string()
+            },
         })?;
         let cpu = table.cpu.resolve(host.threads);
         let memory = table.memory.resolve(host.mem_total);
@@ -106,6 +113,8 @@ impl MachineConfig {
             sampler: table.sampler.resolve(),
             enforcement: table.enforcement.resolve(),
             route: table.route.resolve(),
+            client: table.client.resolve(),
+            logs: table.logs.resolve(),
         })
     }
 
@@ -166,6 +175,8 @@ struct MachineTable {
     sampler: SamplerTable,
     enforcement: EnforcementTable,
     route: RouteTable,
+    client: ClientTable,
+    logs: LogsTable,
 }
 
 macro_rules! config_table {
@@ -198,7 +209,7 @@ macro_rules! config_table {
 
 config_table! {
     CpuConfig, CpuTable, threads: u32 {
-        headroom_threads: u32 as Auto<u32> => auto(headroom_threads, (threads / 16).max(1)),
+        headroom_threads: u32 as Auto<u32> => auto(headroom_threads, (threads / 16).max(1).min(threads.saturating_sub(1))),
         #[serde(serialize_with = "serialize_time")]
         window: Duration as Time => value(window, Duration::from_secs(10)),
         #[serde(serialize_with = "serialize_time")]
@@ -210,7 +221,7 @@ config_table! {
     MemoryConfig, MemoryTable, total: u64 {
         mode: MemoryMode => mode.unwrap_or(MemoryMode::Shadow),
         #[serde(serialize_with = "serialize_size")]
-        desktop_cushion: u64 as Auto<Size> => auto(desktop_cushion, percent_bytes(total, 7).max(2 * GIB)),
+        desktop_cushion: u64 as Auto<Size> => auto(desktop_cushion, share_or_floor(total, 7, 2 * GIB, 8)),
         #[serde(serialize_with = "serialize_time")]
         growth_horizon: Duration as Time => value(growth_horizon, Duration::from_secs(5)),
         #[serde(serialize_with = "serialize_time")]
@@ -220,9 +231,9 @@ config_table! {
         #[serde(serialize_with = "serialize_time")]
         startup_settle: Duration as Time => value(startup_settle, Duration::from_secs(2)),
         #[serde(serialize_with = "serialize_size")]
-        large_cutoff: u64 as Auto<Size> => auto(large_cutoff, percent_bytes(total, 13).max(4 * GIB)),
+        large_cutoff: u64 as Auto<Size> => auto(large_cutoff, share_or_floor(total, 13, 4 * GIB, 4)),
         #[serde(serialize_with = "serialize_size")]
-        unknown_estimate: u64 as Auto<Size> => auto(unknown_estimate, percent_bytes(total, 7).max(GIB)),
+        unknown_estimate: u64 as Auto<Size> => auto(unknown_estimate, share_or_floor(total, 7, GIB, 8)),
         estimate_percentile: u32 as Percentile => value(estimate_percentile, 95),
         #[serde(serialize_with = "serialize_percent")]
         estimate_margin: f64 as Percent => value(estimate_margin, 0.15),
@@ -236,9 +247,9 @@ config_table! {
         cap_margin_min: u64 as Size => value(cap_margin_min, 512 * MIB),
         retry_factor: f64 as RetryFactor => value(retry_factor, 1.25),
         cap_retries: u32 => cap_retries.unwrap_or(1),
-        // The highest peak recorded here for a job that stated no size was 29.5 GiB, swap aside.
+        // 60% of a 60 GiB host is 36 GiB, above the 29.5 GiB highest peak recorded on one, swap aside.
         #[serde(serialize_with = "serialize_ceiling")]
-        unstated_ceiling: Option<u64> as Ceiling => value(unstated_ceiling, Some(36 * GIB)),
+        unstated_ceiling: Option<u64> as Ceiling => value(unstated_ceiling, Some(percent_bytes(total, 60))),
     }
 }
 
@@ -255,6 +266,9 @@ config_table! {
         stop_windows: u32 => stop_windows.unwrap_or(2),
         #[serde(serialize_with = "serialize_percent")]
         resume_some: f64 as Percent => value(resume_some, 0.02),
+        // Zero would leave admission closed for ever over a single microsecond of stall.
+        #[serde(serialize_with = "serialize_percent")]
+        resume_full: f64 as Percent => value(resume_full, 0.01),
         resume_windows: u32 => resume_windows.unwrap_or(2),
     }
 }
@@ -288,6 +302,7 @@ config_table! {
         session_absolute_timeout: Duration as Time => value(session_absolute_timeout, Duration::from_secs(12 * 3600)),
         #[serde(serialize_with = "serialize_time")]
         session_idle_timeout: Duration as Time => value(session_idle_timeout, Duration::from_secs(3600)),
+        hosts: Vec<String> as Hosts => value(hosts, Vec::new()),
     }
 }
 
@@ -345,10 +360,7 @@ config_table! {
         mode: EnforcementMode => mode.unwrap_or(EnforcementMode::Auto),
         #[serde(serialize_with = "serialize_time")]
         recheck: Duration as Time => value(recheck, Duration::from_secs(30)),
-        conflicts: Vec<Conflict> => conflicts.unwrap_or_else(|| vec![Conflict {
-            name: "dp-referee".into(),
-            socket: "$XDG_RUNTIME_DIR/dp-referee/dp-referee.sock".into(),
-        }]),
+        conflicts: Vec<Conflict> => conflicts.unwrap_or_default(),
     }
 }
 
@@ -356,6 +368,21 @@ config_table! {
     RouteConfig, RouteTable {
         enabled: bool => enabled.unwrap_or(true),
         heavy: Vec<String> => heavy.unwrap_or_default(),
+        extra: Vec<String> as RouteExtra => value(extra, Vec::new()),
+        skip: Vec<String> as RouteSkip => value(skip, Vec::new()),
+    }
+}
+
+config_table! {
+    ClientConfig, ClientTable {
+        pass_env: Vec<String> as PassEnv => value(pass_env, Vec::new()),
+    }
+}
+
+config_table! {
+    LogsConfig, LogsTable {
+        #[serde(serialize_with = "serialize_ceiling")]
+        max_bytes: Option<u64> as LogCap => value(max_bytes, Some(GIB)),
     }
 }
 
@@ -506,6 +533,11 @@ fn auto<T: Into<U>, U>(input: Option<Auto<T>>, default: U) -> U {
     }
 }
 
+/// A share of RAM, raised to `floor` except where that is more than one `limit`th of the host.
+fn share_or_floor(total: u64, percent: u64, floor: u64, limit: u64) -> u64 {
+    percent_bytes(total, percent).max(floor.min(total / limit))
+}
+
 fn percent_bytes(total: u64, percent: u64) -> u64 {
     total / 100 * percent + total % 100 * percent / 100
 }
@@ -646,6 +678,52 @@ config_value!(Ceiling(Option<u64>), SizeInput, |input| match input {
         .map_err(|error| error.to_string())
         .and_then(ceiling),
 });
+
+config_value!(LogCap(Option<u64>), SizeInput, |input| {
+    let bytes = match input {
+        SizeInput::Text(text) if text == "off" => return Ok(None),
+        SizeInput::Bytes(bytes) => bytes,
+        SizeInput::Text(text) => parse_size(&text).map_err(|error| error.to_string())?,
+    };
+    if bytes == 0 {
+        return Err("max_bytes of 0 would keep no output; write \"off\" for no cap".to_owned());
+    }
+    Ok(Some(bytes))
+});
+
+config_value!(PassEnv(Vec<String>), Vec<String>, |names: Vec<String>| {
+    if let Some(name) = names
+        .iter()
+        .find(|name| name.contains('=') || name.starts_with("AIRSPACE_"))
+    {
+        // What follows `=` may be a value, which is never printed.
+        let name = name.split('=').next().unwrap_or_default();
+        return Err(format!(
+            "client.pass_env: {name:?} is not a variable a job may be given; \
+             leave out `=` and the AIRSPACE_ prefix"
+        ));
+    }
+    non_empty("client.pass_env", names)
+});
+config_value!(RouteExtra(Vec<String>), Vec<String>, |entries| non_empty(
+    "route.extra",
+    entries
+));
+config_value!(RouteSkip(Vec<String>), Vec<String>, |entries| non_empty(
+    "route.skip",
+    entries
+));
+config_value!(Hosts(Vec<String>), Vec<String>, |entries| non_empty(
+    "dashboard.hosts",
+    entries
+));
+
+fn non_empty(key: &str, entries: Vec<String>) -> Result<Vec<String>, String> {
+    if entries.iter().any(String::is_empty) {
+        return Err(format!("{key}: an entry may not be empty"));
+    }
+    Ok(entries)
+}
 
 fn ceiling(bytes: u64) -> Result<Option<u64>, String> {
     if bytes == 0 {
