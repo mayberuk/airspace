@@ -407,7 +407,9 @@ fn responses_and_events_round_trip_and_ignore_extensions() {
         "steps":[{"step":"unit","outcome":"failed","needs":["install"],"wall_ms":5000,
             "shards":[{"shard":6,"of":6,"serial":false,"units":["./a"],"threads":4,"attempts":1,
                 "outcome":"failed","exit_code":1,"duration_ms":4000,"log":"/logs/6","peak_bytes":123,"waits":[shard_wait]}],
-            "guard":[{"unit":"a","failed_in_parallel":true,"passed_alone":true}]}]
+            "guard":[{"unit":"a","failed_in_parallel":true,"passed_alone":true}]},
+            {"step":"e2e","outcome":"failed","needs":[],"wall_ms":1,"shards":[],"guard":[],
+            "guard_skips":[{"shard":2,"units":3,"reason":"not re-run: the shard timed out"}]}]
     });
     for document in [
         json!({"type":"hello","proto":1,"min_proto":1,"server_version":"0.1.0","pid":1234}),
@@ -431,7 +433,7 @@ fn responses_and_events_round_trip_and_ignore_extensions() {
             "finished_at":null,"limit":null,"seed":42,"steps":[],"shards":[],"lint":[],"proposals":[],"result":null}),
         json!({"type":"gate_detail","id":"g-1","repo":"/abs","gate":"unit","label":null,"client":"dp",
             "state":"finished","outcome":"failed","submitted_at":"2026-12-11T21:40:00Z","started_at":null,
-            "finished_at":"2026-12-11T21:40:06Z","limit":null,"seed":42,
+            "finished_at":"2026-12-11T21:40:06Z","limit":null,"seed":42,"guard":"report",
             "steps":[{"step":"unit","state":"failed","needs":["install"],"threads_max":4,"shards_total":6,"shards_done":6,"wall_ms":5000}],
             "shards":[{"step":"unit","shard":6,"of":6,"serial":false,"guard":false,"units":["./a"],"state":"failed","threads":4,"attempts":1,
                 "queued_at":"2026-12-11T21:40:00Z","started_at":"2026-12-11T21:40:01Z","finished_at":"2026-12-11T21:40:05Z",
@@ -489,7 +491,12 @@ fn assert_response_variant_and_extensions(document: &Value) {
         Message::Response(Response::RunFinished { .. }) => ("run_finished", &[""]),
         Message::Response(Response::GateFinished { .. }) => (
             "gate_finished",
-            &["", "/result", "/result/steps/0/shards/0"],
+            &[
+                "",
+                "/result",
+                "/result/steps/0/shards/0",
+                "/result/steps/1/guard_skips/0",
+            ],
         ),
         message => panic!("unexpected variant for {document}: {message:?}"),
     };

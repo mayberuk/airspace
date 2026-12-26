@@ -210,6 +210,115 @@ fn route_config_disables_or_replaces_the_heavy_list() {
     );
 }
 
+fn routed_command(config: &str, command: &str) -> Option<String> {
+    let output = with_config(config, &bash(&json!({"command": command})));
+    assert_eq!(output.status.code(), Some(0));
+    if output.stdout.is_empty() {
+        return None;
+    }
+    rewritten(&output)["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+#[test]
+fn the_hook_adds_route_extra_and_lets_skip_win_over_every_list() {
+    let extra = "[route]\nextra = [\"terraform plan\", \"ci\"]\n";
+    let both = "[route]\nheavy = [\"just ci\"]\nextra = [\"mytool\"]\n";
+    let skip = "[route]\nskip = [\"cargo check\"]\n";
+    let skip_all =
+        "[route]\nheavy = [\"make\"]\nextra = [\"mytool\"]\nskip = [\"make\", \"mytool\"]\n";
+    for (config, command, expected) in [
+        (
+            extra,
+            "terraform plan -out x && ./scripts/ci && cargo test",
+            Some(
+                "aspc run -- terraform plan -out x && aspc run -- ./scripts/ci && aspc run -- cargo test",
+            ),
+        ),
+        (extra, "terraform fmt", None),
+        (
+            both,
+            "mytool && just ci && cargo test",
+            Some("aspc run -- mytool && aspc run -- just ci && cargo test"),
+        ),
+        (
+            skip,
+            "cargo check && cargo test",
+            Some("cargo check && aspc run -- cargo test"),
+        ),
+        (skip_all, "make -j8 && mytool run", None),
+    ] {
+        assert_eq!(
+            routed_command(config, command).as_deref(),
+            expected,
+            "{config}{command}"
+        );
+    }
+}
+
+#[test]
+fn the_hook_built_in_list_covers_each_family() {
+    for command in [
+        "yarn build",
+        "yarn test",
+        "yarn lint",
+        "pnpm build",
+        "pnpm test",
+        "pnpm lint",
+        "bun build ./index.ts",
+        "bun test",
+        "bun lint",
+        "deno test",
+        "deno check main.ts",
+        "dotnet build",
+        "dotnet test",
+        "swift build",
+        "swift test",
+        "zig build",
+        "mix test",
+        "mix compile",
+        "rake",
+        "rspec spec",
+        "./mvnw verify",
+        "./gradlew assemble",
+        "just test",
+        "just check",
+        "just build",
+        "task test",
+        "task check",
+        "task build",
+        "yarn build:prod",
+        "task test:unit",
+    ] {
+        assert_eq!(
+            routed_command("", command),
+            Some(format!("aspc run -- {command}")),
+            "{command}"
+        );
+    }
+    for command in [
+        "yarn --version",
+        "npm build",
+        "npm lint",
+        "pnpm install",
+        "bun run dev",
+        "deno fmt",
+        "dotnet --info",
+        "swift package describe",
+        "zig fmt .",
+        "mix format",
+        "rake --version",
+        "rspec --version",
+        "./mvnw --version",
+        "./gradlew --version",
+        "just --list",
+        "task --list",
+    ] {
+        assert_eq!(routed_command("", command), None, "{command}");
+    }
+}
+
 #[test]
 fn malformed_or_foreign_input_prints_nothing() {
     for input in [

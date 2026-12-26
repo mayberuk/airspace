@@ -827,15 +827,56 @@ fn purge_legacy_requires_confirmation_and_removes_only_quarantine() {
     }
 }
 
-#[test]
-fn oversized_guard_write_reports_unapplied_proposals_and_keeps_them_recoverable() {
-    let fixture = Fixture::new();
+/// Each of the two units clashes once, beside the other, and passes after that. The pipe holds each
+/// until the other has started, so they overlap on any machine.
+fn clash_once(fixture: &Fixture) {
     fs::write(
         fixture.repo().join("airspace.toml"),
         "version = 1\n[steps.unit]\nrun = 'sh check.sh {units}'\nunits = ['t/*.sh']\nshards = 1\n[gates]\ndefault = ['unit']\n",
     )
     .unwrap();
-    fs::write(fixture.repo().join("check.sh"), "test \"$#\" -eq 1\n").unwrap();
+    fs::write(
+        fixture.repo().join("check.sh"),
+        "[ \"$#\" -eq 1 ] || exit 1\n[ ! -e \"$1.ran\" ] || exit 0\n: > \"$1.ran\"\n\
+         case $1 in *a.sh) : > meet ;; *) : < meet ;; esac\nexit 1\n",
+    )
+    .unwrap();
+    let pipe = Command::new("mkfifo")
+        .arg(fixture.repo().join("meet"))
+        .status();
+    assert!(pipe.unwrap().success());
+}
+
+#[test]
+fn attach_to_a_guard_report_gate_never_writes_what_was_dismissed() {
+    let fixture = Fixture::new();
+    clash_once(&fixture);
+    let _daemon = fixture.daemon();
+    let report = fixture.path("report.json");
+    let gate = fixture.aspc(&["gate", "--report", report.to_str().unwrap()]);
+    assert_eq!(gate.status.code(), Some(1), "{}", stderr_of(&gate));
+    let result = json(&fs::read_to_string(&report).unwrap());
+    assert_eq!(result["serial_proposals"].items().len(), 2);
+    for unit in ["t/a.sh", "t/b.sh"] {
+        let dismissed = fixture.aspc(&["serial", "dismiss", "--step", "unit", "--unit", unit]);
+        assert_eq!(
+            dismissed.status.code(),
+            Some(0),
+            "{}",
+            stderr_of(&dismissed)
+        );
+    }
+
+    let attached = fixture.aspc(&["attach", result["id"].text()]);
+
+    assert_eq!(attached.status.code(), Some(1), "{}", stderr_of(&attached));
+    assert!(!fixture.repo().join("airspace.serial.toml").exists());
+}
+
+#[test]
+fn oversized_guard_write_reports_unapplied_proposals_and_keeps_them_recoverable() {
+    let fixture = Fixture::new();
+    clash_once(&fixture);
     for args in [
         &["init", "-q"][..],
         &[

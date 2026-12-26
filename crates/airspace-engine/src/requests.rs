@@ -12,7 +12,7 @@ use std::time::Duration;
 use airspace_decl::{LintGate, ResourceDecl, SerialFile, load_repo};
 use airspace_gate::{
     CancelReason, GateOptions, GatePlan, GateRun, GateSource, PortLease, Program, Prove,
-    RunContext, ShardId, ShardOutcome, ShardSpec, SplitMix64, plan_prove, plan_repro,
+    RunContext, ShardId, ShardKind, ShardOutcome, ShardSpec, SplitMix64, plan_prove, plan_repro,
 };
 use airspace_model::{JobId, JobKind, JobSpec, RequestId, RequestKind, ThreadRange, fingerprint};
 use airspace_proto::{
@@ -131,6 +131,8 @@ pub(crate) struct Gate {
     pub(crate) lint_complete: bool,
     pub(crate) max_requeues: u32,
     pub(crate) prove: Option<ProveRun>,
+    /// The stored plan is one that an older version counts as unreadable.
+    pub(crate) closed_to_older: bool,
 }
 
 pub(crate) struct ProveRun {
@@ -831,6 +833,7 @@ impl Engine {
             lint_complete: !self.replaying,
             max_requeues,
             prove,
+            closed_to_older: false,
         })
     }
 
@@ -1085,7 +1088,7 @@ impl Engine {
     }
 
     /// When the last job ended that the shard had to wait for: one of a step it needs, its own
-    /// earlier attempt, or any job when one of the two has to run alone.
+    /// earlier attempt, the failure it looks into, or any job when one of the two has to run alone.
     fn ready_since(&self, id: &RequestId, shard: &ShardSpec) -> Time {
         let gate = self.requests[id].gate.as_ref().unwrap();
         let step = gate.plan.steps.iter().find(|step| step.id == shard.step);
@@ -1094,6 +1097,9 @@ impl Engine {
             shard.exclusive()
                 || other.exclusive()
                 || other.id == shard.id
+                || shard.kind == ShardKind::Split
+                    && other.step == shard.step
+                    && other.shard == shard.shard
                 || needs.contains(&other.step)
         };
         self.jobs
@@ -1118,6 +1124,8 @@ impl Engine {
         shard: ShardSpec,
         since: Time,
     ) -> Result<(), EngineError> {
+        self.close_plan_to_older(id)?;
+        let guard_work = shard.kind.is_guard_work();
         let (spec, uses) = self.shard_job(id, &shard);
         let retry_prior = self.raised_prior(id, shard.id);
         self.requests
@@ -1132,8 +1140,30 @@ impl Engine {
         let mut job = Job::new(spec, Some(shard), uses, since.wall, since.ms);
         job.retry_prior = retry_prior;
         self.enqueue(job)?;
-        self.shard_event(&job_id, ShardState::Queued, None, None, None);
+        let state = if guard_work {
+            ShardState::Guard
+        } else {
+            ShardState::Queued
+        };
+        self.shard_event(&job_id, state, None, None, None);
         Ok(())
+    }
+
+    /// An older version queues other jobs than these once the guard has acted, and does not start
+    /// when a recorded job is not the one it expects. It does start without a finished gate's plan.
+    fn close_plan_to_older(&mut self, id: &RequestId) -> Result<(), EngineError> {
+        let gate = self.requests.get_mut(id).unwrap().gate.as_mut().unwrap();
+        if gate.closed_to_older || !gate.run.guard_acted() {
+            return Ok(());
+        }
+        gate.closed_to_older = true;
+        let gate = self.requests[id].gate.as_ref().unwrap();
+        let saved = self.save_gate_plan(id, gate);
+        if saved.is_err() {
+            let gate = self.requests.get_mut(id).unwrap().gate.as_mut().unwrap();
+            gate.closed_to_older = false;
+        }
+        saved
     }
 
     /// The raised memory prior that the last attempt of a shard hands to the next one.

@@ -88,8 +88,8 @@ fn no_file_resolves_every_published_default() {
     assert_eq!(c.gate.max_shards, 64);
     assert_eq!(c.gate.unknown_unit_duration, Duration::from_secs(5));
     assert_eq!(c.gate.default_timeout, Duration::from_secs(1800));
-    assert_eq!(c.gate.guard, Guard::Write);
-    assert_eq!(c.gate.guard_max_units, 16);
+    assert_eq!(c.gate.guard, Guard::Report);
+    assert_eq!(c.gate.guard_max_units, 32);
     assert_eq!(c.gate.prove_runs, 3);
     assert_eq!(c.stop.grace, Duration::from_secs(10));
     assert_eq!(c.sampler.history_interval, Duration::from_secs(60));
@@ -180,8 +180,8 @@ shard_target = "60s"
 max_shards = "auto"
 unknown_unit_duration = "5s"
 default_timeout = "30m"
-guard = "write"
-guard_max_units = 16
+guard = "report"
+guard_max_units = 32
 prove_runs = 3
 
 [stop]
@@ -354,7 +354,7 @@ shard_target = "45s"
 max_shards = 20
 unknown_unit_duration = "7s"
 default_timeout = "40m"
-guard = "report"
+guard = "write"
 guard_max_units = 20
 prove_runs = 4
 

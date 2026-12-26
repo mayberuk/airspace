@@ -1,6 +1,7 @@
 mod support;
 
 use std::io::{BufRead, BufReader, Write};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -8,7 +9,7 @@ use std::time::Duration;
 
 use airspace_proto::{Message, Request, Response};
 use airspace_server::{Caller, ServeError};
-use airspace_web::{Backend, serve};
+use airspace_web::{Backend, WebConfig, serve};
 use support::{
     ScriptedBackend, connect, exchange, get, log_backend, log_read, log_reply, profiles_fixture,
     run, status_fixture,
@@ -117,6 +118,207 @@ fn unknown_hosts_are_rejected_before_pages_logs_events_and_writes() {
         statuses.push(response.status);
     }
     assert_eq!(statuses, [421, 421, 421, 421]);
+}
+
+fn run_listing(hosts: &[&str], backend: &ScriptedBackend) -> SocketAddr {
+    let config = WebConfig {
+        hosts: hosts.iter().map(|&host| host.to_owned()).collect(),
+        ..support::config()
+    };
+    serve(config, backend.clone()).unwrap().bound[0]
+}
+
+fn get_as(addr: SocketAddr, host: &str, headers: &str) -> support::HttpResponse {
+    exchange(
+        addr,
+        format!("GET / HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n").as_bytes(),
+    )
+}
+
+fn post_as(
+    addr: SocketAddr,
+    path: &str,
+    host: &str,
+    headers: &str,
+    body: &str,
+) -> support::HttpResponse {
+    let length = body.len();
+    exchange(
+        addr,
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\n{headers}Content-Length: {length}\r\n\r\n{body}"
+        )
+        .as_bytes(),
+    )
+}
+
+fn sign_in(addr: SocketAddr, host: &str, origin: &str) -> support::HttpResponse {
+    post_as(
+        addr,
+        "/login",
+        host,
+        &format!("Origin: {origin}\r\nContent-Type: application/x-www-form-urlencoded\r\n"),
+        &format!("token={}", support::LOGIN_TOKEN),
+    )
+}
+
+#[test]
+fn a_listed_host_is_served_under_the_same_token_rules_as_loopback() {
+    let listed = ["Dash.Example", "proxy.example:8443", "[fd00::2]"];
+    for (host, served) in [
+        ("dash.example", true),
+        ("DASH.Example", true),
+        ("dash.example:80", true),
+        ("dash.example:443", true),
+        ("Proxy.Example:8443", true),
+        ("[fd00::2]", true),
+        ("[fd00::2]:443", true),
+        ("dash.example:8443", false),
+        ("proxy.example", false),
+        ("proxy.example:80", false),
+        ("proxy.example:443", false),
+        ("proxy.example:8444", false),
+        ("sub.dash.example", false),
+        ("dash.example.evil", false),
+        ("//dash.example", false),
+        ("[fd00::2]:8443", false),
+    ] {
+        let backend = ScriptedBackend::reading();
+        let addr = run_listing(&listed, &backend);
+        let anonymous = get_as(addr, host, "").status;
+        let bearer = get_as(addr, host, &format!("{}\r\n", support::TEST_AUTH)).status;
+        let expected = if served { (401, 200) } else { (421, 421) };
+        assert_eq!((anonymous, bearer), expected, "{host}");
+    }
+}
+
+#[test]
+fn a_listed_host_accepts_both_schemes_and_secures_only_the_https_cookie() {
+    const PLAIN: &str = " Path=/; HttpOnly; SameSite=Strict";
+    let listed = ["dash.example", "second.example", "proxy.example:8443"];
+    let addr = run_listing(&listed, &ScriptedBackend::reading());
+    for (host, origin, secure) in [
+        ("dash.example", "https://dash.example", true),
+        ("dash.example", "https://DASH.example:443", true),
+        ("dash.example:443", "https://dash.example", true),
+        ("proxy.example:8443", "https://proxy.example:8443", true),
+        ("dash.example", "http://dash.example", false),
+        ("dash.example:80", "http://dash.example", false),
+    ] {
+        let response = sign_in(addr, host, origin);
+        assert_eq!(response.status, 303, "{host} {origin}");
+        let (cookie, attributes) = response.header("set-cookie").split_once(';').unwrap();
+        let suffix = if secure { "; Secure" } else { "" };
+        assert_eq!(attributes, format!("{PLAIN}{suffix}"), "{host} {origin}");
+
+        let signed_in = format!("Origin: {origin}\r\nCookie: {cookie}\r\n");
+        let write = post_as(
+            addr,
+            "/api/hold_starts",
+            host,
+            &format!("{signed_in}Content-Type: text/plain\r\n"),
+            "{}",
+        );
+        assert_eq!(
+            write.status, 415,
+            "the write passes the origin check: {origin}"
+        );
+        let out = post_as(addr, "/logout", host, &signed_in, "");
+        assert_eq!(out.status, 303, "{host} {origin}");
+        assert_eq!(
+            out.header("set-cookie"),
+            format!("airspace_session=;{PLAIN}; Max-Age=0{suffix}"),
+        );
+    }
+}
+
+#[test]
+fn a_session_signed_in_over_https_reads_pages_on_that_host() {
+    let addr = run_listing(&["dash.example"], &ScriptedBackend::reading());
+    let response = sign_in(addr, "dash.example", "https://dash.example");
+    let cookie = response.header("set-cookie").split(';').next().unwrap();
+    let page = get_as(addr, "dash.example", &format!("Cookie: {cookie}\r\n"));
+    assert_eq!(page.status, 200);
+}
+
+#[test]
+fn an_origin_naming_another_authority_is_foreign() {
+    let listed = ["dash.example", "second.example"];
+    let addr = run_listing(&listed, &ScriptedBackend::reading());
+    let loopback = addr.to_string();
+    for (host, origin) in [
+        ("dash.example", "https://second.example".to_owned()),
+        ("dash.example", "http://second.example".to_owned()),
+        ("dash.example", "https://other.example".to_owned()),
+        ("dash.example", "https://dash.example:80".to_owned()),
+        ("dash.example:443", "http://dash.example".to_owned()),
+        ("dash.example", "ftp://dash.example".to_owned()),
+        ("dash.example", "dash.example".to_owned()),
+        (loopback.as_str(), format!("https://{loopback}")),
+        (loopback.as_str(), "https://dash.example".to_owned()),
+    ] {
+        assert_eq!(sign_in(addr, host, &origin).status, 403, "{host} {origin}");
+        for path in ["/logout", "/api/hold_starts"] {
+            let headers = format!("Origin: {origin}\r\nContent-Type: application/json\r\n");
+            let response = post_as(addr, path, host, &headers, "{}");
+            assert_eq!(response.status, 403, "{path} {host} {origin}");
+        }
+    }
+}
+
+#[test]
+fn forwarded_headers_grant_neither_a_host_nor_a_scheme() {
+    let addr = run_listing(&["dash.example"], &ScriptedBackend::reading());
+    let forwarded = "X-Forwarded-Host: dash.example\r\nX-Forwarded-Proto: https\r\n";
+    let unlisted = get_as(
+        addr,
+        "other.example",
+        &format!("{forwarded}{}\r\n", support::TEST_AUTH),
+    );
+    assert_eq!(unlisted.status, 421);
+    let loopback = addr.to_string();
+    let response = post_as(
+        addr,
+        "/logout",
+        &loopback,
+        &format!("{forwarded}Origin: https://{loopback}\r\n"),
+        "",
+    );
+    assert_eq!(response.status, 403);
+}
+
+#[test]
+fn an_entry_that_is_not_a_host_stops_the_dashboard_from_starting() {
+    for entry in [
+        "https://dash.example",
+        "dash.example/",
+        "dash.example/path",
+        "*",
+        "*.example",
+        "dash example",
+        " dash.example",
+        "dash.example ",
+        "dash.example:",
+        "dash.example:0",
+        "dash.example:65536",
+        "dash.example:+80",
+        "dash.example:web",
+        ":80",
+        "user@dash.example",
+        "dash.example,other.example",
+        "::1",
+        "[dash.example]",
+    ] {
+        let config = WebConfig {
+            hosts: vec!["ok.example".into(), entry.into()],
+            ..support::config()
+        };
+        let error = serve(config, ScriptedBackend::reading()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("dashboard.hosts: \"{entry}\" must be a host name or host:port"),
+        );
+    }
 }
 
 #[test]

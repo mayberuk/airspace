@@ -109,6 +109,7 @@ impl Daemon {
                 session_absolute_timeout: dashboard.session_absolute_timeout,
                 session_idle_timeout: dashboard.session_idle_timeout,
                 config_path: config.clone(),
+                hosts: dashboard.hosts.clone(),
                 zone: TimeZone::UTC,
             },
             running.handle.clone(),

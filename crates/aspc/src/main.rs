@@ -40,9 +40,10 @@ use airspace_model::{
 };
 use airspace_proto::{
     ExitCode, GateResult, Guard, Message, Outcome, PROTOCOL, Request, RequestOptions, Response,
-    RunResult, Severity, Threads, TruncatedGateResult,
+    RunResult, SerialProposal, Severity, Threads, TruncatedGateResult,
 };
 use airspace_store::{DaemonOwner, StoreError, read_owner};
+use airspace_term::progress::render_guard_skip;
 use airspace_term::{Level, render_guard, render_progress};
 use clap::Parser as _;
 use clap::error::ErrorKind;
@@ -1022,7 +1023,7 @@ fn finish_gate(
     let write = match options.serial {
         SerialWrite::No => false,
         SerialWrite::Yes => true,
-        SerialWrite::Unclaimed => !pending_for_gate(stream, &result),
+        SerialWrite::Unclaimed => !left_to_the_daemon(stream, &result),
     };
     if write && !result.serial_written && !result.serial_proposals.is_empty() {
         let added = append_proposals(&result)?;
@@ -1037,7 +1038,28 @@ fn finish_gate(
     }
     for step in &result.steps {
         for guard in &step.guard {
-            eprintln!("{}", render_guard(&result.id, guard, ctx.err_level));
+            let proposed = result
+                .serial_proposals
+                .iter()
+                .any(|item| item.step == step.step && item.unit == guard.unit);
+            eprintln!(
+                "{}",
+                render_guard(&result.id, guard, proposed, ctx.err_level)
+            );
+        }
+        for skip in &step.guard_skips {
+            eprintln!("{}", render_guard_skip(&step.step, skip, ctx.err_level));
+        }
+    }
+    if !result.serial_written {
+        for proposal in &result.serial_proposals {
+            eprintln!(
+                "aspc: gate {} proposes {} {} for the serial lane. To accept it:\n  {}",
+                result.id,
+                proposal.step,
+                proposal.unit,
+                accept_command(&result.repo, proposal)
+            );
         }
     }
     if let Some(missing) = result
@@ -1098,16 +1120,38 @@ fn finish_gate_summary(ctx: &Ctx, result: &TruncatedGateResult, options: &Follow
     Ok(code)
 }
 
-fn pending_for_gate(stream: &mut Stream<'_>, result: &GateResult) -> bool {
+fn accept_command(repo: &str, proposal: &SerialProposal) -> String {
+    let mut command = String::from("aspc serial add");
+    for (flag, value) in [
+        ("repo", Some(repo)),
+        ("step", Some(&*proposal.step)),
+        ("unit", Some(&*proposal.unit)),
+        ("reason", Some(&*proposal.reason)),
+        ("evidence", Some(&*proposal.evidence)),
+        ("note", proposal.note.as_deref()),
+    ] {
+        if let Some(value) = value {
+            // Joined by `=`, so that a value with a leading dash is not taken for a flag.
+            let _ = write!(command, " --{flag}={}", airspace_decl::shell_quote(value));
+        }
+    }
+    command
+}
+
+/// Whether the proposals are not this client's to write: the daemon keeps them as pending, or the
+/// gate was only to report them.
+fn left_to_the_daemon(stream: &mut Stream<'_>, result: &GateResult) -> bool {
     match stream.query(Request::GateDetail {
         id: result.id.clone(),
     }) {
-        Ok(Response::GateDetail(detail)) => result.serial_proposals.iter().any(|proposal| {
-            detail
-                .proposals
-                .iter()
-                .any(|pending| pending.step == proposal.step && pending.unit == proposal.unit)
-        }),
+        Ok(Response::GateDetail(detail)) => {
+            detail.guard.is_some_and(|guard| guard != Guard::Write)
+                || result.serial_proposals.iter().any(|proposal| {
+                    detail.proposals.iter().any(|pending| {
+                        pending.step == proposal.step && pending.unit == proposal.unit
+                    })
+                })
+        }
         _ => true,
     }
 }

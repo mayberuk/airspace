@@ -1,6 +1,6 @@
 use std::fmt;
 use std::io;
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -23,6 +23,62 @@ pub struct WebConfig {
     pub zone: jiff::tz::TimeZone,
     pub session_absolute_timeout: Duration,
     pub session_idle_timeout: Duration,
+    /// `name` or `name:port` values accepted as Host and Origin besides loopback and the listen
+    /// addresses.
+    pub hosts: Vec<String>,
+}
+
+impl WebConfig {
+    /// Refuses an entry of `hosts` that is not a host name or `host:port`.
+    pub fn check_hosts(&self) -> Result<(), WebError> {
+        match self.hosts.iter().find(|entry| parse_host(entry).is_none()) {
+            Some(entry) => Err(WebError::Host(entry.clone())),
+            None => Ok(()),
+        }
+    }
+}
+
+fn parse_host(entry: &str) -> Option<(&str, Option<u16>)> {
+    let (name, port) = match entry.rsplit_once(':') {
+        Some((name, port)) if !port.ends_with(']') => (name, Some(port)),
+        _ => (entry, None),
+    };
+    let port = match port {
+        // `u16` parsing alone would take a leading `+`.
+        Some(port) if port.bytes().all(|byte| byte.is_ascii_digit()) => {
+            Some(port.parse().ok().filter(|&port| port != 0)?)
+        }
+        Some(_) => return None,
+        None => None,
+    };
+    let valid = match name
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        Some(address) => address.parse::<Ipv6Addr>().is_ok(),
+        None => {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte))
+        }
+    };
+    valid.then_some((name, port))
+}
+
+/// Whether a Host header is one the `hosts` entry accepts.
+pub(crate) fn names_host(entry: &str, host: &str) -> bool {
+    let Some((name, port)) = parse_host(entry) else {
+        return false;
+    };
+    host.split_at_checked(name.len())
+        .is_some_and(|(head, rest)| {
+            head.eq_ignore_ascii_case(name)
+                && match port {
+                    Some(port) => rest.strip_prefix(':') == Some(port.to_string().as_str()),
+                    None => matches!(rest, "" | ":80" | ":443"),
+                }
+        })
 }
 
 #[derive(Debug)]
@@ -34,6 +90,7 @@ pub struct WebRunning {
 pub enum WebError {
     Bind { addr: SocketAddr, source: io::Error },
     Start(io::Error),
+    Host(String),
 }
 
 impl fmt::Display for WebError {
@@ -41,6 +98,10 @@ impl fmt::Display for WebError {
         match self {
             Self::Start(source) => write!(formatter, "start dashboard listener: {source}"),
             Self::Bind { addr, source } => write!(formatter, "bind dashboard on {addr}: {source}"),
+            Self::Host(entry) => write!(
+                formatter,
+                "dashboard.hosts: {entry:?} must be a host name or host:port"
+            ),
         }
     }
 }
@@ -49,6 +110,7 @@ impl std::error::Error for WebError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Bind { source, .. } | Self::Start(source) => Some(source),
+            Self::Host(_) => None,
         }
     }
 }
@@ -64,6 +126,7 @@ struct Server {
 }
 
 pub fn serve(config: WebConfig, backend: impl Backend) -> Result<WebRunning, WebError> {
+    config.check_hosts()?;
     let mut listeners = Vec::new();
     let mut bound = Vec::new();
     for addr in std::iter::once(config.listen).chain(config.lan) {

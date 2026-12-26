@@ -9,11 +9,11 @@ use airspace_host::{ExitRecord, NOT_LAUNCHED};
 use airspace_model::{JobId, Priority, ProfileSource, RequestId, WaitReason};
 use airspace_proto::{
     DoctorCheck, DoctorDoc, Finish, GateDetail, GateResult, GateState, GateSummary, GuardResult,
-    HeldBy, HoldsStatus, HostStatus, JobKind, LogChunk, MemoryMode, Need, NeedKind, Outcome,
-    PressureState, ProfileStatus, QueueEntry, ResourceInterruption, Response, RunningEntry,
-    SerialProposal, SerialSummary, ShardResult, ShardState, ShardSummary, ShardTimeline, ShardWait,
-    StartsHold, StatusDoc, StatusFacts, StatusSection, StatusTotals, StepDetail, StepResult,
-    StepState, StepSummary, ThreadsHold, WaitEvent, WaitRecord,
+    GuardSkip, HeldBy, HoldsStatus, HostStatus, JobKind, LogChunk, MemoryMode, Need, NeedKind,
+    Outcome, PressureState, ProfileStatus, QueueEntry, ResourceInterruption, Response,
+    RunningEntry, SerialProposal, SerialSummary, ShardResult, ShardState, ShardSummary,
+    ShardTimeline, ShardWait, StartsHold, StatusDoc, StatusFacts, StatusSection, StatusTotals,
+    StepDetail, StepResult, StepState, StepSummary, ThreadsHold, WaitEvent, WaitRecord,
 };
 use airspace_store::{LedgerRecord, RequestResult};
 use jiff::Timestamp;
@@ -635,6 +635,10 @@ impl Engine {
                 .cloned()
                 .collect(),
             result,
+            guard: match request.request {
+                airspace_proto::Request::SubmitGate { guard, .. } => Some(guard),
+                _ => None,
+            },
         };
         for step in gate.run.result().steps {
             let shards: Vec<_> = step
@@ -689,7 +693,7 @@ impl Engine {
             job_state(job)
         } else if let Some(outcome) = shard.outcome {
             shard_state(proto_outcome(outcome))
-        } else if shard.kind == ShardKind::Guard {
+        } else if shard.kind.is_guard_work() {
             ShardState::Guard
         } else {
             ShardState::Queued
@@ -699,7 +703,7 @@ impl Engine {
             shard: shard.shard,
             of: shard.of,
             serial: shard.kind == ShardKind::Serial,
-            guard: shard.kind == ShardKind::Guard,
+            guard: shard.kind.is_guard_work(),
             units: shard.units.clone(),
             state,
             threads: job.and_then(|job| job.granted_threads),
@@ -835,6 +839,7 @@ impl Engine {
                             passed_alone: item.passed_alone,
                         })
                         .collect(),
+                    guard_skips: step.guard_skips.into_iter().map(wire_skip).collect(),
                     shards: step
                         .shards
                         .into_iter()
@@ -966,6 +971,14 @@ impl Engine {
     }
 }
 
+fn wire_skip(skip: airspace_gate::GuardSkip) -> GuardSkip {
+    GuardSkip {
+        shard: skip.shard,
+        units: skip.units,
+        reason: skip.reason,
+    }
+}
+
 fn request_labels(request: &airspace_proto::Request) -> (Option<String>, Option<String>) {
     use airspace_proto::Request;
     match request {
@@ -1035,7 +1048,7 @@ fn job_state(job: &Job) -> ShardState {
     } else if job
         .shard
         .as_ref()
-        .is_some_and(|shard| shard.kind == ShardKind::Guard)
+        .is_some_and(|shard| shard.kind.is_guard_work())
     {
         ShardState::Guard
     } else {
@@ -1485,20 +1498,31 @@ fn gate_finish(
         .map(|&(step, index)| {
             let shard = &step.shards[index];
             let same = |other: &&ShardResult| other.shard == shard.shard;
-            // Guard re-runs carry the shard's step and number and are queued after all of its own
-            // attempts, so the shard's own job is found by counting back over theirs.
+            let of_shard = |trail: &Trail| {
+                trail.step.as_ref() == Some(&step.step) && trail.shard == Some(shard.shard)
+            };
+            // Guard re-runs carry the shard's step and number. Their logs are named after their
+            // jobs, which parts of one shard that ran side by side cannot be told apart without.
+            let named = Path::new(&shard.log)
+                .file_stem()
+                .map(|name| id_order(&JobId(name.to_string_lossy().into_owned())))
+                .and_then(|key| trails.get_key_value(&key))
+                .filter(|(_, trail)| of_shard(trail));
+            // They are queued after all of the shard's own attempts, so its own last job is found
+            // by counting back over theirs.
             let later: u32 = step.shards[index + 1..]
                 .iter()
                 .filter(same)
                 .map(|other| other.attempts)
                 .sum();
-            let job = trails
-                .iter()
-                .rev()
-                .filter(|(_, trail)| {
-                    trail.step.as_ref() == Some(&step.step) && trail.shard == Some(shard.shard)
+            let job = named
+                .or_else(|| {
+                    trails
+                        .iter()
+                        .rev()
+                        .filter(|(_, trail)| of_shard(trail))
+                        .nth(usize::try_from(later).unwrap_or(usize::MAX))
                 })
-                .nth(usize::try_from(later).unwrap_or(usize::MAX))
                 .filter(|_| shard.attempts > 0);
             let mut finish = part(job, shard.outcome, shard.exit_code, Some(shard.log.clone()));
             finish.step = Some(step.step.clone());

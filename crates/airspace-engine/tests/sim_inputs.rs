@@ -588,6 +588,7 @@ fn slots_are_the_smaller_of_each_hooked_pool_and_the_shards_that_use_it() {
         gate: "default".into(),
         seed: 1,
         guard: airspace_model::Guard::Off,
+        guard_rule: airspace_gate::GuardRule::Halves,
         guard_max_units: 0,
         steps: Vec::new(),
     };

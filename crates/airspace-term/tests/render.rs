@@ -1,10 +1,11 @@
 use airspace_proto::{
-    DailyWait, Enforcement, EnforcementState, GateResult, GuardResult, HeldWindow, HistoryDoc,
-    HistoryGates, HistoryMemory, HoldsStatus, HostStatus, HourlyUse, JobKind, MemoryMode,
-    MemoryStop, Need, NeedKind, Outcome, PressureState, ProfileSource, ProfileStatus, QueueEntry,
-    Response, RunningEntry, SerialSummary, ShardState, SlowUnit, StartsHold, StatusDoc,
+    DailyWait, Enforcement, EnforcementState, GateResult, GuardResult, GuardSkip, HeldWindow,
+    HistoryDoc, HistoryGates, HistoryMemory, HoldsStatus, HostStatus, HourlyUse, JobKind,
+    MemoryMode, MemoryStop, Need, NeedKind, Outcome, PressureState, ProfileSource, ProfileStatus,
+    QueueEntry, Response, RunningEntry, SerialSummary, ShardState, SlowUnit, StartsHold, StatusDoc,
     StatusFacts, StepResult,
 };
+use airspace_term::progress::render_guard_skip;
 use airspace_term::{
     Level, LineInput, Role, paint, render_board, render_board_with_headroom, render_connecting,
     render_guard, render_line, render_offline, render_progress, render_report,
@@ -496,6 +497,7 @@ fn gate_finished() -> Response {
                 wall_ms: 247_000,
                 shards: vec![],
                 guard: vec![],
+                guard_skips: vec![],
             }],
             serial_proposals: vec![],
             lint: vec![],
@@ -543,6 +545,16 @@ fn progress_matches_the_identity_sheet_for_each_event_in_order() {
             failed_in_parallel: true,
             passed_alone: true,
         },
+        true,
+        Level::None,
+    ));
+    lines.push(render_guard_skip(
+        "unit",
+        &GuardSkip {
+            shard: 6,
+            units: 48,
+            reason: "guard budget of 32 re-runs used up; 48 units not checked".into(),
+        },
         Level::None,
     ));
     lines.push(render_progress(&gate_finished(), Level::None).unwrap());
@@ -552,6 +564,7 @@ fn progress_matches_the_identity_sheet_for_each_event_in_order() {
     aspc: gate g-91c0 unit 1/9 passed 41s
     aspc: gate g-91c0 unit 6/9 failed 1m12s
     aspc: gate g-91c0 guard ./internal/wave alone → passed (serial proposal)
+    guard: unit shard 6: guard budget of 32 re-runs used up; 48 units not checked
     aspc: gate g-91c0 passed — 1/1 steps passed in 4m07s
     ");
 }
@@ -588,6 +601,7 @@ fn progress_maps_each_shard_state_even_without_a_duration() {
 fn progress_preserves_guard_outcome_and_marks_only_actual_proposals() {
     for (failed_in_parallel, passed_alone, expected) in [
         (true, false, "aspc: gate g-91c0 guard ./unit alone → failed"),
+        (true, true, "aspc: gate g-91c0 guard ./unit alone → passed"),
         (false, true, "aspc: gate g-91c0 guard ./unit alone → passed"),
         (
             false,
@@ -603,6 +617,7 @@ fn progress_preserves_guard_outcome_and_marks_only_actual_proposals() {
                     failed_in_parallel,
                     passed_alone,
                 },
+                false,
                 Level::None
             ),
             expected
@@ -616,9 +631,19 @@ fn progress_preserves_guard_outcome_and_marks_only_actual_proposals() {
                 failed_in_parallel: true,
                 passed_alone: true,
             },
+            true,
             Level::Ansi256
         ),
         "\x1b[38;5;245maspc:\x1b[39m gate g-91c0 guard ./unit alone → \x1b[38;5;151mpassed\x1b[39m \x1b[38;5;245m(serial proposal)\x1b[39m"
+    );
+    let skip = GuardSkip {
+        shard: 2,
+        units: 1,
+        reason: "not re-run: the shard timed out".into(),
+    };
+    assert_eq!(
+        render_guard_skip("unit", &skip, Level::Ansi256),
+        "\x1b[38;5;245mguard:\x1b[39m unit shard 2: not re-run: the shard timed out"
     );
 }
 

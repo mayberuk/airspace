@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc::Receiver};
+use std::sync::{Arc, Mutex, mpsc::Receiver};
 use std::time::Duration;
 
 use airspace_decl::GoLister;
-use airspace_engine::{CallerKind, Engine, EngineDeps, Stdio};
+use airspace_engine::{CallerKind, Engine, EngineDeps, InputError, InputStore, Stdio};
 use airspace_host::fake::{FakeCgroups, FakeClock, FakeHost, FakePorts, FakeSpawner};
-use airspace_host::{CgroupSupport, Clock, ExitRecord, SessionUsage};
+use airspace_host::{CgroupSupport, Clock, ExitRecord, ProtectedFile, SessionUsage};
 use airspace_model::{
     CounterIds, CpuList, HostFacts, HostSnapshot, MachineConfig, PressureSample, RequestId,
 };
@@ -29,6 +29,28 @@ struct NoGo;
 impl GoLister for NoGo {
     fn list(&self, dir: &Path, pattern: &str) -> std::io::Result<Vec<PathBuf>> {
         panic!("unexpected go list in {} for {pattern}", dir.display())
+    }
+}
+
+/// Keeps launch inputs across daemons. It keeps released ones too, since a daemon that died earlier
+/// would not have come to release them.
+#[derive(Default)]
+pub struct KeptInputs(Mutex<BTreeMap<String, Arc<ProtectedFile>>>);
+
+impl InputStore for KeptInputs {
+    fn put(&self, name: &str, file: ProtectedFile) -> Result<(), InputError> {
+        self.0.lock().unwrap().insert(name.into(), Arc::new(file));
+        Ok(())
+    }
+
+    fn get(&self, name: &str) -> Option<Arc<ProtectedFile>> {
+        self.0.lock().unwrap().get(name).cloned()
+    }
+
+    fn release(&self, _: &str) {}
+
+    fn names(&self) -> Vec<String> {
+        self.0.lock().unwrap().keys().cloned().collect()
     }
 }
 
@@ -105,6 +127,11 @@ impl Sim {
             spawner,
             ..self.deps()
         })
+    }
+
+    /// Opens an engine that can go on with what an earlier one left unfinished.
+    pub fn open_keeping(&self, inputs: &Arc<KeptInputs>) -> Engine {
+        Engine::open_with_inputs(self.deps(), inputs.clone()).unwrap()
     }
 
     pub fn deps(&self) -> EngineDeps {
@@ -238,6 +265,18 @@ impl Sim {
             .unwrap();
         let events = engine.attach(id.clone(), None).unwrap();
         (id, events)
+    }
+
+    /// Starts a run of another request, so that whatever runs now has something beside it.
+    pub fn start_beside(&self, engine: &mut Engine) -> u32 {
+        let before = self.spawner.running();
+        self.submit_run(engine, 1, 1);
+        self.tick(engine, 1);
+        let started = self.spawner.running();
+        started
+            .into_iter()
+            .find(|pid| !before.contains(pid))
+            .expect("the run started")
     }
 
     pub fn rows(&self, name: &str) -> Vec<serde_json::Value> {

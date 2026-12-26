@@ -341,12 +341,18 @@ exits 75). For `run`: `{"type":"run_result","proto":1,"id":"r-…","outcome":"pa
    "shards":[{"shard":1,"of":6,"serial":false,"units":["./a/pkg"],"threads":4,"attempts":1,
      "outcome":"failed","exit_code":1,"duration_ms":61000,"log":"/abs/state/runs/g-…/unit-1.log",
      "peak_bytes":812000000,"waits":[{"reason":"resource:mysql","ms":1200}]}],
-   "guard":[{"unit":"./a/pkg","failed_in_parallel":true,"passed_alone":true}]}],
+   "guard":[{"unit":"./a/pkg","failed_in_parallel":true,"passed_alone":true}],
+   "guard_skips":[{"shard":3,"units":12,"reason":"not re-run: the shard timed out"}]}],
  "serial_proposals":[{"step":"unit","unit":"./a/pkg","reason":"…","evidence":"…","since":"2026-12-10","note":"…"}],
- "serial_written":true,
+ "serial_written":false,
  "lint":[{"path":"a/x_test.go","line":12,"col":9,"rule":"fixed-port","severity":"error","message":"…"}],
  "resource_interruptions":[{"step":"e2e","shard":2,"kind":"memory_cap","detail":"…"}]}
 ```
+
+`shards` also lists each part and single unit that the guard ran again, with the `shard` and `of` of
+the shard that failed. `guard` lists the units that ran alone. `guard_skips` names each failed shard
+in which the guard left something unchecked or not proposed, how many units that is, and why; it is
+left out when empty. See [Runtime guard](#runtime-guard) for the reasons.
 
 `aspc gate --json` prints JSON lines on stdout: every event below in arrival order, then the
 `gate_result` object as the last line. `aspc run` never prints JSON on stdout (CMD owns stdout).
@@ -356,6 +362,9 @@ Human progress goes to stderr as `aspc: <id> queued — position N of M, waiting
 `aspc: gate <id> <outcome> — P/T steps passed in <wall>`. With `--print-logs failed` (default) the
 full log of each failed shard follows on stderr under a line
 `=== airspace <step> shard i/n (<k> units) ===`.
+Each entry of `guard_skips` is a line `guard: <step> shard <i>: <reason>` on stderr, below the lines
+for the units of that step that ran alone. Proposals that were not written follow, each with the
+`aspc serial add` command that accepts it.
 
 After confirmed cancellation the usual terminal report replaces `--report`. A daemon
 cancellation records `outcome: "cancelled"` and `exit_code: 130` for either signal.
@@ -485,8 +494,8 @@ the current attempt. A prior attempt with the same token could still be running.
   resolved for this host.
 - `serial`: `{"type":"serial","repo","entries":[{"step","unit","reason","evidence","since","note"}],
   "proposals":[{"step","unit","gate","observed_at","failed_in_parallel":true,"passed_alone":true}]}`.
-  A proposal is pending when a gate's guard proposed it and nobody wrote it (guard `report`, or the
-  writing client never re-attached); it stays until added or dismissed, at most 50 per repo, oldest
+  A proposal is pending when a gate's guard proposed it and nobody wrote it (guard `report`, the
+  default, or the writing client never re-attached); it stays until added or dismissed, at most 50 per repo, oldest
   dropped first.
 - `token`: `{"type":"token","token":"<64 hex>"}`.
 - Events (each carries `"id"`): `queued {position, of, reason, detail}`, `started {job, pid}`,
@@ -555,8 +564,11 @@ null on the last page. A page can end before `limit` so that it fits one message
   "steps":[{"step","state","needs","threads_max","shards_total","shards_done","wall_ms"}],
   "shards":[{"step","shard","of","serial","guard","units","state","threads","attempts","queued_at",
   "started_at","finished_at","estimate_ms","exit_code","log","waits":[{"reason","ms"}]}],
-  "lint":[…as in gate_result…],"proposals":[…as in serial…],"result":null|<gate_result>}`. Kept
-  for `result_retention` after the gate ends.
+  "lint":[…as in gate_result…],"proposals":[…as in serial…],"result":null|<gate_result>,
+  "guard":"write|report|off"}`. Kept for `result_retention` after the gate ends. A shard's `guard` is
+  true for every part and unit that the guard ran again. The gate's `guard` is its mode, left out by
+  older daemons and for `serial prove` and `repro`; `attach` writes no proposal of a gate whose mode
+  is not `write`.
 - `log`: `{"type":"log","id","step","shard","path","offset","data","eof","size_bytes"}`; `data` is
   UTF-8 with invalid bytes replaced, starting at byte `offset` of the shard's log; `size_bytes` (an
   integer) is the log file's total size in bytes at the moment of the read, so a reader can compute
@@ -709,6 +721,13 @@ and the next `aspc upgrade` finishes or undoes it first. It holds the new versio
 jobs and queued requests only in the same boot and while the switch's block lasts (at most 20
 minutes). To roll back, pass `--to` with the name that the `previous` link points to.
 
+A version from before the guard ran parts of a shard cannot go on with an unfinished gate in which
+the guard has already run something again or skipped something: it does not start, so the switch
+fails its health check and goes back. Let such a gate end, or cancel it, before a rollback. Upgrade
+waits for it only when it uses `drain`, not when it uses `stop`. A finished gate is no obstacle. The
+older version warns that it `could not migrate legacy artifact` for that gate's `plan.json` and
+starts. The newer version goes on with gates of the older one by the older rule.
+
 | Exit | Meaning |
 |---|---|
 | 0 | Switched, or already on that version. |
@@ -745,7 +764,7 @@ version = 1                       # required
 timeout = "30m"                   # per shard attempt
 threads = 1                       # number or "A..B"
 shard_target = "60s"
-guard = "write"                   # write | report | off
+guard = "report"                  # write | report | off
 
 [resources.mysql]                 # name: [a-z0-9][a-z0-9-]{0,31}
 setup    = "scripts/airspace/mysql-create.sh {name}"   # prints KEY=VALUE lines
@@ -875,15 +894,47 @@ note     = "A parallel-only failure may be a real race in product code, not only
 ```
 - Serial units of a step run after the step's parallel shards, as one shard, with no other shard of
   the same gate running beside it; they must pass.
-- Runtime guard (`guard = "write"` default): when a parallel shard fails, each of its units runs
-  again alone (at most `guard_max_units`, 16, per step); a unit that passes alone becomes a serial
-  proposal and its failure no longer fails the step; a unit that fails alone fails the step. With
-  `write`, `aspc` appends the proposals to `airspace.serial.toml` with `toml_edit`, keeping
-  comments; `report` only lists them; `off` skips the re-runs.
 - `aspc serial prove` re-runs the step with the unit back among the parallel shards `prove_runs`
   times (3), each run with the step's units in a different order shuffled from a seed (run i uses
   seed + i; `--seed` replays a run), and removes the entry only if every run passes; otherwise it
   appends ` | prove <date>: failed k/N (seeds a, b, c)` to `evidence`, naming the seeds that failed.
+
+### Runtime guard
+When a parallel shard fails, the guard looks for the units that fail only beside other work.
+
+1. It runs again only what ended with an exit code from 1 to 124. After a timeout, a signal or an
+   exit code from 125 up it runs nothing.
+2. A failed shard with more than one unit runs again in two halves, in unit order, beside each other
+   and beside other work. A half that fails is split the same way, down to single units.
+3. A single unit that failed in parallel runs once more alone, with no other shard of the same gate
+   running beside it.
+4. Each failed shard has its own budget of `guard_max_units` (32) re-runs, in which each part and each
+   unit alone counts as one.
+5. When all four quarters of a shard fail, the guard stops: the shard is broken, not clashing.
+6. A unit is proposed for the serial lane only when it failed by itself in parallel while another job
+   ran at the same moment, and then passed alone. A job of any request counts. After a daemon restart
+   the guard does not know what ran before it, so it does not propose on that ground.
+
+| Mode | What it does |
+|---|---|
+| `report` (default) | Lists the proposals and the command that accepts each. A failed shard with more than one unit stays failed. |
+| `write` | `aspc` also appends the proposals to `airspace.serial.toml`, keeping comments. |
+| `off` | Runs nothing again and records nothing. |
+
+A failed shard stops failing its step only when every unit found to fail was proposed, and either the
+mode is `write` or the shard had one unit. When every part passes on the second run, nothing was
+proven and the shard stays failed.
+
+Each reason in `guard_skips` is one of these:
+
+| Reason | Meaning |
+|---|---|
+| `guard budget of N re-runs used up; M units not checked` | The budget ended before the search did. |
+| `every part of the shard fails; not a clash between tests` | Rule 5. |
+| `not reproduced: every part passed on the second run` | The failure may need the units in one process, or be flaky. |
+| `not re-run: the shard timed out` | Rule 1. |
+| `not re-run: the shard was stopped by signal or could not start (exit CODE)` | Rule 1. |
+| `passed alone, but nothing else ran beside it; not proposed` | Rule 6: the failure may be flaky. |
 
 ## Lint rules
 | Rule | Severity | Flags |

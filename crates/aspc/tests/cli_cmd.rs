@@ -492,6 +492,8 @@ fn gate_through_the_daemon_streams_events_and_writes_proposals() {
             &[
                 "--json",
                 "gate",
+                "--guard",
+                "write",
                 "--env",
                 "K=V",
                 "--deadline",

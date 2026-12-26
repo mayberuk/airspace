@@ -838,6 +838,16 @@ pub struct StepResult {
     pub wall_ms: u64,
     pub shards: Vec<ShardResult>,
     pub guard: Vec<GuardResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard_skips: Vec<GuardSkip>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GuardSkip {
+    pub shard: u32,
+    /// How many units the reason applies to.
+    pub units: u32,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1182,6 +1192,9 @@ pub struct GateDetail {
     pub lint: Vec<LintFinding>,
     pub proposals: Vec<PendingProposal>,
     pub result: Option<GateResult>,
+    /// The mode the gate was submitted with. Absent from daemons that do not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<Guard>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

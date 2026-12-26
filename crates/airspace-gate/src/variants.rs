@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use airspace_decl::{RepoDecl, SerialFile};
 use airspace_model::{GateConfig, Guard, ManifestShard};
 
+use crate::guard::GuardRule;
 use crate::plan::{
     DurationLookup, GatePlan, GateSource, PlanError, Planner, PortLease, Program, Resolved,
     ShardEnv, ShardId, ShardKind, ShardSpec, StepPlan, resolve, serial_units, step_timeout,
@@ -102,6 +103,7 @@ pub fn plan_prove(
         gate: prove.step.to_owned(),
         seed,
         guard: Guard::Off,
+        guard_rule: GuardRule::Halves,
         guard_max_units: config.guard_max_units,
         steps,
     })
@@ -169,6 +171,7 @@ pub fn plan_repro(
         gate: gate.to_owned(),
         seed: manifest.seed,
         guard: Guard::Off,
+        guard_rule: GuardRule::Halves,
         guard_max_units: config.guard_max_units,
         steps: vec![StepPlan {
             id: manifest.step.clone(),

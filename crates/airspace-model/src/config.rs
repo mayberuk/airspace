@@ -333,8 +333,8 @@ config_table! {
         unknown_unit_duration: Duration as Time => value(unknown_unit_duration, Duration::from_secs(5)),
         #[serde(serialize_with = "serialize_time")]
         default_timeout: Duration as Time => value(default_timeout, Duration::from_secs(1800)),
-        guard: Guard => guard.unwrap_or(Guard::Write),
-        guard_max_units: u32 => guard_max_units.unwrap_or(16),
+        guard: Guard => guard.unwrap_or(Guard::Report),
+        guard_max_units: u32 => guard_max_units.unwrap_or(32),
         prove_runs: u32 => prove_runs.unwrap_or(3),
     }
 }

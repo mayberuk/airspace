@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use airspace_decl::{render, shell_quote};
-use airspace_gate::{InterruptKind, Program, ShardEnv, ShardKind, ShardOutcome, ShardSpec};
+use airspace_gate::{InterruptKind, Program, ShardEnv, ShardOutcome, ShardSpec};
 use airspace_host::{
     Capture, CgroupLeaf, CgroupUsage, Cgroups, ExitRecord, HeldRequest, HeldShim, HolderId,
     HolderState, HostError, JobStdio, LeafId, LeafSettings, MemoryLimits, NOT_LAUNCHED, Signal,
@@ -93,6 +93,8 @@ pub(crate) struct Job {
     /// The configured ceiling, when it is what set `cap`.
     pub(crate) ceiling: Option<u64>,
     pub(crate) retry_prior: Option<u64>,
+    /// Another job, of any request, ran at the same moment. Not recorded, so a restart forgets it.
+    overlapped: bool,
     relaunch: Option<Relaunch>,
     instances: Vec<String>,
     hook_env: BTreeMap<String, String>,
@@ -136,6 +138,7 @@ impl Job {
             cap: None,
             ceiling: None,
             retry_prior: None,
+            overlapped: false,
             relaunch: None,
             instances: Vec::new(),
             hook_env: BTreeMap::new(),
@@ -739,6 +742,7 @@ impl Engine {
         job.log = None;
         job.cap = None;
         job.ceiling = None;
+        job.overlapped = false;
         job.instances.clear();
         job.hook_env.clear();
         job.next_resource = 0;
@@ -969,7 +973,7 @@ impl Engine {
                 && match &shard.env {
                     ShardEnv::Declared(values) | ShardEnv::Recorded(values) => values.is_empty(),
                 };
-            if shard.kind != ShardKind::Guard {
+            if !shard.kind.is_guard_work() {
                 if let Some(existing) = gate
                     .manifest
                     .shards
@@ -1073,6 +1077,7 @@ impl Engine {
         job.log = Some(record.log);
         job.cap = record.cap;
         job.ceiling = record.ceiling;
+        self.note_overlap(id);
         if let Err(error) = held.release(None) {
             // It counts as running until its exit record or its group says otherwise.
             eprintln!("airspace: warning: {error}");
@@ -1094,6 +1099,19 @@ impl Engine {
         self.start_clients(&request_id);
         self.shard_event(id, ShardState::Running, None, None, None);
         Ok(())
+    }
+
+    /// Marks the job that has just started, and all it started beside.
+    fn note_overlap(&mut self, id: &JobId) {
+        let running = self.jobs.values_mut().filter(|job| job.running.is_some());
+        let mut beside_others = false;
+        for other in running.filter(|job| job.spec.id != *id) {
+            other.overlapped = true;
+            beside_others = true;
+        }
+        if beside_others {
+            self.jobs.get_mut(id).unwrap().overlapped = true;
+        }
     }
 
     pub(crate) fn duration_estimate(&self, job: &Job, shard: &ShardSpec) -> u64 {
@@ -1174,7 +1192,7 @@ impl Engine {
         let name = match &job.shard {
             Some(shard)
                 if safe_component(&shard.step)
-                    && shard.kind != ShardKind::Guard
+                    && !shard.kind.is_guard_work()
                     && !matches!(
                         self.requests[&job.spec.request].request,
                         airspace_proto::Request::SerialProve { .. }
@@ -2163,6 +2181,10 @@ impl Engine {
             };
             self.shard_event(id, state, Some(duration), Some(code), reason);
             let shard_id = self.jobs[id].shard.as_ref().unwrap().id;
+            if self.jobs[id].overlapped {
+                let gate = self.requests.get_mut(request_id).unwrap().gate.as_mut();
+                gate.unwrap().run.mark_overlapped(shard_id);
+            }
             self.on_shard_result(request_id, shard_id, shard_outcome)?;
         } else {
             if outcome == Outcome::Preempted {

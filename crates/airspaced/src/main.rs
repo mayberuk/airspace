@@ -178,7 +178,11 @@ fn run(flags: Flags, passed: Vec<(String, OwnedFd)>) -> Result<(), Failure> {
         session_idle_timeout: dashboard.session_idle_timeout,
         config_path: config_path.clone(),
         zone: TimeZone::system(),
+        hosts: dashboard.hosts.clone(),
     };
+    web.check_hosts().map_err(|error| {
+        Failure::new(EXIT_CONFIG, format!("{}: {error}", config_path.display()))
+    })?;
     let deps = EngineDeps {
         state_dir,
         config_path,

@@ -215,6 +215,7 @@ pub fn config() -> WebConfig {
         session_absolute_timeout: Duration::from_secs(12 * 3600),
         session_idle_timeout: Duration::from_secs(3600),
         config_path: "unused-machine.toml".into(),
+        hosts: Vec::new(),
         zone: jiff::tz::TimeZone::UTC,
     }
 }

@@ -4,9 +4,10 @@ use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 
 use airspace_engine::{CallerInfo, CallerKind, Engine};
-use airspace_host::fake::FakeSpawner;
+use airspace_host::fake::{FakeSpawner, fake_holder_id};
 use airspace_host::{
-    CgroupSupport, CgroupUsage, Cgroups as _, Controllers, ExitRecord, SessionUsage, Signal,
+    CgroupSupport, CgroupUsage, Cgroups as _, Controllers, ExitRecord, HolderState, SessionUsage,
+    Signal,
 };
 use airspace_model::{PressureLine, RequestId};
 use airspace_proto::{Finish, Guard, Message, Outcome, Request, Response, WaitRecord};
@@ -526,7 +527,7 @@ fn a_failed_shard_is_explained_by_its_own_job_not_by_its_guard_re_run() {
              [gates]\ndefault = ['unit']\n",
             Guard::Report,
         );
-        end(&sim, 1000, None, Some(9));
+        end(&sim, 1000, Some(7), None);
         sim.tick(&mut engine, 1);
         end(&sim, 1001, Some(0), None);
         sim.tick(&mut engine, 1);
@@ -540,7 +541,7 @@ fn a_failed_shard_is_explained_by_its_own_job_not_by_its_guard_re_run() {
         let own = &found.shards[0];
         assert_eq!(
             (own.cause.as_str(), own.signal, own.exit_code),
-            ("killed by SIGKILL", Some(9), Some(137))
+            ("the command exited with code 7", None, Some(7))
         );
         assert!(own.log.as_ref().unwrap().ends_with("unit-1.log"));
         assert_eq!(
@@ -548,6 +549,56 @@ fn a_failed_shard_is_explained_by_its_own_job_not_by_its_guard_re_run() {
             guard_cause
         );
     }
+}
+
+/// The first part is started twice, the second time after its sibling, so the order of the jobs is
+/// not the order of the parts.
+#[test]
+fn each_part_of_a_split_shard_is_explained_by_its_own_job() {
+    let sim = Sim::new("", Some(CGROUPS));
+    let groups = sim.groups.clone().unwrap();
+    groups.set_holder(HolderState::Ready(fake_holder_id()));
+    for unit in ["one.case", "two.case"] {
+        fs::write(sim.repo.join(unit), "").unwrap();
+    }
+    let (mut engine, id) = gate_of(
+        &sim,
+        "version = 1\n[steps.unit]\nrun = 'test {units}'\nunits = ['*.case']\nshards = 1\n\
+         rerunnable = true\n[gates]\ndefault = ['unit']\n",
+        Guard::Report,
+    );
+    end(&sim, 1000, Some(5), None);
+    sim.tick(&mut engine, 1);
+    let lost = sim.spawner.spawns().remove(1).cgroup_procs.unwrap();
+    groups.set_leaf_populated(&groups.leaf_of(&lost).unwrap(), Some(false));
+    assert!(sim.spawner.lose_shim(1001));
+    sim.host.set_start_token(1001, None);
+    sim.tick(&mut engine, 1);
+    let commands: Vec<_> = sim
+        .spawner
+        .spawns()
+        .into_iter()
+        .map(|spawn| spawn.command)
+        .collect();
+    assert_eq!(
+        commands[1..],
+        ["test 'one.case'", "test 'two.case'", "test 'one.case'"]
+    );
+    end(&sim, 1003, Some(6), None);
+    end(&sim, 1002, Some(7), None);
+    for alone in [1004, 1005] {
+        sim.tick(&mut engine, 1);
+        end(&sim, alone, Some(0), None);
+    }
+    sim.tick(&mut engine, 1);
+
+    let causes: Vec<_> = finish(&mut engine, &id)
+        .shards
+        .into_iter()
+        .map(|shard| (shard.cause, shard.exit_code))
+        .collect();
+    let exited = |code| (format!("the command exited with code {code}"), Some(code));
+    assert_eq!(causes, [exited(5), exited(6), exited(7)]);
 }
 
 #[test]

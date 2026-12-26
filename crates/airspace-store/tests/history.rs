@@ -52,6 +52,7 @@ fn gate(id: &str, finished_at: &str, wall_ms: u64, shards: Vec<ShardResult>) -> 
                 wall_ms,
                 shards,
                 guard: vec![],
+                guard_skips: vec![],
             }],
             serial_proposals: vec![],
             serial_written: false,

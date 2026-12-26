@@ -109,8 +109,8 @@ shard_target = "60s"
 max_shards = 64
 unknown_unit_duration = "5s"
 default_timeout = "1800s"
-guard = "write"
-guard_max_units = 16
+guard = "report"
+guard_max_units = 32
 prove_runs = 3
 
 [stop]
@@ -218,8 +218,8 @@ The dashboard keeps up to 64 sessions in memory and evicts the oldest on sign-in
 - `max_shards`: most shards one step may split into; `auto` is twice the thread count.
 - `unknown_unit_duration`: duration assumed for a unit with no history.
 - `default_timeout`: per-shard-attempt timeout when a step sets none.
-- `guard`: default runtime guard mode (`write`, `report` or `off`).
-- `guard_max_units`: most units re-run alone per step after a parallel failure.
+- `guard`: default runtime guard mode. `report` looks for units that fail only beside other work and lists them, `write` also adds them to `airspace.serial.toml`, and `off` runs nothing again.
+- `guard_max_units`: most re-runs the guard may use on one failed shard. Each part of the shard and each unit run alone counts as one.
 - `prove_runs`: default number of parallel runs in `aspc serial prove`.
 
 ### `[stop]`

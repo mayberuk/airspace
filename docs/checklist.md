@@ -201,6 +201,7 @@ decision for this rule is listed below.
 | Feature | Module | Named test | Status |
 |---|---|---|---|
 | Ordered queue | `crates/airspace-sched/src/queue.rs` | `threads_granted_earlier_in_a_plan_leave_later_entries_waiting_at_their_position` (`crates/airspace-sched/tests/cpu.rs`); `a_removed_job_leaves_the_queue_and_later_entries_move_up` (`crates/airspace-sched/tests/queue.rs`) | met |
+| Runtime guard | `crates/airspace-gate/src/run.rs`, `crates/airspace-gate/src/guard.rs`, `crates/airspace-engine/src/reconcile.rs` | `one_bad_unit_in_454_is_named_within_the_default_budget`; `each_mode_excuses_only_what_it_may` (`crates/airspace-gate/tests/guard.rs`); `work_of_another_request_counts_whichever_of_the_two_started_first` (`crates/airspace-engine/tests/guard_overlap.rs`); `a_restart_at_any_step_of_a_split_goes_on_with_the_same_parts_to_the_same_result` (`crates/airspace-engine/tests/guard_replay.rs`); `guard_report_is_the_default_and_lists_proposals_without_writing` (`crates/aspc/tests/cli_local.rs`) | met |
 | Learned peaks | `crates/airspace-memory/src/estimate.rs` | `tail_is_the_ninety_fifth_percentile_with_percent_margin` | met |
 | Durable ledger and reconcile | `crates/airspace-store/src/ledger.rs`, `crates/airspace-engine/src/reconcile.rs` | `reopen_preserves_order_and_duplicates`; `reconcile_releases_admission_after_thirty_seconds` | met |
 | Process identity by start token | `crates/airspace-host/src/procfs.rs` | `foreign_boot_or_recycled_token_reports_lost_and_never_signals` | met |

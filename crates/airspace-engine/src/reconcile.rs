@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 
-use airspace_gate::{InterruptKind, ShardOutcome, ShardSpec};
+use airspace_gate::{GuardRule, InterruptKind, ShardOutcome, ShardSpec};
 use airspace_host::{NOT_LAUNCHED, StartToken};
 use airspace_model::{JobId, JobSpec, RequestId, StartsHold, ThreadsHold};
 use airspace_proto::{Outcome, WaitRecord};
@@ -17,7 +17,7 @@ use crate::control::STARTS;
 use crate::engine::{Time, elapsed, millis};
 use crate::exec::{
     Finished, HookAction, HookRecord, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, LaunchRecord,
-    ProcessState, Running, Stop, StopReason, Watch, exit_path, lost, recorded_stop,
+    ProcessState, Running, Stop, StopReason, TIMEOUT, Watch, exit_path, lost, recorded_stop,
 };
 use crate::inputs::{LaunchInputs, refill, refused};
 use crate::requests::{Caller, Inputs, MISSING_ENV, Submission, inputs_lost, safe_component};
@@ -34,7 +34,8 @@ pub(crate) fn clean_legacy_plan(path: &Path, bytes: &[u8]) -> Result<Option<Vec<
         .flat_map(|plan| plan["steps"].as_array().into_iter().flatten())
         .flat_map(|step| step["shards"].as_array().into_iter().flatten())
         .any(|shard| shard.get("env").is_some());
-    let has_declaration = value.get("declaration").is_some_and(|text| !text.is_null());
+    let has_declaration =
+        value.get("declaration").is_some_and(|text| !text.is_null()) && !closed_to_older(&value);
     if !has_declaration && !has_env {
         return Ok(None);
     }
@@ -42,11 +43,25 @@ pub(crate) fn clean_legacy_plan(path: &Path, bytes: &[u8]) -> Result<Option<Vec<
     Ok(Some(airspace_store::record_bytes(&plan)?))
 }
 
+/// Stands where the oldest plans kept the repo declaration. An older version parses a plan in full
+/// before it replays anything only when this key is there. Without the guard limit that parse fails,
+/// which marks the file as unreadable; found any later, the failure would stop the start.
+const CLOSED_TO_OLDER: &str =
+    "the guard re-ran a failed shard, which an older airspace cannot replay";
+
+fn closed_to_older(value: &serde_json::Value) -> bool {
+    let plan = &value["plan"];
+    plan.get("guard_reruns").is_some() && plan.get("guard_max_units").is_none()
+}
+
 /// Plans written before resources were stored carry only the repo declaration text, so the
 /// resource map is rebuilt from it here for every reader, whether or not the file is rewritten.
 fn stored_gate(path: &Path, value: serde_json::Value) -> Result<StoredGate, EngineError> {
+    let closed = closed_to_older(&value);
     let mut plan: StoredGate = serde_json::from_value(value)?;
-    if let Some(text) = plan.declaration.take() {
+    if let Some(text) = plan.declaration.take()
+        && !closed
+    {
         let declaration =
             airspace_decl::parse_repo(&text, &path.with_file_name(airspace_decl::REPO_FILE))?;
         plan.resources = declaration
@@ -781,6 +796,9 @@ impl Engine {
                 if let Some(manifest) = saved {
                     gate.manifest = manifest;
                 }
+                // Only an older version recorded gates without storing their plan.
+                gate.plan.guard_rule = GuardRule::UnitsAlone;
+                gate.run = self.gate_run(&gate.plan, id, submitted, gate.max_requeues);
                 Ok(Some(gate))
             }
             Err(_) if finished => Ok(None),
@@ -954,6 +972,7 @@ impl Engine {
                     });
                     ShardOutcome::Cancelled
                 }
+                (Outcome::Failed, _) if told.as_deref() == Some(TIMEOUT) => ShardOutcome::TimedOut,
                 (Outcome::Error, _) if unproven => lost(InterruptKind::LostUnproven),
                 (Outcome::Error, _) if was_lost => lost(InterruptKind::Lost),
                 (Outcome::ResourceInterrupted, _) if missing => ShardOutcome::Interrupted {
@@ -1058,7 +1077,7 @@ fn result_id(result: &RequestResult) -> RequestId {
 struct StoredGate {
     #[serde(default)]
     resources: BTreeMap<String, StoredResource>,
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     declaration: Option<String>,
     plan: StoredPlan,
     prove: Option<StoredProve>,
@@ -1102,7 +1121,12 @@ struct StoredPlan {
     gate: String,
     seed: u64,
     guard: airspace_model::Guard,
-    guard_max_units: u32,
+    /// Read by older versions, which re-run each unit alone. Without `guard_reruns` it marks a plan
+    /// that one of them wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guard_max_units: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guard_reruns: Option<u32>,
     steps: Vec<StoredStep>,
 }
 
@@ -1154,6 +1178,7 @@ enum ShardKindFields {
     Parallel,
     Serial,
     Guard,
+    Split,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1180,7 +1205,8 @@ impl From<&airspace_gate::GatePlan> for StoredPlan {
             gate: plan.gate.clone(),
             seed: plan.seed,
             guard: plan.guard,
-            guard_max_units: plan.guard_max_units,
+            guard_max_units: Some(plan.guard_max_units),
+            guard_reruns: (plan.guard_rule == GuardRule::Halves).then_some(plan.guard_max_units),
             steps: plan
                 .steps
                 .iter()
@@ -1194,13 +1220,25 @@ impl From<&airspace_gate::GatePlan> for StoredPlan {
     }
 }
 
-impl From<StoredPlan> for airspace_gate::GatePlan {
-    fn from(stored: StoredPlan) -> Self {
-        Self {
+impl TryFrom<StoredPlan> for airspace_gate::GatePlan {
+    type Error = EngineError;
+
+    fn try_from(stored: StoredPlan) -> Result<Self, EngineError> {
+        let (guard_rule, guard_max_units) = match (stored.guard_reruns, stored.guard_max_units) {
+            (Some(reruns), _) => (GuardRule::Halves, reruns),
+            (None, Some(units)) => (GuardRule::UnitsAlone, units),
+            (None, None) => {
+                return Err(EngineError::Internal(
+                    "a stored plan has no guard limit".into(),
+                ));
+            }
+        };
+        Ok(Self {
             gate: stored.gate,
             seed: stored.seed,
             guard: stored.guard,
-            guard_max_units: stored.guard_max_units,
+            guard_rule,
+            guard_max_units,
             steps: stored
                 .steps
                 .into_iter()
@@ -1210,7 +1248,7 @@ impl From<StoredPlan> for airspace_gate::GatePlan {
                     shards: step.shards.into_iter().map(|shard| shard.0).collect(),
                 })
                 .collect(),
-        }
+        })
     }
 }
 
@@ -1220,7 +1258,7 @@ impl Engine {
         id: &RequestId,
         gate: &crate::requests::Gate,
     ) -> Result<(), EngineError> {
-        let plan = StoredGate {
+        let mut plan = StoredGate {
             declaration: None,
             resources: gate
                 .resources
@@ -1238,6 +1276,10 @@ impl Engine {
             lint_complete: gate.lint_complete,
             max_requeues: gate.max_requeues,
         };
+        if gate.closed_to_older {
+            plan.declaration = Some(CLOSED_TO_OLDER.into());
+            plan.plan.guard_max_units = None;
+        }
         crate::exec::atomic_write(
             &self.run_dir(id).join("plan.json"),
             &airspace_store::record_bytes(&plan)?,
@@ -1252,19 +1294,32 @@ impl Engine {
         manifest: RunManifest,
     ) -> Result<Option<crate::requests::Gate>, EngineError> {
         let path = self.run_dir(id).join("plan.json");
-        let plan = match fs::read(&path) {
-            Ok(data) => stored_gate(&path, serde_json::from_slice(&data)?)?,
+        let (plan, closed_to_older) = match fs::read(&path) {
+            Ok(data) => {
+                let value = serde_json::from_slice(&data)?;
+                let closed = closed_to_older(&value);
+                (stored_gate(&path, value)?, closed)
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let gate_plan = plan.plan.into();
-        let prove = plan.prove.map(|prove| crate::requests::ProveRun {
-            step: prove.step,
-            unit: prove.unit,
-            plans: prove.plans.into_iter().map(Into::into).collect(),
-            index: 0,
-            failed: Vec::new(),
-        });
+        let gate_plan = plan.plan.try_into()?;
+        let prove = plan
+            .prove
+            .map(|prove| {
+                Ok::<_, EngineError>(crate::requests::ProveRun {
+                    step: prove.step,
+                    unit: prove.unit,
+                    plans: prove
+                        .plans
+                        .into_iter()
+                        .map(TryInto::try_into)
+                        .collect::<Result<_, _>>()?,
+                    index: 0,
+                    failed: Vec::new(),
+                })
+            })
+            .transpose()?;
         Ok(Some(crate::requests::Gate {
             repo: manifest.repo.clone(),
             resources: plan
@@ -1281,6 +1336,7 @@ impl Engine {
             lint_complete: plan.lint_complete,
             prove,
             max_requeues: plan.max_requeues,
+            closed_to_older,
         }))
     }
 }
