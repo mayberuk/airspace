@@ -23,8 +23,8 @@ impl Drop for Killed {
     }
 }
 
-/// Runs one gate on a daemon that was started with a soft open-file limit of 512 and finds a
-/// stand-in for `program` on its own `PATH`. Returns what each run of the stand-in was given.
+// Runs one gate on a daemon that was started with a soft open-file limit of 512 and finds a
+// stand-in for `program` on its own `PATH`. Returns what each run of the stand-in was given.
 fn inherited_by(program: &str, declaration: &str, gate: &[&str]) -> Vec<String> {
     let scope = Scope::new();
     fs::write(scope.repo().join("airspace.toml"), declaration).unwrap();
