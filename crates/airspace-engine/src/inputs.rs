@@ -201,41 +201,64 @@ fn not_kept(why: impl fmt::Display) -> EngineError {
 pub struct ServiceStore {
     fds: FdStore,
     held: Mutex<BTreeMap<String, Arc<ProtectedFile>>>,
+    /// Names whose removal failed. A name is never used again, so sending it again is safe.
+    unremoved: Mutex<BTreeSet<String>>,
 }
 
 impl ServiceStore {
     /// Takes back the files of queued work from what the service manager passed in. Files under
     /// other names are not this store's, and stay as they are.
     pub fn new(fds: FdStore, passed: Vec<(String, OwnedFd)>) -> Self {
-        let mut held = BTreeMap::new();
+        let store = Self {
+            fds,
+            held: Mutex::default(),
+            unremoved: Mutex::default(),
+        };
         for (name, fd) in passed {
             if !name.starts_with(NAME_PREFIX) {
                 continue;
             }
             match ProtectedFile::from_fd(fd) {
                 Ok(file) => {
-                    held.insert(name, Arc::new(file));
+                    store.held().insert(name, Arc::new(file));
                 }
                 Err(error) => {
                     eprintln!("airspace: warning: dropping {name}: {error}");
-                    remove(&fds, &name);
+                    store.remove(&name);
                 }
             }
         }
-        Self {
-            fds,
-            held: Mutex::new(held),
-        }
+        store
     }
 
     fn held(&self) -> MutexGuard<'_, BTreeMap<String, Arc<ProtectedFile>>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
 
-fn remove(fds: &FdStore, name: &str) {
-    if let Err(error) = fds.remove(name) {
-        eprintln!("airspace: warning: cannot remove {name} from the file store: {error}");
+    fn remove(&self, name: &str) {
+        let mut unremoved = self
+            .unremoved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.send_removal(name) {
+            unremoved.insert(name.to_owned());
+            return;
+        }
+        // Retried only after the manager answers, and up to the first failure, to bound the wait.
+        while unremoved
+            .first()
+            .is_some_and(|missed| self.send_removal(missed))
+        {
+            unremoved.pop_first();
+        }
+    }
+
+    fn send_removal(&self, name: &str) -> bool {
+        let sent = self.fds.remove(name);
+        if let Err(error) = &sent {
+            eprintln!("airspace: warning: cannot remove {name} from the file store: {error}");
+        }
+        sent.is_ok()
     }
 }
 
@@ -252,7 +275,7 @@ impl InputStore for ServiceStore {
             Err(StoreFdError::Full) => Err(InputError::Full),
             Err(error) => {
                 // An unconfirmed file may have been kept all the same.
-                remove(&self.fds, name);
+                self.remove(name);
                 Err(InputError::Failed(error.to_string()))
             }
         }
@@ -264,7 +287,7 @@ impl InputStore for ServiceStore {
 
     fn release(&self, name: &str) {
         self.held().remove(name);
-        remove(&self.fds, name);
+        self.remove(name);
     }
 
     fn names(&self) -> Vec<String> {

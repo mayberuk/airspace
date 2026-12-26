@@ -451,7 +451,7 @@ impl Stream<'_> {
                         if let Some(follower) = follower
                             && follow_event(follower, conn, response)?
                         {
-                            recovery.progressed();
+                            recovery.attached();
                             continue;
                         }
                         if stdio.is_some()
@@ -478,6 +478,7 @@ impl Stream<'_> {
                     }
                     return Ok(Some(message));
                 }
+                recovery.lost();
                 interrupt::check()?;
                 let request = match (token, id) {
                     (Some(token), _) => Request::AttachSubmission {
@@ -494,6 +495,9 @@ impl Stream<'_> {
                 };
                 let name = id.unwrap_or("submission");
                 eprintln!("aspc: {name} lost the daemon; reattaching");
+                let awaiting_log = follower
+                    .as_ref()
+                    .is_some_and(|follower| !follower.has_log());
                 let mut idle = |socket: Option<BorrowedFd<'_>>, until| match follower {
                     Some(follower) => follower.idle(socket, until),
                     None => client::sleep(socket, until),
@@ -507,6 +511,7 @@ impl Stream<'_> {
                         stdio: stdio.as_ref().map(StdHandles::fds),
                         options: (**options).clone(),
                         unknown_is_final: attach.is_some() && id.is_none(),
+                        awaiting_log,
                         idle: &mut idle,
                     },
                 )?;
@@ -555,6 +560,7 @@ impl Stream<'_> {
                     stdio: None,
                     options: RequestOptions::default(),
                     unknown_is_final: false,
+                    awaiting_log: false,
                     idle: &mut client::sleep,
                 };
                 client::recover(conn, socket, &request, &mut Recovery::new(*grace), rejoin)

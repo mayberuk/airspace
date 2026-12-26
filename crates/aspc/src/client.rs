@@ -188,6 +188,8 @@ pub struct Conn {
     reader: Box<BufReader<DeadlineStream>>,
     partial: Vec<u8>,
     accepted: bool,
+    /// Set once `accepted` names something other than a run, which has no log to follow.
+    not_a_run: bool,
     pub server_version: String,
     pub pid: u32,
     pub repro_env_guard: bool,
@@ -248,6 +250,7 @@ fn connect_until(
         reader: Box::new(BufReader::new(stream)),
         partial: Vec::new(),
         accepted: false,
+        not_a_run: false,
         server_version: String::new(),
         pid: 0,
         repro_env_guard: false,
@@ -379,10 +382,10 @@ impl Conn {
             .read_until(b'\n', &mut self.partial)?;
         let message = read_line(&mut self.partial.as_slice());
         self.partial.clear();
-        self.accepted |= matches!(
-            &message,
-            Ok(Some(Message::Response(Response::Accepted { .. })))
-        );
+        if let Ok(Some(Message::Response(Response::Accepted { run, .. }))) = &message {
+            self.accepted = true;
+            self.not_a_run = !run;
+        }
         message
     }
 
@@ -481,6 +484,9 @@ pub struct Recovery {
     started: Option<Instant>,
     retry_after: Option<Instant>,
     backoff: Duration,
+    /// Since when a followed run's current connection has had an answer that repeats on every
+    /// attach.
+    serving: Option<Instant>,
 }
 
 impl Recovery {
@@ -490,6 +496,21 @@ impl Recovery {
             started: None,
             retry_after: None,
             backoff: INITIAL_BACKOFF,
+            serving: None,
+        }
+    }
+
+    /// Acceptance and output files come with every attach, and a waiting run may bring nothing
+    /// else, so only a connection that then lasts shows that the daemon is serving.
+    pub fn attached(&mut self) {
+        self.serving.get_or_insert_with(Instant::now);
+    }
+
+    pub fn lost(&mut self) {
+        if let Some(since) = self.serving.take()
+            && since.elapsed() >= HELLO_TIMEOUT
+        {
+            self.progressed();
         }
     }
 
@@ -559,6 +580,8 @@ pub struct Rejoin<'a, 'b> {
     /// Set for an attach the caller asked for and no daemon has accepted yet, where an unknown
     /// id is the answer rather than a submission still being recorded.
     pub unknown_is_final: bool,
+    /// Set while a followed request has not been handed its log yet.
+    pub awaiting_log: bool,
     pub idle: &'a mut Idle<'b>,
 }
 
@@ -573,6 +596,7 @@ pub fn recover(
         stdio,
         options,
         unknown_is_final,
+        awaiting_log,
         idle,
     } = rejoin;
     let cancelling = matches!(request, Request::CancelSubmission { .. });
@@ -581,13 +605,19 @@ pub fn recover(
             crate::interrupt::check()?;
         }
         if let Ok(Connect::Ready(mut conn)) = connect_until(path, deadline, !cancelling, idle) {
-            let sent = match stdio {
-                Some(stdio) => conn.send_with_stdio(&Message::Request(request.clone()), stdio),
-                None => conn.send_request(request, &options),
+            let sent = if let Some(stdio) = stdio {
+                conn.send_with_stdio(&Message::Request(request.clone()), stdio)
+            } else {
+                // A daemon rolled back since the request began may list less. The rejoin time is a
+                // hint, and `follow` matters only while a run's log is still to come.
+                let mut options = options.clone();
+                options.rejoin_ms = options.rejoin_ms.filter(|_| conn.supports("rejoin_ms"));
+                options.follow &= conn.supports("follow") || (awaiting_log && !original.not_a_run);
+                conn.send_request(request, &options)
             };
             let mut answer = None;
             if sent.is_ok() {
-                idle(Some(conn.as_fd()), Some(deadline));
+                idle(Some(conn.as_fd()), None);
                 answer = conn.recv().ok().flatten();
                 if stdio.is_some()
                     && let Some(Message::Response(reply)) = &answer
@@ -601,7 +631,10 @@ pub fn recover(
             }
             if let Some(Message::Response(reply)) = answer {
                 match reply {
-                    Response::Accepted { .. } if !cancelling => {
+                    Response::Accepted { run, .. } if !cancelling => {
+                        if options.follow && run {
+                            recovery.attached();
+                        }
                         *original = conn;
                         return Ok(Message::Response(reply));
                     }

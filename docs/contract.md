@@ -150,7 +150,9 @@ token and submission fingerprint on a separate connection and waits for the term
 A rejected request cannot cancel the owner of a reused `--id` or token. In-process gates drive cleanup before exiting.
 After a disconnect the client retries attachment or cancellation for `queue.client_grace`
 (30 s by default) or for `--rejoin-for` (1s to 30m), backing off between attempts. Repeated
-acceptance on replacement connections uses the original reattachment window. Zero grace allows one attempt. A
+acceptance on replacement connections uses the original reattachment window. A followed run is
+the exception: its acceptance and its output files, which come with every attach, start a new
+window if the connection that brought them lasted at least a second. Zero grace allows one attempt. A
 connected daemon can take longer to answer. A lost acceptance never triggers resubmission.
 If the cancellation connection cannot confirm an outcome, the CLI checks the original
 connection for a terminal result already waiting to be read.
@@ -166,7 +168,8 @@ When the daemon's hello lists `follow`, `run` and `attach` send no descriptors, 
 prints the job's output from its log. While the daemon is away it keeps printing what the job
 writes, and after reattaching it continues at its own next byte. It reports the loss and the
 return on stderr, one line each. It exits 72 if the files offered then are not the ones it was
-reading. Several clients may follow one run. Only the input owner reads stdin, which goes to the
+reading. A reattachment leaves out `rejoin_ms` when the daemon it reaches does not list it, and
+leaves out `follow` there only for a gate or when the client already holds the log. Several clients may follow one run. Only the input owner reads stdin, which goes to the
 job on its own connection, and end of input is sent once. If the daemon reports lost output, the
 client warns that the log is incomplete and keeps the job's exit code.
 

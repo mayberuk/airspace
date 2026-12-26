@@ -3,10 +3,18 @@ mod sim_support;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::sync::{Arc, Mutex, mpsc::Receiver};
+use std::io::ErrorKind;
+use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::linux::net::SocketAddrExt as _;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::sync::{
+    Arc, Mutex,
+    mpsc::{Receiver, channel},
+};
+use std::thread;
 
-use airspace_engine::{Engine, InputError, InputStore, LaunchInputs, slots_needed};
-use airspace_host::ProtectedFile;
+use airspace_engine::{Engine, InputError, InputStore, LaunchInputs, ServiceStore, slots_needed};
+use airspace_host::{FdStore, ProtectedFile};
 use airspace_model::RequestId;
 use airspace_proto::{
     ExitCode, Guard, Message, Outcome, Request, RequestOptions, Response, StatusDoc,
@@ -369,6 +377,50 @@ fn a_gate_keeps_its_inputs_until_its_teardown_has_ended() {
 }
 
 #[test]
+fn a_gate_stores_every_shard_environment_and_every_hooked_resource() {
+    let sim = Sim::new("", None);
+    let store = MemoryStore::new(&sim);
+    let mut engine = open(&sim, &store);
+    let declaration = "version = 1\n\
+        [resources.cache]\nsetup = 'warm {name}'\npool = 2\n\
+        [resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\npool = 3\n\
+        [steps.a]\nrun = 'true'\nuses = ['db']\nenv = { EXTRA = 'first-template' }\n\
+        [steps.b]\nrun = 'true'\nuses = ['cache']\nenv = { EXTRA = 'second-template' }\n\
+        [gates]\ndefault = ['a', 'b']\n";
+    engine.submit_gate(secret_gate(&sim, declaration)).unwrap();
+
+    let inputs = store.inputs(&store.only_name());
+    let templates: Vec<(&str, &str)> = inputs
+        .templates
+        .iter()
+        .map(|template| (template.step.as_str(), template.env["EXTRA"].as_str()))
+        .collect();
+    assert_eq!(
+        templates,
+        [("a", "first-template"), ("b", "second-template")]
+    );
+    let hooks: Vec<(&str, &str, Option<&str>, u32)> = inputs
+        .hooks
+        .iter()
+        .map(|hook| {
+            (
+                hook.resource.as_str(),
+                hook.setup.as_str(),
+                hook.teardown.as_deref(),
+                hook.pool,
+            )
+        })
+        .collect();
+    assert_eq!(
+        hooks,
+        [
+            ("cache", "warm {name}", None, 2),
+            ("db", "make {name}", Some("drop {name}"), 3),
+        ]
+    );
+}
+
+#[test]
 fn a_cancelled_gate_keeps_its_inputs_while_its_setup_runs() {
     let sim = Sim::new("", None);
     let store = MemoryStore::new(&sim);
@@ -392,8 +444,10 @@ fn a_repro_stores_the_environments_it_took_from_the_original() {
     let sim = Sim::new("", None);
     let store = MemoryStore::new(&sim);
     let mut engine = open(&sim, &store);
-    let declaration = "version = 1\n[steps.unit]\nrun = 'true'\n\
-        env = { EXTRA = 'private-template-331' }\n[gates]\ndefault = ['unit']\n";
+    let declaration = "version = 1\n\
+        [steps.a]\nrun = 'true'\nenv = { EXTRA = 'first-template' }\n\
+        [steps.b]\nrun = 'true'\nenv = { EXTRA = 'private-template-331' }\n\
+        [gates]\ndefault = ['a', 'b']\n";
     let options = RequestOptions {
         caller_env: BTreeMap::from([("CALLER".into(), "caller-771".into())]),
         ..RequestOptions::default()
@@ -402,14 +456,17 @@ fn a_repro_stores_the_environments_it_took_from_the_original() {
         .submit_gate_with(secret_gate(&sim, declaration), &options)
         .unwrap();
     sim.tick(&mut engine, 1);
-    pass_newest(&sim, &mut engine);
+    while let Some(pid) = sim.spawner.running().pop() {
+        sim.finish(pid, 0);
+        sim.tick(&mut engine, 1);
+    }
     assert_eq!(store.names(), Vec::<String>::new());
 
     engine
         .submit_repro(Request::SubmitRepro {
             submission_token: None,
             id: id.to_string(),
-            step: None,
+            step: Some("b".into()),
             shard: 1,
             label: None,
         })
@@ -596,6 +653,72 @@ fn a_start_releases_entries_that_no_unfinished_request_of_this_boot_and_folder_o
         sim.tick(&mut engine, 1);
         assert_eq!(store.names(), Vec::<String>::new(), "{case}");
     }
+}
+
+/// A file store whose manager is whatever listens at the abstract socket `address`.
+fn notify_store(address: &str) -> FdStore {
+    FdStore::from_env(|key| match key {
+        "NOTIFY_SOCKET" => Some(format!("@{address}").into()),
+        "FDSTORE" => Some("8".into()),
+        _ => None,
+    })
+    .unwrap()
+}
+
+fn listen(address: &str) -> UnixDatagram {
+    UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(address).unwrap()).unwrap()
+}
+
+#[test]
+fn a_start_leaves_files_under_other_names_alone() {
+    let address = format!("airspace-other-names-{}", std::process::id());
+    let manager = listen(&address);
+    let file = ProtectedFile::create(b"held", 0).unwrap();
+    let copy = || file.as_fd().try_clone_to_owned().unwrap();
+    let passed = vec![
+        ("other-file".into(), copy()),
+        (
+            "other-plain".into(),
+            OwnedFd::from(fs::File::open("/dev/null").unwrap()),
+        ),
+        ("aq-ours0000000000000000".into(), copy()),
+    ];
+
+    let store = ServiceStore::new(notify_store(&address), passed);
+
+    assert_eq!(store.names(), ["aq-ours0000000000000000"]);
+    manager.set_nonblocking(true).unwrap();
+    let sent = manager.recv(&mut [0; 256]).map_err(|error| error.kind());
+    assert_eq!(sent, Err(ErrorKind::WouldBlock));
+}
+
+#[test]
+fn a_removal_the_manager_missed_is_sent_again_once_it_answers() {
+    let address = format!("airspace-missed-removal-{}", std::process::id());
+    let store = ServiceStore::new(notify_store(&address), Vec::new());
+    // Nothing listens yet, so this one cannot be sent.
+    store.release("aq-missed");
+    let manager = listen(&address);
+    let (sent, received) = channel();
+    thread::spawn(move || {
+        let mut buffer = [0; 256];
+        // Receiving without room for descriptors closes the barrier's pipe, which answers it.
+        while let Ok(length) = manager.recv(&mut buffer) {
+            let message = String::from_utf8_lossy(&buffer[..length]).into_owned();
+            if message != "BARRIER=1" && sent.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    let removal = |name: &str| format!("FDSTOREREMOVE=1\nFDNAME={name}");
+
+    store.release("aq-next");
+    let messages: Vec<String> = received.try_iter().collect();
+    assert_eq!(messages, [removal("aq-next"), removal("aq-missed")]);
+
+    store.release("aq-last");
+    let messages: Vec<String> = received.try_iter().collect();
+    assert_eq!(messages, [removal("aq-last")]);
 }
 
 fn survival(status: &StatusDoc) -> (bool, Option<String>) {

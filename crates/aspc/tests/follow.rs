@@ -4,13 +4,14 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead as _, BufReader, IoSlice, Read as _, Seek as _, Write as _};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
@@ -88,14 +89,20 @@ impl Fixture {
 
     /// Accepts, answers `hello` and returns the request that follows.
     fn request(&self) -> (Peer, Value) {
+        let mut peer = self.hello(&["follow", "rejoin_ms"]);
+        let request = peer.line();
+        (peer, request)
+    }
+
+    /// Accepts and answers `hello` as a daemon that lists `options`.
+    fn hello(&self, options: &[&str]) -> Peer {
         let mut peer = self.accept();
         assert_eq!(peer.line()["type"], "hello");
         peer.send(&json!({"type": "hello", "proto": 1, "min_proto": 1,
             "submission_tokens": true, "submission_fingerprints": true,
             "server_version": env!("CARGO_PKG_VERSION"), "pid": 1,
-            "server": {"options": ["follow", "rejoin_ms"]}}));
-        let request = peer.line();
-        (peer, request)
+            "server": {"options": options}}));
+        peer
     }
 
     fn report(&self) -> Option<Value> {
@@ -383,7 +390,6 @@ fn a_rejoin_keeps_printing_while_the_daemon_is_down_and_continues_at_the_next_by
 
 #[test]
 fn files_that_change_across_a_rejoin_exit_72_without_printing_them() {
-    let fixture = Fixture::new();
     let args = [
         "run",
         "--submission-token",
@@ -393,62 +399,83 @@ fn files_that_change_across_a_rejoin_exit_72_without_printing_them() {
         "--",
         "true",
     ];
-    let mut aspc = fixture.launch(&args);
-    let (mut peer, _) = fixture.request();
-    let mut log = Log::new(&fixture, "run");
-    log.write(OUT, b"mine\n");
-    peer.accepted();
-    peer.output(&log, None);
-    wait_for("the first line", || aspc.stdout() == "mine\n");
-    drop(peer);
-    let mut other = Log::new(&fixture, "other");
-    other.write(OUT, b"mine\nsomeone else's\n");
-    let (mut peer, _) = fixture.request();
-    peer.accepted();
-    peer.output(&other, None);
-    peer.finished("passed", 0);
-    assert_eq!(aspc.exit(), 72);
-    assert_eq!(aspc.stdout(), "mine\n");
-    assert!(aspc.stderr().contains("different output files"));
-    assert!(aspc.stderr().contains("SUBMISSION_TOKEN=tok\n"));
-    assert_eq!(fixture.report().unwrap()["type"], "outcome_unknown");
+    for (other_log, other_index) in [(true, true), (true, false), (false, true)] {
+        let changed = format!("other log {other_log}, other index {other_index}");
+        let fixture = Fixture::new();
+        let mut aspc = fixture.launch(&args);
+        let (mut peer, _) = fixture.request();
+        let mut log = Log::new(&fixture, "run");
+        log.write(OUT, b"mine\n");
+        peer.accepted();
+        peer.output(&log, None);
+        wait_for("the first line", || aspc.stdout() == "mine\n");
+        drop(peer);
+        let mut other = Log::new(&fixture, "other");
+        other.write(OUT, b"mine\nsomeone else's\n");
+        if !other_log {
+            other.file = log.file.try_clone().unwrap();
+        }
+        if !other_index {
+            other.index = log.index.try_clone().unwrap();
+        }
+        let (mut peer, _) = fixture.request();
+        peer.accepted();
+        peer.output(&other, None);
+        peer.finished("passed", 0);
+        assert_eq!(aspc.exit(), 72, "{changed}");
+        assert_eq!(aspc.stdout(), "mine\n", "{changed}");
+        assert!(
+            aspc.stderr().contains("different output files"),
+            "{changed}"
+        );
+        assert!(
+            aspc.stderr().contains("SUBMISSION_TOKEN=tok\n"),
+            "{changed}"
+        );
+        assert_eq!(fixture.report().unwrap()["type"], "outcome_unknown");
+    }
 }
 
 #[test]
 fn a_daemon_that_stays_away_past_the_rejoin_time_exits_72_with_the_token() {
-    let mut fixture = Fixture::new();
-    let args = [
-        "run",
-        "--submission-token",
-        "tok",
-        "--rejoin-for",
-        "1s",
-        "--report",
-        "report.json",
-        "--",
-        "true",
-    ];
-    let mut aspc = fixture.launch(&args);
-    let (mut peer, request) = fixture.request();
-    assert_eq!(
-        request["options"],
-        json!({"follow": true, "rejoin_ms": 1000})
-    );
-    peer.accepted();
-    fixture.listener = None;
-    let lost = Instant::now();
-    drop(peer);
-    assert_eq!(aspc.exit(), 72);
-    assert!(lost.elapsed() >= Duration::from_millis(900));
-    assert_eq!(
-        aspc.stderr(),
-        "aspc: r-1 lost the daemon; reattaching\nSUBMISSION_TOKEN=tok\n\
-         aspc: could not confirm reattach with the daemon\nERROR_CODE=outcome_unknown\n"
-    );
-    assert_eq!(
-        fixture.report().unwrap(),
-        json!({"type": "outcome_unknown", "proto": 1, "submission_token": "tok", "exit_code": 72})
-    );
+    let run: &[&str] = &["run"];
+    let repro: &[&str] = &["repro", "g-1", "--shard", "1"];
+    for (verb, rest, options) in [
+        (
+            run,
+            &["--", "true"][..],
+            json!({"follow": true, "rejoin_ms": 1000}),
+        ),
+        (repro, &[][..], json!({"rejoin_ms": 1000})),
+    ] {
+        let mut fixture = Fixture::new();
+        let flags = [
+            "--submission-token",
+            "tok",
+            "--rejoin-for",
+            "1s",
+            "--report",
+            "report.json",
+        ];
+        let mut aspc = fixture.launch(&[verb, &flags, rest].concat());
+        let (mut peer, request) = fixture.request();
+        assert_eq!(request["options"], options);
+        peer.accepted();
+        fixture.listener = None;
+        let lost = Instant::now();
+        drop(peer);
+        assert_eq!(aspc.exit(), 72);
+        assert!(lost.elapsed() >= Duration::from_millis(900));
+        assert_eq!(
+            aspc.stderr(),
+            "aspc: r-1 lost the daemon; reattaching\nSUBMISSION_TOKEN=tok\n\
+             aspc: could not confirm reattach with the daemon\nERROR_CODE=outcome_unknown\n"
+        );
+        assert_eq!(
+            fixture.report().unwrap(),
+            json!({"type": "outcome_unknown", "proto": 1, "submission_token": "tok", "exit_code": 72})
+        );
+    }
 }
 
 #[test]
@@ -889,12 +916,7 @@ fn input_stays_on_a_working_connection_across_a_rejoin_and_moves_when_it_fails()
     stdin.write_all(b"after\n").unwrap();
     assert_eq!(payload(&mut shim, 6), b"after\n");
     // Stopped, so that the client meets the closed connection and the new input in one wake-up.
-    let pid = Pid::from_child(&aspc.child);
-    kill_process(pid, Signal::STOP).unwrap();
-    wait_for("the stop", || {
-        let stat = fs::read_to_string(format!("/proc/{}/stat", aspc.child.id())).unwrap();
-        stat.contains(") T ")
-    });
+    let pid = stop(&aspc);
     drop(shim);
     stdin.write_all(b"moved\n").unwrap();
     kill_process(pid, Signal::CONT).unwrap();
@@ -905,6 +927,36 @@ fn input_stays_on_a_working_connection_across_a_rejoin_and_moves_when_it_fails()
     assert_eq!(aspc.exit(), 0);
 }
 
+/// Stops `aspc`, so that what it has sent can be counted and what it does next ordered.
+fn stop(aspc: &Aspc) -> Pid {
+    let pid = Pid::from_child(&aspc.child);
+    kill_process(pid, Signal::STOP).unwrap();
+    wait_for("the stop", || {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", aspc.child.id())).unwrap();
+        stat.contains(") T ")
+    });
+    pid
+}
+
+/// The payload of the whole frames waiting at the shim's end, and the bytes of a torn one.
+fn held(shim: &mut UnixStream) -> (Vec<u8>, usize) {
+    shim.set_nonblocking(true).unwrap();
+    let mut bytes = Vec::new();
+    let end = shim.read_to_end(&mut bytes).unwrap_err();
+    assert_eq!(end.kind(), std::io::ErrorKind::WouldBlock);
+    let mut rest = &bytes[..];
+    let mut payload = Vec::new();
+    while let Some((length, tail)) = rest.split_first_chunk::<4>() {
+        let Some((frame, after)) = tail.split_at_checked(u32::from_le_bytes(*length) as usize)
+        else {
+            break;
+        };
+        payload.extend_from_slice(frame);
+        rest = after;
+    }
+    (payload, rest.len())
+}
+
 #[test]
 fn a_frame_half_sent_when_its_connection_fails_is_sent_whole_on_the_next() {
     let fixture = Fixture::new();
@@ -913,7 +965,7 @@ fn a_frame_half_sent_when_its_connection_fails_is_sent_whole_on_the_next() {
     let mut aspc = fixture.launch_with(&RUN, File::open(fixture.path("input")).unwrap());
     let (mut peer, _) = fixture.request();
     let log = Log::new(&fixture, "run");
-    let (client, shim) = shim_pair();
+    let (client, mut shim) = shim_pair();
     let (spare, mut replacement) = shim_pair();
     peer.accepted();
     peer.output(&log, Some(&client));
@@ -921,7 +973,12 @@ fn a_frame_half_sent_when_its_connection_fails_is_sent_whole_on_the_next() {
     drop((client, spare));
     // The shim takes nothing, so the client stops part way through a frame.
     std::thread::sleep(Duration::from_millis(300));
+    let pid = stop(&aspc);
+    let (first, torn) = held(&mut shim);
+    assert!(!first.is_empty() && torn > 0, "{} and {torn}", first.len());
+    assert_eq!(first, input[..first.len()]);
     drop(shim);
+    kill_process(pid, Signal::CONT).unwrap();
     let mut moved = Vec::new();
     loop {
         let frame = frame(&mut replacement);
@@ -930,9 +987,8 @@ fn a_frame_half_sent_when_its_connection_fails_is_sent_whole_on_the_next() {
         }
         moved.extend(frame);
     }
-    // What the first connection held is gone; the rest arrives without a torn frame or a gap.
-    assert!(!moved.is_empty() && moved.len() < input.len());
-    assert_eq!(moved, input[input.len() - moved.len()..]);
+    assert_eq!(moved.len(), input.len() - first.len());
+    assert!(moved.as_slice().eq(&input[first.len()..]));
     peer.finished("passed", 0);
     assert_eq!(aspc.exit(), 0);
 }
@@ -974,4 +1030,175 @@ fn a_follower_that_does_not_own_the_input_leaves_stdin_alone() {
     peer.finished("passed", 0);
     assert_eq!(aspc.exit(), 0);
     assert_eq!(input.stream_position().unwrap(), 0);
+}
+
+#[test]
+fn writing_output_leaves_the_flags_of_a_shared_stdout_alone() {
+    let pipe = std::io::pipe().unwrap();
+    let socket = UnixStream::pair().unwrap();
+    let readers: [(OwnedFd, OwnedFd); 2] = [
+        (pipe.0.into(), pipe.1.into()),
+        (socket.0.into(), socket.1.into()),
+    ];
+    let lines = (0..200_000)
+        .map(|line| format!("line {line}\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    for (reader, writer) in readers {
+        let fixture = Fixture::new();
+        let mut log = Log::new(&fixture, "run");
+        log.write(OUT, lines.as_bytes());
+        // The description another process on the same stdout would see.
+        let shared = writer.try_clone().unwrap();
+        let mut child = fixture.command(&RUN).stdout(writer).spawn().unwrap();
+        let (mut peer, _) = fixture.request();
+        peer.accepted();
+        peer.output(&log, None);
+        peer.finished("passed", 0);
+        fcntl_setfl(&reader, OFlags::NONBLOCK).unwrap();
+        let deadline = Instant::now() + BOUND;
+        let mut printed = Vec::new();
+        let mut chunk = [0; 4096];
+        while printed.len() < lines.len() {
+            assert!(Instant::now() < deadline, "{} bytes", printed.len());
+            for _ in 0..64 {
+                let flags = fcntl_getfl(&shared).unwrap();
+                assert!(!flags.contains(OFlags::NONBLOCK), "{} bytes", printed.len());
+            }
+            match rustix::io::read(&reader, &mut chunk) {
+                Ok(read) => printed.extend_from_slice(&chunk[..read]),
+                Err(error) => assert_eq!(error, rustix::io::Errno::AGAIN),
+            }
+        }
+        assert!(printed.as_slice().eq(lines.as_bytes()));
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+/// Accepts a rejoin as a running run that has its log, or as a queued one that has none yet.
+fn rejoined(fixture: &Fixture, log: Option<&Log>) -> Peer {
+    let (mut peer, _) = fixture.request();
+    match log {
+        Some(log) => {
+            peer.accepted();
+            peer.output(log, None);
+        }
+        None => {
+            peer.send(&json!({"type": "accepted", "id": "r-1", "state": "queued", "run": true}));
+        }
+    }
+    peer
+}
+
+#[test]
+fn a_followed_run_whose_daemon_accepts_and_drops_spends_one_rejoin_time() {
+    for has_log in [true, false] {
+        let fixture = Fixture::new();
+        let args = [&RUN[..1], &["--rejoin-for", "1s"], &RUN[1..]].concat();
+        let mut aspc = fixture.launch(&args);
+        let log = Log::new(&fixture, "run");
+        let log = has_log.then_some(&log);
+        drop(rejoined(&fixture, log));
+        let listener = fixture.listener.as_ref().unwrap();
+        let mut attempts = 0;
+        while attempts < 10 && readable(listener.as_fd(), Duration::from_millis(1500)) {
+            drop(rejoined(&fixture, log));
+            attempts += 1;
+        }
+        assert!((1..=5).contains(&attempts), "log {has_log}: {attempts}");
+        assert_eq!(aspc.exit(), 72, "log {has_log}: {}", aspc.stderr());
+    }
+}
+
+#[test]
+fn a_followed_connection_that_lasted_gets_a_new_rejoin_time() {
+    for has_log in [true, false] {
+        let fixture = Fixture::new();
+        let args = [&RUN[..1], &["--rejoin-for", "1s"], &RUN[1..]].concat();
+        let mut aspc = fixture.launch(&args);
+        let log = Log::new(&fixture, "run");
+        let log = has_log.then_some(&log);
+        drop(rejoined(&fixture, log));
+        let peer = rejoined(&fixture, log);
+        // Past the rejoin time that began at the first loss.
+        std::thread::sleep(Duration::from_millis(1400));
+        drop(peer);
+        let mut peer = rejoined(&fixture, log);
+        peer.finished("passed", 0);
+        assert_eq!(aspc.exit(), 0, "log {has_log}: {}", aspc.stderr());
+    }
+}
+
+#[test]
+fn output_keeps_coming_while_a_reconnected_daemon_is_slow_to_answer() {
+    let fixture = Fixture::new();
+    let mut aspc = fixture.launch_with(&RUN, Stdio::piped());
+    let mut stdin = aspc.child.stdin.take().unwrap();
+    let (mut peer, _) = fixture.request();
+    let mut log = Log::new(&fixture, "run");
+    let (client, mut shim) = shim_pair();
+    peer.accepted();
+    peer.output(&log, Some(&client));
+    drop(client);
+    stdin.write_all(b"before\n").unwrap();
+    assert_eq!(payload(&mut shim, 7), b"before\n");
+    drop(peer);
+    let (mut peer, _) = fixture.request();
+    // Longer than the client gives a daemon to answer `hello`.
+    std::thread::sleep(Duration::from_millis(1300));
+    log.write(OUT, b"unanswered\n");
+    stdin.write_all(b"typed\n").unwrap();
+    wait_for("output before the answer", || {
+        aspc.stdout() == "unanswered\n"
+    });
+    assert_eq!(payload(&mut shim, 6), b"typed\n");
+    peer.accepted();
+    peer.output(&log, None);
+    peer.finished("passed", 0);
+    assert_eq!(aspc.exit(), 0, "{}", aspc.stderr());
+}
+
+#[test]
+fn a_rejoin_to_a_rolled_back_daemon_leaves_out_what_it_does_not_list() {
+    for listed in [&["follow"][..], &[]] {
+        let fixture = Fixture::new();
+        let args = [&RUN[..1], &["--rejoin-for", "2s"], &RUN[1..]].concat();
+        let mut aspc = fixture.launch(&args);
+        let (mut peer, submitted) = fixture.request();
+        let mut log = Log::new(&fixture, "run");
+        log.write(OUT, b"one\n");
+        peer.accepted();
+        peer.output(&log, None);
+        wait_for("the first line", || aspc.stdout() == "one\n");
+        drop(peer);
+        let mut expected = rejoin_of(&submitted);
+        if listed.is_empty() {
+            expected = expected["request"].take();
+        }
+        let mut peer = fixture.hello(listed);
+        assert_eq!(peer.line(), expected, "{listed:?}");
+        peer.accepted();
+        log.write(OUT, b"two\n");
+        peer.finished("passed", 0);
+        assert_eq!(aspc.exit(), 0, "{listed:?}: {}", aspc.stderr());
+        assert_eq!(aspc.stdout(), "one\ntwo\n", "{listed:?}");
+    }
+}
+
+#[test]
+fn a_run_whose_output_never_arrived_is_not_rejoined_without_follow() {
+    let fixture = Fixture::new();
+    let args = [&RUN[..1], &["--rejoin-for", "1s"], &RUN[1..]].concat();
+    let mut aspc = fixture.launch(&args);
+    let (mut peer, _) = fixture.request();
+    peer.accepted();
+    drop(peer);
+    let listener = fixture.listener.as_ref().unwrap();
+    while readable(listener.as_fd(), Duration::from_millis(1500)) {
+        let mut peer = fixture.hello(&[]);
+        let mut sent = String::new();
+        peer.reader.read_line(&mut sent).unwrap();
+        assert_eq!(sent, "", "attached without the files it needs");
+    }
+    assert_eq!(aspc.exit(), 72, "{}", aspc.stderr());
 }

@@ -188,6 +188,30 @@ fn a_full_store_refuses_with_exit_75_and_leaves_the_ledger_without_a_trace() {
 }
 
 #[test]
+fn a_file_the_manager_does_not_keep_refuses_the_request_and_records_nothing() {
+    with_file_store(
+        "a_file_the_manager_does_not_keep_refuses_the_request_and_records_nothing",
+        2048,
+        || {
+            let scope = Scope::new();
+            let daemon = TestDaemon::start(&scope);
+            scope.manager().refuse_new(true);
+
+            let output = daemon
+                .aspc(&["--no-local", "run", "--", "printf", "refused-work"])
+                .output()
+                .unwrap();
+
+            assert!(!output.status.success(), "{output:?}");
+            let why = "cannot keep the launch inputs safe: systemd did not keep the file";
+            assert!(holds(&output.stderr, why), "{output:?}");
+            assert_eq!(submitted(daemon.state()), Vec::<Value>::new());
+            assert_eq!(scope.manager().stored(), Vec::new());
+        },
+    );
+}
+
+#[test]
 fn with_more_than_a_thousand_stored_requests_clients_connect_and_jobs_start() {
     with_file_store(
         "with_more_than_a_thousand_stored_requests_clients_connect_and_jobs_start",

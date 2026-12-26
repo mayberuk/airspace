@@ -1,13 +1,13 @@
 //! Prints a run's output from its log and feeds its input, for a daemon that hands over the files.
 
 use std::io::{self, IsTerminal as _};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use airspace_host::{Channel, LogFollower};
 use airspace_proto::{ExitCode, Message};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl, fstat};
+use rustix::fs::{FileType, Mode, OFlags, fstat, open};
 use rustix::io::Errno;
 use rustix::net::{SendFlags, send, sockopt::set_socket_send_buffer_size};
 use rustix::process::getpgrp;
@@ -23,6 +23,12 @@ const STALL: Duration = Duration::from_secs(1);
 /// With the socket's send buffer of the same size, which the kernel doubles, at most 64 KiB of
 /// input is ever read ahead of the command's shim.
 const FRAME: usize = 16 << 10;
+/// POSIX's smallest `PIPE_BUF`: a writable pipe takes a write this short without waiting.
+const SHORT_WRITE: usize = 512;
+#[cfg(target_os = "linux")]
+const SEND_FLAGS: SendFlags = SendFlags::DONTWAIT.union(SendFlags::NOSIGNAL);
+#[cfg(not(target_os = "linux"))]
+const SEND_FLAGS: SendFlags = SendFlags::DONTWAIT;
 
 #[derive(Default)]
 pub struct Follower {
@@ -32,6 +38,7 @@ pub struct Follower {
     channel: Option<Channel>,
     /// Channels whose reader has gone, stdout first.
     closed: [bool; 2],
+    sinks: [Option<Sink>; 2],
     input: Input,
     warned: bool,
 }
@@ -51,6 +58,38 @@ struct Input {
     frame: Vec<u8>,
     sent: usize,
     ended: bool,
+}
+
+/// How to write to stdout or stderr without blocking. Their status flags are shared with every
+/// process on the same pipe or terminal, so setting `O_NONBLOCK` there would race the others.
+enum Sink {
+    Socket,
+    /// A non-blocking description of its own on the same pipe or terminal.
+    Own(OwnedFd),
+    /// The descriptor as it is, with the longest write to give it.
+    Shared(usize),
+}
+
+impl Sink {
+    fn open(output: BorrowedFd<'_>) -> Self {
+        match fstat(output).map(|stat| FileType::from_raw_mode(stat.st_mode)) {
+            Ok(FileType::Socket) => Self::Socket,
+            Ok(FileType::Fifo | FileType::CharacterDevice) => {
+                let path = format!("/proc/self/fd/{}", output.as_raw_fd());
+                let flags = OFlags::WRONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+                open(path, flags, Mode::empty()).map_or(Self::Shared(SHORT_WRITE), Self::Own)
+            }
+            _ => Self::Shared(usize::MAX),
+        }
+    }
+
+    fn write(&self, output: BorrowedFd<'_>, bytes: &[u8]) -> Result<usize, Errno> {
+        match self {
+            Self::Socket => send(output, bytes, SEND_FLAGS),
+            Self::Own(own) => rustix::io::write(own, bytes),
+            Self::Shared(limit) => rustix::io::write(output, &bytes[..bytes.len().min(*limit)]),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +136,11 @@ impl Follower {
             self.input.offer(connection);
         }
         Ok(())
+    }
+
+    /// Whether the log is in hand, so that printing needs no daemon.
+    pub fn has_log(&self) -> bool {
+        self.source.is_some()
     }
 
     pub fn incomplete(&mut self, detail: &str) {
@@ -197,9 +241,8 @@ impl Follower {
             Channel::Stdout => stdout.as_fd(),
             Channel::Stderr => stderr.as_fd(),
         };
-        match without_blocking(output, || {
-            rustix::io::write(output, &self.chunk[self.written..])
-        }) {
+        let sink = self.sinks[slot(channel)].get_or_insert_with(|| Sink::open(output));
+        match sink.write(output, &self.chunk[self.written..]) {
             Ok(written) => {
                 self.written += written;
                 written > 0
@@ -358,11 +401,7 @@ impl Input {
         if !self.unsent() {
             return;
         }
-        #[cfg(target_os = "linux")]
-        let flags = SendFlags::DONTWAIT | SendFlags::NOSIGNAL;
-        #[cfg(not(target_os = "linux"))]
-        let flags = SendFlags::DONTWAIT;
-        match send(to, &self.frame[self.sent..], flags) {
+        match send(to, &self.frame[self.sent..], SEND_FLAGS) {
             Ok(sent) => self.sent += sent,
             Err(Errno::AGAIN | Errno::INTR) => {}
             Err(_) => self.fail(),
@@ -385,8 +424,6 @@ fn identity(file: &OwnedFd) -> io::Result<(u64, u64)> {
 
 #[cfg(target_os = "linux")]
 fn watch(index: &OwnedFd) -> Option<OwnedFd> {
-    use std::os::fd::AsRawFd as _;
-
     use rustix::fs::inotify;
 
     let watch =
@@ -399,18 +436,6 @@ fn watch(index: &OwnedFd) -> Option<OwnedFd> {
 #[cfg(not(target_os = "linux"))]
 fn watch(_: &OwnedFd) -> Option<OwnedFd> {
     None
-}
-
-/// The descriptors are shared with the caller, so their flags are put back.
-fn without_blocking<T>(
-    fd: BorrowedFd<'_>,
-    operation: impl FnOnce() -> Result<T, Errno>,
-) -> Result<T, Errno> {
-    let flags = fcntl_getfl(fd)?;
-    fcntl_setfl(fd, flags | OFlags::NONBLOCK)?;
-    let result = operation();
-    fcntl_setfl(fd, flags)?;
-    result
 }
 
 fn timespec(duration: Duration) -> Timespec {

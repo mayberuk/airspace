@@ -326,3 +326,45 @@ fn an_automatic_rejoin_that_meets_the_refusal_attaches_again_without_descriptors
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(!stderr(&output).contains("takes no stdio"));
 }
+
+#[test]
+fn a_gate_being_followed_is_rejoined_on_a_daemon_that_cannot_follow() {
+    let output = scripted(&["attach", "g-1"], |listener| {
+        let mut first = accept(listener, Age::Current);
+        first.expect(
+            &json!({"type": "with_options", "options": {"follow": true}, "request": attach("g-1")}),
+            0,
+        );
+        first.send(&accepted("g-1", false));
+        drop(first);
+        let mut second = accept(listener, Age::BeforeCustomIds);
+        second.expect(&attach("g-1"), 0);
+        second.send(&accepted("g-1", false));
+        second.send(&gate_finished("g-1", "passed", 0));
+        answer_detail(listener, Age::BeforeCustomIds, "g-1");
+    });
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+}
+
+#[test]
+fn a_daemon_that_does_not_list_the_rejoin_time_is_not_sent_it() {
+    let output = scripted(&["run", "--rejoin-for", "1m", "--", "true"], |listener| {
+        let mut peer = accept(listener, Age::BeforeFollow);
+        let (request, fds) = peer.line();
+        assert_eq!(request["type"], "submit_run", "{request}");
+        assert_eq!(fds.len(), 3);
+        peer.send(&run_finished("r-1", 7));
+    });
+    assert_eq!(output.status.code(), Some(7), "{}", stderr(&output));
+    // A request without descriptors is where an unlisted option would be refused.
+    let args = ["repro", "g-1", "--shard", "1", "--rejoin-for", "1m"];
+    let output = scripted(&args, |listener| {
+        let mut peer = accept(listener, Age::BeforeFollow);
+        let (request, fds) = peer.line();
+        assert_eq!(request["type"], "submit_repro", "{request}");
+        assert!(fds.is_empty());
+        peer.send(&accepted("x-1", false));
+        peer.send(&gate_finished("x-1", "passed", 0));
+    });
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+}
