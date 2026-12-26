@@ -39,8 +39,8 @@ use airspace_model::{
     IdSource as _, RequestKind, ThreadRange, WallIds, parse_duration, parse_size,
 };
 use airspace_proto::{
-    ExitCode, GateResult, Guard, Message, Outcome, PROTOCOL, Request, RequestOptions, Response,
-    RunResult, SerialProposal, Severity, Threads, TruncatedGateResult,
+    ExitCode, GateResult, Guard, Message, Outcome, PARENT_JOB_OP, PROTOCOL, Request,
+    RequestOptions, Response, RunResult, SerialProposal, Severity, Threads, TruncatedGateResult,
 };
 use airspace_store::{DaemonOwner, StoreError, read_owner};
 use airspace_term::progress::render_guard_skip;
@@ -1802,12 +1802,21 @@ fn follow_once(
 }
 
 fn warn_nested(nested_in: &mut Option<String>, message: &Message) {
-    if matches!(message, Message::Response(Response::Accepted { .. }))
-        && let Some(job) = nested_in.take()
-    {
+    if let Some(job) = take_confirmed_parent(nested_in, message) {
         eprintln!(
             "aspc: this gate runs inside job {job}, which keeps its own threads until the gate ends"
         );
+    }
+}
+
+fn take_confirmed_parent(nested_in: &mut Option<String>, message: &Message) -> Option<String> {
+    match message {
+        Message::Response(Response::Applied { op, detail })
+            if op == PARENT_JOB_OP && nested_in.as_ref() == Some(detail) =>
+        {
+            nested_in.take()
+        }
+        _ => None,
     }
 }
 
@@ -1937,6 +1946,27 @@ fn attach(ctx: &Ctx, args: cli::AttachArgs) -> Done {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_warning_requires_parent_confirmation() {
+        let mut parent = Some("s-1".to_owned());
+        let accepted = Message::Response(Response::Accepted {
+            id: "g-1".into(),
+            state: airspace_proto::AcceptedState::Queued,
+            run: false,
+        });
+        let confirmation = Message::Response(Response::Applied {
+            op: PARENT_JOB_OP.into(),
+            detail: "s-1".into(),
+        });
+
+        assert_eq!(take_confirmed_parent(&mut parent, &accepted), None);
+        assert_eq!(
+            take_confirmed_parent(&mut parent, &confirmation).as_deref(),
+            Some("s-1")
+        );
+        assert_eq!(take_confirmed_parent(&mut parent, &confirmation), None);
+    }
 
     #[test]
     fn unsized_run_asks_for_at_most_eight_threads() {

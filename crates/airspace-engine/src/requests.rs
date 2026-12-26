@@ -16,8 +16,8 @@ use airspace_gate::{
 };
 use airspace_model::{JobId, JobKind, JobSpec, RequestId, RequestKind, ThreadRange, fingerprint};
 use airspace_proto::{
-    AcceptedState, GateResult, Guard, LintFinding, Message, Outcome, Request, RequestOptions,
-    ResourceInterruption, Response, RunResult, ShardState, write_line,
+    AcceptedState, GateResult, Guard, LintFinding, Message, Outcome, PARENT_JOB_OP, Request,
+    RequestOptions, ResourceInterruption, Response, RunResult, ShardState, write_line,
 };
 use airspace_sched::{
     Grant, Holder, ResourceBook, ResourceKey, ResourceKind, ResourceUse, thread_ceiling,
@@ -1539,6 +1539,11 @@ impl Engine {
             state: request.accepted(ready),
             run: self.is_run(&id),
         };
+        let parent = request
+            .parent
+            .as_ref()
+            .filter(|job| self.unfinished_job(job).is_some())
+            .map(ToString::to_string);
         let finished = request.result.is_some();
         let (to_files, files) = mpsc::channel();
         let output = match stdio {
@@ -1572,6 +1577,12 @@ impl Engine {
         }
         let (send, events) = mpsc::channel();
         let _ = send.send(Message::Response(accepted));
+        if let Some(parent) = parent {
+            let _ = send.send(Message::Response(Response::Applied {
+                op: PARENT_JOB_OP.into(),
+                detail: parent,
+            }));
+        }
         let client = self.add_client(&id, Some(send), output, output_files)?;
         if finished {
             self.deliver_result(&id)?;

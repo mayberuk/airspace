@@ -71,11 +71,10 @@ authority until the note is resolved.
   `gate GATE can never start inside job JOB: step STEP needs N threads and the jobs around it hold H of M. Run it outside that job, or start that job with fewer threads.`
   and
   `gate GATE can never start inside job JOB: step STEP needs RESOURCE, which job HOLDER holds until it ends. Run it outside that job.`
-  Otherwise the client prints
+  When the daemon confirms the parent, the client prints
   `aspc: this gate runs inside job JOB, which keeps its own threads until the gate ends` on
-  stderr once the gate is accepted, also when the daemon ignored the job, as the reply does not
-  say. Memory is not part of the rule, because an estimate can change while the job runs. An
-  unknown or finished job is ignored, and the daemon forgets the links between jobs when it
+  stderr once. Memory is not part of the rule, because an estimate can change while the job runs.
+  An unknown or finished job is ignored, and the daemon forgets the links between jobs when it
   restarts, so a restart can miss a refusal and never causes a wrong one.
 - Environment read by `aspc import`, `aspc upgrade` and the two scripts, not by `airspaced`:
   `AIRSPACE_UNIT` (the service's name, default `airspace.service`), `AIRSPACE_LIB_DIR` (default
@@ -498,6 +497,8 @@ the current attempt. A prior attempt with the same token could still be running.
     at most 524288), `{"type":"history","days":7}`.
 - Streaming requests receive `{"type":"accepted","id":"…","state":"queued|running|ready|finished"}`
   followed by the events below. Run acknowledgements also include `"run":true`.
+  A gate with a live parent receives `{"type":"applied","op":"parent_job","detail":"<parent job id>"}`
+  immediately after acceptance.
   Queries receive one object of type `status`, `queue`, `why`,
   `doctor`, `profiles`, `serial`, `token`, `gate_detail`, `log`, `history`; for control writes
   `{"type":"applied","op":"<request type>","detail":"<short text>"}` (`maintenance` names its
