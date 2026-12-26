@@ -29,3 +29,20 @@ check: lint test packaging-test
 
 shellcheck:
     git ls-files -z -- '*.sh' | xargs -0 -r shellcheck
+
+setup:
+    sh tests/tooling/setup.sh
+
+docs-check:
+    cargo build --locked -p aspc
+    sh tests/tooling/docs-check.sh "${CARGO_TARGET_DIR:-target}/debug/aspc"
+
+secrets:
+    sh tests/tooling/with-tool.sh gitleaks git --no-banner --redact --log-opts=HEAD --gitleaks-ignore-path .config/gitleaksignore .
+
+# docs-check-test.sh needs a built aspc, so packaging-test runs it.
+tooling: shellcheck
+    sh tests/tooling/comments-gate.sh
+    sh tests/identity/icons-test.sh
+    for test in tests/tooling/*-test.sh; do [ "$test" = tests/tooling/docs-check-test.sh ] || sh "$test" || exit 1; done
+    sh tests/tooling/with-tool.sh actionlint

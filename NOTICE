@@ -1,0 +1,10 @@
+airspace, Copyright (C) 2026 the airspace authors (https://github.com/mayberuk/airspace)
+
+airspace is licensed under the GNU Affero General Public License, version 3 only
+(AGPL-3.0-only). The text is in LICENSE.
+The source is at https://github.com/mayberuk/airspace.
+
+The dashboard bundles two fonts, Inter and JetBrains Mono, under the SIL Open Font License 1.1.
+Their license texts are in crates/airspace-web/assets/fonts/.
+
+Not yet covered: commit 34fd1c6 has no license agreement yet, and agreement is being sought.

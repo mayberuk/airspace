@@ -35,7 +35,12 @@ commit=$(in_repo rev-parse HEAD)
 cat >"$work/stubs/cargo" <<'STUB'
 #!/bin/sh
 echo "$AIRSPACE_BUILD_COMMIT cargo $*" >>"$STUB_CALLS"
+if [ "$1" = metadata ]; then
+  printf '%s\n' "$STUB_METADATA"
+  exit "${STUB_METADATA_STATUS:-0}"
+fi
 [ -z "${STUB_BUILD_FAILS:-}" ] || exit 101
+CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$STUB_CONFIGURED_TARGET}
 mkdir -p "$CARGO_TARGET_DIR/release"
 printf '#!/bin/sh\necho aspc 9.8.7\n' >"$CARGO_TARGET_DIR/release/aspc"
 printf '#!/bin/sh\n' >"$CARGO_TARGET_DIR/release/airspaced"
@@ -43,10 +48,11 @@ chmod 700 "$CARGO_TARGET_DIR/release/aspc" "$CARGO_TARGET_DIR/release/airspaced"
 STUB
 chmod +x "$work/stubs/cargo"
 
+target_env=(CARGO_TARGET_DIR="$work/target")
 bundle() {
   : >"$work/calls"
   status=0
-  env PATH="$work/stubs:$PATH" STUB_CALLS="$work/calls" CARGO_TARGET_DIR="$work/target" \
+  env "${target_env[@]}" PATH="$work/stubs:$PATH" STUB_CALLS="$work/calls" \
     bash "$repo/packaging/bundle.sh" "$@" >"$work/out" 2>"$work/err" || status=$?
 }
 build_call() {
@@ -109,6 +115,55 @@ for dirt in untracked modified; do
   check_bundle "$work/$dirt" "$commit-dirty"
   rm -f -- "$repo/new.rs"
   in_repo checkout --quiet Cargo.toml
+done
+
+# cargo's own settings can move the target folder, and only cargo knows where to.
+target_env=(-u CARGO_TARGET_DIR STUB_CONFIGURED_TARGET="$work/configured target"
+  STUB_METADATA="{\"packages\":[{\"name\":\"aspc\",\"targets\":[]}],\"target_directory\":\"$work/configured target\",\"build_directory\":\"$work/elsewhere\",\"version\":1,\"metadata\":null}")
+metadata_call=" cargo metadata --format-version 1 --no-deps --manifest-path $repo/Cargo.toml"
+
+bundle "$work/configured"
+expect_eq "a configured target folder builds" 0 "$status"
+expect_eq "cargo is asked for the folder once, before the build" "$metadata_call
+$(build_call "$commit")" "$(<"$work/calls")"
+check_bundle "$work/configured" "$commit"
+
+plain_env=("${target_env[@]}")
+nested='"metadata":{"text":"a \"} ]","target_directory":"/wrong"}'
+target_env+=(STUB_METADATA="{\"packages\":[{$nested}],\"target_directory\":\"$work/configured target\",\"version\":1,$nested}")
+bundle "$work/nested"
+expect_eq "a target_directory inside metadata is not cargo's" 0 "$status"
+[ "$status" -ne 0 ] || check_bundle "$work/nested" "$commit"
+
+target_env=(-u CARGO_TARGET_DIR STUB_CONFIGURED_TARGET="$work/"$'a"b\\nc\\/d\te\ef\\'
+  STUB_METADATA='{"packages":[],"target_directory":"'"$work"'\/a\"b\\nc\\/d\te\u001bf\\","version":1}')
+bundle "$work/escaped"
+expect_eq "a target folder that JSON escapes builds" 0 "$status"
+[ "$status" -ne 0 ] || check_bundle "$work/escaped" "$commit"
+target_env=("${plain_env[@]}")
+
+bundle "$work/configured"
+expect_eq "a folder with content is refused without CARGO_TARGET_DIR" 1 "$status"
+expect_eq "cargo is not asked for a folder with content" "" "$(<"$work/calls")"
+
+bundle
+expect_eq "a missing folder is a usage error without CARGO_TARGET_DIR" 64 "$status"
+expect_eq "cargo is not asked after a usage error" "" "$(<"$work/calls")"
+
+echo '# edited' >>"$repo/Cargo.toml"
+bundle "$work/unasked"
+expect_eq "a dirty tree is refused without CARGO_TARGET_DIR" 1 "$status"
+expect_eq "cargo is not asked for a dirty tree" "" "$(<"$work/calls")"
+in_repo checkout --quiet Cargo.toml
+
+for metadata in "0 {\"packages\":[],\"version\":1}" "0 {\"target_directory\":\"\"}" "101 "; do
+  target_env=(-u CARGO_TARGET_DIR STUB_METADATA_STATUS="${metadata%% *}" STUB_METADATA="${metadata#* }")
+  bundle "$work/unnamed"
+  expect_eq "metadata '$metadata' is refused" 1 "$status"
+  expect_eq "metadata '$metadata' is explained" \
+    "bundle.sh: cargo did not name its target folder" "$(<"$work/err")"
+  expect_eq "metadata '$metadata' builds nothing" "$metadata_call" "$(<"$work/calls")"
+  [ ! -e "$work/unnamed" ] || fail "metadata '$metadata' left a folder"
 done
 
 if [ "$failures" -ne 0 ]; then
