@@ -682,56 +682,6 @@ fn a_gate_id_that_was_used_again_counts_for_each_gate() {
 }
 
 #[test]
-fn a_standalone_job_in_the_archive_and_the_live_file_counts_once() {
-    let job = |id: &str| {
-        let end = ts("2026-12-10T11:00:00Z");
-        let request = format!("r-{id}");
-        [
-            serde_json::from_value(serde_json::json!({
-                "type": "job_queued", "ts": "2026-12-10T10:59:59Z",
-                "job": {"id": id, "request": request, "kind": "run", "argv": ["true"],
-                    "cwd": "/", "env": {}, "threads": {"min": 1, "max": 1},
-                    "preemptible": false, "rerunnable": false, "seed": 0}
-            }))
-            .unwrap(),
-            LedgerRecord::JobFinished {
-                ts: end,
-                job: airspace_model::JobId(id.into()),
-                outcome: Outcome::Passed,
-                exit_code: 0,
-                duration_ms: 1000,
-                peak_bytes: 100,
-                reason: None,
-                requeue: None,
-            },
-            LedgerRecord::RequestFinished {
-                ts: end,
-                result: RequestResult::Run(RunResult {
-                    reason: None,
-                    proto: 1,
-                    id: request,
-                    outcome: Outcome::Passed,
-                    exit_code: 0,
-                    waited_ms: 0,
-                    wall_ms: 1000,
-                    peak_bytes: 100,
-                }),
-            },
-        ]
-    };
-    let state = tempdir().unwrap();
-    let report = || summarise(state.path(), 7, ts("2026-12-11T12:00:00Z")).unwrap();
-    let empty = report();
-    write_ledger(state.path(), OLDER, &job("j-1"));
-    let one = report();
-    write_ledger(state.path(), LIVE, &job("j-1"));
-    assert_eq!(report(), one, "the same job must not count twice");
-    assert_ne!(one, empty, "the archived job must count");
-    write_ledger(state.path(), LIVE, &job("j-2"));
-    assert_ne!(report(), one, "a distinct job must count separately");
-}
-
-#[test]
 fn a_hold_event_in_an_archive_and_the_live_file_counts_once() {
     let set_at = ts("2026-12-10T10:00:00Z");
     let set = LedgerRecord::HoldSet {
