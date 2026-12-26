@@ -150,4 +150,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           COMMIT: ${{ needs.check.outputs.commit }}
-        run: sh .github/scripts/release.sh publish "$TAG" "$COMMIT" release-assets
+        # exec, so that a cancelled run signals the script and it can return the release to draft.
+        run: exec sh .github/scripts/release.sh publish "$TAG" "$COMMIT" release-assets

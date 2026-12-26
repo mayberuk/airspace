@@ -97,7 +97,8 @@ echo "$called" >>calls
 
 if [ -e "fails.$verb" ] || { [ "$verb" = view ] && [ -e "fails.view.$2" ]; } ||
   { [ "$verb" = edit ] && [ -e "fails.edit$1" ]; } ||
-  { [ "$verb" = view ] && [ -e fails.view.published ] && [ "$(cat draft)" = false ]; }; then
+  { [ "$verb" = view ] && [ -s published-lookups ] && [ "$(cat draft)" = false ] &&
+    sed -i 1d published-lookups; }; then
   echo "HTTP 502: Bad Gateway" >&2
   exit 1
 fi
@@ -144,13 +145,27 @@ case $verb in
         [ -e mutable ] || echo true >immutable ;;
       --draft=true) echo true >draft ;;
       *) exit 99 ;;
-    esac ;;
+    esac
+    if [ -e "signal.edit$1" ]; then
+      kill -s "$(cat "signal.edit$1")" "$PPID"
+      exit 130
+    fi
+    if [ -e "unanswered.edit$1" ]; then
+      echo "HTTP 502: Bad Gateway" >&2
+      exit 1
+    fi ;;
   delete)
     [ "$*" = --yes ] || exit 99
     mv draft deleted-draft
     mv assets deleted-assets ;;
   *) exit 99 ;;
 esac
+STUB
+
+cat >"$work/stubs/sleep" <<'STUB'
+#!/bin/sh
+echo "sleep $*" >>"$STUB_GH/calls"
+[ ! -e "$STUB_GH/signal.sleep" ] || kill -s "$(cat "$STUB_GH/signal.sleep")" "$PPID"
 STUB
 chmod +x "$work"/stubs/*
 
@@ -728,9 +743,17 @@ existing_release() {
   mkdir "$here/gh/assets"
   echo old >"$here/gh/assets/old.tar.gz"
 }
+# Makes the next $1 lookups of the release fail once it is public.
+failing_lookups() {
+  seq "$1" >"$here/gh/published-lookups"
+}
 look='isDraft,isImmutable'
 create_call="create v1.2.3 --draft --verify-tag --title v1.2.3 --notes-file NOTES SHA256SUMS airspace-1.2.3-$arm.tar.gz airspace-1.2.3-$intel.tar.gz install.sh"
 tag_call='api repos/{owner}/{repo}/commits/refs/tags/v1.2.3 --jq .sha'
+# The calls that follow the draft's checks.
+after_draft() {
+  calls gh/calls | awk 'on { print } index($0, "api ") == 1 { on = 1 }'
+}
 
 fresh_assets 1.2.3
 from=$here
@@ -853,13 +876,34 @@ delete v1.2.3 --yes" "$(calls gh/calls)"
 fresh_assets 1.2.3
 : >"$here/gh/fails.edit"
 run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish when the last step fails' 'v1.2.3 was not published'
+refused 'publish when the last step fails' \
+  'v1.2.3 could not be published; it was last seen as a draft; follow docs/releasing.md'
+expect 'publish when the last step fails: stays a draft' true "$(cat "$here/gh/draft")"
+
+fresh_assets 1.2.3
+: >"$here/gh/fails.edit--draft=false"
+run publish v1.2.3 "$commit" "$here/assets"
+refused 'publish when only the promotion fails' \
+  'v1.2.3 could not be published; it is a draft again; follow docs/releasing.md'
+
+fresh_assets 1.2.3
+: >"$here/gh/unanswered.edit--draft=false"
+run publish v1.2.3 "$commit" "$here/assets"
+expect 'publish when the promotion works but its answer is lost' 0 "$status"
+
+fresh_assets 1.2.3
+: >"$here/gh/mutable"
+: >"$here/gh/unanswered.edit--draft=false"
+run publish v1.2.3 "$commit" "$here/assets"
+refused 'publish mutably when the answer is lost' \
+  'v1.2.3 was not immutable; it is a draft again; follow docs/releasing.md'
+expect 'publish mutably when the answer is lost: ends as a draft' true "$(cat "$here/gh/draft")"
 
 fresh_assets 1.2.3
 : >"$here/gh/mutable"
 run publish v1.2.3 "$commit" "$here/assets"
 refused 'publish without immutable releases' \
-  'v1.2.3 was not immutable, so it is a draft again; turn on immutable releases, then follow docs/releasing.md'
+  'v1.2.3 was not immutable; it is a draft again; follow docs/releasing.md'
 expect 'publish without immutable releases: takes the release back' "view v1.2.3 $look
 $create_call
 view v1.2.3 assets
@@ -878,13 +922,75 @@ fresh_assets 1.2.3
 : >"$here/gh/fails.edit--draft=true"
 run publish v1.2.3 "$commit" "$here/assets"
 refused 'publish when the release cannot be taken back' \
-  'v1.2.3 is public and not immutable, and could not be made a draft again; follow docs/releasing.md'
+  'v1.2.3 was not immutable; it may still be public and changeable; follow docs/releasing.md'
+expect 'publish when the release cannot be taken back: tries again' 4 \
+  "$(after_draft | grep -cxF 'edit v1.2.3 --draft=true')"
 
 fresh_assets 1.2.3
-: >"$here/gh/fails.view.published"
+failing_lookups 3
 run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish when the final lookup fails' 'the release for v1.2.3 could not be looked up
-v1.2.3 is public, but may not be immutable; follow docs/releasing.md'
+expect 'publish when a later lookup works' '0 false' "$status $(cat "$here/gh/draft")"
+expect 'publish when a later lookup works: waits between lookups' "edit v1.2.3 --draft=false
+view v1.2.3 $look
+sleep 1
+view v1.2.3 $look
+sleep 2
+view v1.2.3 $look
+sleep 4
+view v1.2.3 $look" "$(after_draft)"
+
+fresh_assets 1.2.3
+: >"$here/gh/mutable"
+failing_lookups 1
+run publish v1.2.3 "$commit" "$here/assets"
+refused 'publish mutably when the first lookup fails' \
+  'v1.2.3 was not immutable; it is a draft again; follow docs/releasing.md'
+expect 'publish mutably when the first lookup fails: ends as a draft' true "$(cat "$here/gh/draft")"
+
+fresh_assets 1.2.3
+: >"$here/gh/mutable"
+failing_lookups 9
+run publish v1.2.3 "$commit" "$here/assets"
+refused 'publish when every lookup fails' \
+  'v1.2.3 could not be confirmed as immutable; it is a draft again; follow docs/releasing.md'
+expect 'publish when every lookup fails: ends as a draft' true "$(cat "$here/gh/draft")"
+
+fresh_assets 1.2.3
+: >"$here/gh/fails.edit--draft=true"
+failing_lookups 9
+run publish v1.2.3 "$commit" "$here/assets"
+refused 'publish when nothing answers' \
+  'v1.2.3 could not be confirmed as immutable; it may still be public and changeable; follow docs/releasing.md'
+
+for signal in HUP INT TERM; do
+  fresh_assets 1.2.3
+  : >"$here/gh/mutable"
+  echo "$signal" >"$here/gh/signal.edit--draft=false"
+  run publish v1.2.3 "$commit" "$here/assets"
+  refused "publish stopped by $signal" \
+    'v1.2.3 was not immutable; it is a draft again; follow docs/releasing.md'
+  expect "publish stopped by $signal: ends as a draft" true "$(cat "$here/gh/draft")"
+done
+
+fresh_assets 1.2.3
+echo TERM >"$here/gh/signal.edit--draft=false"
+run publish v1.2.3 "$commit" "$here/assets"
+expect 'publish stopped once immutable' '0 false' "$status $(cat "$here/gh/draft")"
+
+fresh_assets 1.2.3
+: >"$here/gh/mutable"
+failing_lookups 9
+echo TERM >"$here/gh/signal.sleep"
+run publish v1.2.3 "$commit" "$here/assets"
+refused 'publish stopped between lookups' \
+  'v1.2.3 could not be confirmed as immutable; it is a draft again; follow docs/releasing.md'
+expect 'publish stopped between lookups: waits no more' "edit v1.2.3 --draft=false
+view v1.2.3 $look
+sleep 1
+view v1.2.3 $look
+view v1.2.3 $look
+view v1.2.3 $look
+edit v1.2.3 --draft=true" "$(after_draft)"
 
 fresh_assets 1.2.3
 echo 'other bytes' >"$here/assets/airspace-1.2.3-$arm.tar.gz"

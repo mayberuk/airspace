@@ -128,6 +128,14 @@ expect_eq "cargo is asked for the folder once, before the build" "$metadata_call
 $(build_call "$commit")" "$(<"$work/calls")"
 check_bundle "$work/configured" "$commit"
 
+plain_env=("${target_env[@]}")
+target_env=(-u CARGO_TARGET_DIR STUB_CONFIGURED_TARGET="$work/"$'a"b\\nc\\/d\te\ef\\'
+  STUB_METADATA='{"packages":[],"target_directory":"'"$work"'\/a\"b\\nc\\/d\te\u001bf\\","version":1}')
+bundle "$work/escaped"
+expect_eq "a target folder that JSON escapes builds" 0 "$status"
+[ "$status" -ne 0 ] || check_bundle "$work/escaped" "$commit"
+target_env=("${plain_env[@]}")
+
 bundle "$work/configured"
 expect_eq "a folder with content is refused without CARGO_TARGET_DIR" 1 "$status"
 expect_eq "cargo is not asked for a folder with content" "" "$(<"$work/calls")"

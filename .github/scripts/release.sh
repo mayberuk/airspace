@@ -204,10 +204,41 @@ release_state() {
     2>"$tmp/lookup"; then
     if ! grep -qx 'release not found' "$tmp/lookup"; then
       cat "$tmp/lookup" >&2
-      die "the release for $1 could not be looked up"
+      return 1
     fi
     echo absent
   fi
+}
+
+# Publishes the draft, and succeeds only once GitHub says that the release is immutable.
+promote() {
+  interrupted=
+  # GitHub may apply an edit whose answer was lost, so neither a signal nor a failed command may
+  # end the script before the release's state is settled.
+  trap 'interrupted=1; trap "" HUP INT TERM' HUP INT TERM
+  problem="$1 could not be confirmed as immutable"
+  gh release edit "$1" --draft=false || problem="$1 could not be published"
+
+  # Only a repository admin can read the immutable releases setting, so this cannot be checked first.
+  for pause in 1 2 4 last; do
+    state=$(release_state "$1") || state=unknown
+    case $state:$pause in
+      'false true:'*) return 0 ;;
+      unknown:[!l]* | absent:[!l]*) ;;
+      *)
+        case $state in 'false '*) problem="$1 was not immutable" ;; esac
+        ! gh release edit "$1" --draft=true ||
+          die "$problem; it is a draft again; follow docs/releasing.md"
+        ;;
+    esac
+    # GitHub kills a cancelled run's step ten seconds after the first signal.
+    [ "$pause" = last ] || [ -n "$interrupted" ] || sleep "$pause" || :
+  done
+
+  case $state in
+    'true '*) die "$problem; it was last seen as a draft; follow docs/releasing.md" ;;
+    *) die "$problem; it may still be public and changeable; follow docs/releasing.md" ;;
+  esac
 }
 
 publish() {
@@ -225,7 +256,7 @@ publish() {
     die 'an archive does not match SHA256SUMS'
   notes "$version" >"$tmp/notes"
 
-  state=$(release_state "$tag")
+  state=$(release_state "$tag") || die "the release for $tag could not be looked up"
   case $state in
     absent) ;;
     'true '*) gh release delete "$tag" --yes || die "the leftover draft of $tag was not deleted" ;;
@@ -252,14 +283,7 @@ publish() {
   [ "$named" = "$commit" ] ||
     die "tag $tag names $named, not the tested commit $commit; it stays a draft"
 
-  gh release edit "$tag" --draft=false || die "$tag was not published"
-  # Only a repository admin can read the immutable releases setting, so this cannot be checked first.
-  state=$(release_state "$tag") ||
-    die "$tag is public, but may not be immutable; follow docs/releasing.md"
-  [ "$state" != 'false true' ] || return 0
-  gh release edit "$tag" --draft=true ||
-    die "$tag is public and not immutable, and could not be made a draft again; follow docs/releasing.md"
-  die "$tag was not immutable, so it is a draft again; turn on immutable releases, then follow docs/releasing.md"
+  promote "$tag"
 }
 
 failed=0

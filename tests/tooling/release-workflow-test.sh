@@ -135,7 +135,7 @@ has 'the artifact holds the assets folder' "$assets" '          path: release-as
 
 has 'publish downloads release-assets' "$publish" '          name: release-assets'
 has 'publish publishes what it downloaded' "$publish" \
-  '        run: sh .github/scripts/release.sh publish "$TAG" "$COMMIT" release-assets'
+  '        run: exec sh .github/scripts/release.sh publish "$TAG" "$COMMIT" release-assets'
 has 'publish gets the tested commit' "$publish" '          COMMIT: ${{ needs.check.outputs.commit }}'
 has 'publish passes the tag name' "$publish" '          TAG: ${{ github.ref_name }}'
 has 'publish has a token for gh' "$publish" '          GH_TOKEN: ${{ github.token }}'

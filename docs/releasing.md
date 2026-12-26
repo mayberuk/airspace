@@ -103,10 +103,13 @@ Always cut a new version. A deleted release's tag name can never be used again.
 - "names ..., not the tested commit": the tag moved during the run, and the release is still a draft.
   Pushing the moved tag started a run of its own, which replaces the draft. If nobody meant to move
   the tag, cancel that run, delete the draft with `gh release delete TAG`, and cut a new version.
-- "was not immutable, so it is a draft again": the release was public for a moment. Turn on immutable
+- "was not immutable; it is a draft again": the release was public for a moment. Turn on immutable
   releases as in [Before the first release](#before-the-first-release), then rerun the failed job as
   above. It publishes the same files under the same tag. The workflow cannot check the setting
   beforehand, because only a repository admin can read it.
-- "is public and not immutable" or "is public, but may not be immutable": see what
-  `gh release view TAG --json isDraft,isImmutable` says. If `isImmutable` is true, the release is
-  good. If not, run `gh release edit TAG --draft=true` at once and go on as in the previous point.
+- "could not be confirmed as immutable; it is a draft again" or "could not be published; it is a
+  draft again": GitHub did not answer, or refused. Rerun the failed job as above.
+- "may still be public and changeable" or "was last seen as a draft", or the publish job was cancelled
+  or cut off: see what `gh release view TAG --json isDraft,isImmutable` says. If `isImmutable` is
+  true, the release is good. If both are false, run `gh release edit TAG --draft=true` at once. Then
+  rerun the failed job as above.

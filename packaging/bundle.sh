@@ -52,8 +52,11 @@ fi
 
 target=${CARGO_TARGET_DIR:-}
 if [ -z "$target" ]; then
+  # printf decodes the JSON escapes that remain. \u005c keeps an escaped backslash from joining the
+  # character after it.
   target=$(cargo metadata --format-version 1 --no-deps --manifest-path "$root/Cargo.toml" |
-    sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p') || true
+    sed -nE 's/.*"target_directory":"(([^"\]|\\.)*)".*/\1/; T; s/\\\\/\\u005c/g; s/\\(["/])/\1/g; p') || true
+  printf -v target %b "$target"
   if [ -z "$target" ]; then
     echo "bundle.sh: cargo did not name its target folder" >&2
     exit 1

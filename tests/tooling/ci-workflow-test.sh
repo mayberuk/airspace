@@ -32,7 +32,7 @@ require_line() {
 table=$(sh "$root/.github/scripts/ci-ok.sh" --jobs)
 pins=$(sh "$root/tests/tooling/setup.sh" --versions)
 
-# "job NAME", "if NAME CONDITION" and "needs NAME DEPENDENCY" lines.
+# "job NAME", "if NAME CONDITION", "continue-on-error NAME VALUE" and "needs NAME DEPENDENCY" lines.
 facts=$(awk '
   /^[^# ]/ { jobs = ($0 ~ /^jobs:[ \t]*$/); key = ""; next }
   !jobs { next }
@@ -40,9 +40,10 @@ facts=$(awk '
   /^    [^# -]/ {
     key = $1
     sub(/:.*/, "", key)
+    gsub(/["\047]/, "", key)
     value = $0
     sub(/^    [^:]*:[ \t]*/, "", value)
-    if (key == "if") print "if", job, value
+    if (key == "if" || key == "continue-on-error") print key, job, value
     if (key == "needs") {
       gsub(/[][,]/, " ", value)
       count = split(value, names, " ")
@@ -79,6 +80,9 @@ done
 
 while read -r job group; do
   has "$jobs" "$job" || continue
+  # A tolerated failure reaches ci-ok as success.
+  ! job_block "$job" | grep -v '^ *#' | grep -q 'continue-on-error' ||
+    fail "job $job must not set continue-on-error"
   if [ "$group" = always ]; then
     [ -z "$(fact if "$job")" ] || fail "job $job always runs, so it takes no if"
     [ -z "$(fact needs "$job")" ] || fail "job $job always runs, so it takes no needs"
@@ -97,8 +101,19 @@ done
 
 # A skipped required check counts as passed, and !cancelled() would let ci-ok be skipped.
 [ "$(fact if ci-ok)" = 'always()' ] || fail 'ci-ok must run if always()'
-require_line ci-ok 'NEEDS: ${{ toJSON(needs) }}'
-require_line ci-ok 'run: sh .github/scripts/ci-ok.sh'
+[ -z "$(fact continue-on-error ci-ok)" ] || fail 'ci-ok must not set continue-on-error'
+# Compared whole, because any further key could skip the verdict or hide its failure.
+steps=$(awk '
+  /^[ \t]*(#|$)/ { next }
+  /^  [^ ]/ { inside = ($0 == "  ci-ok:") }
+  !inside { next }
+  /^      - / { printf "\n%s", substr($0, 7); step = 1; next }
+  /^       / { if (step) printf "|%s", substr($0, 7); next }
+  { step = 0 }
+  END { print "" }
+' "$ci")
+has "$steps" '- env:|    NEEDS: ${{ toJSON(needs) }}|  run: sh .github/scripts/ci-ok.sh' ||
+  fail 'ci-ok must have a step that only sets NEEDS and runs ci-ok.sh'
 
 # A missing site script must fail the job, so neither call may be made conditional.
 require_line site '- run: sh site/build.sh "$RUNNER_TEMP/site"'
@@ -322,14 +337,26 @@ broken 'fork check blinded' 's/HEAD_REPO: .*/HEAD_REPO: ${{ github.repository }}
 broken 'commit range reversed' 's/"\$BASE_SHA" "\$HEAD_SHA"$/"$HEAD_SHA" "$BASE_SHA"/' \
   'FAIL job contribution lacks the line: run: sh .github/scripts/contribution.sh "$RUNNER_TEMP/body" "$BASE_SHA" "$HEAD_SHA"'
 
-broken 'verdict replaced' 's|run: sh \.github/scripts/ci-ok\.sh$|run: true|' \
-  'FAIL job ci-ok lacks the line: run: sh .github/scripts/ci-ok.sh'
+no_verdict='FAIL ci-ok must have a step that only sets NEEDS and runs ci-ok.sh'
+broken 'verdict replaced' 's|run: sh \.github/scripts/ci-ok\.sh$|run: true|' "$no_verdict"
 
-broken 'verdict ignored' 's~run: sh \.github/scripts/ci-ok\.sh$~& || true~' \
-  'FAIL job ci-ok lacks the line: run: sh .github/scripts/ci-ok.sh'
+broken 'verdict ignored' 's~run: sh \.github/scripts/ci-ok\.sh$~& || true~' "$no_verdict"
 
-broken 'results not handed over' 's/NEEDS: .*/NEEDS: "{}"/' \
-  'FAIL job ci-ok lacks the line: NEEDS: ${{ toJSON(needs) }}'
+broken 'verdict step skipped' 's|^        run: sh \.github/scripts/ci-ok\.sh$|        if: false\n&|' "$no_verdict"
+
+broken 'verdict step may fail' 's|^        run: sh \.github/scripts/ci-ok\.sh$|&\n        continue-on-error: true|' \
+  "$no_verdict"
+
+broken 'results handed to another step' \
+  's|^        run: sh \.github/scripts/ci-ok\.sh$|        run: true\n\n      - run: sh .github/scripts/ci-ok.sh|' \
+  "$no_verdict"
+
+broken 'verdict job may fail' 's/^  ci-ok:$/&\n    "continue-on-error": true/' \
+  'FAIL ci-ok must not set continue-on-error'
+broken 'a job may fail' 's/^  lint:$/&\n    continue-on-error: true/' \
+  'FAIL job lint must not set continue-on-error'
+
+broken 'results not handed over' 's/NEEDS: .*/NEEDS: "{}"/' "$no_verdict"
 
 broken 'site check made optional' 's~run: sh site/check\.sh .*~run: "[ ! -f site/check.sh ] || sh site/check.sh"~' \
   'FAIL job site lacks the line: - run: sh site/check.sh "$RUNNER_TEMP/site"'
