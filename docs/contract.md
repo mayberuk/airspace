@@ -14,11 +14,18 @@ authority until the note is resolved.
   `airspace.serial.toml` beside it (tool-written, committed).
 - Machine config: `${AIRSPACE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/airspace/machine.toml}`.
   Every key is optional; a missing file means all defaults.
-- State directory: `${AIRSPACE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/airspace}`, mode
-  0700, holding `engine.lock`, `ledger.jsonl`, `waits.jsonl`, `decisions.jsonl`,
-  `utilisation.jsonl`, `estimates.json`, `dashboard.token` (0600, only once minted) and
-  `runs/<request-id>/` (shard logs, exit files, the plan and a manifest of units, ports and seeds).
-- The engine keeps launch environments in memory. No variable names or values from submissions,
+- State directory, first match wins:
+  1. `airspaced --state-dir DIR`;
+  2. `AIRSPACE_STATE_DIR`;
+  3. the one line in `${XDG_CONFIG_HOME:-$HOME/.config}/airspace/state-dir` (the pointer file);
+  4. `${XDG_STATE_HOME:-$HOME/.local/state}/airspace`.
+
+  An empty variable counts as unset. The pointer file holds one absolute path, in UTF-8, on one
+  line; anything else is an error. `aspc import` writes it when the running daemon keeps its state
+  outside the default folder, and never replaces one. The daemon also answers its folder in
+  `hello`. The folder has mode 0700; see State folder for its files.
+- The engine keeps launch environments in memory, and in secret memory held by systemd's file
+  store when it can (see Rejoining after a restart). No variable names or values from submissions,
   step templates or setup output are saved as environment data. Command arguments and job logs
   are recorded verbatim. On startup the engine removes inline declarations and saved environments
   from legacy run plans and manifests. A malformed or unreadable historical file stays in place
@@ -37,38 +44,44 @@ authority until the note is resolved.
   process) differs from the daemon's own. Before hello, the CLI verifies the daemon's UID
   against its own effective UID using `SO_PEERCRED` on Linux or `getpeereid` on macOS.
   A mismatch returns 69 before sending any environment or file descriptors.
-- systemd user unit: `airspace.service` (from `packaging/airspace.service`): `Type=simple`,
-  `ExecStart=%h/.local/bin/airspaced`, `Delegate=yes`, `KillMode=process` (shims and their jobs
-  outlive a daemon restart and are re-adopted), `Restart=on-failure`, `RuntimeDirectory=airspace`,
-  `RuntimeDirectoryPreserve=yes`, `WantedBy=default.target`. No `ManagedOOM*` settings in this part.
-- Installer: `packaging/install.sh [--enable]` builds release binaries, copies them to
-  `~/.local/bin/`, installs the unit to `~/.config/systemd/user/`, writes no machine config, runs
-  `systemctl --user daemon-reload`, and enables and starts the unit only with `--enable`.
-  `packaging/uninstall.sh` stops, disables and removes them.
+- systemd user units: `airspace.service` (the daemon) and `airspace-jobs.service` (holds the job
+  groups). See Units and process groups.
+- `packaging/install.sh [--enable] [--dry-run] [--bundle DIR]` builds a bundle unless `--bundle`
+  names one, and imports it. On a machine with no install it also installs both units and the
+  links and starts the service; `--enable` enables it. On an installed machine it only imports, and
+  prints the `aspc upgrade --when-safe` command that switches. It writes no machine config.
+- `packaging/uninstall.sh [--dry-run]` stops, disables and removes `airspace.service`, and removes
+  the links and the version folders that no process runs from. It never stops, changes or removes
+  `airspace-jobs.service`, and it keeps the state folder.
 - Environment read by `aspc`: `AIRSPACE_SOCKET`, `AIRSPACE_STATE_DIR`, `AIRSPACE_CONFIG`,
   `AIRSPACE_NO_ROUTE=1` (the hook rewrites nothing), `AIRSPACE_JOB_ID` (set inside every job; the
   hook rewrites nothing and `aspc run` executes directly, so nested work is never queued twice).
   A nested run with `--submission-token` still checks daemon availability. It runs inside the
   outer allocation without registering a separate token or request.
+- Environment read by `aspc import`, `aspc upgrade` and the two scripts, not by `airspaced`:
+  `AIRSPACE_UNIT` (the service's name, default `airspace.service`), `AIRSPACE_LIB_DIR` (default
+  `~/.local/lib/airspace`), `SYSTEMD_USER_DIR` (default `~/.config/systemd/user`) and `PREFIX`
+  (the links go in `$PREFIX/bin`, default `~/.local/bin`).
 
 ## Cutover handshake (conflicting scheduler)
-- `[enforcement] mode = "auto"` (default) chooses `cgroup` only when the daemon's own cgroup has
-  `cpu memory pids` in `cgroup.controllers`, it can create child groups, and no entry of
+- `[enforcement] mode = "auto"` (default) chooses `cgroup` only when the `jobs/` group of the
+  daemon's holder unit has `cpu memory pids`, the daemon can create groups there, and no entry of
   `[[enforcement.conflicts]]` is active; otherwise `advisory`, with the reason shown in `status` and
   `doctor`.
 - A conflict is active when its `socket` accepts a connection. Default entry: `name = "dp-referee"`,
   `socket = "$XDG_RUNTIME_DIR/dp-referee/dp-referee.sock"`.
 - The daemon rechecks every `[enforcement] recheck` (30 s) and upgrades advisory to cgroup for new
-  jobs when the conflict clears; it never downgrades running jobs. airspace never reads or writes
-  any cgroup outside its own service subtree (`agents.slice` and its children are never touched).
+  jobs when the conflict clears; it never downgrades running jobs. airspace reads and writes job
+  groups only under the `jobs/` group of its own verified holder unit (`agents.slice` and its
+  children are never touched).
 - Cutover order for the cc-plugins part: run `packaging/install.sh --enable` (daemon starts
   advisory because the referee answers); switch dp to `aspc`; stop and disable `dp-referee.service`;
   `aspc doctor` then reports `enforcement: cgroup` within one recheck interval.
 
 ## aspc verbs
 Global flags on every verb: `--json`, `--socket <path>`. Durations use jiff's friendly format with
-units up to hours (`90s`, `10m`, `1h30m`, `250ms`); sizes accept `512MiB`, `4GiB`, `1.5GiB` or a
-byte count. A TIME for `--until` is `HH:MM` (local time today, or tomorrow when already past) or an
+units up to hours (`90s`, `10m`, `1h30m`, `250ms`); sizes accept `512MiB`, `4GiB`, `1.5GiB`, `4G`
+or a byte count, and refuse `KB`, `MB`, `GB` and `TB`. A TIME for `--until` is `HH:MM` (local time today, or tomorrow when already past) or an
 RFC 3339 timestamp.
 
 Use `--no-local` before or after the verb, ahead of any `-- CMD`, to require a daemon.
@@ -88,25 +101,27 @@ running a command directly. The state directory stays unchanged. Local-only comm
 
 | Verb | Synopsis | Does |
 |---|---|---|
-| run | `aspc run [--threads N or A..B] [--mem SIZE] [--label TEXT] [--fail-fast] [--id ID] [--no-preempt] [--no-fallback] [--rejoin-for DUR] [--report FILE] -- CMD ARGS...` | Queues CMD as one job, runs it with the caller's cwd, environment and stdio when admitted, exits with its status. Without `--threads` it asks for `1..8`, or `1..N` on a host with N < 8 available CPUs. `--mem` states the memory CMD needs and, under cgroup enforcement, limits it (see Memory limit of a run). |
-| gate | `aspc gate [NAME] [--repo DIR] [--step ID]... [--base REV] [--env K=V]... [--env-file FILE] [--fail-fast] [--deadline DUR] [--guard write or report or off] [--print-logs failed or all or none] [--label TEXT] [--client NAME] [--no-local] [--rejoin-for DUR] [--report FILE] [-- CMD ARGS...]` | Runs gate NAME of the repo's `airspace.toml`. CMD is the fallback single step used when the repo has no `airspace.toml` or does not declare NAME. |
+| run | `aspc run [--threads N or A..B] [--mem SIZE] [--label TEXT] [--fail-fast] [--id ID] [--no-preempt] [--no-fallback] [--rejoin-for DUR] [--submission-token TOKEN] [--report FILE] -- CMD ARGS...` | Queues CMD as one job, runs it with the caller's cwd, environment and stdio when admitted, exits with its status. Without `--threads` it asks for `1..8`, or `1..N` on a host with N < 8 available CPUs. `--mem` states the memory CMD needs and, under cgroup enforcement, limits it (see Memory limit of a run). |
+| gate | `aspc gate [NAME] [--repo DIR] [--step ID]... [--base REV] [--env K=V]... [--env-file FILE] [--fail-fast] [--deadline DUR] [--guard write or report or off] [--print-logs failed or all or none] [--label TEXT] [--client NAME] [--no-local] [--rejoin-for DUR] [--submission-token TOKEN] [--report FILE] [-- CMD ARGS...]` | Runs gate NAME of the repo's `airspace.toml`. CMD is the fallback single step used when the repo has no `airspace.toml` or does not declare NAME. |
 | attach | `aspc attach (ID or --submission-token TOKEN) [--rejoin-for DUR] [--report FILE]` | Re-attaches to a queued, running or finished request; same output and exit codes as the original verb. Attaching to a `run` request prints its output from the first byte; a daemon that cannot be followed takes the new caller's stdio instead. |
-| cancel | `aspc cancel ID` | Cancels a request; running jobs are stopped. |
-| status | `aspc status [--line]` | Host use, active profile, holds, enforcement, memory-model mode, running jobs, queue summary, serial-lane entries of the repo at cwd, daemon and client versions. `--line` prints the one-line segment (see Terminal output). |
+| cancel | `aspc cancel ID [--reason TEXT]` | Cancels a request; running jobs are stopped. |
+| status | `aspc status [--line] [--full] [--section running or queued or gates or serial]` | Host use, active profile, holds, enforcement, memory-model mode, running jobs, queue summary, serial-lane entries of the repo at cwd, daemon and client versions. `--line` prints the one-line segment (see Terminal output). `--json` gives the short document, `--full` the whole one and `--section` every row of one list (see Status limits and pages). |
 | queue | `aspc queue` | Ordered queue: position, id, kind, repo, step, shard, waiting since, reason. |
-| why | `aspc why ID` | Every wait record of a request with reason, queue depth and utilisation. |
+| why | `aspc why ID` | Every wait record of a request with reason, queue depth and utilisation. For a finished request, first how it ended. |
 | check | `aspc check [--repo DIR]` | Validates `airspace.toml` and `airspace.serial.toml`; prints resolved gates, steps, units and shard plan. |
 | lint | `aspc lint [PATH]... [--repo DIR] [--base REV]` | Flags unsafe test patterns (see Lint rules) in the given files, or in test files changed since REV. |
 | serial | `aspc serial list` / `add --step S --unit U --reason TEXT [--evidence TEXT] [--note TEXT]` / `remove --step S --unit U` / `dismiss --step S --unit U` / `prove --step S --unit U [--runs N] [--seed N]` | Reads or edits `airspace.serial.toml` keeping comments; `list` also shows pending proposals; `dismiss` drops a pending proposal; `prove` runs the unit in parallel N times, each in a shuffled order, and removes the entry only if every run passes. Every subcommand takes `--repo DIR`. |
-| profile | `aspc profile [list or show [NAME] or use NAME [--for DUR or --until TIME]]` | Lists profiles, shows one (default: the active one), or switches; a timed switch returns to `[profile] default` when it ends. The setting survives restarts. |
-| hold | `aspc hold starts [--for DUR or --until TIME]` / `aspc hold threads N --purpose NAME (--for DUR or --until TIME)` | Holds every new start, or keeps N threads out of airspace's use for a named purpose. Running work is never stopped. |
-| release | `aspc release starts` / `aspc release threads NAME` | Ends a hold early. |
-| limit | `aspc limit ID --threads N or none` | Caps the threads a gate's running shards may hold together; `none` clears it. Running shards are never stopped. |
+| profile | `aspc profile [list or show [NAME] or use NAME [--for DUR or --until TIME] [--reason TEXT]]` | Lists profiles, shows one (default: the active one), or switches; a timed switch returns to `[profile] default` when it ends. The setting survives restarts. |
+| hold | `aspc hold starts [--for DUR or --until TIME] [--reason TEXT]` / `aspc hold threads N --purpose NAME (--for DUR or --until TIME) [--reason TEXT]` | Holds every new start, or keeps N threads out of airspace's use for a named purpose. Running work is never stopped. |
+| release | `aspc release starts [--reason TEXT]` / `aspc release threads NAME [--reason TEXT]` | Ends a hold early. |
+| limit | `aspc limit ID --threads N or none [--reason TEXT]` | Caps the threads a gate's running shards may hold together; `none` clears it. Running shards are never stopped. |
 | config | `aspc config set KEY VALUE` | Sets one dotted machine.toml key (for example `profiles.gaming.max_threads 12`), keeping comments; refuses a value that fails validation. |
 | dashboard | `aspc dashboard token [--rotate]` | Prints the dashboard token, minting it when absent; `--rotate` replaces it. |
 | top | `aspc top [--interval DUR] [--once]` | Live board of host use, running and queued work, redrawn every `--interval` (1 s); `--once`, or stdout not a terminal, prints one frame. `q` or Ctrl-C quits. |
-| repro | `aspc repro ID --shard N [--step S] [--rejoin-for DUR] [--report FILE]` | Re-runs one shard with its units, port blocks and seed. A shard with custom environment inputs requires the original engine to still hold them, and its resource setup hooks get the original submission's environment. Otherwise it exits 64 before any hook or step runs. Resubmit the gate. |
+| repro | `aspc repro ID --shard N [--step S] [--rejoin-for DUR] [--submission-token TOKEN] [--report FILE]` | Re-runs one shard with its units, port blocks and seed. A shard with custom environment inputs requires the original engine to still hold them, and its resource setup hooks get the original submission's environment. Otherwise it exits 64 before any hook or step runs. Resubmit the gate. |
 | report | `aspc report [--days N]` | Summary of the last N days (7): gates, hourly thread use, held windows, waiting added per day, slowest units, memory-model decisions. Reads the state directory directly, so it works with no daemon. |
+| import | `aspc import DIR` | Checks every checksum of the bundle in DIR and copies it into the install layout. Changes nothing that is active. See Install layout and upgrade. |
+| upgrade | `aspc upgrade --when-safe [--to COMMIT] [--no-ci-fence]` | Switches to an imported version (default: the newest) once no work can be lost. |
 | doctor | `aspc doctor` | Runs the checks listed under Doctor and exits 1 if any check fails. |
 | hook | `aspc hook pre-tool-use` | Claude Code PreToolUse hook body (see Plugin). |
 | version | `aspc version` | Client version, protocol version, and the daemon's when reachable. With `--json`, also reports `repro_env_guard` (`null` without a daemon). |
@@ -182,22 +197,63 @@ A recorded completion takes precedence over a later signal in both daemon and in
 A confirmed cancellation exits 130 for SIGINT or 143 for SIGTERM. A normal `--fail-fast` exit of 75 does
 not send a cancellation.
 
-When the daemon's hello lists `follow`, `run` and `attach` send no descriptors, and the client
-prints the job's output from its log. While the daemon is away it keeps printing what the job
-writes, and after reattaching it continues at its own next byte. It reports the loss and the
-return on stderr, one line each. It exits 72 if the files offered then are not the ones it was
-reading. A reattachment leaves out `rejoin_ms` when the daemon it reaches does not list it, and
-leaves out `follow` there only for a gate or when the client already holds the log. Several clients may follow one run. Only the input owner reads stdin, which goes to the
-job on its own connection, and end of input is sent once. If the daemon reports lost output, the
-client warns that the log is incomplete and keeps the job's exit code.
+### `follow` and the output descriptors
 
-After an engine restart, adopted jobs finish normally. Work that would require a fresh launch
-(including queued or ready runs, later gate steps, retries and remaining prove runs) ends with a
-reason asking the caller to resubmit. A run reports `error` (70) with an optional `reason` field.
-A gate records an `environment` resource interruption (71 when no test failed). An interrupted
-prove leaves the serial entry unchanged. Attach returns the recorded result. Resubmit with a
-fresh id and token. A later in-process invocation also counts as a restart. Repro can reconstruct a
-shard that used only scheduler-generated variables.
+When the daemon's hello lists `follow`, `run` and `attach` send no descriptors. The daemon sends
+`{"type":"output","id","job","input":true|false}` with read-only descriptors for the run's log and
+index, in that order, and with a connection to the job's input when `input` is true. The input can
+come in a later `output` event. The client prints the job's output from the log. While the daemon
+is away it keeps printing what the job writes, and after rejoining it continues at its own next
+byte. It reports the loss and the return on stderr, one line each. It exits 72 if the files offered
+then are not the ones it was reading. A reattachment leaves out `rejoin_ms` when the daemon it
+reaches does not list it, and leaves out `follow` there only for a gate or when the client already
+holds the log. Several clients may follow one run. One of them owns the
+input: it sends its stdin on the input connection as frames of a 4-byte little-endian length and
+that many bytes, and a frame of length 0 once, at end of input. When the owner leaves, input stays
+open for the next owner. If output could not be stored, the daemon sends
+`{"type":"output_lost","id","job"}`; the client warns that the log is incomplete and keeps the
+job's exit code.
+
+A run's output is stored in `runs/<request-id>/<job-id>.log`. The index beside it, `<job-id>.idx`,
+is a sequence of 16-byte records: the channel as a little-endian `u32` (1 stdout, 2 stderr), a zero
+`u32`, and the log's length after that write as a little-endian `u64`. Each record's bytes start
+where the record before ends.
+
+### Rejoining after a restart
+
+The rejoin token is the submission token: 1 to 128 ASCII letters, digits, underscores or hyphens,
+unique for each submission. Without `--submission-token`, `aspc` makes one, and prints
+`SUBMISSION_TOKEN=<token>` on stderr when it cannot tell what happened.
+
+- While a client lives, it rejoins by itself, as described above. `--rejoin-for DURATION` (1s to
+  30m, on `run`, `gate`, `repro` and `attach`) replaces `queue.client_grace` (30 s). CI passes
+  `--rejoin-for 20m`, which covers an upgrade.
+- `--rejoin-for` also reaches a daemon that lists `rejoin_ms`. A request whose client is away is
+  kept that long, not `client_grace`, before it is cancelled.
+- A new process follows with `aspc attach --submission-token TOKEN`. It prints a run's output from
+  the first byte.
+- Running the first command again with the same token, folder and environment is safe: it joins the
+  request if the daemon accepted it and starts it if not. A different command with the same token
+  exits 64 with `submission_conflict`.
+
+The daemon records each job before it starts it, so a restart does not start a job twice:
+
+- Running jobs keep running and are taken over by the next daemon.
+- Queued runs, later gate steps and retries run after the restart when their launch inputs were
+  kept. The daemon keeps them in secret memory held by systemd's file store, never on disk.
+  `status` (`facts.queued_survives_restart`) and `doctor` (`queued_survives_restart`) say whether
+  they are kept, and why not.
+- Without them (no file store or secret memory, a reboot, an in-process engine, or stored inputs
+  that fail a check), that work ends and asks the caller to resubmit. A run reports `error` (70)
+  with a `reason`. A gate records an `environment` resource interruption (71 when no test failed).
+  An interrupted prove leaves the serial entry unchanged. Attach then returns the recorded result;
+  resubmit with a fresh id and token. A later in-process invocation also counts as a restart.
+- A job that may have started is not started again, with one exception: a lost gate shard whose step
+  declares `rerunnable`. It is queued again, up to `queue.max_requeues` times, only when its group
+  is proven empty or the machine has rebooted since. A job without a group of its own gives no such
+  proof, so it is not run again. A job that provably never started is queued again.
+- A job whose shim is gone while its group still has a process is not over. It stays running, keeps
+  its threads and memory, and `status` notes `shim lost`. It is reported lost when the group empties.
 
 When fallback is permitted, `profile`, `config set`, `dashboard token` and the `serial` edits act on
 the files directly (machine.toml, the state directory, `airspace.serial.toml`) and say so in one
@@ -210,9 +266,9 @@ exit 69 because they need a running daemon. With no daemon, `aspc status --line`
 |---|---|---|
 | 0 | — | Success: the command exited 0, every gate step passed, no lint error, prove passed. |
 | 1 | `gate_failed`, `lint_failed`, `prove_failed`, `doctor_failed`, `too_late` | A test or build failure, lint errors, a failed prove, a failed doctor check, or a cancel or limit that arrived after the request finished. |
-| 64 | `usage`, `unknown_id`, `unknown_profile` | Bad arguments, unknown gate or step, an id the daemon does not know, or a profile machine.toml does not define. The daemon error code `bad_request` maps to `usage`. |
+| 64 | `usage`, `unknown_id`, `unknown_profile` | Bad arguments, unknown gate or step, an id or token the daemon does not know, a profile machine.toml does not define, or `upgrade` with no fence program. The daemon error code `bad_request` maps to `usage`. |
 | 64 | `submission_conflict` | The token is reserved and the submission fingerprint differs or cannot be verified. |
-| 65 | `decl_invalid` | `airspace.toml`, `airspace.serial.toml` or `machine.toml` failed validation. |
+| 65 | `decl_invalid` | `airspace.toml`, `airspace.serial.toml` or `machine.toml` failed validation, or a bundle or installed version is damaged. |
 | 69 | `daemon_unreachable` | Connection or hello failed before the operation was sent. No local work ran. |
 | 69 | `daemon_owned` | The in-process engine was refused because a daemon owns the state directory. |
 | 70 | `internal` | An airspace bug, an unreadable state directory, or a daemon error code with no explicit CLI mapping, including `forbidden` and `token_required` (see the note below). |
@@ -231,8 +287,27 @@ exit 69 because they need a running daemon. With no daemon, `aspc status --line`
 | 130, 143 | `not_submitted` | SIGINT or SIGTERM before submission or on confirmed rejection. |
 | 130, 143 | `cancelled` | The job ended cancelled. SIGTERM to the submitting CLI gives 143. |
 
-For `aspc run`, any other code is CMD's own status; a caller that must tell CMD's 75 from airspace's
-75 passes `--report FILE` and reads `outcome`.
+For `aspc run`, any other code is CMD's own status. `aspc upgrade` has its own codes; see Install
+layout and upgrade.
+
+### What a program does
+
+A command may itself exit with any code above, so a program does not decide on the number. It passes
+`--report FILE`, a new file for each call, and reads that file and the last `ERROR_CODE=<slug>` line
+on stderr. A CI caller also passes `--no-local` or `--no-fallback`, and does not run the command
+unmanaged when the socket is missing.
+
+| What the caller sees | What it does |
+|---|---|
+| The report holds `run_result` or `gate_result` | Final. Use the outcome in it, including `error` for a lost job. Never submit again. |
+| The report holds `outcome_unknown`, or `ERROR_CODE=outcome_unknown` | Attach again with the same token. Never start the work again. |
+| `unknown_id` on an attach by token | The daemon never accepted the token. Submit again with the same token; that is safe. |
+| `daemon_unreachable` | If a submission with this token may have been sent, attach first. Otherwise submit again with the same token. |
+| `queued` | The request is accepted and waits. Attach later. |
+| `maintenance`, `inputs_full` | Nothing was accepted. Submit again later with the same token. |
+| `usage`, `submission_conflict`, `version_skew`, `daemon_owned` | Final. The caller or the install has to be fixed. |
+| Anything else from a submission, without a `SUBMISSION_TOKEN=` line on stderr | Nothing was accepted. Report the error. |
+| Anything else with that line, or from an attach | Attach again with the same token. |
 
 Note: the socket errors `forbidden` (a remote caller refused, or a wrong token) and `token_required`
 (a remote write with no token) have no row above. The code exits 70 for both today, which reports a
@@ -309,6 +384,22 @@ the current attempt. A prior attempt with the same token could still be running.
   A true `repro_env_guard` advertises that the daemon refuses a repro whose original environment it
   no longer holds. A false or omitted flag does not mean the daemon lacks that refusal, and the CLI
   accepts replies from older daemons that omit the flag.
+- A daemon's hello also carries `"server":{"commit":"<40 hex>","state_dir":"/abs",
+  "options":["caller_env","reason","follow","rejoin_ms"],"status_pages":true,"maintenance":true}`.
+  `commit` is the build. A client sends an option only when `options` names it, `status_page` only
+  when `status_pages` is true, and relies on the maintenance block only when `maintenance` is true.
+  Empty and false fields may be left out. The protocol stays 1.
+- Options travel beside a request, never inside it:
+  `{"type":"with_options","options":{…},"request":{…}}`. A request with no options is sent as is.
+  Every option is optional and an unknown one is `bad_request`:
+  - `caller_env`: the caller's `HOME` and `PATH`, for `submit_gate`, `submit_repro` and
+    `serial_prove`.
+  - `reason`: why a control was made, 1 to 200 characters.
+  - `follow`: true when the client prints output from the log.
+  - `rejoin_ms`: how long to keep the request while its client is away.
+
+  `caller_env` changes what runs, so it is part of the submission fingerprint. The others are not.
+  A client computes the fingerprint once and reuses it for every rejoin.
 - Requests:
   - Each of `submit_run`, `submit_gate`, `submit_repro` and `serial_prove` takes a
     `submission_token` string. The ledger stores it alongside the request id and a fingerprint.
@@ -338,6 +429,7 @@ the current attempt. A prior attempt with the same token could still be running.
     attaches once more, on a new connection, without descriptors.
   - `{"type":"cancel","id":"…"}`, `{"type":"status"}`, `{"type":"queue"}`, `{"type":"why","id":"…"}`,
     `{"type":"doctor"}`.
+  - `{"type":"status_page","section":null,"after":null,"limit":20}` (see Status limits and pages).
   - Profiles: `{"type":"profile_list"}`; `{"type":"profile_use","name":"gaming","for_ms":null,"until":null}`
     (`until` is an RFC 3339 timestamp; at most one of `for_ms` and `until`).
   - Holds and limits: `{"type":"hold_starts","for_ms":null,"until":null}`, `{"type":"release_starts"}`,
@@ -348,7 +440,7 @@ the current attempt. A prior attempt with the same token could still be running.
     `action` is `block`, `open` or `show`; `level` is `drain` (accept nothing new) or `stop` (also
     start nothing), and a first `block` requires it. `owner` is 1 to 200 characters, and `for_ms`
     at most 20 minutes, the default. While a block is in force only its owner may change or open it;
-    another owner gets `forbidden`. The request is socket-only.
+    another owner gets `forbidden`. The request is socket-only. See Maintenance block.
   - Serial lane: `{"type":"serial_list","repo":"/abs"}`,
     `{"type":"serial_add","repo":"/abs","step":"unit","unit":"…","reason":"…","evidence":null,"note":null}`,
     `{"type":"serial_remove","repo":"/abs","step":"unit","unit":"…"}`,
@@ -406,7 +498,12 @@ the current attempt. A prior attempt with the same token could still be running.
   "running":[{"id","job","kind":"run|shard","repo","gate","step","shard","of","threads","started_at","mem_current","label","argv"}],
   "queued":[{"position","id","job","kind","repo","gate","step","shard","since","reason","detail"}],
   "conflicts":[{"name","active"}]}`. `queue` returns `{"type":"queue","entries":[…same as queued…]}`;
-  `why` returns `{"type":"why","id","waits":[wait records]}`.
+  `why` returns `{"type":"why","id","waits":[wait records]}`, and `finish` once the request has ended.
+- `why`'s `finish`:
+  `{"step","shard","outcome","cause","exit_code","signal","log","run_dir","run_dir_gone","started_at","ended_at","shards":[…],"more_shards"}`.
+  `cause` is one plain sentence. `log` is absent for a gate. `run_dir_gone` is present only when the
+  run folder has been removed. A gate's `shards` holds its failed shards, at most 20, each with the
+  same fields, and `more_shards` counts the rest.
 - `status` additions, beside every key above: `"mode"` carries the active profile's name;
   `"sampled_at"` (the host reading's time); `"host"` gains `"name"` (host name) and `"mem_used"`;
   `"free_threads"` (measured idle threads after headroom, the profile's kept CPUs and thread cap, and
@@ -425,6 +522,18 @@ the current attempt. A prior attempt with the same token could still be running.
   apply, `facts` also holds `"notes":[<sentence>]`, `"held":[{"purpose","by"}]` (`purpose` null for
   the hold on starts) and, on a status cut short, the full length of each list as
   `"totals":{"running","queued","gates","serial"}`.
+
+### Status limits and pages
+
+`aspc status --json` prints the short document: each of `running`, `queued`, `gates` and `serial` is
+cut to 20 rows, `facts.totals` gives their full lengths, and each running `argv` keeps at most 12
+arguments of at most 200 bytes. `--full` prints the whole document. `--section NAME` prints every
+row of one list as `{"type":"status_page","section","rows":[…],"next":null}`.
+
+On the socket, `status_page` takes `limit` from 1 to 200. With `section` null the reply is the short
+`status` document. With a section (`running`, `queued`, `gates` or `serial`) the reply is a
+`status_page` with the rows that follow `after`. Pass its `next` as the following `after`; `next` is
+null on the last page. A page can end before `limit` so that it fits one message.
 - `gate_detail`: `{"type":"gate_detail","id","repo","gate","label","client","state":"queued|running|finished",
   "outcome","submitted_at","started_at","finished_at","limit","seed",
   "steps":[{"step","state","needs","threads_max","shards_total","shards_done","wall_ms"}],
@@ -446,7 +555,9 @@ the current attempt. A prior attempt with the same token could still be running.
   "stops":[{"ts","repo","step","job","bytes"}]}}`. `one_at_a_time_ms` is the sum of every shard's
   duration; `slowest_units` holds the ten units with the highest median; `days_recorded` counts
   distinct days present in `decisions.jsonl`. Hours and days are UTC; a reader localises them.
-  `held_windows[].to` is `null` while the hold is still open.
+  `held_windows[].to` is `null` while the hold is still open. An `hourly` entry also holds
+  `idle_waiting_ms` and `idle_waiting_thread_ms` (see Durable logs); both are absent when no row of
+  that hour recorded them, which is not the same as zero.
 
 ## Wait reasons
 `cpu` (measured idle threads below the job's minimum), `memory` (model D in enforce mode only),
@@ -463,12 +574,146 @@ still unobserved), `age_limit` (held so an older entry past `backfill_age_limit`
   `{"ts":"…","event":"wait|admit|leave","id","job","kind","repo","gate","step","shard","reason","detail","position","queue_depth","busy_threads","threads","mem_available","mode","waited_ms"}`.
   `waited_ms` is set on `admit` and `leave`. Appended and flushed per line, never rewritten.
 - `utilisation.jsonl`, one object per `history_interval` (60 s):
-  `{"ts","threads","busy_avg","busy_max","mem_total","mem_available_min","psi_mem_some_avg60","running","queued","mode","enforcement"}`.
+  `{"ts","threads","busy_avg","busy_max","mem_total","mem_available_min","psi_mem_some_avg60","running","queued","mode","enforcement","idle_waiting_ms","idle_waiting_thread_ms"}`.
+  `idle_waiting_ms` is the time a thread was idle and allowed while a request waited only for a
+  thread; `idle_waiting_thread_ms` is the same in thread-time.
 - `decisions.jsonl` (memory model D trace):
   `{"ts","kind":"admit|pause|resume|stop|cap","job","would":"admit|wait|pause|resume|stop","enforced":false,"mem_available","cushion","growth_sum","estimate","psi_some","psi_full","detail"}`.
   `enforced` repeats `memory.mode`; the `cap` row of a `run` with `--mem`, and a row whose `detail` begins
   `ceiling`, are applied in either mode.
 - In `waits.jsonl` and `utilisation.jsonl` the `mode` value is the active profile's name.
+
+## Maintenance block
+`<state>/maintenance.json` holds `{"owner","reason","boot_id","until","level"}`. While it is valid
+no submission is accepted. At level `drain`, accepted work goes on: later gate steps and setup hooks
+still start. At level `stop`, nothing starts. It ends at `until` or at a reboot, and the daemon then
+removes it. `for_ms` is at most 20 minutes. A file that cannot be read blocks new work, for at most
+20 minutes. `status` shows the block in `facts.notes`.
+
+## State folder
+| File | Holds |
+|---|---|
+| `engine.lock` | The one engine that may use the folder. |
+| `daemon.json` | `{"pid","boot_id","starttime","version","unit"}` of the last daemon to take the folder. It stays after the daemon ends, and no in-process engine opens a folder that holds it. |
+| `ledger.jsonl` | Rows `{"v":1,"rec":{…}}`. |
+| `waits.jsonl`, `decisions.jsonl`, `utilisation.jsonl` | See Durable logs. |
+| `estimates.json` | Duration and memory estimates. |
+| `dashboard.token` | Mode 0600, only once minted. |
+| `maintenance.json` | The maintenance block. |
+| `switch.json` | A switch of versions that has not finished. |
+| `runs/<request-id>/` | The plan, the manifest of units, ports and seeds, and for each job `<job>.launch.json`, `<job>.log`, `<job>.idx` and `<job>.<nonce>.exit`. |
+
+None of these saves a launch environment or a hook's output as environment data. Command arguments
+and job logs are recorded as they are, so a command that prints a value puts it in its log.
+
+## Units and process groups
+`packaging/airspace.service` runs the daemon (`Type=notify`, `KillMode=process`,
+`OOMPolicy=continue`, `Restart=on-failure`, a file store of 2048 descriptors that is preserved). It
+wants `airspace-jobs.service` and has no `Delegate=`. `packaging/airspace-jobs.service` only runs
+`sleep infinity` with `Delegate=yes`, `DelegateSubgroup=holder`, `KillMode=process`,
+`OOMPolicy=continue`, `Restart=no` and `RefuseManualStop=yes`. It needs systemd 254 or later. A
+daemon running as `X.service` uses `X-jobs.service`. It is that service's daemon only when its
+cgroup path ends in `X.service` and systemd names its pid as the unit's main process; any other
+process has no holder and is advisory. One daemon at a time owns a holder, by a lock on
+`$XDG_RUNTIME_DIR/X-jobs.lock`.
+
+The groups under `airspace-jobs.service`:
+
+| Group | Holds |
+|---|---|
+| `holder/` | The sleeping process. |
+| `jobs/shims/` | Shims only. |
+| `jobs/req-<request-id>/<job-id>/` | The processes of one job or hook. |
+
+No process sits in `jobs/` or in a request's group. An id that is not 1 to 200 characters of
+`[A-Za-z0-9._-]` is replaced in the path by the first 32 hex characters of its BLAKE3 hash. A
+request group's `cpu.weight` is the sum of its jobs' weights, and nothing else is set there. The
+daemon creates no group and enables no controller under `airspace.service`. It writes
+`cgroup.kill` only to one job's group.
+
+While the holder is ready, every command has its own group; in advisory mode the group has a CPU
+weight and no limits. A `run` with `--mem` waits while no limit can be set, whatever the reason.
+While the holder is down, running jobs keep their groups, and a new job without `--mem` has no group
+of its own: it runs in the group of `airspace.service`. The daemon and those jobs share that one
+group, so an out-of-memory kill there can take the daemon as well as the jobs. systemd cannot start
+the holder again while processes are inside it; the daemon starts it when the last one ends.
+
+Do not stop `airspace-jobs.service` while jobs run. systemd refuses a manual stop, but
+`systemctl --user kill airspace-jobs.service` signals every job, and no setting can prevent that.
+Install, upgrade and rollback never stop, restart, rewrite or remove the holder.
+
+A program that finds a job from `/proc/<pid>/cgroup` accepts both layouts, with this pattern on the
+line:
+
+```text
+0::(/(?:[^/\n]+/)*airspace(?:\.service/jobs|-jobs\.service/jobs/req-[^/\n]+)/j-[0-9A-Za-z-]+)\n?
+```
+
+## Install layout and upgrade
+`~/.local/lib/airspace/<commit>/` holds `bin/aspc`, `bin/airspaced`, `units/airspace.service`,
+`units/airspace-jobs.service`, `install.sh`, `uninstall.sh` and `MANIFEST.json`:
+
+```json
+{"format":1,"commit":"<40 hex>","version":"0.1.0","files":{"bin/aspc":"<sha256>"},
+ "restart_safe":true,"state_epoch":1,"shim_proto":1,"inputs_format":1}
+```
+
+- The links `current` and `previous` name a version folder and are replaced by rename.
+  `~/.local/bin/aspc` and `airspaced` link through `current`.
+- The first import on a plain install saves it as `legacy-<8 hex of airspaced's checksum>/`, with
+  its binaries, unit, drop-ins and `machine.toml`, and `restart_safe: false`.
+- When a version is replaced, its `saved/` folder takes the service unit, drop-ins and
+  `machine.toml` that were active. The holder unit is not part of a switch.
+
+`aspc import DIR` checks every checksum of the bundle and copies it into the layout.
+`packaging/bundle.sh [--allow-dirty] OUT` builds a bundle.
+
+`aspc upgrade --when-safe [--to COMMIT] [--no-ci-fence] [--json]` switches to an imported version,
+the newest without `--to`. It refuses to run inside an airspace job. It goes in this order:
+
+1. Runs every fence program with `fence`, then asks each `status` until all are idle.
+2. Blocks submissions. It uses `stop` at once, and jobs keep running, when both versions are
+   `restart_safe` with the same `state_epoch`, `shim_proto` and `inputs_format`, the running daemon
+   is the installed one, the holder unit is active and queued work would survive. Otherwise it uses
+   `drain` until accepted work has finished, then `stop`, and waits until the old job group is empty.
+3. Switches units and links, starts the daemon and checks its health. A version that fails the check
+   is replaced by the previous one.
+4. Removes the block and runs every fence program with `release`.
+
+It waits at most 15 minutes for the fences and accepted work. `release` runs on every path that ends
+the command. Submissions made meanwhile wait up to 20 minutes. A daemon from before the maintenance
+block cannot be blocked: upgrade waits until it is idle with no client, moves its socket aside, looks
+again, and only then stops it. A switch that did not finish is recorded in `<state>/switch.json`,
+and the next `aspc upgrade` finishes or undoes it first. To roll back, pass `--to` with the name
+that the `previous` link points to.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Switched, or already on that version. |
+| 75 | Not safe within the time limit, or another upgrade is running. Nothing changed. |
+| 1 | The new version failed its health check, and the previous one is running. |
+| 70 | The service is down and needs a person. The message names the folders, the unit, the command that starts it and any process left. |
+| 64 | Usage error, or no fence program. |
+| 65 | The bundle or version folder is damaged. |
+| 130, 143 | Interrupted before the service was touched. |
+
+With `--json` it prints a `{"type":"step","step":…}` line for each step and a last
+`{"type":"result","exit_code","message","from","to","outside"}` line. `outside` lists commands that
+`aspc run` started unmanaged because no daemon was there.
+
+A fence program is an executable in `~/.config/airspace/upgrade.d/`, owned by the user and not
+writable by others. It is called as `PROGRAM fence`, `PROGRAM status` or `PROGRAM release`, with no
+input, 30 seconds, `AIRSPACE_UPGRADE_ID`, and `AIRSPACE_UPGRADE_UNTIL` (seconds since 1970, at most
+20 minutes ahead).
+
+- `fence` stops new CI jobs and exits 0 once that holds. It may be called again with a later time.
+  The fence stays while `airspace.service` stops and starts, so it is not made by stopping a unit
+  that service wants. It ends by itself at `AIRSPACE_UPGRADE_UNTIL`, also after a reboot.
+- `status` exits 0 when every runner is idle and 75 when one is busy. Any other result, or a
+  timeout, means unknown, and upgrade waits.
+- `release` undoes the fence. It may be called more than once, or without a `fence` before it.
+
+Without a fence program, upgrade needs `--no-ci-fence`.
 
 ## airspace.toml (schema version 1)
 ```toml
@@ -677,8 +922,12 @@ Exit 0 means a match, 1 means drift, and 2 means the check could not run.
 
 ## Control verbs and the token rule
 - Every control is the socket request named in the protocol, and `aspc` sends exactly those; the
-  dashboard has no other write path. A control write answers `applied` and appends a ledger record
-  naming the caller (`local` or `remote`).
+  dashboard has no other write path. A control write answers `applied` and appends a `control`
+  ledger record: `op`, `caller` (`local` or `remote`), `target`, `uid`, `pid`, `client` (`aspc` or
+  `dashboard`), `reason` and `result`.
+- `--reason TEXT` (on `cancel`, `profile use`, `hold`, `release` and `limit`) records why, in 1 to
+  200 characters. It is not sent to a daemon that cannot record it, and `aspc` says so.
+  `status` shows who set each hold, when and why, in `facts.held`.
 - Callers: a Unix-socket peer with the daemon's uid is `local`. The dashboard's HTTP front end
   uses `airspace_server::dispatch` as `remote` and forwards the dashboard token with writes.
 - Dashboard pages, log downloads, and event streams require the dashboard token. Browsers submit it
@@ -742,11 +991,13 @@ size. The dashboard part embeds these as its favicon and mark. See `docs/identit
 
 ## Doctor checks
 `socket` (reachable), `versions` (client, daemon, protocol), `state-dir` (writable, 0700),
-`cgroup-v2`, `delegation` (cpu, memory, pids in the daemon's subtree), `psi` (memory and cpu
+`cgroup-v2`, `delegation` (cpu, memory, pids in the holder unit's `jobs/` group), `psi` (memory and cpu
 pressure files readable), `meminfo`, `conflicts` (each conflict entry and whether it is active),
 `enforcement` (state and reason), `systemd-oomd` (active; informational in shadow mode),
 `port-range` (free ports in the range), `machine-config` (valid), `repo-declaration` (valid when cwd
-is inside a repo with `airspace.toml`). `--json` prints
+is inside a repo with `airspace.toml`), `queued_survives_restart` (whether queued work would survive a
+restart). `job-group` (why jobs have no group) and `unit-limits` (a limit set on either unit) appear only
+when they apply. `--json` prints
 `{"type":"doctor","checks":[{"name","ok","detail"}]}`.
 
 ## machine.toml defaults

@@ -107,14 +107,17 @@ Status: **met**.
 ### 7. Restart-safe; re-adopt running work; version skew
 Module: `crates/airspace-engine/src/reconcile.rs`,
 `crates/airspace-host/src/procfs.rs`, `crates/airspace-provision/src/pool.rs`,
-`crates/airspace-server/src/conn.rs`.
+`crates/airspace-server/src/conn.rs`, `crates/airspace-engine/src/inputs.rs`,
+`crates/aspc/src/upgrade/mod.rs`.
 
 | Test | File |
 |---|---|
 | `live_job_is_adopted_and_real_exit_is_delivered_once` | `crates/airspace-engine/tests/sim_restart.rs` |
 | `foreign_boot_or_recycled_token_reports_lost_and_never_signals` | `crates/airspace-engine/tests/sim_restart.rs` |
 | `reconcile_releases_admission_after_thirty_seconds` | `crates/airspace-engine/tests/sim_restart.rs` |
-| `lost_rerunnable_gate_shard_is_queued_again_and_non_rerunnable_finishes` | `crates/airspace-engine/tests/sim_restart.rs` |
+| `a_shard_whose_shim_is_gone_runs_on_until_its_group_is_empty_and_is_then_started_again` | `crates/airspace-engine/tests/sim_lost_shim.rs` |
+| `a_rerunnable_shard_without_a_group_is_not_started_again_after_its_shim_is_lost` | `crates/airspace-engine/tests/sim_lost_shim.rs` |
+| `a_lost_run_ends_with_an_unknown_exit_code_and_is_not_repeated` | `crates/airspace-engine/tests/sim_lost_shim.rs` |
 | `reconcile_keeps_instances_of_readopted_jobs` (follow-up, see below) | `crates/airspace-engine/tests/sim_adopt.rs` |
 | `a_lease_adopted_after_restart_survives_orphan_cleanup_and_is_torn_down_on_release` | `crates/airspace-provision/tests/pool.rs` |
 | `start_token_is_field_22_with_the_trimmed_boot_id` | `crates/airspace-host/tests/procfs_parse.rs` |
@@ -122,6 +125,15 @@ Module: `crates/airspace-engine/src/reconcile.rs`,
 | `version_skew_error_exits_78` | `crates/aspc/tests/cli_cmd.rs` |
 | `hello_range_excluding_the_client_exits_78` | `crates/aspc/tests/cli_cmd.rs` |
 | `competing_process_gets_engine_busy_and_release_allows_reacquisition` | `crates/airspace-store/tests/ledger.rs` |
+| `a_restart_after_any_row_changes_neither_what_runs_nor_how_it_ends` | `crates/airspace-engine/tests/sim_resume.rs` |
+| `inputs_that_do_not_match_are_released_and_the_request_says_which_check_failed` | `crates/airspace-engine/tests/sim_resume.rs` |
+| `a_request_whose_entry_is_missing_ends_with_the_missing_environment_error` | `crates/airspace-engine/tests/sim_resume.rs` |
+| `a_request_whose_client_does_not_come_back_is_cancelled` | `crates/airspace-engine/tests/sim_resume.rs` |
+| `status_and_doctor_say_whether_queued_work_survives_a_restart` | `crates/airspace-engine/tests/sim_inputs.rs` |
+| `a_failure_at_any_step_of_a_launch_never_runs_the_command_twice` | `crates/airspace-engine/tests/held_launch.rs` |
+| `a_queued_run_and_gate_finish_for_their_clients_after_the_daemon_is_killed` | `crates/airspaced/tests/queued_inputs.rs` |
+| `a_running_gate_shard_survives_sigkill_and_restart_with_its_pid_and_exit_code` | `crates/airspaced/tests/restart.rs` |
+| `a_switch_keeps_a_run_a_gate_shard_and_a_queued_run_with_their_output_and_codes` | `crates/airspaced/tests/upgrade.rs` |
 
 Status: **met**.
 
@@ -132,13 +144,16 @@ Module: `crates/airspace-server/src/dispatch.rs`, `crates/aspc/src/client.rs`,
 | Test | File |
 |---|---|
 | `a_client_that_disconnects_and_attaches_within_client_grace_resumes_the_stream` | `crates/airspace-server/tests/server.rs` |
-| `a_disconnected_request_not_attached_within_client_grace_is_cancelled` | `crates/airspace-server/tests/server.rs` |
+| `a_disconnected_request_is_cancelled_after_client_grace_or_its_own_rejoin_time` | `crates/airspace-server/tests/server.rs` |
 | `fail_fast_run_that_cannot_start_answers_queued_and_closes` | `crates/airspace-server/tests/server.rs` |
 | `fail_fast_ready_attach_and_expiry` | `crates/airspace-engine/tests/sim_admission.rs` |
 | `waiting_disconnect_expires_at_grace_boundary` | `crates/airspace-engine/tests/sim_admission.rs` |
 | `fail_fast_gate_that_cannot_start_exits_75_with_its_id` | `crates/aspc/tests/cli_local.rs` |
 | `gate_reattaches_when_the_daemon_drops_mid_request` | `crates/aspc/tests/cli_cmd.rs` |
 | `attach_to_a_run_hands_over_stdio` | `crates/aspc/tests/cli_cmd.rs` |
+| `a_rejoin_keeps_printing_while_the_daemon_is_down_and_continues_at_the_next_byte` | `crates/aspc/tests/follow.rs` |
+| `a_daemon_that_stays_away_past_the_rejoin_time_exits_72_with_the_token` | `crates/aspc/tests/follow.rs` |
+| `a_waiting_run_is_cancelled_once_its_rejoin_time_is_over` | `crates/airspace-server/tests/follow.rs` |
 
 Status: **met**.
 
@@ -151,10 +166,10 @@ Module: `crates/airspace-host/src/cgroup.rs`, `crates/airspace-engine/src/enforc
 | `absent_controller_and_disabled_child_creation_each_prevent_prepare` | `crates/airspace-engine/tests/sim_restart.rs` |
 | `delegated_controllers_create_leaf_without_memory_limits_in_shadow` | `crates/airspace-engine/tests/sim_restart.rs` |
 | `support_without_memory_and_pids_is_not_enforceable` | `crates/airspace-host/tests/cgroupfs.rs` |
-| `a_leaf_symlinked_outside_the_root_is_refused_by_every_operation` | `crates/airspace-host/tests/cgroupfs.rs` |
-| `names_that_are_not_one_plain_component_are_refused_by_every_operation` | `crates/airspace-host/tests/cgroupfs.rs` |
-| `enforcement_upgrade_waits_for_readopted_advisory_setup` | `crates/airspace-engine/tests/sim_adopt.rs` |
-| `conflicting_socket_delays_upgrade_until_last_advisory_job_exits` | `crates/airspace-engine/tests/real_advisory.rs` |
+| `a_leaf_or_request_linked_outside_the_holder_is_refused_by_every_operation` | `crates/airspace-host/tests/cgroupfs.rs` |
+| `a_name_that_is_not_a_leaf_is_refused_by_every_operation` | `crates/airspace-host/tests/cgroupfs.rs` |
+| `a_readopted_advisory_setup_does_not_delay_enforcement` | `crates/airspace-engine/tests/sim_adopt.rs` |
+| `enforcement_starts_when_the_conflicting_socket_closes_beside_a_running_advisory_job` | `crates/airspace-engine/tests/real_advisory.rs` |
 | `start_makes_the_directory_private_and_the_socket_owner_only` | `crates/airspace-server/tests/server.rs` |
 | `a_peer_with_another_uid_gets_forbidden_and_a_close` | `crates/airspace-server/tests/server.rs` |
 | `signalling_a_session_with_no_job_group_signals_nothing` | `crates/airspace-host/tests/spawn_real.rs` |
@@ -192,9 +207,9 @@ decision for this rule is listed below.
 | Hard memory ceiling with systemd-oomd, for jobs | `crates/airspace-host/src/cgroup.rs` (writes `memory.max` for a run with `--mem`, for a job that states no size, and for every job in enforce mode, from `crates/airspace-engine/src/exec.rs`) | `a_leaf_with_memory_limits_also_gets_max_swap_max_and_oom_group` (`crates/airspace-host/tests/cgroupfs.rs`); `model_cap_decision_is_enforced_in_enforce_mode` (`crates/airspace-memory/tests/caps.rs`) | **deferred**: see below |
 | Agents never stopped | by construction (see rule 3) | none | by design |
 | CPU-history sampler | `crates/airspace-engine/src/sampler.rs` (`record_utilisation` writes `utilisation.jsonl`, log opened in `engine.rs`); `crates/airspace-store/src/history.rs` (reads it) | `seven_days_roll_up_utc_thread_use_and_hold_windows` covers the read side | **partial**: no test checks the write cadence |
-| Status and queue commands | `crates/airspace-engine/src/views.rs`, `crates/aspc/src/render.rs` | `status_json_prints_each_running_argv_as_the_daemon_sent_it`; `queue_and_why_answer_from_the_in_process_engine`; `status_and_queue_answer_their_documents_with_the_queued_request` (`crates/airspace-server/tests/server.rs`) | met |
+| Status and queue commands | `crates/airspace-engine/src/views.rs`, `crates/aspc/src/render.rs` | `status_json_prints_each_running_argv_as_the_daemon_sent_it` (`crates/aspc/tests/cli_cmd.rs`); `queue_and_why_answer_from_the_in_process_engine` (`crates/aspc/tests/cli_local.rs`); `status_and_queue_answer_their_documents_with_the_queued_request` (`crates/airspace-server/tests/server.rs`) | met |
 | Auto-routing hook | `crates/aspc/src/hook.rs` | `rewrites_cargo_test_inside_a_cd_chain`; `keeps_pipes_and_routes_only_the_heavy_side`; `arbitrary_commands_never_fail_the_hook` (`crates/aspc/tests/hook.rs`); nine unit tests in `crates/aspc/src/hook.rs` | met |
-| Doctor checks | `crates/aspc/src/render.rs`, `crates/airspace-engine/src/views.rs` | `doctor_without_a_daemon_fails_the_socket_check` (`crates/aspc/tests/cli_local.rs`) | **partial**: only the socket check is named; the others are not tested |
+| Doctor checks | `crates/aspc/src/render.rs`, `crates/airspace-engine/src/views.rs` | `doctor_without_a_daemon_fails_the_socket_check` (`crates/aspc/tests/cli_local.rs`); `status_and_doctor_say_whether_queued_work_survives_a_restart` (`crates/airspace-engine/tests/sim_inputs.rs`) | **partial**: only the socket and queued-work checks are named |
 | Private socket, JSON lines | `crates/airspace-proto/src/framing.rs`, `crates/airspace-server/src/listen.rs` | `framing_bounds_each_line_and_preserves_the_next_message`; `framing_rejects_truncation_bad_utf8_and_non_objects`; `start_makes_the_directory_private_and_the_socket_owner_only` | met |
 | Profiles | `crates/airspace-sched/src/profiles.rs`, `crates/airspace-model/src/config.rs` | `hold_all_holds_every_new_start`; `a_profile_without_kept_cpus_pins_nothing` (`crates/airspace-sched/tests/profiles.rs`); `use_until_an_rfc3339_time_ends_at_that_instant` (`crates/aspc/tests/profile_cmd.rs`) | met |
 
@@ -219,9 +234,9 @@ Unmet: items the code does not meet, or meets only in part, for a decision.
 1. **Deferred: hard per-job memory ceiling with systemd-oomd.** The cgroup `memory.max` cap is
    written for a `run` with `--mem`, for a job that states no size (`memory.unstated_ceiling`), and for
    every job when `memory.mode = "enforce"`
-   (`crates/airspace-engine/src/exec.rs`; `crates/airspace-engine/tests/sim_limits.rs`). The unit file
-   sets no `ManagedOOM*` option, which `packaging/tests/install-dry-run.sh` asserts. `aspc doctor`
-   has a `systemd-oomd` row (`crates/aspc/src/render.rs:680`). Proposed: waive until memory
+   (`crates/airspace-engine/src/exec.rs`; `crates/airspace-engine/tests/sim_limits.rs`). Neither unit file
+   sets a `ManagedOOM*` option; `packaging/tests/install-dry-run.sh` checks their text. `aspc doctor`
+   has a `systemd-oomd` row (`crates/aspc/src/render.rs:779`). Proposed: waive until memory
    enforcement is switched on.
 2. **Deferred: pressure stops act only in enforce mode.** In shadow mode the engine records would-be
    pauses and stops in `decisions.jsonl` and starts shards anyway. Proposed: defer with item 1.
@@ -230,6 +245,6 @@ Unmet: items the code does not meet, or meets only in part, for a decision.
 4. **Decision: exit codes for `forbidden` and `token_required`.** The code exits 70 (`internal`) for
    both because neither has an explicit CLI mapping. `bad_request` maps to exit 64 and prints
    `ERROR_CODE=usage`. Options: give the two their own codes, or keep 70 as documented in the contract.
-5. **Partial coverage, no code change proposed:** the doctor checks other than `socket` have no named
-   test; the utilisation sampler's write cadence has no test; "agents never stopped" and "one
+5. **Partial coverage, no code change proposed:** the doctor checks other than `socket` and
+   `queued_survives_restart` have no named test; the utilisation sampler's write cadence has no test; "agents never stopped" and "one
    lifecycle owner" hold by construction, with no test that asserts them.

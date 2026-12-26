@@ -2,13 +2,15 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: uninstall.sh [--dry-run]" >&2
+  echo "usage: uninstall.sh [--dry-run] [--stop-jobs]" >&2
 }
 
 dry_run=0
+stop_jobs=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) dry_run=1 ;;
+    --stop-jobs) stop_jobs=1 ;;
     -h | --help)
       usage
       exit 0
@@ -29,6 +31,7 @@ if [[ ! $unit =~ ^[A-Za-z0-9._@-]+\.service$ ]]; then
   echo "uninstall.sh: AIRSPACE_UNIT must be a service unit name" >&2
   exit 64
 fi
+holder=${unit%.service}-jobs.service
 
 # The daemon's state folder rule, so that the owner file is looked for where it was written.
 pointer=${XDG_CONFIG_HOME:-$HOME/.config}/airspace/state-dir
@@ -59,12 +62,113 @@ soft() {
   run "$@" || true
 }
 
+# Prints a unit's cgroup folder, or nothing. An empty or root group must never reach cgroup.kill.
+group_of() {
+  local group
+  group=$(systemctl --user show -p ControlGroup --value "$1" 2>/dev/null) || return 0
+  if [[ $group == /?* ]]; then
+    printf '/sys/fs/cgroup%s\n' "$group"
+  fi
+}
+
+populated() {
+  [ -n "$1" ] && [ -r "$1/cgroup.events" ] && [[ $(<"$1/cgroup.events") == *"populated 1"* ]]
+}
+
+wait_empty() {
+  local try
+  for ((try = 0; try < 300; try++)); do
+    populated "$1" || return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+# The groups are looked up while their units still run.
+service_group=
+jobs_group=
+holder_group=
+was_active=0
+if [ "$dry_run" -eq 0 ]; then
+  # Without an answer nobody can tell whether jobs run in the holder.
+  if [ -e "$unitdir/$holder" ] &&
+    ! systemctl --user show -p ControlGroup --value "$holder" >/dev/null 2>&1; then
+    echo "uninstall.sh: the user manager does not answer; nothing was removed" >&2
+    exit 69
+  fi
+  service_group=$(group_of "$unit")
+  holder_group=$(group_of "$holder")
+  jobs_group=${holder_group:+$holder_group/jobs}
+  if systemctl --user is-active --quiet "$unit"; then
+    was_active=1
+  fi
+fi
+
 soft systemctl --user stop "$unit"
-soft systemctl --user disable "$unit"
+if [ "$dry_run" -eq 0 ] && systemctl --user is-active --quiet "$unit"; then
+  echo "uninstall.sh: $unit did not stop; nothing was removed" >&2
+  exit 1
+fi
+
+# A daemon that predates the holder leaves its jobs in the service's own group.
+for group in "$jobs_group" "$service_group"; do
+  populated "$group" || continue
+  if [ "$stop_jobs" -eq 0 ]; then
+    if [ "$was_active" -eq 1 ]; then
+      soft systemctl --user start "$unit"
+    fi
+    echo "uninstall.sh: jobs are still running; wait for them or pass --stop-jobs" >&2
+    exit 75
+  fi
+  printf '+ write 1 to %q\n' "$group/cgroup.kill"
+  echo 1 >"$group/cgroup.kill"
+done
+for group in "$jobs_group" "$service_group"; do
+  if ! wait_empty "$group"; then
+    echo "uninstall.sh: processes are left in $group; no unit or file was removed" >&2
+    exit 1
+  fi
+done
+
+# Without --no-reload, disable would reload the manager on its own.
+soft systemctl --user disable --no-reload "$unit"
+
+holder_file=()
+if [ -e "$unitdir/$holder" ]; then
+  holder_file=("$unitdir/$holder")
+  dropin_dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/user/$holder.d
+  dropin=$dropin_dir/50-uninstall.conf
+  echo "uninstall.sh: reloading the user manager once, which acts on every service of this account, so that $holder can be stopped"
+  run mkdir -p "$dropin_dir"
+  printf '+ write RefuseManualStop=no to %q\n' "$dropin"
+  if [ "$dry_run" -eq 0 ]; then
+    printf '[Unit]\nRefuseManualStop=no\n' >"$dropin"
+  fi
+  soft systemctl --user daemon-reload
+  soft systemctl --user stop "$holder"
+  stopped=1
+  if [ "$dry_run" -eq 0 ]; then
+    if systemctl --user is-active --quiet "$holder"; then
+      stopped=0
+    fi
+  fi
+  run rm -f -- "$dropin"
+  if [ "$stopped" -eq 0 ]; then
+    echo "uninstall.sh: $holder did not stop; no unit or file was removed" >&2
+    exit 1
+  fi
+  if [ "$dry_run" -eq 0 ] && ! wait_empty "$holder_group"; then
+    echo "uninstall.sh: processes are left in $holder; no unit or file was removed" >&2
+    exit 1
+  fi
+fi
+
 # The owner file keeps local commands out of the folder, and no daemon is left to serve it.
 run rm -f -- "$state_dir/daemon.json"
-run rm -f -- "$bindir/aspc" "$bindir/airspaced" "$unitdir/$unit"
-soft systemctl --user daemon-reload
+run rm -f -- "$bindir/aspc" "$bindir/airspaced" "$unitdir/$unit" "${holder_file[@]}"
+if [ "${#holder_file[@]}" -eq 0 ]; then
+  soft systemctl --user daemon-reload
+fi
 
 # Jobs outlive the daemon, and their shims keep running from the version that started them.
 runs_from() {
@@ -108,3 +212,8 @@ for dir in "$libdir"/*; do
   fi
   remove_version "$dir"
 done
+
+if [ -e "$pointer" ]; then
+  run rm -f -- "$pointer"
+  echo "uninstall.sh: the state is kept in $state_dir"
+fi

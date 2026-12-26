@@ -23,6 +23,7 @@ for tool in cargo systemctl; do
   } >"$work/stubs/$tool"
   chmod +x "$work/stubs/$tool"
 done
+echo 'case "$*" in *is-active*) exit 3 ;; esac' >>"$work/stubs/systemctl"
 
 # Runs a script from packaging/ with every path confined to $work; sets $status and $out.
 # state_env holds the state folder variables a case wants; the caller's own never leak in.
@@ -34,7 +35,7 @@ run_script() {
   env -u CARGO_TARGET_DIR -u AIRSPACE_STATE_DIR -u XDG_CONFIG_HOME -u XDG_STATE_HOME \
     -u AIRSPACE_LIB_DIR -u AIRSPACE_UNIT \
     "${state_env[@]}" HOME="$work/home" PREFIX="$work/prefix" SYSTEMD_USER_DIR="$work/units" \
-    STUB_CALLS="$work/calls" PATH="$work/stubs:$PATH" \
+    XDG_RUNTIME_DIR="$work/run" STUB_CALLS="$work/calls" PATH="$work/stubs:$PATH" \
     bash "$pkg/$script" "$@" >"$work/out" 2>"$work/err" || status=$?
   out=$(<"$work/out")
 }
@@ -303,7 +304,7 @@ expect_eq "building without a checkout is refused with 64" 64 "$status"
 grep -qF -- "--bundle DIR" "$work/err" || fail "the refusal does not name --bundle"
 
 uninstall_plan="+ systemctl --user stop airspace.service
-+ systemctl --user disable airspace.service
++ systemctl --user disable --no-reload airspace.service
 + rm -f -- $work/home/.local/state/airspace/daemon.json
 + rm -f -- $work/prefix/bin/aspc $work/prefix/bin/airspaced $work/units/airspace.service
 + systemctl --user daemon-reload"
@@ -406,11 +407,193 @@ $versions/not-a-version" \
 grep -qF "keeping $versions/$commit-dirty" "$work/err" || fail "the kept version is not reported"
 expect_eq "uninstall removes current and previous" "" "$(find "$versions" -type l)"
 [ ! -e "$work/units/trial.service" ] || fail "uninstall left the service unit"
-[ -e "$work/units/trial-jobs.service" ] || fail "uninstall removed the holder unit"
+[ ! -e "$work/units/trial-jobs.service" ] || fail "uninstall left the holder unit"
 grep -qF "systemctl --user stop trial.service" "$work/calls" || fail "uninstall stopped another unit"
 kill "$shim"
 wait "$shim" 2>/dev/null || true
 state_env=()
+
+# A machine with a holder, a systemctl that keeps unit state and a stand-in cgroup tree. The
+# group names climb out of /sys/fs/cgroup, so the script reads and writes files under $fake.
+holder_machine() {
+  new_machine
+  fake=$machine/fake
+  holder_group=$fake/cg/airspace-jobs.service
+  service_group=$fake/cg/airspace.service
+  dropin=$machine/run/systemd/user/airspace-jobs.service.d/50-uninstall.conf
+  mkdir -p "$holder_group/jobs" "$service_group" "$machine/units" "$machine/prefix/bin" \
+    "$machine/home/.config/airspace" "$machine/state"
+  echo "/../../..$holder_group" >"$fake/group.airspace-jobs.service"
+  echo "/../../..$service_group" >"$fake/group.airspace.service"
+  echo "populated 1" >"$holder_group/cgroup.events"
+  echo "populated 0" >"$holder_group/jobs/cgroup.events"
+  echo "populated 0" >"$service_group/cgroup.events"
+  touch "$fake/active.airspace.service" "$fake/active.airspace-jobs.service" \
+    "$machine/units/airspace.service" "$machine/units/airspace-jobs.service" \
+    "$machine/prefix/bin/aspc" "$machine/prefix/bin/airspaced" \
+    "$machine/state/daemon.json" "$machine/state/ledger.jsonl"
+  echo "$machine/state" >"$machine/home/.config/airspace/state-dir"
+  stub "$machine/systemctl" 'echo "systemctl $*" >>"$STUB_CALLS"
+[ "$1" = --user ] || exit 64
+verb=$2
+for unit; do :; done
+case $verb in
+  show) cat "$FAKE/group.$unit" ;;
+  is-active) [ -e "$FAKE/active.$unit" ] ;;
+  start) : >"$FAKE/active.$unit" ;;
+  disable) ;;
+  daemon-reload) cat "$XDG_RUNTIME_DIR"/systemd/user/airspace-jobs.service.d/*.conf >"$FAKE/at-reload" ;;
+  stop)
+    [ ! -e "$FAKE/refuses.$unit" ] || exit 1
+    rm -f "$FAKE/active.$unit"
+    if [ "$unit" = airspace-jobs.service ]; then
+      [ -e "$SYSTEMD_USER_DIR/$unit" ] && echo present >"$FAKE/unit-at-stop"
+      [ -e "$FAKE/leftover" ] || echo "populated 0" >"$FAKE/cg/$unit/cgroup.events"
+    fi ;;
+  *) exit 64 ;;
+esac'
+  # Time passing is what lets a killed group empty, unless a case says it never does.
+  stub "$machine/sleep" 'jobs=$FAKE/cg/airspace-jobs.service/jobs
+if [ ! -e "$FAKE/unkillable" ] && [ -e "$jobs/cgroup.kill" ]; then
+  echo "populated 0" >"$jobs/cgroup.events"
+fi
+if [ ! -e "$FAKE/unkillable" ] && [ -e "$FAKE/cg/airspace.service/cgroup.kill" ]; then
+  echo "populated 0" >"$FAKE/cg/airspace.service/cgroup.events"
+fi'
+}
+uninstall_on_machine() {
+  stub_env=(FAKE="$fake" XDG_RUNTIME_DIR="$machine/run")
+  script=$pkg/uninstall.sh machine_path=$machine:$PATH install_on_machine "$@"
+}
+kept() {
+  local file
+  for file in units/airspace.service units/airspace-jobs.service prefix/bin/aspc \
+    prefix/bin/airspaced home/.config/airspace/state-dir state/daemon.json state/ledger.jsonl; do
+    [ -e "$machine/$file" ] || fail "$1: removed $file"
+  done
+}
+show_calls="systemctl --user show -p ControlGroup --value airspace-jobs.service
+systemctl --user show -p ControlGroup --value airspace.service
+systemctl --user show -p ControlGroup --value airspace-jobs.service
+systemctl --user is-active --quiet airspace.service
+systemctl --user stop airspace.service
+systemctl --user is-active --quiet airspace.service"
+holder_calls="systemctl --user disable --no-reload airspace.service
+systemctl --user daemon-reload
+systemctl --user stop airspace-jobs.service
+systemctl --user is-active --quiet airspace-jobs.service"
+announcement="uninstall.sh: reloading the user manager once, which acts on every service of this account, so that airspace-jobs.service can be stopped"
+
+expect_uninstalled() {
+  local name=$1 file
+  expect_eq "$name: exits 0" 0 "$status"
+  for file in units/airspace.service units/airspace-jobs.service prefix/bin/aspc \
+    prefix/bin/airspaced home/.config/airspace/state-dir state/daemon.json; do
+    [ ! -e "$machine/$file" ] || fail "$name: left $file"
+  done
+  [ -e "$machine/state/ledger.jsonl" ] || fail "$name: removed the state"
+  [ ! -e "$dropin" ] || fail "$name: left the drop-in"
+  expect_eq "$name: the drop-in was in place at the reload" "[Unit]
+RefuseManualStop=no" "$(cat "$fake/at-reload")"
+  expect_eq "$name: the holder unit file was there when it stopped" present "$(cat "$fake/unit-at-stop")"
+  case $out in
+    *"$announcement"*"+ systemctl --user daemon-reload"*) ;;
+    *) fail "$name: the reload is not announced before it happens: $out" ;;
+  esac
+}
+
+holder_machine
+uninstall_on_machine
+expect_uninstalled "an idle uninstall"
+expect_eq "an idle uninstall reloads once, between the service stop and the holder stop" \
+  "$show_calls
+$holder_calls" "$(calls)"
+
+holder_machine
+uninstall_on_machine --dry-run
+expect_eq "a dry run with a holder exits 0" 0 "$status"
+expect_eq "a dry run with a holder prints the whole plan" "+ systemctl --user stop airspace.service
++ systemctl --user disable --no-reload airspace.service
+$announcement
++ mkdir -p ${dropin%/*}
++ write RefuseManualStop=no to $dropin
++ systemctl --user daemon-reload
++ systemctl --user stop airspace-jobs.service
++ rm -f -- $dropin
++ rm -f -- $machine/state/daemon.json
++ rm -f -- $machine/prefix/bin/aspc $machine/prefix/bin/airspaced $machine/units/airspace.service $machine/units/airspace-jobs.service
++ rm -f -- $machine/home/.config/airspace/state-dir
+uninstall.sh: the state is kept in $machine/state" "$out"
+expect_eq "a dry run with a holder calls nothing" "" "$(calls)"
+[ ! -e "$machine/run" ] || fail "a dry run wrote a drop-in"
+kept "a dry run with a holder"
+
+for where in "$holder_group/jobs" "$service_group"; do
+  where=${where##*/}
+  holder_machine
+  group=$service_group
+  [ "$where" != jobs ] || group=$holder_group/jobs
+  echo "populated 1" >"$group/cgroup.events"
+  uninstall_on_machine
+  expect_eq "jobs in $where: refused with 75" 75 "$status"
+  grep -qF -- "--stop-jobs" "$work/err" || fail "jobs in $where: the refusal does not name --stop-jobs"
+  expect_eq "jobs in $where: the service is started again and nothing else happens" "$show_calls
+systemctl --user start airspace.service" "$(calls)"
+  [ ! -e "$group/cgroup.kill" ] || fail "jobs in $where: killed without --stop-jobs"
+  [ ! -e "$machine/run" ] || fail "jobs in $where: wrote a drop-in"
+  kept "jobs in $where"
+
+  holder_machine
+  group=$service_group
+  [ "$where" != jobs ] || group=$holder_group/jobs
+  echo "populated 1" >"$group/cgroup.events"
+  uninstall_on_machine --stop-jobs
+  expect_uninstalled "--stop-jobs with jobs in $where"
+  expect_eq "--stop-jobs kills the group $where" 1 "$(cat "$group/cgroup.kill")"
+done
+
+holder_machine
+echo "populated 1" >"$holder_group/jobs/cgroup.events"
+touch "$fake/unkillable"
+uninstall_on_machine --stop-jobs
+expect_eq "jobs that will not die: exits 1" 1 "$status"
+expect_eq "jobs that will not die: neither reload nor holder stop" "$show_calls" "$(calls)"
+kept "jobs that will not die"
+
+holder_machine
+touch "$fake/leftover"
+uninstall_on_machine
+expect_eq "a process left in the holder: exits 1" 1 "$status"
+grep -qF "processes are left in airspace-jobs.service" "$work/err" ||
+  fail "a process left in the holder is not reported"
+[ ! -e "$dropin" ] || fail "a process left in the holder: left the drop-in"
+kept "a process left in the holder"
+
+holder_machine
+touch "$fake/refuses.airspace-jobs.service"
+echo "populated 0" >"$holder_group/cgroup.events"
+uninstall_on_machine
+expect_eq "a holder that does not stop: exits 1" 1 "$status"
+[ ! -e "$dropin" ] || fail "a holder that does not stop: left the drop-in"
+kept "a holder that does not stop"
+
+holder_machine
+touch "$fake/refuses.airspace.service"
+uninstall_on_machine --stop-jobs
+expect_eq "a service that does not stop: exits 1" 1 "$status"
+expect_eq "a service that does not stop: nothing after the stop" "$show_calls" "$(calls)"
+[ ! -e "$service_group/cgroup.kill" ] || fail "a service that does not stop was killed"
+kept "a service that does not stop"
+
+# Without an answer there is no telling whether jobs run, so a machine with a holder keeps it all.
+holder_machine
+rm -f -- "$fake"/group.*
+uninstall_on_machine --stop-jobs
+expect_eq "a manager that does not answer: exits 69" 69 "$status"
+expect_eq "a manager that does not answer: only asked about the holder" \
+  "systemctl --user show -p ControlGroup --value airspace-jobs.service" "$(calls)"
+grep -qF "does not answer" "$work/err" || fail "a manager that does not answer is not reported"
+kept "a manager that does not answer"
 
 service_unit="[Unit]
 Description=airspace scheduler daemon

@@ -3,6 +3,8 @@
 airspace is a standalone, unprivileged Linux scheduler. It runs agent builds and tests as
 graphs of shards on the host's measured idle capacity and records each wait with its reason.
 `airspaced` runs the scheduler. `aspc` submits work, steers the scheduler, and displays its state.
+Two systemd user units run it: `airspace.service` is the daemon, and `airspace-jobs.service` holds
+the jobs' process groups, so that they outlive the daemon.
 The Claude Code plugin in `plugin/` routes heavy commands through `aspc`.
 
 ## Crates
@@ -14,6 +16,7 @@ exercise the same engine with a fake host. `aspc` is independent of `airspace-se
 
 | Crate | Responsibility |
 | --- | --- |
+| `airspace-build` | The commit a binary was built from |
 | `airspace-proto` | Wire types, framing, protocol versions, and exit codes |
 | `airspace-model` | Shared domain types, machine configuration, quantities, and IDs |
 | `airspace-decl` | Repository declarations, the serial lane, and comment-preserving machine config edits |
@@ -54,11 +57,13 @@ Use `sh tests/tooling/comments-gate.sh PATH ...` to check specific files or dire
   directory that represents the cgroup tree.
 - Use tiny commands such as `true` or `printf` when testing real process behavior. Run one test
   process at a time and avoid generating CPU or memory load.
+- A test never uses the live unit names `airspace.service` or `airspace-jobs.service`.
 
 ## Safety
 
 - Signal only processes airspace started.
-- Access only cgroups inside the daemon's delegated subtree.
+- Access only cgroups inside the jobs/ group of the daemon's own verified holder unit.
+- Write a kill to one job's group only.
 - On explicit request, the daemon may write `airspace.serial.toml` inside a repository. Keep all
   other daemon writes outside repositories.
 
