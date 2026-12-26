@@ -88,9 +88,9 @@ running a command directly. The state directory stays unchanged. Local-only comm
 
 | Verb | Synopsis | Does |
 |---|---|---|
-| run | `aspc run [--threads N or A..B] [--mem SIZE] [--label TEXT] [--fail-fast] [--id ID] [--no-preempt] [--no-fallback] [--report FILE] -- CMD ARGS...` | Queues CMD as one job, runs it with the caller's cwd, environment and stdio when admitted, exits with its status. Without `--threads` it asks for `1..8`, or `1..N` on a host with N < 8 available CPUs. `--mem` states the memory CMD needs and, under cgroup enforcement, limits it (see Memory limit of a run). |
-| gate | `aspc gate [NAME] [--repo DIR] [--step ID]... [--base REV] [--env K=V]... [--env-file FILE] [--fail-fast] [--deadline DUR] [--guard write or report or off] [--print-logs failed or all or none] [--label TEXT] [--client NAME] [--no-local] [--report FILE] [-- CMD ARGS...]` | Runs gate NAME of the repo's `airspace.toml`. CMD is the fallback single step used when the repo has no `airspace.toml` or does not declare NAME. |
-| attach | `aspc attach (ID or --submission-token TOKEN) [--report FILE]` | Re-attaches to a queued, running or finished request; same output and exit codes as the original verb. A `run` request re-attaches with the new caller's stdio. |
+| run | `aspc run [--threads N or A..B] [--mem SIZE] [--label TEXT] [--fail-fast] [--id ID] [--no-preempt] [--no-fallback] [--rejoin-for DUR] [--report FILE] -- CMD ARGS...` | Queues CMD as one job, runs it with the caller's cwd, environment and stdio when admitted, exits with its status. Without `--threads` it asks for `1..8`, or `1..N` on a host with N < 8 available CPUs. `--mem` states the memory CMD needs and, under cgroup enforcement, limits it (see Memory limit of a run). |
+| gate | `aspc gate [NAME] [--repo DIR] [--step ID]... [--base REV] [--env K=V]... [--env-file FILE] [--fail-fast] [--deadline DUR] [--guard write or report or off] [--print-logs failed or all or none] [--label TEXT] [--client NAME] [--no-local] [--rejoin-for DUR] [--report FILE] [-- CMD ARGS...]` | Runs gate NAME of the repo's `airspace.toml`. CMD is the fallback single step used when the repo has no `airspace.toml` or does not declare NAME. |
+| attach | `aspc attach (ID or --submission-token TOKEN) [--rejoin-for DUR] [--report FILE]` | Re-attaches to a queued, running or finished request; same output and exit codes as the original verb. Attaching to a `run` request prints its output from the first byte; a daemon that cannot be followed takes the new caller's stdio instead. |
 | cancel | `aspc cancel ID` | Cancels a request; running jobs are stopped. |
 | status | `aspc status [--line]` | Host use, active profile, holds, enforcement, memory-model mode, running jobs, queue summary, serial-lane entries of the repo at cwd, daemon and client versions. `--line` prints the one-line segment (see Terminal output). |
 | queue | `aspc queue` | Ordered queue: position, id, kind, repo, step, shard, waiting since, reason. |
@@ -105,7 +105,7 @@ running a command directly. The state directory stays unchanged. Local-only comm
 | config | `aspc config set KEY VALUE` | Sets one dotted machine.toml key (for example `profiles.gaming.max_threads 12`), keeping comments; refuses a value that fails validation. |
 | dashboard | `aspc dashboard token [--rotate]` | Prints the dashboard token, minting it when absent; `--rotate` replaces it. |
 | top | `aspc top [--interval DUR] [--once]` | Live board of host use, running and queued work, redrawn every `--interval` (1 s); `--once`, or stdout not a terminal, prints one frame. `q` or Ctrl-C quits. |
-| repro | `aspc repro ID --shard N [--step S] [--report FILE]` | Re-runs one shard with its units, port blocks and seed. A shard with custom environment inputs requires the original engine to still hold them, and its resource setup hooks get the original submission's environment. Otherwise it exits 64 before any hook or step runs. Resubmit the gate. |
+| repro | `aspc repro ID --shard N [--step S] [--rejoin-for DUR] [--report FILE]` | Re-runs one shard with its units, port blocks and seed. A shard with custom environment inputs requires the original engine to still hold them, and its resource setup hooks get the original submission's environment. Otherwise it exits 64 before any hook or step runs. Resubmit the gate. |
 | report | `aspc report [--days N]` | Summary of the last N days (7): gates, hourly thread use, held windows, waiting added per day, slowest units, memory-model decisions. Reads the state directory directly, so it works with no daemon. |
 | doctor | `aspc doctor` | Runs the checks listed under Doctor and exits 1 if any check fails. |
 | hook | `aspc hook pre-tool-use` | Claude Code PreToolUse hook body (see Plugin). |
@@ -149,8 +149,8 @@ hello stops the client before submission or fallback. The client cancels by subm
 token and submission fingerprint on a separate connection and waits for the terminal result.
 A rejected request cannot cancel the owner of a reused `--id` or token. In-process gates drive cleanup before exiting.
 After a disconnect the client retries attachment or cancellation for `queue.client_grace`
-(30 s by default), backing off between attempts. Repeated acceptance on replacement
-connections uses the original reattachment window. Zero grace allows one attempt. A
+(30 s by default) or for `--rejoin-for` (1s to 30m), backing off between attempts. Repeated
+acceptance on replacement connections uses the original reattachment window. Zero grace allows one attempt. A
 connected daemon can take longer to answer. A lost acceptance never triggers resubmission.
 If the cancellation connection cannot confirm an outcome, the CLI checks the original
 connection for a terminal result already waiting to be read.
@@ -161,6 +161,14 @@ including descendants still running after their group leader exits. An interrupt
 A recorded completion takes precedence over a later signal in both daemon and in-process gates.
 A confirmed cancellation exits 130 for SIGINT or 143 for SIGTERM. A normal `--fail-fast` exit of 75 does
 not send a cancellation.
+
+When the daemon's hello lists `follow`, `run` and `attach` send no descriptors, and the client
+prints the job's output from its log. While the daemon is away it keeps printing what the job
+writes, and after reattaching it continues at its own next byte. It reports the loss and the
+return on stderr, one line each. It exits 72 if the files offered then are not the ones it was
+reading. Several clients may follow one run. Only the input owner reads stdin, which goes to the
+job on its own connection, and end of input is sent once. If the daemon reports lost output, the
+client warns that the log is incomplete and keeps the job's exit code.
 
 After an engine restart, adopted jobs finish normally. Work that would require a fresh launch
 (including queued or ready runs, later gate steps, retries and remaining prove runs) ends with a
@@ -248,7 +256,9 @@ transport failure from CMD exiting 72. For a submission, stderr also carries a s
 `SUBMISSION_TOKEN=<token>` line. No terminal result or token is printed on stdout.
 Earlier progress events or CMD output may already have been written. A requested report
 is replaced with `{"type":"outcome_unknown","proto":1,"submission_token":"…","exit_code":72}`.
-Use the token to reattach. An unresolved token lookup also returns 72. A control such as `cancel ID` has no submission token.
+Use the token to reattach. An `attach --submission-token` for a token the daemon never recorded
+exits 64 with `unknown_id`, so the caller may submit again; an automatic reattachment after
+acceptance returns 72 instead. A control such as `cancel ID` has no submission token.
 A daemon failure before acceptance, such as a gate plan it cannot save, returns 70
 (`internal`) without a token line or an `outcome_unknown` report. A failure after insertion
 that prevents a definitive reply returns 72. This includes failure to record a cancellation
@@ -293,11 +303,15 @@ the current attempt. A prior attempt with the same token could still be running.
   - `{"type":"submit_run","submission_token":"…","argv":["cargo","test"],"cwd":"/abs","env":{"K":"V"},"threads":{"min":1,"max":8},"mem_bytes":null,"label":null,"fail_fast":false,"preemptible":true,"id":null}`
     sent with exactly three file descriptors (stdin, stdout, stderr) as SCM_RIGHTS ancillary data on
     the same `sendmsg` (SCM_RIGHTS is the Unix mechanism for passing open file descriptors over a socket).
+    A request wrapped as `{"type":"with_options","options":{"follow":true},"request":{…}}` carries none.
   - `{"type":"submit_gate","submission_token":"…","repo":"/abs","gate":"unit","steps":[],"base":null,"env":{},"fallback_argv":null,"fail_fast":false,"deadline_ms":null,"guard":"write","label":null,"client":"dp"}`
     The optional `id` on gate submissions must be an unused `g-` id. Omitting it lets the daemon
     assign one.
-  - `{"type":"attach","id":"…"}` (with three descriptors when the id is a `run` request),
-    `{"type":"cancel","id":"…"}`, `{"type":"status"}`, `{"type":"queue"}`, `{"type":"why","id":"…"}`,
+  - `{"type":"attach","id":"…"}`. A client may send three descriptors with any attach, and a
+    daemon ignores them for a gate. An older daemon refuses them for a gate with `bad_request` and
+    `gate attach takes no stdio`. A client that meets exactly that answer before `accepted`
+    attaches once more, on a new connection, without descriptors.
+  - `{"type":"cancel","id":"…"}`, `{"type":"status"}`, `{"type":"queue"}`, `{"type":"why","id":"…"}`,
     `{"type":"doctor"}`.
   - Profiles: `{"type":"profile_list"}`; `{"type":"profile_use","name":"gaming","for_ms":null,"until":null}`
     (`until` is an RFC 3339 timestamp; at most one of `for_ms` and `until`).
@@ -376,6 +390,10 @@ the current attempt. A prior attempt with the same token could still be running.
   (`holder` is the request holding the resource, `eta_ms` the estimate until it frees, both nullable);
   `"serial":[{"repo","entries":<count>,"proposals":[…as in serial…]}]` for every repo with a gate in
   the last 7 days.
+  `"facts":{"queued_survives_restart":{"ok","reason"}}`, `reason` only when `ok` is false. When they
+  apply, `facts` also holds `"notes":[<sentence>]`, `"held":[{"purpose","by"}]` (`purpose` null for
+  the hold on starts) and, on a status cut short, the full length of each list as
+  `"totals":{"running","queued","gates","serial"}`.
 - `gate_detail`: `{"type":"gate_detail","id","repo","gate","label","client","state":"queued|running|finished",
   "outcome","submitted_at","started_at","finished_at","limit","seed",
   "steps":[{"step","state","needs","threads_max","shards_total","shards_done","wall_ms"}],

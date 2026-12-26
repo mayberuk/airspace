@@ -418,13 +418,16 @@ Wants=airspace-jobs.service
 After=airspace-jobs.service
 
 [Service]
-Type=simple
+Type=notify
 ExecStart=%h/.local/bin/airspaced
 KillMode=process
 OOMPolicy=continue
 Restart=on-failure
 RuntimeDirectory=airspace
 RuntimeDirectoryPreserve=yes
+NotifyAccess=main
+FileDescriptorStoreMax=2048
+FileDescriptorStorePreserve=yes
 
 [Install]
 WantedBy=default.target"

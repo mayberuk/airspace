@@ -146,6 +146,7 @@ impl Engine {
                 request,
                 fingerprint,
                 rejoin_ms,
+                inputs,
             } => {
                 let retained = replay.completed.get(&id).is_none_or(|finished| {
                     elapsed(*finished, self.time.wall)
@@ -160,7 +161,15 @@ impl Engine {
                 } else {
                     self.restore_gate(&id, &request, ts, finished)?
                 };
-                self.insert_request(id.clone(), fingerprint, *request, gate, rejoin_ms, ts)?;
+                self.insert_request(
+                    id.clone(),
+                    fingerprint,
+                    *request,
+                    gate,
+                    rejoin_ms,
+                    ts,
+                    inputs,
+                )?;
                 if !retained {
                     self.requests.get_mut(&id).unwrap().expired = true;
                 }

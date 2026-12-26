@@ -3,13 +3,15 @@
 mod support;
 
 use std::fs::{self, File};
-use std::io::{IoSlice, Read as _};
+use std::io::{IoSlice, Read, Write as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -356,4 +358,304 @@ fn the_stub_systemd_analyze_prints_stored_names_and_inodes_in_the_real_layout() 
     let wrong = analyze("fdstore airspace.service");
     assert_eq!(wrong.status.code(), Some(1), "{wrong:?}");
     assert_eq!(wrong.stdout, b"");
+}
+
+/// Every wait in a job ends by itself after 30 s, so a failed test cannot leave it running.
+const AWAIT: &str =
+    "await() { i=0; while [ ! -e $1 ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; }\n";
+
+fn job(scope: &Scope, script: &str) {
+    fs::write(scope.repo().join("job.sh"), format!("{AWAIT}{script}")).unwrap();
+}
+
+fn mark(scope: &Scope, name: &str) {
+    fs::write(scope.repo().join(name), "").unwrap();
+}
+
+fn job_pid(scope: &Scope) -> u32 {
+    wait_for("the job's pid", || {
+        let text = fs::read_to_string(scope.repo().join("pid")).ok()?;
+        text.strip_suffix('\n')?.parse().ok()
+    })
+}
+
+fn wait_for_mark(scope: &Scope, name: &str) {
+    wait_for(name, || scope.repo().join(name).exists().then_some(()));
+}
+
+/// Reads a client's pipe on another thread, and leaves it full while held.
+struct Pipe {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    held: Arc<AtomicBool>,
+    reader: thread::JoinHandle<()>,
+}
+
+impl Pipe {
+    fn read(mut pipe: impl Read + Send + 'static) -> Self {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::new(AtomicBool::new(false));
+        let (sink, pause) = (Arc::clone(&bytes), Arc::clone(&held));
+        let reader = thread::spawn(move || {
+            let mut chunk = [0; 4096];
+            loop {
+                while pause.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                match pipe.read(&mut chunk).unwrap() {
+                    0 => return,
+                    read => sink.lock().unwrap().extend_from_slice(&chunk[..read]),
+                }
+            }
+        });
+        Self {
+            bytes,
+            held,
+            reader,
+        }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.bytes.lock().unwrap().clone()).unwrap()
+    }
+
+    fn wait_for(&self, line: &str) {
+        wait_for(line, || self.text().contains(line).then_some(()));
+    }
+
+    /// Call once the client has exited.
+    fn finish(self) -> String {
+        self.held.store(false, Ordering::SeqCst);
+        self.reader.join().unwrap();
+        String::from_utf8(self.bytes.lock().unwrap().clone()).unwrap()
+    }
+}
+
+struct Following {
+    client: Client,
+    out: Pipe,
+    err: Pipe,
+}
+
+impl Following {
+    fn start(daemon: &TestDaemon, args: &[&str], stdin: Stdio) -> Self {
+        let mut client = Client(
+            daemon
+                .aspc(args)
+                .stdin(stdin)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let out = Pipe::read(client.0.stdout.take().unwrap());
+        let err = Pipe::read(client.0.stderr.take().unwrap());
+        Self { client, out, err }
+    }
+
+    /// The exit code, stdout, the job's own stderr lines and the client's lines about the daemon.
+    fn finish(mut self) -> (Option<i32>, String, String, [usize; 2]) {
+        self.out.held.store(false, Ordering::SeqCst);
+        let status = wait_bounded(&mut self.client.0);
+        let stderr = self.err.finish();
+        let notices = [" lost the daemon; reattaching", " reattached"]
+            .map(|notice| stderr.lines().filter(|line| line.ends_with(notice)).count());
+        let own = stderr
+            .lines()
+            .filter(|line| !line.starts_with("aspc: "))
+            .map(|line| format!("{line}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        (status.code(), self.out.finish(), own, notices)
+    }
+
+    fn wait_for_notice(&self, notice: &str, times: usize) {
+        let started = Instant::now();
+        while self.err.text().matches(notice).count() != times {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "timed out waiting for {times} of {notice:?}; stdout {} bytes, stderr:\n{}",
+                self.out.text().len(),
+                self.err.text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn lines(stream: &str, numbers: impl IntoIterator<Item = u32>) -> String {
+    numbers
+        .into_iter()
+        .map(|number| format!("{stream} {number}\n"))
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+#[test]
+fn two_clients_print_every_line_once_across_three_daemon_kills() {
+    let scope = Scope::new();
+    job(
+        &scope,
+        "echo $$ >> pid
+say() { echo \"out $1\"; echo \"err $1\" >&2; sleep 0.02; }
+say 1; say 2
+await down; say 3; say 4
+await burst; seq -f 'out %g' 5 30004; : > burst_printed
+await rest; i=30005; while [ $i -le 30024 ]; do say $i; sleep 0.05; i=$((i+1)); done
+await finish
+exit 7
+",
+    );
+    let mut daemon = TestDaemon::start(&scope);
+    let owner = Following::start(
+        &daemon,
+        &["run", "--submission-token", "lines", "--", "sh", "job.sh"],
+        Stdio::null(),
+    );
+    let shell = job_pid(&scope);
+    let shim = scope.record_session(shell);
+    let born = [start_time(shim), start_time(shell)];
+    owner.out.wait_for("out 2\n");
+    owner.err.wait_for("err 2\n");
+
+    // Killed with the client idle, and the job prints on while there is no daemon.
+    daemon.kill();
+    mark(&scope, "down");
+    owner.out.wait_for("out 4\n");
+    daemon.restart();
+    owner.wait_for_notice(" reattached", 1);
+    let second = Following::start(
+        &daemon,
+        &["attach", "--submission-token", "lines"],
+        Stdio::null(),
+    );
+    second.out.wait_for("out 4\n");
+
+    // Killed with more output waiting than the owner's unread pipe can take.
+    owner.out.held.store(true, Ordering::SeqCst);
+    mark(&scope, "burst");
+    wait_for_mark(&scope, "burst_printed");
+    daemon.kill();
+    owner.wait_for_notice(" lost the daemon", 2);
+    daemon.restart();
+    owner.wait_for_notice(" reattached", 2);
+    owner.out.held.store(false, Ordering::SeqCst);
+    owner.out.wait_for("out 30004\n");
+    second.out.wait_for("out 30004\n");
+
+    mark(&scope, "rest");
+    owner.out.wait_for("out 30007\n");
+    daemon.kill();
+    owner.wait_for_notice(" lost the daemon", 3);
+    second.wait_for_notice(" lost the daemon", 2);
+    daemon.restart();
+    owner.wait_for_notice(" reattached", 3);
+    second.wait_for_notice(" reattached", 2);
+    assert_eq!([start_time(shim), start_time(shell)], born);
+    mark(&scope, "finish");
+
+    let out = lines("out", 1..=30024);
+    let err = lines("err", (1..=4).chain(30005..=30024));
+    // The second client attached after the first kill, so it met only two.
+    for (client, met) in [(owner, 3), (second, 2)] {
+        let (code, stdout, stderr, notices) = client.finish();
+        assert_eq!(code, Some(7), "{stderr}");
+        assert!(stdout == out, "{} bytes of {}", stdout.len(), out.len());
+        assert_eq!(stderr, err);
+        assert_eq!(notices, [met, met]);
+    }
+    assert_eq!(started_pids(daemon.state()), [u64::from(shim)]);
+    assert_eq!(
+        fs::read_to_string(scope.repo().join("pid")).unwrap(),
+        format!("{shell}\n")
+    );
+}
+
+#[test]
+fn input_sent_before_during_and_after_a_restart_reaches_the_command_once() {
+    let scope = Scope::new();
+    let mut daemon = TestDaemon::start(&scope);
+    let mut following = Following::start(&daemon, &["run", "--", "cat"], Stdio::piped());
+    let mut stdin = following.client.0.stdin.take().unwrap();
+    stdin.write_all(b"before\n").unwrap();
+    following.out.wait_for("before\n");
+
+    daemon.kill();
+    stdin.write_all(b"during\n").unwrap();
+    following.out.wait_for("during\n");
+    daemon.restart();
+    following.wait_for_notice(" reattached", 1);
+    stdin.write_all(b"after\n").unwrap();
+    drop(stdin);
+
+    let (code, stdout, stderr, notices) = following.finish();
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "before\nduring\nafter\n");
+    assert_eq!(notices, [1, 1]);
+}
+
+#[test]
+fn a_job_that_ends_while_the_daemon_is_down_still_delivers_its_output_and_code() {
+    let scope = Scope::new();
+    job(
+        &scope,
+        "echo $$ > pid; echo started; await release; echo ended; echo warned >&2; exit 5\n",
+    );
+    let mut daemon = TestDaemon::start(&scope);
+    let following = Following::start(&daemon, &["run", "--", "sh", "job.sh"], Stdio::null());
+    let shell = job_pid(&scope);
+    scope.record_session(shell);
+    following.out.wait_for("started\n");
+
+    daemon.kill();
+    mark(&scope, "release");
+    wait_for("the job's exit", || {
+        (!Path::new(&format!("/proc/{shell}")).exists()).then_some(())
+    });
+    daemon.restart();
+
+    let (code, stdout, stderr, _) = following.finish();
+    assert_eq!(code, Some(5), "{stderr}");
+    assert_eq!(stdout, "started\nended\n");
+    assert_eq!(stderr, "warned\n");
+}
+
+#[test]
+fn a_reader_that_closes_stdout_still_gets_stderr_and_the_exit_code() {
+    let scope = Scope::new();
+    job(
+        &scope,
+        "echo $$ > pid; echo first; await release
+seq -f 'out %g' 1 30000; echo last >&2; exit 4
+",
+    );
+    let mut daemon = TestDaemon::start(&scope);
+    let mut client = Client(
+        daemon
+            .aspc(&["run", "--", "sh", "job.sh"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    scope.record_session(job_pid(&scope));
+    let mut stdout = client.0.stdout.take().unwrap();
+    let mut first = [0; 6];
+    stdout.read_exact(&mut first).unwrap();
+    assert_eq!(&first, b"first\n");
+    drop(stdout);
+    let err = Pipe::read(client.0.stderr.take().unwrap());
+
+    daemon.kill();
+    mark(&scope, "release");
+    daemon.restart();
+
+    assert_eq!(wait_bounded(&mut client.0).code(), Some(4));
+    let stderr = err.finish();
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| !line.starts_with("aspc: "))
+            .collect::<Vec<_>>(),
+        ["last"]
+    );
 }

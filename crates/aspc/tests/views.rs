@@ -1101,3 +1101,32 @@ fn the_status_forms_exclude_one_another() {
         assert_eq!(output.stdout, b"", "{args:?}");
     }
 }
+
+#[test]
+fn doctor_notes_queued_work_that_will_not_survive_a_restart_without_failing() {
+    for (detail, note) in [
+        (
+            "no: the service has no file descriptor store",
+            vec![
+                "queued work will not survive a restart: the service has no file descriptor store",
+            ],
+        ),
+        ("yes", vec![]),
+    ] {
+        let output = scripted(&["doctor"], |mut peer| {
+            peer.hello(None);
+            peer.expect(&json!({"type":"doctor"}));
+            peer.send(json!({"type":"doctor","checks":[
+                {"name":"queued_survives_restart","ok":true,"detail":detail}
+            ]}));
+        });
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let notes: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("queued work"))
+            .collect();
+        assert_eq!(notes, note, "{text}");
+    }
+}

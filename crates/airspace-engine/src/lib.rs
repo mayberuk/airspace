@@ -7,6 +7,7 @@ mod control;
 mod enforce;
 mod engine;
 mod exec;
+mod inputs;
 mod legacy;
 mod reconcile;
 mod requests;
@@ -28,6 +29,10 @@ pub use airspace_store::ledger::CallerInfo;
 pub use control::HistorySource;
 pub use engine::Engine;
 pub use exec::relay::FollowFiles;
+pub use inputs::{
+    HookCommands, InputError, InputStore, LaunchInputs, ProvePlan, ReproEnv, ServiceStore,
+    ShardTemplate, slots_needed,
+};
 pub use requests::{Follower, GateLint};
 
 pub type Stdio = [OwnedFd; 3];
@@ -71,6 +76,8 @@ pub enum EngineError {
     TooLate(Outcome),
     UnknownProfile(String),
     BadRequest(String),
+    /// The file store has no room for another request's launch inputs.
+    InputsFull,
     DeclInvalid(String),
     Forbidden,
     /// A local engine met a state folder that a daemon has claimed.
@@ -91,6 +98,7 @@ impl EngineError {
             Self::TooLate(_) => "too_late",
             Self::UnknownProfile(_) => "unknown_profile",
             Self::BadRequest(_) => "bad_request",
+            Self::InputsFull => "inputs_full",
             Self::DeclInvalid(_) => "decl_invalid",
             Self::Forbidden => "forbidden",
             Self::DaemonOwned { .. } => "daemon_owned",
@@ -118,6 +126,9 @@ impl fmt::Display for EngineError {
             }
             Self::UnknownProfile(name) => write!(f, "unknown profile {name:?}"),
             Self::Forbidden => f.write_str("request is forbidden for remote callers"),
+            Self::InputsFull => f.write_str(
+                "airspace cannot keep more queued work safe; try again when some has finished",
+            ),
             Self::DaemonOwned { state_dir, unit } => {
                 write!(
                     f,

@@ -1,7 +1,7 @@
 use std::ffi::OsString;
-use std::io::{self, BufRead as _, BufReader, ErrorKind, IoSlice, Read, Write};
+use std::io::{self, BufRead as _, BufReader, ErrorKind, IoSlice, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,8 @@ use airspace_proto::{
 #[cfg(target_os = "linux")]
 use rustix::net::SocketFlags;
 use rustix::net::{
-    AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketType,
+    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
+    SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketType,
 };
 
 use crate::Failure;
@@ -39,7 +40,7 @@ pub fn socket_path(explicit: Option<&Path>, get: impl Fn(&str) -> Option<OsStrin
     runtime.join("airspace/aspc.sock")
 }
 
-const HELLO_TIMEOUT: Duration = Duration::from_secs(1);
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(1);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const DRAIN_BUDGET: Duration = Duration::from_millis(50);
 
@@ -66,6 +67,9 @@ pub struct DeadlineStream {
     stream: UnixStream,
     deadline: Option<Instant>,
     interruptible: bool,
+    nonblocking: bool,
+    /// Descriptors the daemon sent, oldest first, until the message that owns them is read.
+    fds: Vec<OwnedFd>,
 }
 
 impl DeadlineStream {
@@ -106,7 +110,31 @@ impl DeadlineStream {
             stream,
             deadline: Some(deadline),
             interruptible: false,
+            nonblocking: false,
+            fds: Vec::new(),
         })
+    }
+
+    fn receive(&mut self, bytes: &mut [u8], flags: RecvFlags) -> io::Result<usize> {
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        #[cfg(target_os = "linux")]
+        let flags = flags | RecvFlags::CMSG_CLOEXEC;
+        let received = rustix::net::recvmsg(
+            &self.stream,
+            &mut [IoSliceMut::new(bytes)],
+            &mut control,
+            flags,
+        )?;
+        for message in control.drain() {
+            if let RecvAncillaryMessage::ScmRights(rights) = message {
+                self.fds.extend(rights);
+            }
+        }
+        if received.flags.contains(ReturnFlags::CTRUNC) {
+            return Err(io::Error::other("the daemon sent too many descriptors"));
+        }
+        Ok(received.bytes)
     }
 
     fn remaining(&self) -> io::Result<Option<Duration>> {
@@ -123,6 +151,9 @@ impl DeadlineStream {
 
 impl Read for DeadlineStream {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if self.nonblocking {
+            return self.receive(bytes, RecvFlags::DONTWAIT);
+        }
         loop {
             let mut timeout = self.remaining()?;
             if self.interruptible {
@@ -133,7 +164,7 @@ impl Read for DeadlineStream {
                 timeout = Some(timeout.unwrap_or(poll).min(poll));
             }
             self.stream.set_read_timeout(timeout)?;
-            match self.stream.read(bytes) {
+            match self.receive(bytes, RecvFlags::empty()) {
                 Err(error)
                     if self.interruptible
                         && matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
@@ -154,7 +185,7 @@ impl Write for DeadlineStream {
 }
 
 pub struct Conn {
-    reader: BufReader<DeadlineStream>,
+    reader: Box<BufReader<DeadlineStream>>,
     partial: Vec<u8>,
     accepted: bool,
     pub server_version: String,
@@ -169,10 +200,26 @@ pub enum Connect {
 }
 
 pub fn connect(path: &Path) -> Result<Connect, Failure> {
-    connect_until(path, Instant::now() + HELLO_TIMEOUT, true)
+    connect_until(path, Instant::now() + HELLO_TIMEOUT, true, &mut sleep)
 }
 
-fn connect_until(path: &Path, deadline: Instant, interruptible: bool) -> Result<Connect, Failure> {
+/// Does other work while the client waits on the daemon. Returns when the socket is readable or
+/// the time has passed.
+pub type Idle<'a> = dyn FnMut(Option<BorrowedFd<'_>>, Option<Instant>) + 'a;
+
+/// For a client with nothing else to do: a socket is left to the read that follows.
+pub fn sleep(socket: Option<BorrowedFd<'_>>, until: Option<Instant>) {
+    if let (None, Some(until)) = (socket, until) {
+        std::thread::sleep(until.saturating_duration_since(Instant::now()));
+    }
+}
+
+fn connect_until(
+    path: &Path,
+    deadline: Instant,
+    interruptible: bool,
+    idle: &mut Idle<'_>,
+) -> Result<Connect, Failure> {
     let unavailable = || {
         Failure::new(
             ExitCode::DaemonUnreachable,
@@ -198,7 +245,7 @@ fn connect_until(path: &Path, deadline: Instant, interruptible: bool) -> Result<
     };
     stream.interruptible = interruptible;
     let mut conn = Conn {
-        reader: BufReader::new(stream),
+        reader: Box::new(BufReader::new(stream)),
         partial: Vec::new(),
         accepted: false,
         server_version: String::new(),
@@ -212,6 +259,7 @@ fn connect_until(path: &Path, deadline: Instant, interruptible: bool) -> Result<
         client_version: CLIENT_VERSION.into(),
     });
     write_line(conn.reader.get_mut(), &hello).map_err(|_| unavailable())?;
+    idle(Some(conn.as_fd()), Some(deadline));
     match conn.recv() {
         Ok(Some(Message::Response(Response::Hello {
             proto,
@@ -279,7 +327,6 @@ impl Conn {
 
     /// Refuses, without sending, an option the daemon does not list: dropping it would change
     /// what the caller asked for. Ask [`Conn::supports`] first.
-    #[allow(dead_code)]
     pub fn send_request(&mut self, request: &Request, options: &RequestOptions) -> io::Result<()> {
         if let Some(name) = options.set_names().iter().find(|name| !self.supports(name)) {
             return Err(io::Error::new(
@@ -337,6 +384,28 @@ impl Conn {
             Ok(Some(Message::Response(Response::Accepted { .. })))
         );
         message
+    }
+
+    /// As [`Conn::recv`], failing with `WouldBlock` when no whole message has arrived.
+    pub fn try_recv(&mut self) -> io::Result<Option<Message>> {
+        self.reader.get_mut().nonblocking = true;
+        let received = self.recv();
+        self.reader.get_mut().nonblocking = false;
+        received
+    }
+
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.reader.get_ref().stream.as_fd()
+    }
+
+    pub fn accepted(&self) -> bool {
+        self.accepted
+    }
+
+    /// The oldest `count` descriptors received, or `None` when fewer arrived.
+    pub fn take_fds(&mut self, count: usize) -> Option<Vec<OwnedFd>> {
+        let fds = &mut self.reader.get_mut().fds;
+        (fds.len() >= count).then(|| fds.drain(..count).collect())
     }
 
     fn pending_terminal(&mut self) -> Option<Response> {
@@ -433,15 +502,15 @@ impl Recovery {
         self.backoff = INITIAL_BACKOFF;
     }
 
-    fn next_deadline(&mut self) -> Option<Instant> {
+    fn next_deadline(&mut self, idle: &mut Idle<'_>) -> Option<Instant> {
         let now = Instant::now();
         let started = *self.started.get_or_insert(now);
         let limit = started
             .checked_add(self.grace)
             .unwrap_or_else(|| now + HELLO_TIMEOUT);
         if let Some(retry_after) = self.retry_after {
-            let delay = retry_after.min(limit).saturating_duration_since(now);
-            std::thread::sleep(delay);
+            idle(None, Some(retry_after.min(limit)));
+            // Returning early for a signal leaves the caller to act on it.
             if Instant::now() >= limit {
                 return None;
             }
@@ -458,33 +527,86 @@ impl Recovery {
     }
 }
 
+/// A daemon from before an attach could carry descriptors for any id refuses them for a gate. It
+/// does so before recording anything, so the same attach can be sent again without them.
+pub fn attach_without_stdio(
+    reply: &Response,
+    request: &Request,
+    path: &Path,
+    deadline: Instant,
+    idle: &mut Idle<'_>,
+) -> Option<Result<Conn, Failure>> {
+    let refused = matches!(request, Request::Attach { .. })
+        && matches!(reply, Response::Error { code, message }
+            if code == "bad_request" && message == "gate attach takes no stdio");
+    refused.then(|| match connect_until(path, deadline, true, idle)? {
+        Connect::Ready(mut conn) => {
+            conn.send(&Message::Request(request.clone()))
+                .map_err(|error| lost(&error))?;
+            Ok(conn)
+        }
+        Connect::Absent => Err(Failure::new(
+            ExitCode::OutcomeUnknown,
+            "lost the daemon during attach",
+        )),
+    })
+}
+
+/// How to ask again for a request whose connection was lost.
+pub struct Rejoin<'a, 'b> {
+    pub stdio: Option<[BorrowedFd<'a>; 3]>,
+    pub options: RequestOptions,
+    /// Set for an attach the caller asked for and no daemon has accepted yet, where an unknown
+    /// id is the answer rather than a submission still being recorded.
+    pub unknown_is_final: bool,
+    pub idle: &'a mut Idle<'b>,
+}
+
 pub fn recover(
     original: &mut Conn,
     path: &Path,
-    request: Request,
+    request: &Request,
     recovery: &mut Recovery,
-    stdio: Option<[BorrowedFd<'_>; 3]>,
+    rejoin: Rejoin<'_, '_>,
 ) -> Result<Message, Failure> {
+    let Rejoin {
+        stdio,
+        options,
+        unknown_is_final,
+        idle,
+    } = rejoin;
     let cancelling = matches!(request, Request::CancelSubmission { .. });
-    let message = Message::Request(request);
-    while let Some(deadline) = recovery.next_deadline() {
+    while let Some(deadline) = recovery.next_deadline(idle) {
         if !cancelling {
             crate::interrupt::check()?;
         }
-        if let Ok(Connect::Ready(mut conn)) = connect_until(path, deadline, !cancelling) {
+        if let Ok(Connect::Ready(mut conn)) = connect_until(path, deadline, !cancelling, idle) {
             let sent = match stdio {
-                Some(stdio) => conn.send_with_stdio(&message, stdio),
-                None => conn.send(&message),
+                Some(stdio) => conn.send_with_stdio(&Message::Request(request.clone()), stdio),
+                None => conn.send_request(request, &options),
             };
-            if sent.is_ok()
-                && let Ok(Some(Message::Response(reply))) = conn.recv()
-            {
+            let mut answer = None;
+            if sent.is_ok() {
+                idle(Some(conn.as_fd()), Some(deadline));
+                answer = conn.recv().ok().flatten();
+                if stdio.is_some()
+                    && let Some(Message::Response(reply)) = &answer
+                    && let Some(again) = attach_without_stdio(reply, request, path, deadline, idle)
+                {
+                    answer = again.ok().and_then(|again| {
+                        conn = again;
+                        conn.recv().ok().flatten()
+                    });
+                }
+            }
+            if let Some(Message::Response(reply)) = answer {
                 match reply {
                     Response::Accepted { .. } if !cancelling => {
                         *original = conn;
                         return Ok(Message::Response(reply));
                     }
-                    Response::Error { ref code, .. } if code == "unknown_id" => {}
+                    Response::Error { ref code, .. }
+                        if code == "unknown_id" && !unknown_is_final => {}
                     Response::Error { ref code, .. } if code == "result_truncated" => {
                         return Ok(Message::Response(reply));
                     }

@@ -120,6 +120,7 @@ impl Engine {
                 notes: self.notes(),
                 totals: None,
                 held: self.holders(),
+                queued_survives_restart: Some(self.restart_survival()),
             },
         }
     }
@@ -503,6 +504,11 @@ impl Engine {
             ok,
             detail: detail.into(),
         };
+        let survival = self.restart_survival();
+        // Never a failure: the daemon works without a store, and only loses work when restarted.
+        let survival = survival
+            .reason
+            .map_or_else(|| "yes".into(), |reason| format!("no: {reason}"));
         let mut checks = vec![
             check("versions", true, env!("CARGO_PKG_VERSION")),
             check(
@@ -542,6 +548,7 @@ impl Engine {
                 true,
                 &self.deps.config_path.display().to_string(),
             ),
+            check("queued_survives_restart", true, &survival),
         ];
         checks.extend(
             self.holder_note()

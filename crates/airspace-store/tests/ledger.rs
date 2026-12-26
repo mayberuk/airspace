@@ -65,6 +65,38 @@ fn reopen_preserves_order_and_duplicates() {
 }
 
 #[test]
+fn a_submission_keeps_the_name_of_its_stored_inputs_only_when_it_has_one() {
+    let root = tempdir().unwrap();
+    let state = root.path().join("state");
+    let row = |inputs: &str| {
+        format!(
+            r#"{{"v":1,"rec":{{"type":"request_submitted","ts":"1970-01-01T00:00:00Z","id":"r-1","request":{{"type":"status"}}{inputs}}}}}"#
+        )
+    };
+    let with_name = row(r#","inputs":"aq-0123456789abcdefghij""#);
+    let bare = row("");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join(LEDGER), format!("{with_name}\n{bare}\n")).unwrap();
+    let (mut ledger, records) = Ledger::open(&state).unwrap();
+    let names: Vec<Option<&str>> = records
+        .iter()
+        .map(|record| match record {
+            LedgerRecord::RequestSubmitted { inputs, .. } => inputs.as_deref(),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(names, [Some("aq-0123456789abcdefghij"), None]);
+
+    for record in &records {
+        ledger.append(record).unwrap();
+    }
+    let written = fs::read_to_string(state.join(LEDGER)).unwrap();
+    let parsed = |line: &str| serde_json::from_str::<serde_json::Value>(line).unwrap();
+    let appended: Vec<_> = written.lines().skip(2).map(parsed).collect();
+    assert_eq!(appended, [parsed(&with_name), parsed(&bare)]);
+}
+
+#[test]
 fn unterminated_records_are_removed_even_when_the_json_is_complete() {
     for tail in [
         &b"{\"v\":"[..],

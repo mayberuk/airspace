@@ -89,6 +89,11 @@ impl FdStore {
         self.capacity
     }
 
+    /// The program that confirms a stored file, when `PATH` does not have it.
+    pub fn missing_tool(&self) -> Option<&'static str> {
+        self.tool.is_none().then_some("systemd-analyze")
+    }
+
     /// Succeeds only once systemd lists `name` with `inode`.
     pub fn store(&self, name: &str, fd: BorrowedFd<'_>, inode: u64) -> Result<(), StoreFdError> {
         check_name(name)?;

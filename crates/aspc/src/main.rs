@@ -3,6 +3,7 @@
 mod cli;
 mod client;
 mod control_cmd;
+mod follow;
 mod hook;
 mod import_cmd;
 mod interrupt;
@@ -45,7 +46,11 @@ use output::{print_following, print_out};
 
 use crate::cli::{Cli, Command as Verb, GateArgs, GuardArg, HookCommand, PrintLogs, RunArgs};
 use crate::client::{Conn, Connect, Recovery};
+use crate::follow::Follower;
 use crate::local::{Backend, LocalEvents, Paths};
+
+/// How long to go on printing when the client gives up on a run that may still be writing.
+const LOST_DRAIN: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub struct Failure {
@@ -76,6 +81,8 @@ pub struct Ctx {
     pub cwd: PathBuf,
     pub out_level: Level,
     pub err_level: Level,
+    /// `--rejoin-for`: how long to go on looking for a daemon that went away.
+    pub rejoin_for: Option<Duration>,
 }
 
 fn env_var(name: &str) -> Option<OsString> {
@@ -222,7 +229,15 @@ fn main() {
         _ => None,
     };
     let submitting = submission.is_some();
+    let rejoin_for = match &cli.command {
+        Verb::Run(args) => args.rejoin.rejoin_for,
+        Verb::Gate(args) => args.rejoin.rejoin_for,
+        Verb::Repro(args) => args.rejoin.rejoin_for,
+        Verb::Attach(args) => args.rejoin.rejoin_for,
+        _ => None,
+    };
     let ctx = Ctx {
+        rejoin_for,
         json: cli.json,
         no_local: cli.no_local || submission.is_some_and(Option::is_some),
         socket: client::socket_path(cli.socket.as_deref(), env_var),
@@ -364,7 +379,12 @@ pub enum Stream<'a> {
         grace: Duration,
         recovery: Recovery,
         stdio: Option<StdHandles>,
+        /// Set instead of `stdio` when the daemon hands over the output files.
+        follower: Option<Box<Follower>>,
         fingerprint: Option<String>,
+        /// The attach the caller asked for; `None` when this client submitted the request.
+        attach: Option<Box<Request>>,
+        options: Box<RequestOptions>,
     },
     Local(LocalEvents<'a>),
 }
@@ -375,10 +395,14 @@ impl Stream<'_> {
         conn: Conn,
         stdio: Option<StdHandles>,
         fingerprint: Option<String>,
+        follower: Option<Box<Follower>>,
+        attach: Option<Request>,
+        options: RequestOptions,
     ) -> Self {
-        let grace = ctx
-            .config()
-            .map_or(Duration::from_secs(30), |config| config.queue.client_grace);
+        let grace = ctx.rejoin_for.unwrap_or_else(|| {
+            ctx.config()
+                .map_or(Duration::from_secs(30), |config| config.queue.client_grace)
+        });
         Self::Daemon {
             conn: Box::new(conn),
             socket: ctx.socket.clone(),
@@ -386,6 +410,20 @@ impl Stream<'_> {
             recovery: Recovery::new(grace),
             fingerprint,
             stdio,
+            follower,
+            attach: attach.map(Box::new),
+            options: Box::new(options),
+        }
+    }
+
+    /// Prints what the followed log holds now, giving up after `limit`.
+    fn drain_output(&mut self, limit: Option<Duration>) {
+        if let Self::Daemon {
+            follower: Some(follower),
+            ..
+        } = self
+        {
+            follower.drain(limit);
         }
     }
 
@@ -398,9 +436,43 @@ impl Stream<'_> {
                 recovery,
                 fingerprint,
                 stdio,
+                follower,
+                attach,
+                options,
                 ..
             } => {
-                if let Ok(Some(message)) = conn.recv() {
+                loop {
+                    let received = match follower {
+                        Some(follower) => follower.receive(conn),
+                        None => conn.recv(),
+                    };
+                    let Ok(Some(message)) = received else { break };
+                    if let Message::Response(response) = &message {
+                        if let Some(follower) = follower
+                            && follow_event(follower, conn, response)?
+                        {
+                            recovery.progressed();
+                            continue;
+                        }
+                        if stdio.is_some()
+                            && !conn.accepted()
+                            && let Some(request) = attach
+                            && let Some(again) = client::attach_without_stdio(
+                                response,
+                                request,
+                                socket,
+                                Instant::now() + client::HELLO_TIMEOUT,
+                                &mut client::sleep,
+                            )
+                        {
+                            *stdio = None;
+                            match again {
+                                Ok(again) => **conn = again,
+                                Err(_) => break,
+                            }
+                            continue;
+                        }
+                    }
                     if !matches!(message, Message::Response(Response::Accepted { .. })) {
                         recovery.progressed();
                     }
@@ -420,18 +492,28 @@ impl Stream<'_> {
                         ));
                     }
                 };
-                eprintln!(
-                    "aspc: {} lost the daemon; reattaching",
-                    id.unwrap_or("submission")
-                );
-                client::recover(
+                let name = id.unwrap_or("submission");
+                eprintln!("aspc: {name} lost the daemon; reattaching");
+                let mut idle = |socket: Option<BorrowedFd<'_>>, until| match follower {
+                    Some(follower) => follower.idle(socket, until),
+                    None => client::sleep(socket, until),
+                };
+                let reply = client::recover(
                     conn,
                     socket,
-                    request,
+                    &request,
                     recovery,
-                    stdio.as_ref().map(StdHandles::fds),
-                )
-                .map(Some)
+                    client::Rejoin {
+                        stdio: stdio.as_ref().map(StdHandles::fds),
+                        options: (**options).clone(),
+                        unknown_is_final: attach.is_some() && id.is_none(),
+                        idle: &mut idle,
+                    },
+                )?;
+                if !matches!(&reply, Message::Response(Response::Error { .. })) {
+                    eprintln!("aspc: {name} reattached");
+                }
+                Ok(Some(reply))
             }
         }
     }
@@ -469,7 +551,14 @@ impl Stream<'_> {
                         Failure::new(ExitCode::OutcomeUnknown, "missing submission fingerprint")
                     })?,
                 };
-                client::recover(conn, socket, request, &mut Recovery::new(*grace), None).map(Some)
+                let rejoin = client::Rejoin {
+                    stdio: None,
+                    options: RequestOptions::default(),
+                    unknown_is_final: false,
+                    idle: &mut client::sleep,
+                };
+                client::recover(conn, socket, &request, &mut Recovery::new(*grace), rejoin)
+                    .map(Some)
             }
         }
     }
@@ -585,7 +674,7 @@ fn follow(
                     ExitCode::SubmissionConflict
                     | ExitCode::OutcomeUnknown
                     | ExitCode::ResultTruncated => return Err(failure),
-                    ExitCode::UnknownId | ExitCode::Internal if observer && token.is_some() => {
+                    ExitCode::Internal if observer && token.is_some() => {
                         return Err(Failure::new(ExitCode::OutcomeUnknown, message));
                     }
                     _ => interrupt::check()?,
@@ -617,6 +706,7 @@ fn follow(
                     wall_ms,
                     peak_bytes,
                 };
+                stream.drain_output(None);
                 return finish_run(&result, options.report.as_deref());
             }
             event => {
@@ -1149,6 +1239,34 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
     follow_daemon(ctx, conn, request, &options, Some(StdHandles::new()))
 }
 
+/// Takes the events that are about a followed run's files; false for any other.
+fn follow_event(
+    follower: &mut Follower,
+    conn: &mut Conn,
+    response: &Response,
+) -> Result<bool, Failure> {
+    match response {
+        Response::Output { input, .. } => {
+            let mut fds = conn
+                .take_fds(2 + usize::from(*input))
+                .unwrap_or_default()
+                .into_iter();
+            let (Some(log), Some(index)) = (fds.next(), fds.next()) else {
+                return Err(Failure::new(
+                    ExitCode::OutcomeUnknown,
+                    "the daemon named output files and sent none",
+                ));
+            };
+            follower.attach(log, index, fds.next())?;
+        }
+        Response::OutputLost { job, .. } => {
+            follower.incomplete(&format!("job {job} could not store all of it"));
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 fn follow_daemon(
     ctx: &Ctx,
     mut conn: Conn,
@@ -1167,8 +1285,22 @@ fn follow_daemon(
         _ => request.submission_token().map(str::to_owned),
     };
     request.validate().map_err(Failure::usage)?;
-    let beside = caller_options(&conn, &request);
+    let mut beside = caller_options(&conn, &request);
+    // Only a run or an attach comes with descriptors, and only those have output to follow.
+    let follower = (stdio.is_some() && conn.supports("follow")).then(Box::<Follower>::default);
+    let stdio = stdio.filter(|_| follower.is_none());
+    beside.follow = follower.is_some();
+    beside.rejoin_ms = ctx
+        .rejoin_for
+        .filter(|_| conn.supports("rejoin_ms"))
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok());
     let fingerprint = request.fingerprint_with(&beside);
+    let attach = observer.then(|| request.clone());
+    let rejoin = RequestOptions {
+        follow: beside.follow,
+        rejoin_ms: beside.rejoin_ms,
+        ..RequestOptions::default()
+    };
     interrupt::check()?;
     let sent = match &stdio {
         Some(handles) => conn.send_with_stdio(&Message::Request(request), handles.fds()),
@@ -1176,8 +1308,11 @@ fn follow_daemon(
     };
     let result = match sent {
         Ok(()) => {
-            let mut stream = Stream::daemon(ctx, conn, stdio, fingerprint);
-            follow(ctx, &mut stream, options, observer, token.as_deref())
+            let mut stream =
+                Stream::daemon(ctx, conn, stdio, fingerprint, follower, attach, rejoin);
+            let result = follow(ctx, &mut stream, options, observer, token.as_deref());
+            stream.drain_output(Some(LOST_DRAIN));
+            result
         }
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             Err(Failure::usage(error.to_string()))

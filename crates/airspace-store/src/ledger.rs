@@ -67,6 +67,9 @@ pub enum LedgerRecord {
         /// How long the request waits for its client to come back, when the client chose that.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rejoin_ms: Option<u64>,
+        /// The name under which the launch inputs are held outside the state folder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inputs: Option<String>,
     },
     JobQueued {
         ts: Timestamp,

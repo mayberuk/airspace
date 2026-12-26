@@ -487,6 +487,86 @@ fn cancellation(listener: &UnixListener, submitted: &Request, id: &str) {
     write_line(&mut stream, &Message::Response(response)).unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_signal_while_following_cancels_once_and_prints_the_whole_log() {
+    use std::io::{BufRead as _, IoSlice, Read as _, Write as _};
+    use std::mem::MaybeUninit;
+    use std::os::fd::AsFd as _;
+
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    // Several pipes' worth, so most of it can only be printed after the signal.
+    let printed = (0..20_000)
+        .map(|line| format!("line {line}\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    fs::write(path.join("log"), &printed).unwrap();
+    let mut record = [0; 16];
+    record[..4].copy_from_slice(&1_u32.to_le_bytes());
+    record[8..].copy_from_slice(&(printed.len() as u64).to_le_bytes());
+    fs::write(path.join("index"), record).unwrap();
+    let log = fs::File::open(path.join("log")).unwrap();
+    let index = fs::File::open(path.join("index")).unwrap();
+
+    let socket = UnixListener::bind(path.join("sock")).unwrap();
+    let mut child = launch(path, &["run", "--", "true"]);
+    let (mut stream, _) = socket.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let mut hello = serde_json::to_value(airspace_proto::server_hello(
+        1,
+        env!("CARGO_PKG_VERSION"),
+        1,
+    ))
+    .unwrap();
+    hello["server"] = serde_json::json!({"options": ["follow"]});
+    writeln!(stream, "{hello}").unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(request["options"]["follow"], true);
+    let submitted: Request = serde_json::from_value(request["request"].clone()).unwrap();
+    writeln!(
+        stream,
+        r#"{{"type":"accepted","id":"r-owner","state":"running","run":true}}"#
+    )
+    .unwrap();
+    let output = b"{\"type\":\"output\",\"id\":\"r-owner\",\"job\":\"j-1\",\"input\":false}\n";
+    let fds = [log.as_fd(), index.as_fd()];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
+    rustix::net::sendmsg(
+        &stream,
+        &[IoSlice::new(output)],
+        &mut control,
+        SendFlags::empty(),
+    )
+    .unwrap();
+
+    let mut stdout = child.stdout.take().unwrap();
+    let mut first = [0; 1];
+    stdout.read_exact(&mut first).unwrap();
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    cancellation(&socket, &submitted, "r-owner");
+    let mut rest = Vec::new();
+    stdout.read_to_end(&mut rest).unwrap();
+    wait(&mut child, Signal::TERM);
+    assert_eq!([first.to_vec(), rest].concat(), printed.as_bytes());
+    socket.set_nonblocking(true).unwrap();
+    assert_eq!(
+        socket.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 #[test]
 fn lost_acceptance_still_cancels_the_submission_token() {
     for (verb, id) in [("run", "r-owner"), ("gate", "g-owner")] {

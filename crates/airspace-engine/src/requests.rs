@@ -321,6 +321,7 @@ impl Engine {
             }
         }
         let id = explicit.unwrap_or_else(|| self.request_id(RequestKind::Run));
+        let inputs = self.keep_inputs(&request, options, None, &options.caller_env)?;
         self.insert_request(
             id.clone(),
             request.fingerprint_with(options),
@@ -328,7 +329,9 @@ impl Engine {
             None,
             rejoin_ms,
             self.time.wall,
-        )?;
+            inputs.clone(),
+        )
+        .inspect_err(|_| self.discard_inputs(inputs.as_deref()))?;
         if let Some(stdio) = stdio {
             self.add_client(&id, None, Output::Waiting(stdio), None)?;
         }
@@ -359,6 +362,7 @@ impl Engine {
         };
         let reason = format!("the submission could not be recorded: {error}");
         self.abandon_request(&id, reason);
+        self.discard_inputs_of(&id);
         Err(EngineError::Internal(error.to_string()))
     }
 
@@ -514,8 +518,6 @@ impl Engine {
         };
         let seed = SplitMix64::new(fingerprint(id.as_str(), &[])).next_u64();
         let gate = self.build_gate(&id, &request, seed, self.time.wall, lint)?;
-        gate.manifest.write(&self.deps.state_dir)?;
-        self.save_gate_plan(&id, &gate)?;
         let original = match &request {
             Request::SubmitRepro { id, .. } => self
                 .root_request(&RequestId(id.clone()))
@@ -524,14 +526,23 @@ impl Engine {
             _ => None,
         };
         let caller_env = original.unwrap_or(&options.caller_env).clone();
-        self.insert_request(
-            id.clone(),
-            request.fingerprint_with(options),
-            request,
-            Some(gate),
-            rejoin_ms,
-            self.time.wall,
-        )?;
+        let inputs = self.keep_inputs(&request, options, Some(&gate), &caller_env)?;
+        gate.manifest
+            .write(&self.deps.state_dir)
+            .map_err(EngineError::from)
+            .and_then(|()| self.save_gate_plan(&id, &gate))
+            .and_then(|()| {
+                self.insert_request(
+                    id.clone(),
+                    request.fingerprint_with(options),
+                    request,
+                    Some(gate),
+                    rejoin_ms,
+                    self.time.wall,
+                    inputs.clone(),
+                )
+            })
+            .inspect_err(|_| self.discard_inputs(inputs.as_deref()))?;
         if let Some(state) = self.requests.get_mut(&id) {
             state.caller_env = caller_env;
         }
@@ -561,6 +572,7 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert_request(
         &mut self,
         id: RequestId,
@@ -569,6 +581,7 @@ impl Engine {
         gate: Option<Gate>,
         rejoin_ms: Option<u64>,
         submitted: Timestamp,
+        inputs: Option<String>,
     ) -> Result<(), EngineError> {
         let (fail_fast, deadline) = match &request {
             Request::SubmitRun { fail_fast, .. } => (*fail_fast, None),
@@ -590,7 +603,11 @@ impl Engine {
             request: Box::new(request.clone()),
             fingerprint: fingerprint.clone(),
             rejoin_ms,
+            inputs: inputs.clone(),
         })?;
+        if let Some(name) = inputs {
+            self.keeping.record(id.clone(), name);
+        }
         if let Some(gate) = &gate {
             self.recent_repos
                 .insert(gate.repo.to_string_lossy().into_owned(), submitted);
@@ -784,7 +801,7 @@ impl Engine {
         })
     }
 
-    fn root_request(&self, id: &RequestId) -> Option<&RequestState> {
+    pub(crate) fn root_request(&self, id: &RequestId) -> Option<&RequestState> {
         let mut state = self.requests.get(id)?;
         while let Request::SubmitRepro { id, .. } = &state.request {
             state = self.requests.get(&RequestId(id.clone()))?;

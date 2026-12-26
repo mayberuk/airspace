@@ -42,7 +42,7 @@ run = 'echo seed=$AIRSPACE_SEED; echo units={units}; exit 3'
 units = ['t/*.sh']
 shards = 2
 [steps.slow]
-run = 'sleep 1; exit 3'
+run = 'echo before; sleep 1; echo after >&2; exit 3'
 [gates]
 otherg = ['other']
 holdg = ['hold']
@@ -50,9 +50,10 @@ failg = ['fail']
 slowg = ['slow']
 ";
 
-const STATUS_KEYS: [&str; 19] = [
+const STATUS_KEYS: [&str; 20] = [
     "conflicts",
     "enforcement",
+    "facts",
     "free_threads",
     "gates",
     "holds",
@@ -1159,6 +1160,10 @@ fn attach_reports_the_real_exit_status_of_a_shard_that_outlived_a_killed_daemon(
     assert_eq!(shard["outcome"].text(), "failed");
     assert_eq!(shard["exit_code"].uint(), Some(3));
     assert_eq!(shard["attempts"].uint(), Some(1));
+    assert_eq!(
+        fs::read_to_string(shard["log"].text()).unwrap(),
+        "before\nafter\n"
+    );
     let _ = follower.exit_code();
 }
 

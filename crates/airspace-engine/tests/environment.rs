@@ -6,10 +6,11 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use airspace_engine::{CallerKind, Engine, EngineDeps};
+use airspace_engine::{CallerKind, Engine, EngineDeps, InputError, InputStore};
+use airspace_host::ProtectedFile;
 use airspace_host::fake::FakeSpawn;
 use airspace_model::{IdSource, JobId, JobKind, RequestId, RequestKind};
 use airspace_proto::{Guard, Message, Outcome, Request, RequestOptions, Response};
@@ -63,11 +64,49 @@ fn run_environment_reaches_only_the_child() {
     check_files(&sim.state);
 }
 
+/// Holds launch inputs as the service manager would.
+#[derive(Default)]
+struct Held(Mutex<BTreeMap<String, Arc<ProtectedFile>>>);
+
+impl InputStore for Held {
+    fn put(&self, name: &str, file: ProtectedFile) -> Result<(), InputError> {
+        let taken = self.0.lock().unwrap().insert(name.into(), Arc::new(file));
+        assert!(taken.is_none(), "{name} put twice");
+        Ok(())
+    }
+
+    fn get(&self, name: &str) -> Option<Arc<ProtectedFile>> {
+        self.0.lock().unwrap().get(name).cloned()
+    }
+
+    fn release(&self, name: &str) {
+        assert!(self.0.lock().unwrap().remove(name).is_some(), "{name}");
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.0.lock().unwrap().keys().cloned().collect()
+    }
+}
+
 #[test]
 fn gate_and_repro_keep_inputs_only_in_memory() {
+    for protected in [false, true] {
+        gate_and_repro(protected);
+    }
+}
+
+fn gate_and_repro(protected: bool) {
     let sim = Sim::new("", None);
+    let store = Arc::new(Held::default());
+    let open = || {
+        if protected {
+            Engine::open_with_inputs(sim.deps(), store.clone()).unwrap()
+        } else {
+            sim.open()
+        }
+    };
     sim.declaration("version = 1\n[steps.unit]\nrun = 'true'\nenv = { EXTRA = 'private-template-331' }\n[gates]\ndefault = ['unit']\n");
-    let mut engine = sim.open();
+    let mut engine = open();
     let mut request = sim.gate(Guard::Off);
     let Request::SubmitGate { env, .. } = &mut request else {
         unreachable!()
@@ -90,6 +129,7 @@ fn gate_and_repro_keep_inputs_only_in_memory() {
             engine.submit_repro(repro.clone()).unwrap()
         };
         let events = engine.attach(current, None).unwrap();
+        assert_eq!(store.names().len(), usize::from(protected));
         sim.tick(&mut engine, 1);
         let spawn = sim.spawner.spawns().pop().unwrap();
         for (key, value) in VARIABLES {
@@ -99,10 +139,11 @@ fn gate_and_repro_keep_inputs_only_in_memory() {
         sim.finish(spawn.pid, 0);
         sim.tick(&mut engine, 1);
         assert_eq!(outcome(&events), (Outcome::Passed, 0));
+        assert_eq!(store.names(), Vec::<String>::new());
         check_files(&sim.state);
     }
     drop(engine);
-    let error = sim.open().submit_repro(repro).unwrap_err().to_string();
+    let error = open().submit_repro(repro).unwrap_err().to_string();
     assert!(
         error.contains("environment") && error.contains("resubmit"),
         "{error}"
@@ -264,6 +305,7 @@ fn rotated_and_archived_ledgers_omit_nested_environments() {
         fingerprint: request.submission_fingerprint(),
         request: Box::new(request),
         rejoin_ms: None,
+        inputs: Some("aq-rotatedentry00000000".into()),
     };
     let (mut ledger, _) = airspace_store::Ledger::open(&sim.state).unwrap();
     ledger.append(&row).unwrap();

@@ -18,6 +18,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::enforce::Enforcement;
 use crate::exec::{HookProcess, Job, RecordedExits, Running, StopReason, stated_limit_size};
+use crate::inputs::{InputStore, Keeping};
 use crate::reconcile::{WAIT_LOG, load_waits};
 use crate::requests::RequestState;
 use crate::sampler::Sampler;
@@ -58,6 +59,7 @@ pub struct Engine {
     pub(crate) reconciling_until: u64,
     pub(crate) replaying: bool,
     pub(crate) last_client: u64,
+    pub(crate) keeping: Keeping,
     _lock: StateDirLock,
 }
 
@@ -152,7 +154,22 @@ pub(crate) fn add_ms(ts: Timestamp, ms: u64) -> Option<Timestamp> {
 }
 
 impl Engine {
-    pub fn open(mut deps: EngineDeps) -> Result<Self, EngineError> {
+    pub fn open(deps: EngineDeps) -> Result<Self, EngineError> {
+        Self::open_keeping(deps, None)
+    }
+
+    /// Like [`Self::open`], but holds what queued work needs to launch in `inputs`, too.
+    pub fn open_with_inputs(
+        deps: EngineDeps,
+        inputs: Arc<dyn InputStore>,
+    ) -> Result<Self, EngineError> {
+        Self::open_keeping(deps, Some(inputs))
+    }
+
+    fn open_keeping(
+        mut deps: EngineDeps,
+        inputs: Option<Arc<dyn InputStore>>,
+    ) -> Result<Self, EngineError> {
         deps.spawner = Arc::new(RecordedExits(deps.spawner));
         if deps.in_process {
             refuse_claimed(&deps.state_dir)?;
@@ -178,6 +195,7 @@ impl Engine {
         let mut waits = BTreeMap::new();
         // The append writer truncates an incomplete final row on open.
         let corrupt_wait_lines = load_waits(&deps.state_dir, &mut waits)?;
+        let keeping = Keeping::new(inputs, deps.in_process);
         let mut engine = Self {
             waits_log: AppendLog::open(&deps.state_dir, WAIT_LOG, rotate)?,
             decisions_log: AppendLog::open(&deps.state_dir, "decisions.jsonl", rotate)?,
@@ -216,10 +234,12 @@ impl Engine {
             reconciling_until: 0,
             replaying: false,
             last_client: 0,
+            keeping,
             _lock: lock,
         };
         engine.reconcile(records, &unreadable_runs)?;
         engine.quarantine_legacy_hooks();
+        engine.reclaim_inputs();
         engine.expire_controls()?;
         engine.recheck_enforcement();
         engine.append(LedgerRecord::DaemonStarted {
@@ -240,6 +260,7 @@ impl Engine {
         self.expire_controls()?;
         self.poll_jobs()?;
         self.poll_relays()?;
+        self.note_setups();
         self.poll_hooks()?;
         self.collect_retired_leaves();
         self.dispose_orphans()?;
@@ -254,7 +275,9 @@ impl Engine {
         }
         self.maybe_stop()?;
         self.admit()?;
-        self.record_utilisation()
+        self.record_utilisation()?;
+        self.release_inputs();
+        Ok(())
     }
 
     pub fn run_loop(&mut self, stop: &AtomicBool) -> Result<(), EngineError> {

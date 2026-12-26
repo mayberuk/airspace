@@ -901,6 +901,7 @@ fn exit_codes_match_the_contract() {
         ("lint_unknown", 70),
         ("resource_interrupted", 71),
         ("queued", 75),
+        ("inputs_full", 75),
         ("preempted", 76),
         ("version_skew", 78),
         ("deadline", 124),
@@ -1368,6 +1369,25 @@ fn status_facts_carry_the_full_counts_and_who_holds() {
     let mut again = serde_json::to_value(facts).unwrap();
     again["notes"] = json!([]);
     assert_eq!(again, sent);
+}
+
+#[test]
+fn status_facts_say_whether_queued_work_survives_a_restart() {
+    for sent in [
+        json!({"queued_survives_restart":{"ok":true}}),
+        json!({"queued_survives_restart":{"ok":false,"reason":"no store"}}),
+    ] {
+        let facts: airspace_proto::StatusFacts = serde_json::from_value(sent.clone()).unwrap();
+        let survives = facts.queued_survives_restart.clone().unwrap();
+        assert_eq!(survives.ok, sent["queued_survives_restart"]["ok"] == true);
+        assert_eq!(
+            survives.reason.as_deref(),
+            sent["queued_survives_restart"]["reason"].as_str()
+        );
+        assert_eq!(serde_json::to_value(facts).unwrap(), sent);
+    }
+    let older: airspace_proto::StatusFacts = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(older.queued_survives_restart, None);
 }
 
 #[test]

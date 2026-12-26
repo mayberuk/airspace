@@ -1,8 +1,8 @@
-use std::path::Path;
-
 #[test]
 fn cli_cases() {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("aspc-cli-cmd");
+    // Not under the target folder: a deep checkout puts a socket there past the path limit.
+    let short = tempfile::tempdir().unwrap();
+    let root = short.path().join("aspc-cli-cmd");
     let path = |name: &str| root.join(name).to_string_lossy().into_owned();
     trycmd::TestCases::new()
         .register_bin("aspc", trycmd::cargo::cargo_bin!("aspc"))
@@ -101,6 +101,14 @@ mod fake_daemon {
                 "submission_tokens": true, "submission_fingerprints": true,
                 "server_version": env!("CARGO_PKG_VERSION"), "pid": 4242,
                 "server": {"options": ["caller_env"]}}));
+        }
+
+        pub fn hello_listing_follow(&mut self) {
+            self.line();
+            self.send(&json!({"type": "hello", "proto": 1, "min_proto": 1,
+                "submission_tokens": true, "submission_fingerprints": true,
+                "server_version": env!("CARGO_PKG_VERSION"), "pid": 4242,
+                "server": {"options": ["follow", "rejoin_ms"]}}));
         }
 
         /// Completes the hello exchange and returns the single request that follows it.
@@ -557,17 +565,25 @@ fn gate_reattaches_when_the_daemon_drops_mid_request() {
     let (tx, rx) = std::sync::mpsc::channel();
     let daemon = Daemon::start(vec![
         script(move |peer| {
-            let (request, _) = peer.request();
-            let submitted: airspace_proto::Request = serde_json::from_value(request).unwrap();
-            tx.send(json!({
-                "type": "attach_submission", "submission_token": submitted.submission_token(),
-                "fingerprint": submitted.submission_fingerprint()
-            }))
+            peer.hello_listing_follow();
+            let (request, fds) = peer.line();
+            // A gate has no output of its own to follow, and the rejoin time goes with it.
+            assert_eq!(request["options"], json!({"rejoin_ms": 1_200_000}));
+            assert!(fds.is_empty());
+            let submitted: airspace_proto::Request =
+                serde_json::from_value(request["request"].clone()).unwrap();
+            tx.send(
+                json!({"type": "with_options", "options": {"rejoin_ms": 1_200_000},
+                "request": {"type": "attach_submission",
+                    "submission_token": submitted.submission_token(),
+                    "fingerprint": submitted.submission_fingerprint()}}),
+            )
             .unwrap();
             peer.send(&json!({"type": "accepted", "id": "g-9", "state": "queued"}));
         }),
         script(move |peer| {
-            let (request, _) = peer.request();
+            peer.hello_listing_follow();
+            let (request, _) = peer.line();
             assert_eq!(request, rx.recv().unwrap());
             peer.send(&json!({"type": "accepted", "id": "g-9", "state": "running"}));
             peer.send(&json!({"type": "gate_finished", "id": "g-9",
@@ -575,10 +591,14 @@ fn gate_reattaches_when_the_daemon_drops_mid_request() {
         }),
     ]);
     let repo = repo_with(&daemon, DECLARATION);
-    let output = daemon.command(&repo, &["gate"]).output().unwrap();
+    let output = daemon
+        .command(&repo, &["gate", "--rejoin-for", "20m"])
+        .output()
+        .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(
-        stderr(&output).contains("g-9 lost the daemon; reattaching"),
+        stderr(&output).contains("g-9 lost the daemon; reattaching")
+            && stderr(&output).contains("g-9 reattached"),
         "{}",
         stderr(&output)
     );
@@ -813,6 +833,26 @@ fn attach_to_a_run_hands_over_stdio() {
     let output = daemon.aspc(&["attach", "r-5"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), "replayed\n");
+}
+
+#[test]
+fn attach_to_a_daemon_that_can_be_followed_sends_the_rejoin_time_and_no_descriptors() {
+    let daemon = Daemon::start(vec![script(|peer| {
+        peer.hello_listing_follow();
+        let (request, fds) = peer.line();
+        assert_eq!(
+            request,
+            json!({"type": "with_options", "options": {"follow": true, "rejoin_ms": 90_000},
+                "request": {"type": "attach", "id": "r-5"}})
+        );
+        assert!(fds.is_empty());
+        peer.send(
+            &json!({"type": "run_finished", "id": "r-5", "outcome": "passed",
+            "exit_code": 0, "waited_ms": 0, "wall_ms": 0, "peak_bytes": 0}),
+        );
+    })]);
+    let output = daemon.aspc(&["attach", "--rejoin-for", "90s", "r-5"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
 }
 
 #[test]

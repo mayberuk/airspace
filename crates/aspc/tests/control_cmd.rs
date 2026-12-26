@@ -653,9 +653,12 @@ fn submission_token_attach_leaves_run_stdout_to_the_command() {
     ]);
     assert_eq!(run.status.code(), Some(75), "{run:?}");
     applied(&fixture.aspc(&["release", "starts"]), "starts released");
-    let output = fixture.aspc(&["attach", "--json", "--submission-token", "output"]);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), "payload");
+    // The second attach starts after the job has ended and still reads its log from the start.
+    for _ in 0..2 {
+        let output = fixture.aspc(&["attach", "--json", "--submission-token", "output"]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "payload");
+    }
 }
 
 #[test]

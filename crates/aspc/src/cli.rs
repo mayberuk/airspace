@@ -1,5 +1,7 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
+use airspace_model::parse_duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 const REASON_HELP: &str = "Why, shown to whoever finds the change (1 to 200 characters)";
@@ -124,6 +126,22 @@ pub enum StateCommand {
 }
 
 #[derive(Debug, Args)]
+pub struct RejoinArgs {
+    /// How long to look for a daemon that went away, from 1s to 30m
+    #[arg(long, value_name = "DURATION", value_parser = rejoin_duration)]
+    pub rejoin_for: Option<Duration>,
+}
+
+fn rejoin_duration(text: &str) -> Result<Duration, String> {
+    let duration = parse_duration(text).map_err(|error| error.to_string())?;
+    let allowed = Duration::from_secs(1)..=Duration::from_secs(30 * 60);
+    if !allowed.contains(&duration) {
+        return Err("the rejoin time is from 1s to 30m".into());
+    }
+    Ok(duration)
+}
+
+#[derive(Debug, Args)]
 pub struct SubmissionArgs {
     #[arg(
         long = "submission-token",
@@ -135,6 +153,8 @@ pub struct SubmissionArgs {
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
+    #[command(flatten)]
+    pub rejoin: RejoinArgs,
     #[command(flatten)]
     pub submission: SubmissionArgs,
     /// Threads as N or A..B.
@@ -180,6 +200,8 @@ pub enum PrintLogs {
 #[derive(Debug, Args)]
 pub struct GateArgs {
     #[command(flatten)]
+    pub rejoin: RejoinArgs,
+    #[command(flatten)]
     pub submission: SubmissionArgs,
     pub name: Option<String>,
     #[arg(long, value_name = "DIR")]
@@ -213,6 +235,8 @@ pub struct GateArgs {
 
 #[derive(Debug, Args)]
 pub struct AttachArgs {
+    #[command(flatten)]
+    pub rejoin: RejoinArgs,
     #[arg(
         required_unless_present = "submission_token",
         conflicts_with = "submission_token"
@@ -385,6 +409,8 @@ pub enum DashboardCommand {
 
 #[derive(Debug, Args)]
 pub struct ReproArgs {
+    #[command(flatten)]
+    pub rejoin: RejoinArgs,
     #[command(flatten)]
     pub submission: SubmissionArgs,
     pub id: String,

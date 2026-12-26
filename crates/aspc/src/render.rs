@@ -804,6 +804,13 @@ pub fn doctor(ctx: &Ctx) -> Done {
                 paint(&item.detail, Role::Label, ctx.out_level)
             ))?;
         }
+        let lost = checks
+            .iter()
+            .filter(|item| item.name == "queued_survives_restart")
+            .find_map(|item| item.detail.strip_prefix("no: "));
+        if let Some(reason) = lost {
+            print_out(&format!("queued work will not survive a restart: {reason}"))?;
+        }
     }
     Ok(if failed {
         ExitCode::DoctorFailed

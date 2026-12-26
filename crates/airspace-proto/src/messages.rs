@@ -913,6 +913,15 @@ pub struct StatusFacts {
     pub totals: Option<StatusTotals>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<HeldBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_survives_restart: Option<QueuedSurvivesRestart>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QueuedSurvivesRestart {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
