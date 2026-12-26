@@ -180,9 +180,6 @@ fn run(flags: Flags, passed: Vec<(String, OwnedFd)>) -> Result<(), Failure> {
         zone: TimeZone::system(),
         hosts: dashboard.hosts.clone(),
     };
-    web.check_hosts().map_err(|error| {
-        Failure::new(EXIT_CONFIG, format!("{}: {error}", config_path.display()))
-    })?;
     let deps = EngineDeps {
         state_dir,
         config_path,

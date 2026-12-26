@@ -954,6 +954,11 @@ impl Engine {
         job.ready_at = None;
         self.scheduler.remove(id);
         if let Some(shard) = shard {
+            let gate = self.requests.get_mut(&request).unwrap().gate.as_mut();
+            let gate = gate.unwrap();
+            if gate.ran_beside.contains(&shard) {
+                gate.run.mark_overlapped(shard);
+            }
             let result = match (outcome, reason) {
                 (Outcome::Passed, _) => ShardOutcome::Passed,
                 (Outcome::Preempted, _) => ShardOutcome::Stopped,
@@ -1086,6 +1091,8 @@ struct StoredGate {
     #[serde(default)]
     lint_complete: bool,
     max_requeues: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ran_beside: Vec<u32>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1275,6 +1282,7 @@ impl Engine {
             lint_failed: gate.lint_failed,
             lint_complete: gate.lint_complete,
             max_requeues: gate.max_requeues,
+            ran_beside: gate.ran_beside.iter().map(|shard| shard.0).collect(),
         };
         if gate.closed_to_older {
             plan.declaration = Some(CLOSED_TO_OLDER.into());
@@ -1337,6 +1345,11 @@ impl Engine {
             prove,
             max_requeues: plan.max_requeues,
             closed_to_older,
+            ran_beside: plan
+                .ran_beside
+                .into_iter()
+                .map(airspace_gate::ShardId)
+                .collect(),
         }))
     }
 }

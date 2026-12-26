@@ -563,6 +563,79 @@ fn a_timeout_is_still_a_timeout_after_a_restart_and_closes_the_plan_before_the_n
     assert_eq!(commands, ["after", "first", WHOLE]);
 }
 
+/// `after` is queued only because the proposal excused `unit`, so a daemon that works the gate out
+/// again without it expects no `after` job and cannot place the recorded one.
+#[test]
+fn a_step_behind_an_excused_one_is_still_there_after_a_restart() {
+    const NEEDS_UNIT: &str = "version = 1\n[steps.unit]\nrun = 'test {units}'\n\
+         units = ['c.case']\nshards = 1\n[steps.after]\nneeds = ['unit']\nrun = 'after'\n\
+         [gates]\ndefault = ['unit', 'after']\n";
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum After {
+        Queued,
+        Running,
+        Finished,
+    }
+    for guard in [Guard::Write, Guard::Report] {
+        for stopped_at in [After::Queued, After::Running, After::Finished] {
+            let context = format!("{guard:?}, `after` {stopped_at:?}");
+            let world = World::new(NEEDS_UNIT, true);
+            let (mut engine, _) = world.submit(guard);
+            let shard = world.sim.spawner.running()[0];
+            world.sim.start_beside(&mut engine);
+            world.sim.finish(shard, 1);
+            world.sim.tick(&mut engine, 1);
+            let spawned = |command: &str| {
+                let spawns = world.sim.spawner.spawns();
+                let spawn = spawns.iter().rfind(|spawn| spawn.command == command);
+                spawn.map(|spawn| spawn.pid)
+            };
+            let alone = spawned(C).unwrap();
+            assert_ne!(alone, shard, "{context}");
+            if stopped_at == After::Queued {
+                let hold = Request::HoldStarts {
+                    for_ms: None,
+                    until: None,
+                };
+                control(&mut engine, hold);
+            }
+            world.sim.finish(alone, 0);
+            world.sim.tick(&mut engine, 1);
+            let started = spawned("after").is_some();
+            assert_eq!(started, stopped_at != After::Queued, "{context}");
+            if stopped_at == After::Finished {
+                world.sim.finish(spawned("after").unwrap(), 0);
+                world.sim.tick(&mut engine, 1);
+            }
+            drop(engine);
+
+            let (mut engine, events) = world.reopen();
+            if stopped_at == After::Queued {
+                control(&mut engine, Request::ReleaseStarts {});
+                world.sim.tick(&mut engine, 1);
+            }
+            if stopped_at != After::Finished {
+                world.sim.finish(spawned("after").unwrap(), 0);
+                world.sim.tick(&mut engine, 1);
+            }
+            let result = finished_result(&events);
+            assert_eq!(result.outcome, Outcome::Passed, "{context}");
+            let proposals = result.serial_proposals.iter();
+            let proposed: Vec<_> = proposals.map(|item| item.unit.as_str()).collect();
+            assert_eq!(proposed, ["c.case"], "{context}");
+            let unit = vec![run("c.case", 1), run("c.case", 0)];
+            assert_eq!(
+                every_step(&result),
+                [
+                    ("unit".into(), Outcome::Passed, unit),
+                    ("after".into(), Outcome::Passed, vec![run("", 0)]),
+                ],
+                "{context}"
+            );
+        }
+    }
+}
+
 /// A plan with no `guard_reruns` is one that the release before parts existed has stored. That one
 /// ran each unit of a failed shard alone, and proposed every unit that then passed.
 #[test]

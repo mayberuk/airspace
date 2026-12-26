@@ -133,6 +133,8 @@ pub(crate) struct Gate {
     pub(crate) prove: Option<ProveRun>,
     /// The stored plan is one that an older version counts as unreadable.
     pub(crate) closed_to_older: bool,
+    /// The stored `GateRun::proposed_beside`, as overlap itself does not outlive the daemon.
+    pub(crate) ran_beside: BTreeSet<ShardId>,
 }
 
 pub(crate) struct ProveRun {
@@ -834,6 +836,7 @@ impl Engine {
             max_requeues,
             prove,
             closed_to_older: false,
+            ran_beside: BTreeSet::new(),
         })
     }
 
@@ -1125,6 +1128,7 @@ impl Engine {
         since: Time,
     ) -> Result<(), EngineError> {
         self.close_plan_to_older(id)?;
+        self.keep_proposals(id)?;
         let guard_work = shard.kind.is_guard_work();
         let (spec, uses) = self.shard_job(id, &shard);
         let retry_prior = self.raised_prior(id, shard.id);
@@ -1162,6 +1166,27 @@ impl Engine {
         if saved.is_err() {
             let gate = self.requests.get_mut(id).unwrap().gate.as_mut().unwrap();
             gate.closed_to_older = false;
+        }
+        saved
+    }
+
+    /// A proposal can excuse a step, so it has to be stored before any job that needs the step is
+    /// recorded: a later daemon that does not expect that job does not start.
+    fn keep_proposals(&mut self, id: &RequestId) -> Result<(), EngineError> {
+        let gate = self.requests.get_mut(id).unwrap().gate.as_mut().unwrap();
+        let proposed = gate.run.proposed_beside();
+        let new: Vec<ShardId> = proposed
+            .filter(|shard| !gate.ran_beside.contains(shard))
+            .collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        gate.ran_beside.extend(&new);
+        let gate = self.requests[id].gate.as_ref().unwrap();
+        let saved = self.save_gate_plan(id, gate);
+        if saved.is_err() {
+            let gate = self.requests.get_mut(id).unwrap().gate.as_mut().unwrap();
+            gate.ran_beside.retain(|shard| !new.contains(shard));
         }
         saved
     }
@@ -1779,6 +1804,7 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let gate = self.requests.get_mut(id).unwrap().gate.as_mut().unwrap();
         let followups = gate.run.on_shard_finished(shard, outcome);
+        self.keep_proposals(id)?;
         if let Some(outcome) = followups.finished {
             self.advance_gate(id, outcome)?;
         } else if !self.replaying {

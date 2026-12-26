@@ -114,6 +114,13 @@ fn profile_unknown_and_invalid_config_leave_controls_and_file_intact() {
             },
             "decl_invalid",
         ),
+        (
+            Request::ConfigSet {
+                key: "dashboard.hosts".into(),
+                value: "[\"https://dash.example\"]".into(),
+            },
+            "decl_invalid",
+        ),
     ] {
         assert_eq!(
             engine

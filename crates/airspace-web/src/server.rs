@@ -1,12 +1,13 @@
 use std::fmt;
 use std::io;
-use std::net::{Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use airspace_model::parse_dashboard_host;
 use rustix::io::Errno;
 use rustix::net::sockopt::set_socket_linger;
 
@@ -31,44 +32,17 @@ pub struct WebConfig {
 impl WebConfig {
     /// Refuses an entry of `hosts` that is not a host name or `host:port`.
     pub fn check_hosts(&self) -> Result<(), WebError> {
-        match self.hosts.iter().find(|entry| parse_host(entry).is_none()) {
+        let mut hosts = self.hosts.iter();
+        match hosts.find(|entry| parse_dashboard_host(entry).is_none()) {
             Some(entry) => Err(WebError::Host(entry.clone())),
             None => Ok(()),
         }
     }
 }
 
-fn parse_host(entry: &str) -> Option<(&str, Option<u16>)> {
-    let (name, port) = match entry.rsplit_once(':') {
-        Some((name, port)) if !port.ends_with(']') => (name, Some(port)),
-        _ => (entry, None),
-    };
-    let port = match port {
-        // `u16` parsing alone would take a leading `+`.
-        Some(port) if port.bytes().all(|byte| byte.is_ascii_digit()) => {
-            Some(port.parse().ok().filter(|&port| port != 0)?)
-        }
-        Some(_) => return None,
-        None => None,
-    };
-    let valid = match name
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-    {
-        Some(address) => address.parse::<Ipv6Addr>().is_ok(),
-        None => {
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte))
-        }
-    };
-    valid.then_some((name, port))
-}
-
 /// Whether a Host header is one the `hosts` entry accepts.
 pub(crate) fn names_host(entry: &str, host: &str) -> bool {
-    let Some((name, port)) = parse_host(entry) else {
+    let Some((name, port)) = parse_dashboard_host(entry) else {
         return false;
     };
     host.split_at_checked(name.len())

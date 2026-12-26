@@ -290,6 +290,15 @@ impl GateRun {
         }
     }
 
+    /// The failed attempts whose overlap led to a proposal. `mark_overlapped` has to be told of
+    /// them again when the run is replayed, or the replay proposes and excuses nothing.
+    pub fn proposed_beside(&self) -> impl Iterator<Item = ShardId> {
+        let slots = self.slots.iter();
+        slots
+            .filter(|slot| self.units_alone.is_none() && slot.proposed)
+            .map(|slot| slot.spec.id)
+    }
+
     /// Whether the guard has re-run or skipped anything. From then on an older version, which only
     /// knows `GuardRule::UnitsAlone`, expects other jobs than this run hands out.
     pub fn guard_acted(&self) -> bool {

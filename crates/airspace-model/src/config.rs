@@ -2,7 +2,7 @@ use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -713,10 +713,48 @@ config_value!(RouteSkip(Vec<String>), Vec<String>, |entries| non_empty(
     "route.skip",
     entries
 ));
-config_value!(Hosts(Vec<String>), Vec<String>, |entries| non_empty(
-    "dashboard.hosts",
-    entries
-));
+config_value!(Hosts(Vec<String>), Vec<String>, |entries| {
+    let entries = non_empty("dashboard.hosts", entries)?;
+    match entries
+        .iter()
+        .find(|entry| parse_dashboard_host(entry).is_none())
+    {
+        Some(entry) => Err(format!(
+            "dashboard.hosts: {entry:?} must be a host name or host:port"
+        )),
+        None => Ok(entries),
+    }
+});
+
+/// The name and port of a `dashboard.hosts` entry, or `None` when it is not `name` or `name:port`.
+/// An IPv6 name keeps its brackets, as a Host header writes it.
+pub fn parse_dashboard_host(entry: &str) -> Option<(&str, Option<u16>)> {
+    let (name, port) = match entry.rsplit_once(':') {
+        Some((name, port)) if !port.ends_with(']') => (name, Some(port)),
+        _ => (entry, None),
+    };
+    let port = match port {
+        // `u16` parsing alone would take a leading `+`.
+        Some(port) if port.bytes().all(|byte| byte.is_ascii_digit()) => {
+            Some(port.parse().ok().filter(|&port| port != 0)?)
+        }
+        Some(_) => return None,
+        None => None,
+    };
+    let valid = match name
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        Some(address) => address.parse::<Ipv6Addr>().is_ok(),
+        None => {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte))
+        }
+    };
+    valid.then_some((name, port))
+}
 
 fn non_empty(key: &str, entries: Vec<String>) -> Result<Vec<String>, String> {
     if entries.iter().any(String::is_empty) {

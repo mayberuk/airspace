@@ -1097,10 +1097,13 @@ Every key is optional; `airspaced --print-config` prints the resolved table for 
   a `${…}` with a blank, newline, quote, backslash, backquote or one of `|&;()<>` before its `}`, or
   no `}`; and `$'` with `\'` anywhere on the line.
 - Heavy executables (built-in list): `go test|build|vet|install`;
-  `cargo build|test|check|clippy|nextest|bench`; `npm|pnpm|bun test` and
+  `cargo build|test|check|clippy|nextest|bench`; `npm|pnpm|bun|yarn test`;
+  `pnpm|bun|yarn build|test|lint` (with `:` suffixes);
   `npm|pnpm|bun|yarn run test|build|lint|typecheck|type-check|check|e2e|compile` (with `:` suffixes);
-  `yarn test`; `npx|pnpx|bunx jest|vitest|tsc|playwright|eslint|webpack`; `jest`, `vitest`, `tsc`,
-  `pytest`, `tox`, `nox`, `make`, `gmake`, `ninja`, `ctest`, `mvn`, `gradle`, `gradlew`;
+  `npx|pnpx|bunx jest|vitest|tsc|playwright|eslint|webpack`; `jest`, `vitest`, `tsc`,
+  `pytest`, `tox`, `nox`, `make`, `gmake`, `ninja`, `ctest`, `mvn`, `mvnw`, `gradle`, `gradlew`,
+  `rake`, `rspec`; `deno test|check`; `dotnet|swift build|test`; `zig build`; `mix test|compile`;
+  `just|task test|check|build` (with `:` suffixes);
   `bazel|bazelisk build|test|run`; `cmake --build`; `meson compile|test`;
   `python|python3 -m pytest|unittest`; `uv|poetry run pytest`; `docker build`, `docker buildx build`;
   `bash|sh` running a script under a `test/` or `tests/` directory or named `*test*.sh`.
