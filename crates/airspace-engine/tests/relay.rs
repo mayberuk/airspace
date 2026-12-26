@@ -16,14 +16,16 @@ use std::time::{Duration, Instant};
 use airspace_engine::{Engine, Stdio};
 use airspace_host::fake::{FAKE_FIRST_PID, FakeSpawner};
 use airspace_host::{
-    Channel, ExitRecord, HeldRequest, HeldShim, HostError, Signal, SpawnRequest, Spawned, Spawner,
+    Channel, ExitRecord, HeldRequest, HeldShim, HostError, LinuxHost, ShimProgram, Signal,
+    SpawnRequest, Spawned, Spawner,
 };
 use airspace_model::RequestId;
-use airspace_proto::{Message, Outcome, Response};
+use airspace_proto::{Message, Outcome, Request, Response};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::pipe::pipe;
+use serde_json::{Value, json};
 use sim_support::Sim;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -64,6 +66,69 @@ fn launch(sim: &Sim, engine: &mut Engine, client: Stdio) -> RequestId {
 
 fn write(sim: &Sim, channel: Channel, bytes: &[u8]) {
     assert!(sim.spawner.push_output(PID, channel, bytes));
+}
+
+#[test]
+fn a_run_with_the_log_cap_off_keeps_the_historical_launch_frame() {
+    let sim = Sim::new("[logs]\nmax_bytes = 'off'\n", None);
+    let wire = sim.dir.path().join("wire");
+    let spawner = Arc::new(LinuxHost::with_roots(
+        "/proc",
+        "/sys",
+        ShimProgram {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"cat <&3 > "$0.tmp" && mv "$0.tmp" "$0""#.into(),
+                wire.clone().into_os_string(),
+            ],
+        },
+    ));
+    let mut engine = sim.open_with_spawner(spawner.clone()).unwrap();
+    let mut request = sim.run(1, 1, false, true);
+    let Request::SubmitRun { argv, .. } = &mut request else {
+        unreachable!();
+    };
+    *argv = vec!["true".into()];
+    let id = engine.submit_run(request, sim.stdio()).unwrap();
+    sim.tick(&mut engine, 1);
+
+    let dir = sim.state.join("runs").join(id.as_str());
+    let intent = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_str().unwrap().ends_with(".launch.json"))
+        .unwrap();
+    let job = intent.file_name().unwrap().to_str().unwrap();
+    let job = job.strip_suffix(".launch.json").unwrap();
+    let intent: Value = serde_json::from_slice(&fs::read(&intent).unwrap()).unwrap();
+    let exit = dir.join(intent["exit"].as_str().unwrap());
+    let log = dir.join(format!("{job}.log"));
+    let previous = format!(
+        concat!(
+            r#"{{"command":"exec 'true'","cwd":{},"env":{{"AIRSPACE_JOB_ID":{},"AIRSPACE_THREADS":"1"}},"#,
+            r#""exit_file":{},"group":false,"affinity":null,"capture":{{"log":{},"index":{},"input":{}}}}}"#,
+        ),
+        json!(sim.repo),
+        json!(job),
+        json!(exit),
+        json!(log),
+        json!(log.with_extension("idx")),
+        json!(exit.with_extension("sock")),
+    );
+    let length = u32::try_from(previous.len()).unwrap();
+    let expected = [&length.to_le_bytes()[..], previous.as_bytes()].concat();
+    let deadline = Instant::now() + TIMEOUT;
+    while !wire.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the shim did not record the wire"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let bytes = fs::read(wire).unwrap();
+    assert_eq!(bytes.get(..expected.len()), Some(expected.as_slice()));
+    assert!(spawner.read_exit(&exit).unwrap().is_none());
 }
 
 #[test]

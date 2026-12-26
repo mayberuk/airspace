@@ -496,7 +496,8 @@ fn a_log_that_cannot_be_written_loses_the_output_and_not_the_job() {
 #[test]
 fn a_command_past_its_log_cap_runs_to_its_own_end() {
     let (host, job) = (host(), Job::new());
-    let mut request = job.captured("head -c 300000 /dev/zero; echo x > ran; exit 4");
+    let mut request =
+        job.captured("timeout 10s head -c 300000 /dev/zero && echo x > ran && exit 4; exit 91");
     request.capture.as_mut().unwrap().max_bytes = Some(10);
     job.start(&host, request);
     let record = job.wait(&host);
@@ -507,6 +508,33 @@ fn a_command_past_its_log_cap_runs_to_its_own_end() {
     assert!(job.path("ran").exists());
     let notice = "\nairspace: log cut at 10; the job keeps running and later output is dropped\n";
     assert_eq!(job.log(), [&[0; 10][..], notice.as_bytes()].concat());
+}
+
+#[test]
+fn a_held_merged_log_is_capped_and_keeps_draining_both_outputs() {
+    let (host, job) = (host(), Job::new());
+    let log = job.path("plain.log");
+    let mut request = job.plain(
+        "printf 'out:' && printf 'err:' >&2 && \
+         timeout 10s head -c 300000 /dev/zero >&2 && exit 3; exit 91",
+    );
+    request.spawn.stdio = JobStdio::CappedLog {
+        path: log.clone(),
+        max_bytes: 10,
+    };
+    job.start(&host, request);
+    let record = job.wait(&host);
+    assert_eq!(
+        (record.exit_code, record.output_lost, record.not_launched),
+        (Some(3), true, false)
+    );
+    let notice = b"\nairspace: log cut at 10; the job keeps running and later output is dropped\n";
+    assert_eq!(
+        fs::read(log).unwrap(),
+        [&b"out:err:\0\0"[..], notice].concat()
+    );
+    assert!(!job.input().exists());
+    assert!(!job.path("job.idx").exists());
 }
 
 #[test]

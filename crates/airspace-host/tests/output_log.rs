@@ -119,7 +119,7 @@ fn a_log_is_cut_at_its_cap_with_one_notice_on_stderr() {
         &[(Channel, &str)],
         &[bool],
         Vec<(Channel, String)>,
-    ); 6] = [
+    ); 7] = [
         (
             "the part that fits, then the notice on its own line",
             "",
@@ -159,6 +159,14 @@ fn a_log_is_cut_at_its_cap_with_one_notice_on_stderr() {
                 (Out, "ghij".into()),
                 (Err, format!("\n{}", notice("10"))),
             ],
+        ),
+        (
+            "an already full log is cut only when the next write loses bytes",
+            "abcde\n",
+            Some(6),
+            &[(Out, ""), (Err, "x"), (Out, "more")],
+            &[true, false, false],
+            vec![(Out, "abcde\n".into()), (Err, notice("6"))],
         ),
         (
             "a log already past the cap gets no second notice",
