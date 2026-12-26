@@ -561,7 +561,7 @@ fn a_stopped_daemon_frees_the_holder_while_systemd_is_still_silent() {
     });
     drop(first);
     let lock = fs::File::open(setup.path("run/airspace-jobs.lock")).unwrap();
-    lock.try_lock().unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
     drop(lock);
     setup.script.be_silent(false);
     assert_eq!(setup.open().holder(), HolderState::Ready(setup.id()));
