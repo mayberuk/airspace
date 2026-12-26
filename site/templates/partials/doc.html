@@ -1,0 +1,29 @@
+{%- set meta = page or section %}
+{%- set headings = meta.toc %}
+{%- set listed = headings | length >= 3 %}
+<div class="doc-grid{% if not listed %} unlisted{% endif %}">
+<nav class="side" aria-label="Documentation">
+{% include "partials/docnav.html" %}</nav>
+<div class="menus">
+<details>
+<summary>Documentation</summary>
+<nav aria-label="Documentation menu">
+{% include "partials/docnav.html" %}</nav>
+</details>
+{% if listed %}<details>
+<summary>On this page</summary>
+<nav aria-label="On this page menu">
+{% include "partials/toc.html" %}</nav>
+</details>
+{% endif %}</div>
+<article class="prose">
+<h1>{{ meta.title }}</h1>
+{% include "partials/content.html" %}
+<p class="page-files"><a href="{{ meta.permalink }}index.md">View this page as Markdown</a>{% if meta.extra.group == "reference" %}
+<a href="{{ meta.extra.source_url }}">View this file in the repository</a>{% endif %}</p>
+{% include "partials/pager.html" %}
+</article>
+{% if listed %}<nav class="toc" aria-labelledby="toc-title">
+<p class="group" id="toc-title">On this page</p>
+{% include "partials/toc.html" %}</nav>
+{% endif %}</div>

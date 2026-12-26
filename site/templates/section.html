@@ -1,12 +1,5 @@
 {% extends "base.html" %}
 {% block page_id %}{{ section.extra.id }}{% endblock %}
 {% block main %}
-<article>
-<h1>{{ section.title }}</h1>
-{{ section.content | safe }}
-<ul>
-{% for item in site.pages %}{% if item.path != section.path and item.path is starting_with(pat=section.path) %}<li><a href="{{ item.url }}">{{ item.title }}</a></li>
-{% endif %}{% endfor %}</ul>
-<p><a href="{{ section.extra.source_url }}">Source of this page</a></p>
-</article>
+{% include "partials/doc.html" %}
 {% endblock %}

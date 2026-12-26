@@ -128,25 +128,6 @@ button:hover { background: var(--raised); border-color: var(--ink-3); }
 .t-label { color: var(--ink-3); }
 .t-bold { font-weight: 600; color: var(--ink); }
 
-.doc { padding-block: clamp(2.5rem, 2rem + 2.5vw, 4rem) var(--section); }
-.doc > *, .doc > article > * { max-width: var(--measure); }
-.doc > article { max-width: none; }
-.doc > * + *, .doc > article > * + * { margin-top: 1.125rem; }
-.doc h1 { font-size: clamp(1.875rem, 1.5rem + 1.6vw, 2.5rem); }
-.doc > article > h1 + * { margin-top: 1.5rem; }
-.doc > article > h2 { margin-top: 3rem; }
-.doc > article > h3 { margin-top: 2.25rem; }
-.doc > article > :is(h2, h3, h4) + * { margin-top: .75rem; }
-.doc :is(ul, ol) { padding-left: 1.375rem; }
-.doc li + li { margin-top: .5rem; }
-.doc li::marker { color: var(--ink-3); }
-.doc :not(pre) > code { background: var(--raised); border-radius: 3px; padding: .1em .3em; }
-.doc article > :is(pre, .capture, table) { max-width: 60rem; }
-.doc article > pre { background: var(--well); border: 1px solid var(--line); border-radius: var(--radius-well); padding: .875rem 1rem; overflow-x: auto; }
-.doc table { display: block; overflow-x: auto; border-collapse: collapse; font-size: var(--text-small); line-height: 1.5; }
-.doc :is(th, td) { padding: .625rem 1.25rem .625rem 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
-.doc td { color: var(--ink-2); min-width: 7rem; }
-
 @media (prefers-reduced-motion: reduce) {
   button { transition: none; }
 }

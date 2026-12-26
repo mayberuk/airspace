@@ -4,7 +4,8 @@
 <html lang="en">
 <head>
 {% include "head.html" %}
-</head>
+{% if current.path != "/" %}<link rel="stylesheet" href="{{ config.base_url }}css/docs.css">
+{% endif %}</head>
 <body data-page="{% block page_id %}{% endblock %}">
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">

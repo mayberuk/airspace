@@ -1,0 +1,38 @@
+{#- Zola labels each heading link with its slug, which a screen reader would read instead of the heading. #}
+{%- set body %}
+{%- for chunk in meta.content | split(pat=' aria-label="Anchor link for: ') %}
+{%- if loop.first %}{{ chunk | safe }}
+{%- else %}
+{%- for piece in chunk | split(pat='">') %}{% if loop.index0 == 1 %}>{{ piece | safe }}{% elif loop.index0 > 1 %}">{{ piece | safe }}{% endif %}{% endfor %}
+{%- endif %}
+{%- endfor %}
+{%- endset %}
+{#- Tables get their own scrolling region, and shell blocks the box and language name that the copy button looks for. #}
+{#- A browser may break a flag after its first hyphen, so hyphenated words in inline code are kept whole when they fit a phone's line. #}
+{%- set marked %}
+{%- for chunk in body | split(pat="<code>") %}
+{%- if loop.first %}{{ chunk | safe }}
+{%- else %}<code>
+{%- for piece in chunk | split(pat="</code>") %}
+{#- Captured output is marked up inside its code element, and splitting it would break its tags. #}
+{%- if loop.first and piece is containing(pat="<") %}{{ piece | safe }}
+{%- elif loop.first %}{% for word in piece | split(pat=" ") %}{% if not loop.first %} {% endif %}{% if word is containing(pat="-") and word | length <= 24 %}<span class="whole">{{ word | safe }}</span>{% else %}{{ word | safe }}{% endif %}{% endfor %}
+{%- else %}</code>{{ piece | safe }}
+{%- endif %}
+{%- endfor %}
+{%- endif %}
+{%- endfor %}
+{%- endset %}
+{%- for chunk in marked | split(pat="<table>") %}
+{%- if not loop.first %}<section class="scroll" aria-label="Table {{ loop.index0 }}" tabindex="0"><table>{% endif %}
+{%- set table_number = loop.index0 %}
+{%- for part in chunk | replace(from="</table>", to="</table></section>") | split(pat='<pre class="giallo') %}
+{%- if loop.first %}{{ part | safe }}
+{%- elif part is containing(pat='data-lang="shellscript"') %}
+{%- for piece in part | replace(from='data-lang="shellscript"', to='data-lang="sh"') | split(pat="</pre>") %}
+{%- if loop.first %}<div class="command"><pre class="giallo{{ piece | safe }}</pre></div>{% else %}{% if loop.index0 > 1 %}</pre>{% endif %}{{ piece | safe }}{% endif %}
+{%- endfor %}
+{%- else %}<pre tabindex="0" class="giallo{{ part | safe }}
+{%- endif %}
+{%- endfor %}
+{%- endfor %}

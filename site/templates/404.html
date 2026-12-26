@@ -1,6 +1,12 @@
 {% extends "base.html" %}
 {% block page_id %}not-found{% endblock %}
 {% block main %}
+<div class="prose lost">
 <h1>Page not found</h1>
-<p>This address has no page. <a href="{{ config.base_url }}">Go to the home page</a>.</p>
+<p>This page is not here. Try one of these instead.</p>
+<ul>
+<li><a href="{{ config.base_url }}">Home</a></li>
+{% for item in site.pages %}{% if item.id in ["get-started", "troubleshooting", "reference"] %}<li><a href="{{ item.url }}">{{ item.nav }}</a></li>
+{% endif %}{% endfor %}</ul>
+</div>
 {% endblock %}

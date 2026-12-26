@@ -8,6 +8,9 @@ generate_robots_txt = false
 # Rendered documents hold literal double braces, which Zola would otherwise run as templates.
 skip_content_templating = ["**/*.md"]
 
+[markdown]
+insert_anchor_links = "heading"
+
 [markdown.highlighting]
 style = "class"
 light_theme = "github-light"

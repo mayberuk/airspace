@@ -1,9 +1,5 @@
 {% extends "base.html" %}
 {% block page_id %}{{ page.extra.id }}{% endblock %}
 {% block main %}
-<article>
-<h1>{{ page.title }}</h1>
-{{ page.content | safe }}
-<p><a href="{{ page.extra.source_url }}">Source of this page</a></p>
-</article>
+{% include "partials/doc.html" %}
 {% endblock %}
