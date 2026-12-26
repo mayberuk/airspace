@@ -344,6 +344,11 @@ the current attempt. A prior attempt with the same token could still be running.
     `{"type":"hold_threads","purpose":"build","threads":8,"for_ms":null,"until":"2026-12-11T15:40:00-06:00"}`
     (one of `for_ms` and `until` required), `{"type":"release_threads","purpose":"build"}`,
     `{"type":"limit","id":"g-…","threads":4}` (`threads` null clears; gates only).
+  - Maintenance block: `{"type":"maintenance","action":"block","level":"drain","owner":"installer","reason":"upgrade","for_ms":600000}`.
+    `action` is `block`, `open` or `show`; `level` is `drain` (accept nothing new) or `stop` (also
+    start nothing), and a first `block` requires it. `owner` is 1 to 200 characters, and `for_ms`
+    at most 20 minutes, the default. While a block is in force only its owner may change or open it;
+    another owner gets `forbidden`. The request is socket-only.
   - Serial lane: `{"type":"serial_list","repo":"/abs"}`,
     `{"type":"serial_add","repo":"/abs","step":"unit","unit":"…","reason":"…","evidence":null,"note":null}`,
     `{"type":"serial_remove","repo":"/abs","step":"unit","unit":"…"}`,
