@@ -610,7 +610,9 @@ impl Engine {
         self.keeping.store.as_ref()?.get(name)
     }
 
-    /// An empty slot for the exports of a setup, or `None` when its request has no file.
+    /// An empty slot for the exports of a setup, or `None` when its request has no file. The file
+    /// has slots for what the shards of the request can hold, but instances it set up and let go of
+    /// can still have some of them.
     pub(crate) fn claim_slot(
         &mut self,
         request: &RequestId,
@@ -628,10 +630,47 @@ impl Engine {
             })
             .filter_map(|(_, owner)| owner.slot)
             .collect();
-        let slot = (0..=u32::MAX).find(|slot| !taken.contains(slot)).unwrap();
-        file.clear_slot(slot)
+        let mut slot = (0..=u32::MAX).find(|slot| !taken.contains(slot)).unwrap();
+        let mut cleared = file.clear_slot(slot);
+        if let Err(ProtectedError::NoSuchSlot(_)) = cleared
+            && let Some(given_up) = self.give_up_slot(request)?
+        {
+            slot = given_up;
+            cleared = file.clear_slot(slot);
+        }
+        cleared
             .map_err(|error| EngineError::Internal(format!("no place for its exports: {error}")))?;
         Ok(Some((file, slot)))
+    }
+
+    /// Takes the slot of an instance that `request` set up but does not hold. This daemon has the
+    /// exports in memory; the next one sets up a new instance instead.
+    fn give_up_slot(&mut self, request: &RequestId) -> Result<Option<u32>, EngineError> {
+        let mut own = BTreeSet::new();
+        let mut leased = BTreeSet::new();
+        for job in self.jobs.values() {
+            let instances = self.pools.leased_by(&job.spec.id);
+            if job.spec.request == *request {
+                own.extend(instances);
+            } else {
+                leased.extend(instances);
+            }
+        }
+        let setups = self.keeping.setups.iter();
+        // An idle instance comes last, because the request can still use it after a restart.
+        let given_up = setups
+            .filter(|(name, owner)| {
+                owner.request == *request && self.pools.is_live(name) && !own.contains(*name)
+            })
+            .filter_map(|(name, owner)| Some((name.clone(), owner.slot?)))
+            .min_by_key(|(name, _)| !leased.contains(name));
+        let Some((name, slot)) = given_up else {
+            return Ok(None);
+        };
+        // Before the slot is used again, or a restart gives this instance the exports of another.
+        self.amend_setup_record(&name, |setup| setup.slot = None)?;
+        self.keeping.setups.get_mut(&name).unwrap().slot = None;
+        Ok(Some(slot))
     }
 
     /// What the setup of an instance printed, once its slot is complete.

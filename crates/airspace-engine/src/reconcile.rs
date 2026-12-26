@@ -460,9 +460,10 @@ impl Engine {
                 continue;
             }
             let holder = holders.get(&name).cloned();
+            let requeued = setup.as_ref().is_some_and(|setup| setup.requeued);
             let waiting = saved
                 .job
-                .filter(|job| holder.is_none() && self.is_resumable(job));
+                .filter(|job| holder.is_none() && !requeued && self.is_resumable(job));
             if let Some(job) = waiting {
                 match setup {
                     Some(setup) => resumed.entry(job).or_default().push((record, setup)),

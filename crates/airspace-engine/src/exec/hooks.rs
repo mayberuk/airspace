@@ -131,6 +131,9 @@ pub(crate) struct HookRecord {
     /// A stopped setup can still end with exit 0, which is no success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop: Option<StopReason>,
+    /// The shard went back to the queue after its setup, so a restart must not launch it from here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) requeued: bool,
 }
 
 impl HookRecord {
@@ -231,8 +234,36 @@ impl Engine {
             slot: hook.slot(),
             threads: job.and_then(|job| job.granted_threads),
             stop: process.stop.map(|stop| stop.reason),
+            requeued: false,
         };
         atomic_write(&path, &airspace_store::record_bytes(&record)?)?;
+        Ok(())
+    }
+
+    /// Changes what a later daemon reads of a setup that has ended.
+    pub(crate) fn amend_setup_record(
+        &self,
+        instance: &str,
+        change: impl FnOnce(&mut HookRecord),
+    ) -> Result<(), EngineError> {
+        let path = self.setup_path(instance);
+        let Some(mut record) = HookRecord::read(&path)? else {
+            return Ok(());
+        };
+        let before = airspace_store::record_bytes(&record)?;
+        change(&mut record);
+        let after = airspace_store::record_bytes(&record)?;
+        if after != before {
+            atomic_write(&path, &after)?;
+        }
+        Ok(())
+    }
+
+    /// Has to come before another job can get what this one gives up.
+    pub(super) fn record_requeue(&self, job: &JobId) -> Result<(), EngineError> {
+        for instance in &self.jobs[job].instances {
+            self.amend_setup_record(instance, |setup| setup.requeued = true)?;
+        }
         Ok(())
     }
 
@@ -699,5 +730,348 @@ impl Engine {
             instance: name.to_owned(),
             teardown,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io::Write as _;
+    use std::sync::{Arc, Mutex};
+
+    use airspace_host::fake::{FakeSpawn, FakeSpawner};
+    use airspace_host::{CgroupSupport, Controllers, ProtectedFile};
+    use airspace_model::{JobId, RequestId};
+    use airspace_proto::{Guard, Outcome};
+    use airspace_store::ledger::RequestResult;
+
+    use super::SetupCapture;
+    use crate::requests::sim_support::Sim;
+    use crate::{Engine, InputError, InputStore};
+
+    const DELEGATED: CgroupSupport = CgroupSupport {
+        controllers: Controllers {
+            cpu: true,
+            memory: true,
+            pids: true,
+        },
+        can_create_child: true,
+    };
+
+    #[derive(Default)]
+    struct Held(Mutex<BTreeMap<String, Arc<ProtectedFile>>>);
+
+    impl InputStore for Held {
+        fn put(&self, name: &str, file: ProtectedFile) -> Result<(), InputError> {
+            self.0.lock().unwrap().insert(name.into(), Arc::new(file));
+            Ok(())
+        }
+
+        fn get(&self, name: &str) -> Option<Arc<ProtectedFile>> {
+            self.0.lock().unwrap().get(name).cloned()
+        }
+
+        fn release(&self, name: &str) {
+            self.0.lock().unwrap().remove(name);
+        }
+
+        fn names(&self) -> Vec<String> {
+            self.0.lock().unwrap().keys().cloned().collect()
+        }
+    }
+
+    struct World {
+        sim: Sim,
+        store: Arc<Held>,
+        engine: Engine,
+    }
+
+    impl World {
+        fn new(config: &str, declaration: &str) -> Self {
+            let sim = Sim::new(config, Some(DELEGATED));
+            sim.declaration(declaration);
+            let store = Arc::<Held>::default();
+            let engine = Engine::open_with_inputs(sim.deps(), store.clone()).unwrap();
+            let mut world = Self { sim, store, engine };
+            world.pass(1);
+            world
+        }
+
+        fn restart(self) -> Self {
+            let Self { sim, store, engine } = self;
+            drop(engine);
+            for pid in sim.spawner.running() {
+                let token = FakeSpawner::start_token_for(pid);
+                sim.host.set_start_token(pid, Some(token));
+            }
+            let engine = Engine::open_with_inputs(sim.deps(), store.clone()).unwrap();
+            Self { sim, store, engine }
+        }
+
+        fn submit(&mut self) -> RequestId {
+            self.engine.submit_gate(self.sim.gate(Guard::Off)).unwrap()
+        }
+
+        fn pass(&mut self, ms: u64) {
+            self.sim.tick(&mut self.engine, ms);
+        }
+
+        fn commands(&self) -> Vec<String> {
+            let spawns = self.sim.spawner.spawns().into_iter();
+            spawns.map(|spawn| spawn.command).collect()
+        }
+
+        /// The kinds of the commands that run now.
+        fn running(&self) -> Vec<String> {
+            let running = self.sim.spawner.running();
+            let spawns = self.sim.spawner.spawns().into_iter();
+            spawns
+                .filter(|spawn| running.contains(&spawn.pid))
+                .map(|spawn| kind(&spawn.command).to_owned())
+                .collect()
+        }
+
+        /// Ends the one running command of a kind well. A setup exports its instance's name.
+        fn succeed(&mut self, wanted: &str) -> FakeSpawn {
+            let running = self.sim.spawner.running();
+            let mut spawns = self.sim.spawner.spawns().into_iter();
+            let spawn = spawns
+                .find(|spawn| running.contains(&spawn.pid) && kind(&spawn.command) == wanted)
+                .unwrap_or_else(|| panic!("no {wanted} runs: {:?}", self.commands()));
+            if let Some(("make" | "warm", name)) = spawn.command.split_once(' ') {
+                let exports = format!("{}={name}\n", wanted.to_uppercase());
+                assert!(self.sim.spawner.print_to_slot(spawn.pid, &exports));
+            }
+            self.sim.finish(spawn.pid, 0);
+            self.pass(1);
+            spawn
+        }
+
+        fn job(&self, step: &str) -> JobId {
+            let mut jobs = self.engine.jobs.values();
+            let job = jobs.find(|job| job.shard.as_ref().is_some_and(|shard| shard.step == step));
+            job.unwrap().spec.id.clone()
+        }
+
+        fn passed(&self, id: &RequestId) -> bool {
+            matches!(
+                &self.engine.requests[id].result,
+                Some(RequestResult::Gate(gate)) if gate.outcome == Outcome::Passed
+            )
+        }
+    }
+
+    fn kind(command: &str) -> &str {
+        command.split(' ').next().unwrap()
+    }
+
+    #[test]
+    fn a_setup_without_a_slot_may_print_64_kib_and_not_a_byte_more() {
+        let limit = 64 * 1024;
+        for (length, expected) in [
+            (limit, Ok(limit)),
+            (limit + 1, Err("setup stdout exceeds 64 KiB")),
+        ] {
+            let (mut capture, writer) = SetupCapture::pipe().unwrap();
+            let mut writer = std::fs::File::from(writer);
+            // In two parts, because the pipe holds no more than the limit.
+            for part in [limit / 2, length - limit / 2] {
+                writer.write_all(&vec![b'x'; part]).unwrap();
+                capture.drain();
+            }
+            drop(writer);
+            capture.drain();
+            assert_eq!(capture.finish().map(|bytes| bytes.len()), expected);
+        }
+    }
+
+    #[test]
+    fn a_setup_gets_a_slot_while_another_request_uses_the_instance_that_had_it() {
+        let declaration = "version = 1\n[resources.db]\nsetup = 'make {name}'\n\
+             teardown = 'drop {name}'\npool = 2\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n\
+             [gates]\ndefault = ['unit']\n";
+        for (during, after) in [(false, false), (true, false), (false, true)] {
+            let mut world = World::new("", declaration);
+            let first = world.submit();
+            world.pass(1);
+            world.sim.spawner.refuse_next_shim();
+            let shared = world.succeed("make").command.replace("make ", "");
+            assert_eq!(world.running(), [""; 0], "the shard is queued again");
+
+            let second = world.submit();
+            world.pass(1);
+            assert_eq!(world.running(), ["unit"]);
+            for _ in 0..5 {
+                world.pass(1000);
+            }
+            assert_eq!(world.running(), ["unit", "make"]);
+            if during {
+                world = world.restart();
+                world.pass(1);
+            }
+            let own = world.succeed("make").command.replace("make ", "");
+            assert_ne!(own, shared);
+            let units = world.sim.spawner.spawns().into_iter();
+            let exports: Vec<_> = units
+                .filter(|spawn| spawn.command == "unit")
+                .map(|spawn| spawn.env["MAKE"].clone())
+                .collect();
+            assert_eq!(exports, [shared.clone(), own]);
+            if after {
+                world = world.restart();
+                world.pass(1);
+            }
+
+            world.succeed("unit");
+            assert!(world.passed(&second));
+            let dropped = world.commands().contains(&format!("drop {shared}"));
+            assert_eq!(dropped, during || after, "its exports are gone");
+            world.succeed("unit");
+            assert!(world.passed(&first));
+        }
+    }
+
+    /// The request holds `db_0` in the first case, and nothing in the second. Each instance has one
+    /// of its two slots.
+    #[test]
+    fn a_slot_is_taken_from_an_instance_the_request_does_not_hold_and_an_idle_one_goes_last() {
+        let one_step = "version = 1\n[resources.db]\nsetup = 'make {name}'\n\
+             teardown = 'drop {name}'\npool = 2\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n";
+        for other_leased in [false, true] {
+            let mut world = World::new(
+                "",
+                &format!(
+                    "{one_step}[steps.after]\nrun = 'after'\nuses = ['db']\nneeds = ['unit']\n\
+                     [gates]\ndefault = ['after']\n"
+                ),
+            );
+            let owner = world.submit();
+            world.pass(1);
+            world.sim.spawner.refuse_next_shim();
+            world.succeed("make");
+            let one_shard = format!("{one_step}[gates]\ndefault = ['unit']\n");
+            world.sim.declaration(&one_shard);
+            world.submit();
+            world.pass(1);
+            for _ in 0..5 {
+                world.pass(1000);
+            }
+            assert_eq!(world.running(), ["unit", "make"]);
+            world.sim.spawner.refuse_next_shim();
+            world.succeed("make");
+            world.succeed("unit");
+            for _ in 0..5 {
+                world.pass(1000);
+            }
+            assert_eq!(world.running(), ["unit"]);
+            let job = world.job("unit");
+            assert!(world.engine.jobs[&job].instances[0].ends_with("_db_0"));
+            if other_leased {
+                world.submit();
+                world.pass(1);
+                world.sim.spawner.refuse_next_shim();
+                world.succeed("unit");
+                assert_eq!(world.running(), ["unit"]);
+                let job = world.job("after");
+                assert_eq!(world.engine.jobs[&job].instances, [""; 0]);
+            }
+            let (_, slot) = world.engine.claim_slot(&owner, "new").unwrap().unwrap();
+            assert_eq!(slot, 1, "{other_leased}");
+        }
+    }
+
+    #[test]
+    fn a_shard_queued_again_after_its_setup_waits_for_its_resources_after_a_restart() {
+        let declaration = "version = 1\n[resources.db]\nsetup = 'make {name}'\n\
+             teardown = 'drop {name}'\n[resources.licence]\ncapacity = 1\n\
+             [steps.first]\nrun = 'first'\nuses = ['db', 'licence']\n\
+             [steps.second]\nrun = 'second'\nuses = ['licence']\n\
+             [gates]\ndefault = ['first', 'second']\n";
+        let mut world = World::new("", declaration);
+        let id = world.submit();
+        world.pass(1);
+        assert_eq!(world.running(), ["make"]);
+        world.sim.spawner.refuse_next_shim();
+        world.succeed("make");
+        world.pass(1);
+        assert_eq!(world.running(), ["second"]);
+
+        world = world.restart();
+        for _ in 0..3 {
+            world.pass(1);
+        }
+        assert_eq!(world.running(), ["second"], "both have the one licence");
+        world.succeed("second");
+        world.pass(1);
+        let first = world.succeed("first");
+        assert!(first.env["MAKE"].ends_with("_db_0"));
+        assert!(world.passed(&id));
+        assert_eq!(world.commands().len(), 3, "{:?}", world.commands());
+    }
+
+    #[test]
+    fn a_shard_queued_again_between_two_setups_waits_for_its_resources_after_a_restart() {
+        let resources = "version = 1\n[resources.cache]\nsetup = 'warm {name}'\n\
+             teardown = 'cool {name}'\n[resources.db]\nsetup = 'make {name}'\n\
+             teardown = 'drop {name}'\n[resources.licence]\ncapacity = 1\n";
+        let only_db = format!(
+            "{resources}[steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n"
+        );
+        let mut world = World::new("[resources]\nidle_teardown = '1s'\n", &only_db);
+        world.submit();
+        world.pass(1);
+        world.succeed("make");
+        world.succeed("unit");
+
+        world.sim.declaration(&format!(
+            "{resources}[steps.first]\nrun = 'first'\nuses = ['cache', 'db', 'licence']\n\
+             [steps.second]\nrun = 'second'\nuses = ['licence']\n\
+             [gates]\ndefault = ['first', 'second']\n"
+        ));
+        let id = world.submit();
+        world.pass(1);
+        assert_eq!(world.running(), ["warm"]);
+        world.pass(1000);
+        assert_eq!(world.running(), ["warm", "drop"]);
+        world.succeed("warm");
+        world.pass(1);
+        assert_eq!(world.running(), ["drop", "second"]);
+
+        world = world.restart();
+        world.succeed("drop");
+        world.pass(1);
+        assert_eq!(world.running(), ["second"], "both have the one licence");
+        world.succeed("second");
+        world.pass(1);
+        world.succeed("make");
+        let first = world.succeed("first");
+        assert!(first.env["WARM"].ends_with("_cache_0"));
+        assert!(world.passed(&id));
+    }
+
+    #[test]
+    fn a_shard_keeps_its_place_while_the_last_of_its_setups_runs_across_a_restart() {
+        let declaration = "version = 1\n[resources.cache]\nsetup = 'warm {name}'\n\
+             [resources.db]\nsetup = 'make {name}'\n\
+             [steps.unit]\nrun = 'unit'\nuses = ['db', 'cache']\n[gates]\ndefault = ['unit']\n";
+        let mut world = World::new("", declaration);
+        let id = world.submit();
+        world.pass(1);
+        world.succeed("make");
+        assert_eq!(world.running(), ["warm"]);
+
+        world = world.restart();
+        world.pass(1);
+        let job = world.job("unit");
+        assert!(
+            world.engine.jobs[&job].reservation.is_some(),
+            "queued again"
+        );
+        world.succeed("warm");
+        let unit = world.succeed("unit");
+        assert!(unit.env["MAKE"].ends_with("_db_0"));
+        assert!(unit.env["WARM"].ends_with("_cache_0"));
+        assert!(world.passed(&id));
+        assert_eq!(world.commands().len(), 3);
     }
 }

@@ -548,6 +548,7 @@ impl Engine {
     /// Puts a job back in the queue that was being given its resources. Those it already has stay
     /// set up for it.
     fn requeue_unprovisioned(&mut self, id: &JobId) -> Result<(), EngineError> {
+        self.record_requeue(id)?;
         let mut job = self.jobs.remove(id).unwrap();
         let released = self.release_instances(&mut job);
         self.jobs.insert(id.clone(), job);
@@ -655,6 +656,7 @@ impl Engine {
     /// Queues a job again whose command never ran.
     pub(crate) fn requeue_launch(&mut self, id: &JobId, why: String) -> Result<(), EngineError> {
         self.refresh_holder();
+        self.record_requeue(id)?;
         self.append(LedgerRecord::JobRequeued {
             ts: self.time.wall,
             job: id.clone(),
