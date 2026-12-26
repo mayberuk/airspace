@@ -62,6 +62,21 @@ authority until the note is resolved.
   hook rewrites nothing and `aspc run` executes directly, so nested work is never queued twice).
   A nested run with `--submission-token` still checks daemon availability. It runs inside the
   outer allocation without registering a separate token or request.
+  `aspc gate` and `aspc repro` inside a job queue as usual and send `AIRSPACE_JOB_ID` as
+  `parent_job` to a daemon that lists it. That job, and each job around it, keeps what it holds
+  until the gate ends. The daemon therefore refuses the gate with `bad_request` (exit 64), recording
+  nothing, when one of its shards could never start: its least thread count is above the largest
+  thread ceiling any profile gives this host, less the threads those jobs hold, or it needs a
+  resource that they fill. The message is one of
+  `gate GATE can never start inside job JOB: step STEP needs N threads and the jobs around it hold H of M. Run it outside that job, or start that job with fewer threads.`
+  and
+  `gate GATE can never start inside job JOB: step STEP needs RESOURCE, which job HOLDER holds until it ends. Run it outside that job.`
+  Otherwise the client prints
+  `aspc: this gate runs inside job JOB, which keeps its own threads until the gate ends` on
+  stderr once the gate is accepted, also when the daemon ignored the job, as the reply does not
+  say. Memory is not part of the rule, because an estimate can change while the job runs. An
+  unknown or finished job is ignored, and the daemon forgets the links between jobs when it
+  restarts, so a restart can miss a refusal and never causes a wrong one.
 - Environment read by `aspc import`, `aspc upgrade` and the two scripts, not by `airspaced`:
   `AIRSPACE_UNIT` (the service's name, default `airspace.service`), `AIRSPACE_LIB_DIR` (default
   `~/.local/lib/airspace`), `SYSTEMD_USER_DIR` (default `~/.config/systemd/user`) and `PREFIX`
@@ -105,7 +120,7 @@ running a command directly. The state directory stays unchanged. Local-only comm
 
 | Verb | Synopsis | Does |
 |---|---|---|
-| run | `aspc run [--threads N or A..B] [--mem SIZE] [--label TEXT] [--fail-fast] [--id ID] [--no-preempt] [--no-fallback] [--rejoin-for DUR] [--submission-token TOKEN] [--report FILE] -- CMD ARGS...` | Queues CMD as one job, runs it with the caller's cwd, environment and stdio when admitted, exits with its status. Without `--threads` it asks for `1..8`, or `1..N` on a host with N < 8 available CPUs. `--mem` states the memory CMD needs and, under cgroup enforcement, limits it (see Memory limit of a run). |
+| run | `aspc run [--threads N or A..B] [--mem SIZE] [--label TEXT] [--fail-fast] [--id ID] [--no-preempt] [--no-fallback] [--rejoin-for DUR] [--submission-token TOKEN] [--report FILE] -- CMD ARGS...` | Queues CMD as one job, runs it with the caller's cwd, environment and stdio when admitted, exits with its status. Without `--threads` it asks for `1..8`, or `1..N` on a host with N < 8 available CPUs. `--mem` states the memory CMD needs and, under cgroup enforcement, limits it (see Memory limit of a run). A `--threads` whose least value is above the largest thread ceiling any profile gives this host is refused with `bad_request`: `N threads can never be free here: this machine gives a job at most M`. A count that only the present profile forbids waits. |
 | gate | `aspc gate [NAME] [--repo DIR] [--step ID]... [--base REV] [--env K=V]... [--env-file FILE] [--fail-fast] [--deadline DUR] [--guard write or report or off] [--print-logs failed or all or none] [--label TEXT] [--client NAME] [--no-local] [--rejoin-for DUR] [--submission-token TOKEN] [--report FILE] [-- CMD ARGS...]` | Runs gate NAME of the repo's `airspace.toml`. CMD is the fallback single step used when the repo has no `airspace.toml` or does not declare NAME. |
 | attach | `aspc attach (ID or --submission-token TOKEN) [--rejoin-for DUR] [--report FILE]` | Re-attaches to a queued, running or finished request; same output and exit codes as the original verb. Attaching to a `run` request prints its output from the first byte; a daemon that cannot be followed takes the new caller's stdio instead. |
 | cancel | `aspc cancel ID [--reason TEXT]` | Cancels a request; running jobs are stopped. |
@@ -408,7 +423,7 @@ the current attempt. A prior attempt with the same token could still be running.
   no longer holds. A false or omitted flag does not mean the daemon lacks that refusal, and the CLI
   accepts replies from older daemons that omit the flag.
 - A daemon's hello also carries `"server":{"commit":"<40 hex>","state_dir":"/abs",
-  "options":["caller_env","reason","follow","rejoin_ms"],"status_pages":true,"maintenance":true}`.
+  "options":["caller_env","reason","follow","rejoin_ms","parent_job"],"status_pages":true,"maintenance":true}`.
   `commit` is the build. A client sends an option only when `options` names it, `status_page` only
   when `status_pages` is true, and relies on the maintenance block only when `maintenance` is true.
   Empty and false fields may be left out. The protocol stays 1.
@@ -420,6 +435,7 @@ the current attempt. A prior attempt with the same token could still be running.
   - `reason`: why a control was made, 1 to 200 characters.
   - `follow`: true when the client prints output from the log.
   - `rejoin_ms`: how long to keep the request while its client is away.
+  - `parent_job`: the job that the client of a `submit_gate` or `submit_repro` runs inside.
 
   `caller_env` changes what runs, so it is part of the submission fingerprint. The others are not.
   A client computes the fingerprint once and reuses it for every rejoin.

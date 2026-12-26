@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -12,8 +13,10 @@ use airspace_model::{
     EnforcementMode, HostFacts, MachineConfig, RequestId, StateDirError, WallIds, resolve_state_dir,
 };
 use airspace_proto::{ExitCode, Message, Request, Response};
+use airspace_store::StoreError;
 use jiff::tz::TimeZone;
 
+use crate::output::print_out;
 use crate::{Conn, Connect, Ctx, Done, Failure};
 
 const POLL: Duration = Duration::from_millis(20);
@@ -25,21 +28,76 @@ pub struct Paths {
 }
 
 pub fn purge_legacy(paths: &Paths, yes: bool) -> Done {
-    if !yes {
-        return Err(Failure::usage("state purge-legacy requires --yes"));
+    let state = &paths.state_dir;
+    let quarantine = state.join("legacy-quarantine");
+    let terminal = io::stdin().is_terminal();
+    let internal = |error: StoreError| Failure::new(ExitCode::Internal, error.to_string());
+    if !yes && !terminal {
+        let would = match airspace_store::stored_environments(state) {
+            Ok((records, files)) => format!(
+                "would delete {} and remove environment values from {records} records in {files} files",
+                quarantine.display()
+            ),
+            Err(error) => format!("cannot count the stored environment values ({error})"),
+        };
+        return Err(Failure::usage(format!(
+            "state purge-legacy {would}; nothing was changed; pass --yes to do it"
+        )));
     }
-    let path = paths.state_dir.join("legacy-quarantine");
-    match fs::remove_dir_all(&path) {
+    let _owner = airspace_store::lock_state_dir(state).map_err(|error| match error {
+        StoreError::EngineBusy => Failure::new(
+            ExitCode::DaemonOwned,
+            format!(
+                "the airspace daemon is using {}; stop it first with: \
+                 systemctl --user stop airspace.service",
+                state.display()
+            ),
+        ),
+        error => internal(error),
+    })?;
+    if !yes && !confirmed(state, &quarantine)? {
+        eprintln!("nothing was changed");
+        return Ok(ExitCode::Success);
+    }
+    match fs::remove_dir_all(&quarantine) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(Failure::new(
                 ExitCode::Internal,
-                format!("purge {}: {error}", path.display()),
+                format!("purge {}: {error}", quarantine.display()),
             ));
         }
     }
+    let (records, files) = airspace_store::clear_stored_environments(state).map_err(internal)?;
+    print_out(&format!(
+        "removed environment values from {records} records in {files} files"
+    ))?;
     Ok(ExitCode::Success)
+}
+
+fn confirmed(state: &Path, quarantine: &Path) -> Result<bool, Failure> {
+    let (records, files) = airspace_store::stored_environments(state).map_err(|error| {
+        Failure::new(
+            ExitCode::Internal,
+            format!("{error}; --yes clears the files that can be read"),
+        )
+    })?;
+    if quarantine.exists() {
+        eprintln!(
+            "This also deletes the quarantined logs in {}.",
+            quarantine.display()
+        );
+    }
+    eprint!(
+        "Remove environment values from {records} records in {files} files? \
+         This cannot be undone. [y/N] "
+    );
+    let mut answer = String::new();
+    io::stdin()
+        .read_line(&mut answer)
+        .map_err(|error| Failure::new(ExitCode::Internal, format!("read the answer: {error}")))?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
 impl Paths {

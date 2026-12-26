@@ -807,18 +807,22 @@ fn legacy_hook_logs_are_renamed_only_after_the_writer_closes() {
 }
 
 #[test]
-fn purge_legacy_requires_confirmation_and_removes_only_quarantine() {
+fn purge_legacy_requires_confirmation_and_a_stopped_daemon() {
     let fixture = Fixture::new();
     let batch = fixture.path("state/legacy-quarantine/old/hooks");
     fs::create_dir_all(&batch).unwrap();
     fs::write(batch.join("s-old.log"), b"private diagnostics").unwrap();
     let current = fixture.path("state/current");
     fs::write(&current, b"keep").unwrap();
-    let _daemon = fixture.daemon();
+    let daemon = fixture.daemon();
 
     let refused = fixture.aspc(&["state", "purge-legacy"]);
     assert_eq!(refused.status.code(), Some(64), "{refused:?}");
+    let owned = fixture.aspc(&["state", "purge-legacy", "--yes"]);
+    assert_eq!(owned.status.code(), Some(69), "{owned:?}");
+    assert!(stderr_of(&owned).contains("systemctl --user stop airspace.service"));
     assert!(batch.is_dir());
+    drop(daemon);
     for _ in 0..2 {
         let purged = fixture.aspc(&["state", "purge-legacy", "--yes"]);
         assert_eq!(purged.status.code(), Some(0), "{purged:?}");

@@ -219,9 +219,26 @@ decision for this rule is listed below.
 | CPU-history sampler | `crates/airspace-engine/src/sampler.rs` (`record_utilisation` writes `utilisation.jsonl`, log opened in `engine.rs`); `crates/airspace-store/src/history.rs` (reads it) | `seven_days_roll_up_utc_thread_use_and_hold_windows` covers the read side | **partial**: no test checks the write cadence |
 | Status and queue commands | `crates/airspace-engine/src/views.rs`, `crates/aspc/src/render.rs` | `status_json_prints_each_running_argv_as_the_daemon_sent_it` (`crates/aspc/tests/cli_cmd.rs`); `queue_and_why_answer_from_the_in_process_engine` (`crates/aspc/tests/cli_local.rs`); `status_and_queue_answer_their_documents_with_the_queued_request` (`crates/airspace-server/tests/server.rs`) | met |
 | Auto-routing hook | `crates/aspc/src/hook.rs` | `rewrites_cargo_test_inside_a_cd_chain`; `keeps_pipes_and_routes_only_the_heavy_side`; `arbitrary_commands_never_fail_the_hook` (`crates/aspc/tests/hook.rs`); nine unit tests in `crates/aspc/src/hook.rs` | met |
-| Doctor checks | `crates/aspc/src/render.rs`, `crates/airspace-engine/src/views.rs` | `doctor_without_a_daemon_fails_the_socket_check` (`crates/aspc/tests/cli_local.rs`); `status_and_doctor_say_whether_queued_work_survives_a_restart` (`crates/airspace-engine/tests/sim_inputs.rs`) | **partial**: only the socket and queued-work checks are named |
+| Doctor checks | `crates/aspc/src/render.rs`, `crates/airspace-engine/src/views.rs` | `doctor_without_a_daemon_fails_the_socket_check` (`crates/aspc/tests/cli_local.rs`); `status_and_doctor_say_whether_queued_work_survives_a_restart` (`crates/airspace-engine/tests/sim_inputs.rs`); `systemd_must_be_254_or_newer`, `lingering_is_reported_and_never_fails_doctor` and `stored_environment_values_are_counted_and_never_shown` (`crates/aspc/tests/doctor.rs`) | **partial**: see below |
+| Removal of environment values that older versions stored | `crates/airspace-store/src/ledger.rs`, `crates/aspc/src/local.rs` | `every_ledger_file_is_cleared_and_nothing_else_is_touched`; `a_frame_that_does_not_decode_leaves_its_file_alone_and_names_it` (`crates/airspace-store/tests/scrub.rs`); `purge_without_yes_or_a_terminal_changes_nothing`; `purge_asks_on_a_terminal_and_acts_only_on_yes`; `purge_refuses_while_the_state_folder_is_owned` (`crates/aspc/tests/doctor.rs`) | met |
 | Private socket, JSON lines | `crates/airspace-proto/src/framing.rs`, `crates/airspace-server/src/listen.rs` | `framing_bounds_each_line_and_preserves_the_next_message`; `framing_rejects_truncation_bad_utf8_and_non_objects`; `start_makes_the_directory_private_and_the_socket_owner_only` | met |
 | Profiles | `crates/airspace-sched/src/profiles.rs`, `crates/airspace-model/src/config.rs` | `hold_all_holds_every_new_start`; `a_profile_without_kept_cpus_pins_nothing` (`crates/airspace-sched/tests/profiles.rs`); `use_until_an_rfc3339_time_ends_at_that_instant` (`crates/aspc/tests/profile_cmd.rs`) | met |
+
+## Doctor rows and the purge check
+
+`aspc doctor` adds these rows from the client's own machine and state folder:
+
+| Row | Fails when | What it says |
+| --- | --- | --- |
+| `systemd` | `systemctl --user --version` reports less than 254, or is not found | the version needed, or that airspace runs as a systemd user service |
+| `lingering` | never | when off, the command that turns it on: `loginctl enable-linger` |
+| `stored environments` | a ledger file holds environment values, or cannot be read | the number of records and files and the removal command, or the file's name; never a value |
+
+To check the purge, stop the daemon and run `aspc state purge-legacy`. On a terminal it asks first;
+without a terminal it exits 64 unless `--yes` is given; while a daemon owns the state folder it exits
+69. It deletes the quarantined logs and clears the values in `ledger.jsonl`, `ledger.jsonl.1` and
+`ledger.*.jsonl`. A file with a frame that does not decode stays as it is and is named. A torn last
+line is kept as it is. After a successful run, the `stored environments` row reads `none`.
 
 ## Follow-up tests
 
@@ -255,6 +272,6 @@ Unmet: items the code does not meet, or meets only in part, for a decision.
 4. **Decision: exit codes for `forbidden` and `token_required`.** The code exits 70 (`internal`) for
    both because neither has an explicit CLI mapping. `bad_request` maps to exit 64 and prints
    `ERROR_CODE=usage`. Options: give the two their own codes, or keep 70 as documented in the contract.
-5. **Partial coverage, no code change proposed:** the doctor checks other than `socket` and
-   `queued_survives_restart` have no named test; the utilisation sampler's write cadence has no test; "agents never stopped" and "one
+5. **Partial coverage, no code change proposed:** the doctor checks other than `socket`,
+   `queued_survives_restart`, `systemd`, `lingering` and `stored environments` have no named test; the utilisation sampler's write cadence has no test; "agents never stopped" and "one
    lifecycle owner" hold by construction, with no test that asserts them.

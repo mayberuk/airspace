@@ -130,9 +130,14 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum StateCommand {
-    #[command(about = "Delete quarantined legacy hook logs")]
+    #[command(
+        about = "Delete quarantined legacy hook logs and clear stored environment values",
+        long_about = "Delete quarantined legacy hook logs and clear the environment values that \
+            older versions stored in the ledger. The daemon must be stopped. On a terminal it asks \
+            before it changes anything."
+    )]
     PurgeLegacy {
-        #[arg(long, help = "Confirm permanent deletion of the quarantine")]
+        #[arg(long, help = "Delete and clear without asking; this cannot be undone")]
         yes: bool,
     },
 }

@@ -281,6 +281,9 @@ pub struct RequestOptions {
     pub follow: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejoin_ms: Option<u64>,
+    /// The job that the submitting client runs inside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_job: Option<String>,
 }
 
 impl RequestOptions {

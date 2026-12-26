@@ -1334,7 +1334,7 @@ fn a_switch_that_is_not_safe_in_15_minutes_exits_75_and_changes_nothing() {
             "work that never ends",
             false,
             |machine| machine.submit("long", 1, 60 * MINUTE),
-            "1 jobs running, 0 queued",
+            "1 jobs running, 0 queued, 0 gates open: j-long",
         ),
         (
             "work that a person holds",
@@ -1343,7 +1343,7 @@ fn a_switch_that_is_not_safe_in_15_minutes_exits_75_and_changes_nothing() {
                 machine.state().hold = Some("ana".into());
                 machine.submit("held", 1, SECOND);
             },
-            "0 jobs running, 1 queued",
+            "0 jobs running, 1 queued, 0 gates open: queued j-held",
         ),
         (
             "a process left in the old group",
@@ -1359,9 +1359,10 @@ fn a_switch_that_is_not_safe_in_15_minutes_exits_75_and_changes_nothing() {
             false,
             |machine| {
                 let daemon = machine.state().daemon.as_ref().unwrap().pid;
-                machine.proc_entry(60, daemon, &["airspaced", "__shim"], "airspaced", "/x");
+                let args = ["sh", "-c", "TOKEN=s3cret teardown"];
+                machine.proc_entry(60, daemon, &args, "sh", "/x");
             },
-            "still runs a command of its own",
+            "airspaced still runs a command of its own: 60 sh",
         ),
         (
             "an unsafe pair with work that never ends",
@@ -1417,6 +1418,8 @@ fn a_switch_that_is_not_safe_in_15_minutes_exits_75_and_changes_nothing() {
 
         assert_code(&ended, 75);
         assert!(message(&ended).contains(expected), "{name}: {ended:?}");
+        let notes = machine.state().notes.join("\n");
+        assert!(!format!("{ended:?} {notes}").contains("s3cret"), "{name}");
         assert_eq!(machine.picture(), before, "{name}");
         assert!(!machine.path("fenced").exists(), "{name}");
         assert_eq!(machine.fence_calls().last().unwrap().0, "release");

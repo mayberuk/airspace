@@ -1127,6 +1127,7 @@ fn every_option() -> RequestOptions {
         reason: Some("release".into()),
         follow: true,
         rejoin_ms: Some(250),
+        parent_job: Some("s-1".into()),
     }
 }
 
@@ -1163,7 +1164,7 @@ fn options_travel_beside_the_request_and_come_back() {
     for (options, object) in [
         (
             every_option(),
-            r#"{"caller_env":{"K":"V"},"reason":"release","follow":true,"rejoin_ms":250}"#,
+            r#"{"caller_env":{"K":"V"},"reason":"release","follow":true,"rejoin_ms":250,"parent_job":"s-1"}"#,
         ),
         (
             RequestOptions {
@@ -1183,7 +1184,7 @@ fn options_travel_beside_the_request_and_come_back() {
     }
     assert_eq!(
         every_option().set_names(),
-        ["caller_env", "follow", "reason", "rejoin_ms"]
+        ["caller_env", "follow", "parent_job", "reason", "rejoin_ms"]
     );
     assert_eq!(RequestOptions::default().set_names(), Vec::<String>::new());
 }

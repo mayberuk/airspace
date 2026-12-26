@@ -19,7 +19,9 @@ use airspace_proto::{
     AcceptedState, GateResult, Guard, LintFinding, Message, Outcome, Request, RequestOptions,
     ResourceInterruption, Response, RunResult, ShardState, write_line,
 };
-use airspace_sched::{ResourceKind, ResourceUse};
+use airspace_sched::{
+    Grant, Holder, ResourceBook, ResourceKey, ResourceKind, ResourceUse, thread_ceiling,
+};
 use airspace_store::ledger::BootTime;
 use airspace_store::{Ledger, LedgerRecord, RequestResult, RunManifest};
 use jiff::Timestamp;
@@ -68,6 +70,9 @@ pub(crate) struct RequestState {
     /// The gate environment that a resumed repro took from its original.
     pub(crate) repro_env: Option<BTreeMap<String, String>>,
     pub(crate) fingerprints: Fingerprints,
+    /// The job that an accepted gate was submitted from inside. Not recorded, so a restart ends
+    /// the walk up through the jobs around a later gate here.
+    parent: Option<JobId>,
     queued_reply: Option<Response>,
     pub(crate) request: Request,
     /// The submitting client's HOME and PATH. Held in memory only, never stored.
@@ -416,7 +421,14 @@ impl Engine {
         self.refresh_time();
         request.validate().map_err(bad)?;
         let rejoin_ms = rejoin_ms(options)?;
-        let Request::SubmitRun { id, argv, cwd, .. } = &request else {
+        let Request::SubmitRun {
+            id,
+            argv,
+            cwd,
+            threads,
+            ..
+        } = &request
+        else {
             return Err(bad("expected submit_run"));
         };
         if let Some(id) = self.existing_submission_with(&request, options)? {
@@ -463,6 +475,13 @@ impl Engine {
             if self.is_taken(id) {
                 return Err(bad("request id already used"));
             }
+        }
+        let most = self.most_threads();
+        if threads.min > most {
+            return Err(bad(format!(
+                "{} threads can never be free here: this machine gives a job at most {most}",
+                threads.min
+            )));
         }
         let id = explicit.unwrap_or_else(|| self.request_id(RequestKind::Run));
         let inputs = self.keep_inputs(&request, options, None, &options.caller_env)?;
@@ -661,6 +680,11 @@ impl Engine {
         };
         let seed = SplitMix64::new(fingerprint(id.as_str(), &[])).next_u64();
         let gate = self.build_gate(&id, &request, seed, self.time.wall, lint)?;
+        let parent = options.parent_job.as_ref().map(|job| JobId(job.clone()));
+        let parent = parent.filter(|job| self.unfinished_job(job).is_some());
+        if let Some(parent) = &parent {
+            self.refuse_nested(parent, &gate)?;
+        }
         let original = match &request {
             Request::SubmitRepro { id, .. } => self
                 .root_request(&RequestId(id.clone()))
@@ -669,7 +693,12 @@ impl Engine {
             _ => None,
         };
         let caller_env = original.unwrap_or(&options.caller_env).clone();
-        let inputs = self.keep_inputs(&request, options, Some(&gate), &caller_env)?;
+        // Launch inputs refuse unknown fields, so an installed daemon could not read this one.
+        let kept = RequestOptions {
+            parent_job: None,
+            ..options.clone()
+        };
+        let inputs = self.keep_inputs(&request, &kept, Some(&gate), &caller_env)?;
         let submission = Submission {
             fingerprint: request.fingerprint_with(options),
             rejoin_ms,
@@ -685,9 +714,114 @@ impl Engine {
             .inspect_err(|_| self.discard_inputs(inputs.as_deref()))?;
         if let Some(state) = self.requests.get_mut(&id) {
             state.caller_env = caller_env;
+            state.parent = parent;
         }
         let dispatched = self.dispatch_shards(&id);
         self.or_abandon(id, dispatched)
+    }
+
+    /// The most threads that any profile lets one job have on this host.
+    fn most_threads(&self) -> u32 {
+        let headroom = self.deps.config.cpu.headroom_threads;
+        self.deps
+            .config
+            .profiles
+            .values()
+            .map(|profile| thread_ceiling(profile, self.facts.threads, headroom))
+            .max()
+            .unwrap_or_default()
+    }
+
+    fn unfinished_job(&self, id: &JobId) -> Option<&Job> {
+        self.jobs.get(id).filter(|job| job.finished.is_none())
+    }
+
+    /// Refuses a gate with a shard that cannot start while `parent` and the jobs around it run,
+    /// as each of them waits for this gate and so keeps what it holds. Memory is left out, as an
+    /// estimate can change while they run.
+    fn refuse_nested(&self, parent: &JobId, gate: &Gate) -> Result<(), EngineError> {
+        let around: Vec<&Job> = std::iter::successors(self.unfinished_job(parent), |job| {
+            let parent = self.requests.get(&job.spec.request)?.parent.as_ref()?;
+            self.unfinished_job(parent)
+        })
+        .collect();
+        let held: u32 = around.iter().filter_map(|job| job.granted_threads).sum();
+        let most = self.most_threads();
+        let free_port = |_: u16| true;
+        let mut book = ResourceBook::new(self.deps.config.ports.range.clone());
+        let mut port_holder = None;
+        for job in &around {
+            let holder = Holder {
+                job: job.spec.id.clone(),
+                request: job.spec.request.clone(),
+            };
+            for lease in self.scheduler.resources().leases_of(&job.spec.id) {
+                let key = ResourceKey {
+                    repo: job.spec.repo.clone(),
+                    name: lease.resource,
+                };
+                // The scheduler granted these together, so they fit into an empty book again.
+                let _ = match lease.grant {
+                    Grant::Capacity => {
+                        let any = ResourceKind::Capacity(u32::MAX);
+                        book.lease(&holder, &key, any, &free_port)
+                    }
+                    Grant::Pool => {
+                        book.lease(&holder, &key, ResourceKind::Pool(u32::MAX), &free_port)
+                    }
+                    Grant::Ports { base, count } => {
+                        port_holder = Some(holder.job.clone());
+                        book.lease_exact(&holder, &key, count, base, &free_port)
+                    }
+                };
+            }
+        }
+        let name = &gate.plan.gate;
+        let shard_holder = Holder {
+            job: JobId(String::new()),
+            request: RequestId(String::new()),
+        };
+        for shard in gate.plan.steps.iter().flat_map(|step| &step.shards) {
+            let step = &shard.step;
+            let need = shard.threads.min;
+            if need > most.saturating_sub(held) {
+                return Err(bad(format!(
+                    "gate {name} can never start inside job {parent}: step {step} needs {need} \
+                     threads and the jobs around it hold {held} of {most}. Run it outside that \
+                     job, or start that job with fewer threads."
+                )));
+            }
+            let mut trial = book.clone();
+            for wanted in resource_uses(&gate.resources, shard) {
+                let key = ResourceKey {
+                    repo: Some(gate.repo.clone()),
+                    name: wanted.name,
+                };
+                let leased = match (wanted.kind, wanted.exact_base) {
+                    (ResourceKind::Ports(count), Some(base)) => {
+                        trial.lease_exact(&shard_holder, &key, count, base, &free_port)
+                    }
+                    (kind, _) => trial.lease(&shard_holder, &key, kind, &free_port),
+                };
+                if leased.is_ok() {
+                    continue;
+                }
+                let holder = match wanted.kind {
+                    ResourceKind::Ports(_) => port_holder.as_ref(),
+                    _ => book.holders(&key).first().map(|holder| &holder.job),
+                };
+                // Without a holder around it, the refusal is not the nesting's doing.
+                if let Some(holder) = holder {
+                    let resource = key.name;
+                    return Err(bad(format!(
+                        "gate {name} can never start inside job {parent}: step {step} needs \
+                         {resource}, which job {holder} holds until it ends. Run it outside that \
+                         job."
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn refresh_time(&mut self) {
@@ -775,6 +909,7 @@ impl Engine {
                     joined_as: BTreeSet::new(),
                 },
                 caller_env: BTreeMap::new(),
+                parent: None,
                 queued_reply: None,
                 inputs: Inputs::Submitted,
                 caller: Caller::Known,
@@ -1273,27 +1408,7 @@ impl Engine {
 
     pub(crate) fn shard_resources(&self, id: &RequestId, shard: &ShardSpec) -> Vec<ResourceUse> {
         let gate = self.requests[id].gate.as_ref().unwrap();
-        shard
-            .uses
-            .iter()
-            .filter_map(|name| {
-                let resource = gate.resources.get(name)?;
-                let kind = match resource {
-                    ResourceDecl::Capacity { limit } => ResourceKind::Capacity(*limit),
-                    ResourceDecl::Hooked { pool, .. } => ResourceKind::Pool(*pool),
-                    ResourceDecl::Ports { count } => ResourceKind::Ports(*count),
-                };
-                let exact_base = match &shard.ports {
-                    PortLease::Any => None,
-                    PortLease::Exact(map) => map.get(name).copied(),
-                };
-                Some(ResourceUse {
-                    name: name.clone(),
-                    kind,
-                    exact_base,
-                })
-            })
-            .collect()
+        resource_uses(&gate.resources, shard)
     }
 
     /// The environment that the jobs of a request are queued with. A setup hook sees only this, not
@@ -2071,6 +2186,32 @@ impl Engine {
             peak_bytes,
         }
     }
+}
+
+fn resource_uses(
+    resources: &BTreeMap<String, ResourceDecl>,
+    shard: &ShardSpec,
+) -> Vec<ResourceUse> {
+    shard
+        .uses
+        .iter()
+        .filter_map(|name| {
+            let kind = match resources.get(name)? {
+                ResourceDecl::Capacity { limit } => ResourceKind::Capacity(*limit),
+                ResourceDecl::Hooked { pool, .. } => ResourceKind::Pool(*pool),
+                ResourceDecl::Ports { count } => ResourceKind::Ports(*count),
+            };
+            let exact_base = match &shard.ports {
+                PortLease::Any => None,
+                PortLease::Exact(map) => map.get(name).copied(),
+            };
+            Some(ResourceUse {
+                name: name.clone(),
+                kind,
+                exact_base,
+            })
+        })
+        .collect()
 }
 
 fn rejoin_ms(options: &RequestOptions) -> Result<Option<u64>, EngineError> {

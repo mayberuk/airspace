@@ -394,7 +394,8 @@ fn hello_with_protocol_one_answers_the_protocol_range_version_and_pid() {
             "type": "hello", "proto": 1, "min_proto": 1, "submission_tokens": true, "submission_fingerprints": true,
             "repro_env_guard": true, "server_version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
             "server": {"commit": airspace_build::COMMIT, "state_dir": fixture.state,
-                "options": ["caller_env", "reason", "follow", "rejoin_ms"], "status_pages": true,
+                "options": ["caller_env", "reason", "follow", "rejoin_ms", "parent_job"],
+                "status_pages": true,
                 "maintenance": true},
         })
     );

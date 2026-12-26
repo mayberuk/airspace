@@ -13,8 +13,8 @@ use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    PendingFile, StoreError, append_line, json_line, parent_dir, private_dir, private_file,
-    sync_parent,
+    PendingFile, StoreError, append_line, clear_environments, json_line, parent_dir, private_dir,
+    private_file, sync_parent,
 };
 
 pub(crate) const LEDGER: &str = "ledger.jsonl";
@@ -697,6 +697,134 @@ pub(crate) fn visit_history_records(
 ) -> Result<(), StoreError> {
     scan(file, |_, record| visit(record), |_| Ok(()))?;
     Ok(())
+}
+
+/// The records that hold environment values, as older versions wrote them, and the files they are
+/// in.
+pub fn stored_environments(state_dir: &Path) -> Result<(u64, u64), StoreError> {
+    let (files, _) = ledger_files(state_dir)?;
+    let (mut records, mut holding, mut failed) = (0, 0, Vec::new());
+    for path in files {
+        match copy_without_environments(&path, &mut io::sink()) {
+            Ok(0) => {}
+            Ok(found) => {
+                records += found;
+                holding += 1;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => failed.push(format!("{}: {error}", path.display())),
+        }
+    }
+    if failed.is_empty() {
+        Ok((records, holding))
+    } else {
+        Err(io::Error::other(failed.join("; ")).into())
+    }
+}
+
+/// Clears those values and returns the same two counts. A file that cannot be read in full stays
+/// as it is and is named in the error. The caller holds the state folder's lock.
+pub fn clear_stored_environments(state_dir: &Path) -> Result<(u64, u64), StoreError> {
+    let (files, twins) = ledger_files(state_dir)?;
+    // A compaction that died left a second name of the live file, which a rewrite of the live file
+    // would turn into an archive that still holds the values.
+    for twin in twins {
+        fs::remove_file(twin)?;
+    }
+    let (mut records, mut holding, mut failed) = (0, 0, Vec::new());
+    for path in files {
+        match rewrite_without_environments(&path) {
+            Ok(0) => {}
+            Ok(found) => {
+                records += found;
+                holding += 1;
+            }
+            Err(error) => failed.push(format!("{}: {error}", path.display())),
+        }
+    }
+    if failed.is_empty() {
+        Ok((records, holding))
+    } else {
+        Err(io::Error::other(format!(
+            "cleared {records} records in {holding} files; left unchanged: {}",
+            failed.join("; ")
+        ))
+        .into())
+    }
+}
+
+/// The ledger files, and the archive names that are the live file itself.
+fn ledger_files(state_dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let entries = match fs::read_dir(state_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(error) => return Err(error),
+    };
+    let identity = |path: &Path| fs::symlink_metadata(path).map(|file| (file.dev(), file.ino()));
+    let live = identity(&state_dir.join(LEDGER)).ok();
+    let (mut files, mut twins) = (Vec::new(), Vec::new());
+    for entry in entries {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let rotated =
+            name.starts_with("ledger.") && path.extension().is_some_and(|end| end == "jsonl");
+        if !(rotated || name == LEDGER || name == "ledger.jsonl.1") {
+            continue;
+        }
+        if archive_order(&path).is_some() && live.is_some() && identity(&path).ok() == live {
+            twins.push(path);
+        } else {
+            files.push(path);
+        }
+    }
+    files.sort_unstable();
+    Ok((files, twins))
+}
+
+/// Writes the file to `out` with its environment values cleared, and returns how many records held
+/// some. Every other frame, and a torn last line, stay byte for byte.
+fn copy_without_environments(path: &Path, out: &mut impl Write) -> io::Result<u64> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let mut frames = Frames::new(File::open(path)?);
+    let (mut found, mut number) = (0, 0u64);
+    while let Some((_, line)) = frames.next()? {
+        number += 1;
+        // The parser's own message can quote a value.
+        let unreadable = || io::Error::other(format!("line {number} does not decode"));
+        decode_record(line).map_err(|_| unreadable())?;
+        let mut frame: serde_json::Value =
+            serde_json::from_slice(line).map_err(|_| unreadable())?;
+        if clear_environments(&mut frame) {
+            found += 1;
+            serde_json::to_writer(&mut *out, &frame)?;
+            out.write_all(b"\n")?;
+        } else {
+            out.write_all(line)?;
+        }
+    }
+    out.write_all(&frames.line)?;
+    Ok(found)
+}
+
+fn rewrite_without_environments(path: &Path) -> io::Result<u64> {
+    if copy_without_environments(path, &mut io::sink())? == 0 {
+        return Ok(0);
+    }
+    let next = PendingFile::create(path)?;
+    let mut writer = BufWriter::new(&next.file);
+    let found = copy_without_environments(path, &mut writer)?;
+    writer.flush()?;
+    drop(writer);
+    next.file
+        .set_permissions(fs::metadata(path)?.permissions())?;
+    next.file.sync_all()?;
+    next.replace(path)?;
+    sync_parent(path)?;
+    Ok(found)
 }
 
 #[derive(Debug)]

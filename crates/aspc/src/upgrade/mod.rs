@@ -17,7 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use airspace_engine::{MaintenanceMark, read_mark, write_mark};
 use airspace_host::Clock;
-use airspace_proto::{BlockLevel, ExitCode, MAX_BLOCK_MS, MaintenanceAction, Request, Response};
+use airspace_proto::{
+    BlockLevel, ExitCode, MAX_BLOCK_MS, MaintenanceAction, Request, Response, StatusDoc,
+};
 use rustix::fs::{CWD, FlockOperation, RenameFlags, flock, renameat_with};
 
 use crate::Failure;
@@ -529,17 +531,13 @@ impl<'a> Switch<'a> {
             Ok(doc) => doc,
             Err(why) => return Some(why),
         };
-        let (running, queued, gates) = (doc.running.len(), doc.queued.len(), doc.gates.len());
-        if running + queued + gates > 0 {
-            return Some(format!(
-                "{running} jobs running, {queued} queued, {gates} gates open"
-            ));
+        if let Some(why) = waiting_for(&doc) {
+            return Some(why);
         }
         // No list shows a teardown hook, and without job groups its process is the only trace.
-        self.world
-            .processes
-            .has_children(pid)
-            .then(|| "airspaced still runs a command of its own".into())
+        self.world.processes.child(pid).map(|(child, program)| {
+            format!("airspaced still runs a command of its own: {child} {program}")
+        })
     }
 
     fn fences_wait(&mut self) -> Option<String> {
@@ -1112,4 +1110,106 @@ fn not_safe(why: String) -> Failure {
 /// Renames a socket file and never over another one, which a second daemon may have bound.
 fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
+}
+
+/// The work a daemon still has, with enough names for a person to find it.
+fn waiting_for(doc: &StatusDoc) -> Option<String> {
+    const NAMED: usize = 3;
+    let (running, queued, gates) = (doc.running.len(), doc.queued.len(), doc.gates.len());
+    let all = running + queued + gates;
+    if all == 0 {
+        return None;
+    }
+    let jobs = doc.running.iter().take(NAMED).map(|row| match &row.label {
+        Some(label) => format!("{} ({label})", row.job),
+        None => row.job.clone(),
+    });
+    let waiting = doc.queued.iter().take(NAMED);
+    let open = doc.gates.iter().take(NAMED);
+    let names: Vec<String> = jobs
+        .chain(waiting.map(|row| format!("queued {}", row.job)))
+        .chain(open.map(|row| format!("gate {}", row.id)))
+        .collect();
+    let more = match all - names.len() {
+        0 => String::new(),
+        left => format!(" and {left} more"),
+    };
+    Some(format!(
+        "{running} jobs running, {queued} queued, {gates} gates open: {}{more}",
+        names.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::waiting_for;
+
+    fn doc(running: &[Value], queued: &[&str], gates: &[&str]) -> airspace_proto::StatusDoc {
+        let queued: Vec<Value> = queued
+            .iter()
+            .map(|job| {
+                json!({"position": 1, "id": "r", "job": job, "kind": "run", "repo": null,
+                    "gate": null, "step": null, "shard": null, "since": "", "reason": "threads",
+                    "detail": "", "need": {"kind": "threads", "name": null, "need": 1, "free": 0,
+                    "total": 1, "holder": null, "eta_ms": null}})
+            })
+            .collect();
+        let gates: Vec<Value> = gates
+            .iter()
+            .map(|id| {
+                json!({"id": id, "repo": "/r", "gate": "default", "label": null, "client": null,
+                    "state": "running", "submitted_at": "", "started_at": null, "threads": 1,
+                    "limit": null, "mem_current": 0, "steps": []})
+            })
+            .collect();
+        serde_json::from_value(
+            json!({"type": "status", "server_version": "0.1.0", "proto": 1,
+            "mode": "day", "enforcement": {"state": "cgroup", "reason": ""},
+            "memory_model": "shadow", "pressure": "open",
+            "host": {"name": "h", "threads": 4, "busy_threads": 0.0, "mem_total": 1,
+                "mem_available": 1, "mem_used": 0, "psi_mem_some_avg10": null,
+                "psi_mem_full_avg10": null},
+            "running": running, "queued": queued, "conflicts": [], "sampled_at": "",
+            "free_threads": 4, "kept_threads": 0, "margin_bytes": 0,
+            "profile": {"name": "day", "source": "default", "until": null},
+            "holds": {"starts": null, "threads": []}, "gates": gates, "serial": []}),
+        )
+        .unwrap()
+    }
+
+    fn running(job: &str, label: Option<&str>) -> Value {
+        json!({"id": "r", "job": job, "kind": "run", "repo": null, "gate": null, "step": null,
+            "shard": null, "of": null, "threads": 1, "started_at": "", "mem_current": 0,
+            "label": label, "argv": ["sh", "-c", "TOKEN=s3cret"]})
+    }
+
+    #[test]
+    fn what_holds_a_switch_back_is_named_up_to_three_of_each_kind() {
+        let jobs = [
+            running("j-1", Some("unit tests")),
+            running("j-2", None),
+            running("j-3", None),
+            running("j-4", Some("lint")),
+        ];
+        for (name, doc, expected) in [
+            ("idle", doc(&[], &[], &[]), None),
+            (
+                "one gate",
+                doc(&[], &[], &["g-1"]),
+                Some("0 jobs running, 0 queued, 1 gates open: gate g-1"),
+            ),
+            (
+                "too many to name",
+                doc(&jobs, &["q-1", "q-2", "q-3", "q-4", "q-5"], &["g-1"]),
+                Some(
+                    "4 jobs running, 5 queued, 1 gates open: j-1 (unit tests), j-2, j-3, \
+                     queued q-1, queued q-2, queued q-3, gate g-1 and 3 more",
+                ),
+            ),
+        ] {
+            assert_eq!(waiting_for(&doc).as_deref(), expected, "{name}");
+        }
+    }
 }

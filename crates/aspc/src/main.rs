@@ -611,6 +611,8 @@ pub enum Stream<'a> {
         options: Box<RequestOptions>,
         /// When the connection went away before any daemon accepted the request.
         lost_unaccepted: Option<Instant>,
+        /// The job this gate was submitted from inside, until the warning about it is printed.
+        nested_in: Option<String>,
     },
     Local(LocalEvents<'a>),
 }
@@ -642,6 +644,7 @@ impl Stream<'_> {
             attach: attach.map(Box::new),
             options: Box::new(options),
             lost_unaccepted: None,
+            nested_in: None,
         }
     }
 
@@ -669,6 +672,7 @@ impl Stream<'_> {
                 attach,
                 options,
                 lost_unaccepted,
+                nested_in,
                 ..
             } => {
                 loop {
@@ -703,6 +707,7 @@ impl Stream<'_> {
                             continue;
                         }
                     }
+                    warn_nested(nested_in, &message);
                     recovery.progressed();
                     return Ok(Some(message));
                 }
@@ -1770,8 +1775,14 @@ fn follow_once(
         Ok(()) | Err(_) => {}
     }
     let mut stream = Stream::daemon(ctx, conn, stdio, fingerprint, follower, attach, rejoin);
-    if let Stream::Daemon { recovery, .. } = &mut stream {
+    if let Stream::Daemon {
+        recovery,
+        nested_in,
+        ..
+    } = &mut stream
+    {
         recovery.lost_since(lost);
+        *nested_in = beside.parent_job;
     }
     let result = follow(ctx, &mut stream, options, observer, token);
     stream.drain_output(Some(LOST_DRAIN));
@@ -1790,10 +1801,29 @@ fn follow_once(
     })
 }
 
-/// HOME and PATH for the submissions whose steps would otherwise get the daemon's. Nothing else of
-/// this environment is sent.
+fn warn_nested(nested_in: &mut Option<String>, message: &Message) {
+    if matches!(message, Message::Response(Response::Accepted { .. }))
+        && let Some(job) = nested_in.take()
+    {
+        eprintln!(
+            "aspc: this gate runs inside job {job}, which keeps its own threads until the gate ends"
+        );
+    }
+}
+
+/// HOME and PATH for the submissions whose steps would otherwise get the daemon's, and the job
+/// that a gate or repro is submitted from inside. Nothing else of this environment is sent.
 fn caller_options(conn: &Conn, request: &Request) -> RequestOptions {
     let mut options = RequestOptions::default();
+    if matches!(
+        request,
+        Request::SubmitGate { .. } | Request::SubmitRepro { .. }
+    ) && conn.supports("parent_job")
+    {
+        options.parent_job = env_var("AIRSPACE_JOB_ID")
+            .and_then(|id| id.into_string().ok())
+            .filter(|id| !id.is_empty());
+    }
     let planned = matches!(
         request,
         Request::SubmitGate { .. } | Request::SubmitRepro { .. } | Request::SerialProve { .. }
