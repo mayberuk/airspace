@@ -726,20 +726,24 @@ pub fn stored_environments(state_dir: &Path) -> Result<(u64, u64), StoreError> {
 /// as it is and is named in the error. The caller holds the state folder's lock.
 pub fn clear_stored_environments(state_dir: &Path) -> Result<(u64, u64), StoreError> {
     let (files, twins) = ledger_files(state_dir)?;
-    // A compaction that died left a second name of the live file, which a rewrite of the live file
-    // would turn into an archive that still holds the values.
-    for twin in twins {
-        fs::remove_file(twin)?;
-    }
     let (mut records, mut holding, mut failed) = (0, 0, Vec::new());
     for path in files {
-        match rewrite_without_environments(&path) {
+        let linked_archives = if path.ends_with(LEDGER) {
+            twins.as_slice()
+        } else {
+            &[]
+        };
+        match rewrite_without_environments(&path, linked_archives) {
             Ok(0) => {}
             Ok(found) => {
                 records += found;
                 holding += 1;
             }
-            Err(error) => failed.push(format!("{}: {error}", path.display())),
+            Err(error) => failed.extend(
+                std::iter::once(&path)
+                    .chain(linked_archives)
+                    .map(|file| format!("{}: {error}", file.display())),
+            ),
         }
     }
     if failed.is_empty() {
@@ -810,20 +814,29 @@ fn copy_without_environments(path: &Path, out: &mut impl Write) -> io::Result<u6
     Ok(found)
 }
 
-fn rewrite_without_environments(path: &Path) -> io::Result<u64> {
-    if copy_without_environments(path, &mut io::sink())? == 0 {
-        return Ok(0);
+fn rewrite_without_environments(path: &Path, linked_archives: &[PathBuf]) -> io::Result<u64> {
+    let mut found = copy_without_environments(path, &mut io::sink())?;
+    let replacement = if found == 0 {
+        None
+    } else {
+        let next = PendingFile::create(path)?;
+        let mut writer = BufWriter::new(&next.file);
+        found = copy_without_environments(path, &mut writer)?;
+        writer.flush()?;
+        drop(writer);
+        next.file
+            .set_permissions(fs::metadata(path)?.permissions())?;
+        next.file.sync_all()?;
+        Some(next)
+    };
+    // An interrupted compaction can leave archive names linked to the old live inode.
+    for archive in linked_archives {
+        fs::remove_file(archive)?;
     }
-    let next = PendingFile::create(path)?;
-    let mut writer = BufWriter::new(&next.file);
-    let found = copy_without_environments(path, &mut writer)?;
-    writer.flush()?;
-    drop(writer);
-    next.file
-        .set_permissions(fs::metadata(path)?.permissions())?;
-    next.file.sync_all()?;
-    next.replace(path)?;
-    sync_parent(path)?;
+    if let Some(next) = replacement {
+        next.replace(path)?;
+        sync_parent(path)?;
+    }
     Ok(found)
 }
 

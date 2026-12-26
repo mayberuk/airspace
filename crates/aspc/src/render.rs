@@ -863,7 +863,9 @@ fn systemd_state() -> (bool, String) {
         ),
         None => (
             false,
-            "not found; airspace runs its daemon as a systemd user service".into(),
+            format!(
+                "not found; airspace needs systemd {OLDEST} or newer to keep jobs over a restart"
+            ),
         ),
     }
 }

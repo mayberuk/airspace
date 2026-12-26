@@ -230,7 +230,7 @@ decision for this rule is listed below.
 
 | Row | Fails when | What it says |
 | --- | --- | --- |
-| `systemd` | `systemctl --user --version` reports less than 254, or is not found | the version needed, or that airspace runs as a systemd user service |
+| `systemd` | `systemctl --user --version` reports less than 254, or is not found | systemd 254 or newer is needed to keep jobs over a restart |
 | `lingering` | never | when off, the command that turns it on: `loginctl enable-linger` |
 | `stored environments` | a ledger file holds environment values, or cannot be read | the number of records and files and the removal command, or the file's name; never a value |
 
