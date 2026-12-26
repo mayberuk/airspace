@@ -52,7 +52,7 @@ STUB
 chmod +x "$tmp/bin/gh"
 
 # GitHub reads rules back in its own order, with parameters that were never sent.
-good_ruleset=$(jq -c '. + {id: 9, current_user_can_bypass: "always"} | .rules |= reverse
+good_ruleset=$(jq -c '. + {id: 9, current_user_can_bypass: "never"} | .rules |= reverse
   | (.rules[] | select(.type == "pull_request").parameters) += {allowed_merge_methods: ["merge"]}' "$ruleset")
 good_creation=$(jq -c '. + {id: 21, current_user_can_bypass: "always"}' "$tag_creation")
 good_lock=$(jq -c '. + {id: 22, current_user_can_bypass: "never"} | .rules |= reverse' "$tag_lock")
@@ -147,16 +147,16 @@ immutable: would run: gh api -X PUT repos/o/r/immutable-releases" "$(cat "$dir/o
 
 new_case 'plan of an existing ruleset'
 existing_ruleset
-answer GET__rulesets_7 '{"enforcement":"disabled","rules":[{"type":"deletion"}],"bypass_actors":[]}'
+answer GET__rulesets_7 '{"enforcement":"disabled","rules":[{"type":"deletion"}],"bypass_actors":[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"}]}'
 run ruleset
 expect_exit 0 ''
 expect writes '' "$(writes)"
-expect stdout "ruleset: now: {\"bypass_actors\":[],\"conditions\":{\"exclude\":[],\"include\":[]},\"enforcement\":\"disabled\",\"rules\":{\"deletion\":{}},\"target\":null}
-ruleset: differs: bypass_actors: now [], wanted [{\"actor_id\":5,\"actor_type\":\"RepositoryRole\",\"bypass_mode\":\"always\"}]
+expect stdout "ruleset: now: {\"bypass_actors\":[{\"actor_id\":5,\"actor_type\":\"RepositoryRole\",\"bypass_mode\":\"always\"}],\"conditions\":{\"exclude\":[],\"include\":[]},\"enforcement\":\"disabled\",\"rules\":{\"deletion\":{}},\"target\":null}
+ruleset: differs: bypass_actors: now [{\"actor_id\":5,\"actor_type\":\"RepositoryRole\",\"bypass_mode\":\"always\"}], wanted []
 ruleset: differs: conditions: now {\"exclude\":[],\"include\":[]}, wanted {\"exclude\":[],\"include\":[\"~DEFAULT_BRANCH\"]}
 ruleset: differs: enforcement: now \"disabled\", wanted \"active\"
 ruleset: differs: rule non_fast_forward: now null, wanted {}
-ruleset: differs: rule pull_request: now null, wanted {\"dismiss_stale_reviews_on_push\":false,\"require_code_owner_review\":false,\"require_last_push_approval\":false,\"required_approving_review_count\":0,\"required_review_thread_resolution\":false}
+ruleset: differs: rule pull_request: now null, wanted {\"dismiss_stale_reviews_on_push\":false,\"require_code_owner_review\":false,\"require_extra_approval_for_unattributed_changes\":false,\"require_last_push_approval\":false,\"required_approving_review_count\":0,\"required_review_thread_resolution\":false}
 ruleset: differs: rule required_status_checks: now null, wanted {\"do_not_enforce_on_create\":false,\"required_status_checks\":[{\"context\":\"ci-ok\",\"integration_id\":15368}],\"strict_required_status_checks_policy\":false}
 ruleset: differs: target: now null, wanted \"branch\"
 ruleset: would run: gh api -X PUT repos/o/r/rulesets/7 --input $ruleset" "$(cat "$dir/out")"
@@ -254,13 +254,9 @@ enforcement off|.enforcement = "disabled"
 a rule missing|del(.rules[0])
 a rule added|.rules += [{type: "creation"}]
 a rule replaced|.rules[0].type = "update"
-no bypass actor|.bypass_actors = []
+an exempt admin|.bypass_actors = [{actor_id: 5, actor_type: "RepositoryRole", bypass_mode: "always"}]
 bypass actors hidden|del(.bypass_actors)
-a second bypass actor|.bypass_actors += [{actor_id: 2, actor_type: "RepositoryRole", bypass_mode: "always"}]
-another role|.bypass_actors[0].actor_id = 4
-another actor type|.bypass_actors[0].actor_type = "Team"
-another bypass mode|.bypass_actors[0].bypass_mode = "pull_request"
-an owner who can never bypass|.current_user_can_bypass = "never"
+an owner who can bypass|.current_user_can_bypass = "always"
 an owner who can bypass pull requests only|.current_user_can_bypass = "pull_requests_only"
 the wrong target|.target = "tag"
 the wrong branch|.conditions.ref_name.include = ["refs/heads/dev"]
@@ -435,7 +431,7 @@ expected='{
   "name": "Protect main",
   "target": "branch",
   "enforcement": "active",
-  "bypass_actors": [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}],
+  "bypass_actors": [],
   "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
   "rules": [
     {"type": "deletion"},
@@ -445,7 +441,8 @@ expected='{
       "dismiss_stale_reviews_on_push": false,
       "require_code_owner_review": false,
       "require_last_push_approval": false,
-      "required_review_thread_resolution": false
+      "required_review_thread_resolution": false,
+      "require_extra_approval_for_unattributed_changes": false
     }},
     {"type": "required_status_checks", "parameters": {
       "strict_required_status_checks_policy": false,
