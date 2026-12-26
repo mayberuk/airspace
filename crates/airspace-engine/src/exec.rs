@@ -494,6 +494,7 @@ impl Engine {
         loop {
             let job = &self.jobs[id];
             let Some(resource) = job.uses.get(job.next_resource) else {
+                self.sort_instances(id);
                 return self.launch_job(id);
             };
             let resource = resource.name.clone();
@@ -543,6 +544,18 @@ impl Engine {
                 Acquire::Full => return self.requeue_unprovisioned(id),
             }
         }
+    }
+
+    /// A job is named after the instance of its first resource, which is not always the first one it
+    /// got: after a restart it can need a new one while it has those of later resources.
+    fn sort_instances(&mut self, id: &JobId) {
+        let job = self.jobs.get_mut(id).unwrap();
+        job.instances.sort_by_key(|instance| {
+            let resource = self.pools.resource(instance);
+            job.uses
+                .iter()
+                .position(|used| Some(used.name.as_str()) == resource)
+        });
     }
 
     /// Puts a job back in the queue that was being given its resources. Those it already has stay

@@ -64,6 +64,7 @@ struct Replay {
     completed: HashMap<RequestId, Timestamp>,
     finishes: HashMap<JobId, String>,
     instances: BTreeMap<String, SavedInstance>,
+    instances_created: usize,
     inputs: HashMap<RequestId, Result<LaunchInputs, String>>,
 }
 
@@ -72,6 +73,16 @@ struct SavedInstance {
     resource: String,
     /// The job it was set up for.
     job: Option<JobId>,
+    /// Its place among all instances ever created.
+    created: usize,
+}
+
+/// What a waiting shard had been given when the earlier daemon stopped.
+#[derive(Default)]
+struct Provisioned {
+    /// The instances set up for it, with the place of each among all created.
+    setups: Vec<(usize, InstanceRecord, HookRecord)>,
+    reused: Vec<String>,
 }
 
 pub(crate) fn load_waits(
@@ -336,7 +347,9 @@ impl Engine {
                         repo,
                         resource,
                         job,
+                        created: replay.instances_created,
                     };
+                    replay.instances_created += 1;
                     replay.instances.insert(name, saved);
                 }
             }
@@ -437,7 +450,23 @@ impl Engine {
                     .map(|name| (name.clone(), job.spec.id.clone()))
             })
             .collect();
-        let mut resumed: BTreeMap<JobId, Vec<_>> = BTreeMap::new();
+        let mut setups = BTreeMap::new();
+        let mut reusers = BTreeMap::new();
+        for (name, saved) in &instances {
+            let Some(setup) = HookRecord::read(&self.setup_path(name))? else {
+                continue;
+            };
+            if let Some(job) = &saved.job
+                && !setup.requeued
+                && self.is_resumable(job)
+            {
+                let held = setup.holds.iter().cloned();
+                reusers.extend(held.map(|held| (held, job.clone())));
+            }
+            setups.insert(name.clone(), setup);
+        }
+        let mut resumed: BTreeMap<JobId, Provisioned> = BTreeMap::new();
+        let mut reused = Vec::new();
         for (name, saved) in instances {
             let record = match self.inspect_instance(&name) {
                 Ok(record) => record,
@@ -451,7 +480,7 @@ impl Engine {
                 }
                 Err(error) => return Err(error),
             };
-            let setup = HookRecord::read(&self.setup_path(&name))?;
+            let setup = setups.remove(&name);
             if let Some(setup) = &setup {
                 self.note_recorded_setup(&name, setup);
             }
@@ -466,7 +495,10 @@ impl Engine {
                 .filter(|job| holder.is_none() && !requeued && self.is_resumable(job));
             if let Some(job) = waiting {
                 match setup {
-                    Some(setup) => resumed.entry(job).or_default().push((record, setup)),
+                    Some(setup) => {
+                        let provisioned = resumed.entry(job).or_default();
+                        provisioned.setups.push((saved.created, record, setup));
+                    }
                     // A setup is recorded before it is released, so this one never ran.
                     None => self.destroy_instance(&name, record.repo, record.resource)?,
                 }
@@ -476,6 +508,13 @@ impl Engine {
                 Some(setup) => self.restore_setup(&name, setup)?,
                 None => false,
             };
+            if set_up
+                && holder.is_none()
+                && let Some(job) = reusers.remove(&name)
+            {
+                reused.push((job, record));
+                continue;
+            }
             if set_up && self.adopt_ready(&record, holder.as_ref()) {
                 continue;
             }
@@ -486,8 +525,16 @@ impl Engine {
                 }
             }
         }
-        for (job, setups) in resumed {
-            self.resume_setups(&job, setups);
+        for (job, record) in reused {
+            let provisioned = resumed.get_mut(&job);
+            if !self.adopt_ready(&record, provisioned.is_some().then_some(&job)) {
+                self.orphans.insert(record.instance.clone(), record);
+            } else if let Some(provisioned) = provisioned {
+                provisioned.reused.push(record.instance);
+            }
+        }
+        for (job, provisioned) in resumed {
+            self.resume_setups(&job, provisioned);
         }
         Ok(())
     }
@@ -536,22 +583,16 @@ impl Engine {
 
     /// Goes on with the setups of a waiting shard. All but the last ended well, or the last would
     /// not have been started; the last is looked at as any hook is.
-    fn resume_setups(&mut self, id: &JobId, mut setups: Vec<(InstanceRecord, HookRecord)>) {
-        let job = &self.jobs[id];
-        let gate_env = self.setup_env(&job.spec.request);
-        setups.sort_by_key(|(record, _)| {
-            job.uses
-                .iter()
-                .position(|resource| resource.name == record.resource)
-        });
-        let threads = setups.last().and_then(|(_, setup)| setup.threads);
-        let names = setups
-            .iter()
-            .map(|(record, _)| record.instance.clone())
-            .collect();
+    fn resume_setups(&mut self, id: &JobId, provisioned: Provisioned) {
+        let Provisioned { mut setups, reused } = provisioned;
+        let gate_env = self.setup_env(&self.jobs[id].spec.request);
+        setups.sort_by_key(|(created, ..)| *created);
+        let threads = setups.last().and_then(|(.., setup)| setup.threads);
+        let set_up = setups.iter().map(|(_, record, _)| record.instance.clone());
+        let names = reused.into_iter().chain(set_up).collect();
         self.resume_provisioning(id, threads, names);
         let last = setups.len() - 1;
-        for (index, (record, setup)) in setups.into_iter().enumerate() {
+        for (index, (_, record, setup)) in setups.into_iter().enumerate() {
             if index < last && self.adopt_ready(&record, Some(id)) {
                 continue;
             }

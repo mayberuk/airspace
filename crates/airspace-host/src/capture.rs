@@ -543,3 +543,63 @@ impl Relay {
         self.log.lost()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::{ExportSlot, Exports, MAX_EXPORTS, ProtectedFile, Sink};
+
+    const PRINTER: &str = "AIRSPACE_TEST_PRINTER";
+
+    #[test]
+    fn a_failed_setup_does_not_show_what_it_printed() {
+        let too_much = format!("printf private-value; head -c {MAX_EXPORTS} /dev/zero");
+        for (command, slot, why) in [
+            (too_much.as_str(), 0, "the setup printed more than 64 KiB"),
+            (
+                "printf private-value",
+                1,
+                "the setup's output cannot be stored: ",
+            ),
+        ] {
+            // In a process of its own, because the message goes to the real stderr.
+            let printer = Command::new(std::env::current_exe().unwrap())
+                .args(["capture::tests::print_into_a_slot", "--exact"])
+                .args(["--nocapture", "--test-threads=1"])
+                .env(PRINTER, format!("{slot} {command}"))
+                .output()
+                .unwrap();
+            assert!(printer.status.success(), "{printer:?}");
+            let shown = String::from_utf8_lossy(&printer.stderr);
+            assert!(
+                shown.contains(&format!("airspace shim: {why}")),
+                "{shown:?}"
+            );
+            for output in [&printer.stderr, &printer.stdout] {
+                assert!(!String::from_utf8_lossy(output).contains("private-value"));
+            }
+        }
+    }
+
+    /// Does nothing unless the test above starts it.
+    #[test]
+    fn print_into_a_slot() {
+        let Ok(printer) = std::env::var(PRINTER) else {
+            return;
+        };
+        let (slot, command) = printer.split_once(' ').unwrap();
+        let slot = ExportSlot {
+            file: ProtectedFile::create(b"", 1).unwrap(),
+            slot: slot.parse().unwrap(),
+        };
+        let mut sink = Sink::Slot(Exports::open(Ok(slot)));
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", command]).env_remove(PRINTER);
+        sink.connect(&mut shell).unwrap();
+        let mut child = shell.spawn().unwrap();
+        drop(shell);
+        let status = sink.wait(&mut child).unwrap();
+        assert!(sink.finish(status.success()), "nothing was lost");
+    }
+}

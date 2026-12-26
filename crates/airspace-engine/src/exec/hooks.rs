@@ -128,6 +128,9 @@ pub(crate) struct HookRecord {
     /// The threads granted to the shard that waits for a setup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) threads: Option<u32>,
+    /// The instances that shard has by now, which others may have set up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) holds: Vec<String>,
     /// A stopped setup can still end with exit 0, which is no success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop: Option<StopReason>,
@@ -233,6 +236,7 @@ impl Engine {
             request: job.map(|job| job.spec.request.clone()),
             slot: hook.slot(),
             threads: job.and_then(|job| job.granted_threads),
+            holds: job.map_or_else(Vec::new, |job| job.instances.clone()),
             stop: process.stop.map(|stop| stop.reason),
             requeued: false,
         };
@@ -745,7 +749,7 @@ mod tests {
     use airspace_proto::{Guard, Outcome};
     use airspace_store::ledger::RequestResult;
 
-    use super::SetupCapture;
+    use super::{Exports, SetupCapture};
     use crate::requests::sim_support::Sim;
     use crate::{Engine, InputError, InputStore};
 
@@ -838,7 +842,7 @@ mod tests {
             let spawn = spawns
                 .find(|spawn| running.contains(&spawn.pid) && kind(&spawn.command) == wanted)
                 .unwrap_or_else(|| panic!("no {wanted} runs: {:?}", self.commands()));
-            if let Some(("make" | "warm", name)) = spawn.command.split_once(' ') {
+            if let Some(("make" | "warm" | "fill", name)) = spawn.command.split_once(' ') {
                 let exports = format!("{}={name}\n", wanted.to_uppercase());
                 assert!(self.sim.spawner.print_to_slot(spawn.pid, &exports));
             }
@@ -882,6 +886,159 @@ mod tests {
             drop(writer);
             capture.drain();
             assert_eq!(capture.finish().map(|bytes| bytes.len()), expected);
+        }
+    }
+
+    #[test]
+    fn a_setup_that_prints_too_much_into_the_pipe_starts_no_shard() {
+        let limit = 64 * 1024;
+        for (length, next) in [(limit, "unit"), (limit + 1, "drop")] {
+            let sim = Sim::new("", None);
+            sim.declaration(
+                "version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n\
+                 [steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n",
+            );
+            let mut engine = Engine::open(sim.deps()).unwrap();
+            let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+            sim.tick(&mut engine, 1);
+            // The fake prints before the daemon reads, and no pipe holds this much at once.
+            let (capture, writer) = SetupCapture::pipe().unwrap();
+            let hook = &mut engine.hooks[0];
+            assert!(matches!(hook.exports, Exports::Pipe(_)));
+            hook.exports = Exports::Pipe(capture);
+            let mut writer = std::fs::File::from(writer);
+            let exports = format!("DSN={}\n", "x".repeat(length - "DSN=\n".len()));
+            for part in exports.as_bytes().chunks(limit / 2) {
+                writer.write_all(part).unwrap();
+                sim.tick(&mut engine, 1);
+            }
+            drop(writer);
+            sim.finish(sim.spawner.running()[0], 0);
+            sim.tick(&mut engine, 1);
+
+            let spawns = sim.spawner.spawns();
+            let kinds: Vec<_> = spawns.iter().map(|spawn| kind(&spawn.command)).collect();
+            assert_eq!(kinds, ["make", next]);
+            if length > limit {
+                let Some(RequestResult::Gate(gate)) = &engine.requests[&id].result else {
+                    panic!("the request has not ended");
+                };
+                assert_eq!(gate.outcome, Outcome::ResourceInterrupted);
+                let details = gate.resource_interruptions.iter();
+                let details: Vec<_> = details.map(|end| end.detail.as_str()).collect();
+                assert_eq!(details, ["setup stdout exceeds 64 KiB"]);
+            }
+        }
+    }
+
+    /// The commands of a gate and how its last step was launched, without what differs between any
+    /// two runs. The daemon is restarted while each of the named commands runs.
+    fn launch_with_restarts_during(restarts: &[&str]) -> (Vec<String>, FakeSpawn) {
+        let mut world = World::new(
+            "[resources]\nidle_teardown = '1s'\n",
+            "version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n\
+             [resources.cache]\nsetup = 'warm {name}'\nteardown = 'cool {name}'\n\
+             [resources.index]\nsetup = 'fill {name}'\nteardown = 'empty {name}'\n\
+             [resources.web]\nports = 2\n\
+             [steps.before]\nrun = 'before'\nuses = ['db']\n\
+             [steps.unit]\nrun = 'unit {name} {port_base}'\nneeds = ['before']\n\
+             uses = ['db', 'cache', 'index', 'web']\nthreads = '1..3'\n\
+             env = { TARGET = '{name}' }\n[gates]\ndefault = ['unit']\n",
+        );
+        let id = world.submit();
+        world.pass(1);
+        for command in ["make", "before", "warm", "fill"] {
+            if restarts.contains(&command) {
+                world = world.restart();
+            }
+            // Longer than an instance that nobody holds is kept.
+            for ms in [1, 1000, 1000] {
+                world.pass(ms);
+            }
+            world.succeed(command);
+        }
+        let mut unit = world.succeed("unit");
+        assert!(world.passed(&id), "{restarts:?}");
+
+        let commands = world.commands();
+        let slug = commands[0].strip_prefix("make ").unwrap();
+        let slug = slug.strip_suffix("_db_0").unwrap();
+        let repo = world.sim.repo.to_str().unwrap();
+        let general = |text: &str| text.replace(slug, "slug").replace(repo, "/repo");
+        unit.command = general(&unit.command);
+        unit.cwd = general(unit.cwd.to_str().unwrap()).into();
+        unit.env.retain(|name, _| !name.ends_with("TMPDIR"));
+        for value in unit.env.values_mut() {
+            *value = general(value);
+        }
+        (commands.iter().map(|text| general(text)).collect(), unit)
+    }
+
+    #[test]
+    fn a_restart_during_any_setup_changes_nothing_about_the_launch() {
+        let (commands, unit) = launch_with_restarts_during(&[]);
+        assert_eq!(unit.command, "unit slug_db_0 20000");
+        for (name, value) in [
+            ("AIRSPACE_NAME", "slug_db_0"),
+            ("TARGET", "slug_db_0"),
+            ("MAKE", "slug_db_0"),
+            ("WARM", "slug_cache_0"),
+            ("FILL", "slug_index_0"),
+            ("AIRSPACE_THREADS", "3"),
+        ] {
+            assert_eq!(unit.env[name], value, "{name}");
+        }
+        for restarts in [
+            &["make"][..],
+            &["warm"],
+            &["fill"],
+            &["warm", "fill"],
+            &["make", "before", "warm", "fill"],
+        ] {
+            let (resumed_commands, resumed) = launch_with_restarts_during(restarts);
+            assert_eq!(resumed_commands, commands, "{restarts:?}");
+            assert_eq!(resumed.command, unit.command, "{restarts:?}");
+            assert_eq!(resumed.env, unit.env, "{restarts:?}");
+            assert_eq!(resumed.cwd, unit.cwd, "{restarts:?}");
+            assert_eq!(resumed.affinity, unit.affinity, "{restarts:?}");
+        }
+    }
+
+    #[test]
+    fn a_shard_that_sets_up_its_first_resource_last_still_goes_by_its_name() {
+        let resources = "version = 1\n[resources.db]\nsetup = 'make {name}'\n\
+             teardown = 'drop {name}'\n[resources.cache]\nsetup = 'warm {name}'\n";
+        for restart_again in [false, true] {
+            let only_db = "[steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\n\
+                 default = ['unit']\n";
+            let mut world = World::new("", &format!("{resources}{only_db}"));
+            world.submit();
+            world.pass(1);
+            world.succeed("make");
+            world.succeed("unit");
+            let both = only_db.replace("['db']", "['db', 'cache']");
+            world.sim.declaration(&format!("{resources}{both}"));
+            let id = world.submit();
+            world.pass(1);
+            assert_eq!(world.running(), ["warm"]);
+
+            // The request that has the exports of `db` is finished, so they are not kept.
+            world = world.restart();
+            world.pass(1);
+            world.succeed("drop");
+            world.succeed("warm");
+            assert_eq!(world.running(), ["make"]);
+            if restart_again {
+                world = world.restart();
+                world.pass(1);
+            }
+            world.succeed("make");
+            let unit = world.succeed("unit");
+            assert!(unit.env["AIRSPACE_NAME"].ends_with("_db_0"));
+            assert_eq!(unit.env["MAKE"], unit.env["AIRSPACE_NAME"]);
+            assert!(unit.env["WARM"].ends_with("_cache_0"));
+            assert!(world.passed(&id));
+            assert_eq!(world.commands().len(), 6, "{:?}", world.commands());
         }
     }
 

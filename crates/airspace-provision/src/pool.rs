@@ -380,6 +380,11 @@ impl Pools {
         self.instances.get(instance).map(|entry| &entry.gate_env)
     }
 
+    pub fn resource(&self, instance: &str) -> Option<&str> {
+        let entry = self.instances.get(instance)?;
+        Some(&entry.resource)
+    }
+
     /// Whether the instance is there to be used or is being set up, rather than torn down.
     pub fn is_live(&self, instance: &str) -> bool {
         self.instances
