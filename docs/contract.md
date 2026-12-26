@@ -150,7 +150,8 @@ A gate runs its listed steps plus every step they transitively `need`; `--step` 
 steps and their needs. Only a missing socket or a refused connection permits fallback.
 In that case, `aspc gate` runs the engine in-process (advisory enforcement, same state directory).
 If the lock is busy it reports `engine_busy` and retries the daemon before each local attempt.
-`aspc run` runs CMD directly and unmanaged with a one-line stderr note.
+`aspc run` checks an explicit thread request against the configured ceiling when it can read the
+machine configuration. It runs CMD directly and unmanaged with a one-line stderr note.
 `--no-local` and the run option `--no-fallback` refuse fallback with exit 69.
 `run`, `gate`, `repro` and `serial prove` first wait for a daemon that may be coming back, also with
 those two options, and say so on stderr. A connection that fails during the hello is waited for in the

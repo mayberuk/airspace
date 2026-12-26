@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read as _;
+use std::ops::Range;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -14,7 +15,9 @@ use airspace_gate::{
     CancelReason, GateOptions, GatePlan, GateRun, GateSource, PortLease, Program, Prove,
     RunContext, ShardId, ShardKind, ShardOutcome, ShardSpec, SplitMix64, plan_prove, plan_repro,
 };
-use airspace_model::{JobId, JobKind, JobSpec, RequestId, RequestKind, ThreadRange, fingerprint};
+use airspace_model::{
+    JobId, JobKind, JobSpec, MachineConfig, RequestId, RequestKind, ThreadRange, fingerprint,
+};
 use airspace_proto::{
     AcceptedState, GateResult, Guard, LintFinding, Message, Outcome, PARENT_JOB_OP, Request,
     RequestOptions, ResourceInterruption, Response, RunResult, ShardState, write_line,
@@ -476,13 +479,7 @@ impl Engine {
                 return Err(bad("request id already used"));
             }
         }
-        let most = self.most_threads();
-        if threads.min > most {
-            return Err(bad(format!(
-                "{} threads can never be free here: this machine gives a job at most {most}",
-                threads.min
-            )));
-        }
+        Self::check_run_threads(&self.deps.config, self.facts.threads, threads.min)?;
         let id = explicit.unwrap_or_else(|| self.request_id(RequestKind::Run));
         let inputs = self.keep_inputs(&request, options, None, &options.caller_env)?;
         let submission = Submission {
@@ -720,16 +717,18 @@ impl Engine {
         self.or_abandon(id, dispatched)
     }
 
-    /// The most threads that any profile lets one job have on this host.
-    fn most_threads(&self) -> u32 {
-        let headroom = self.deps.config.cpu.headroom_threads;
-        self.deps
-            .config
-            .profiles
-            .values()
-            .map(|profile| thread_ceiling(profile, self.facts.threads, headroom))
-            .max()
-            .unwrap_or_default()
+    pub fn check_run_threads(
+        config: &MachineConfig,
+        host_threads: u32,
+        minimum: u32,
+    ) -> Result<(), EngineError> {
+        let most = most_threads(config, host_threads);
+        if minimum > most {
+            return Err(bad(format!(
+                "{minimum} threads can never be free here: this machine gives a job at most {most}"
+            )));
+        }
+        Ok(())
     }
 
     fn unfinished_job(&self, id: &JobId) -> Option<&Job> {
@@ -746,10 +745,10 @@ impl Engine {
         })
         .collect();
         let held: u32 = around.iter().filter_map(|job| job.granted_threads).sum();
-        let most = self.most_threads();
+        let most = most_threads(&self.deps.config, self.facts.threads);
         let free_port = |_: u16| true;
         let mut book = ResourceBook::new(self.deps.config.ports.range.clone());
-        let mut port_holder = None;
+        let mut port_holders = Vec::new();
         for job in &around {
             let holder = Holder {
                 job: job.spec.id.clone(),
@@ -770,8 +769,11 @@ impl Engine {
                         book.lease(&holder, &key, ResourceKind::Pool(u32::MAX), &free_port)
                     }
                     Grant::Ports { base, count } => {
-                        port_holder = Some(holder.job.clone());
-                        book.lease_exact(&holder, &key, count, base, &free_port)
+                        let lease = book.lease_exact(&holder, &key, count, base, &free_port);
+                        if lease.is_ok() {
+                            port_holders.push((port_block(base, count), &job.spec.id));
+                        }
+                        lease
                     }
                 };
             }
@@ -803,11 +805,24 @@ impl Engine {
                     }
                     (kind, _) => trial.lease(&shard_holder, &key, kind, &free_port),
                 };
-                if leased.is_ok() {
+                let Err(refusal) = leased else {
+                    continue;
+                };
+                if refusal.never_fits {
                     continue;
                 }
                 let holder = match wanted.kind {
-                    ResourceKind::Ports(_) => port_holder.as_ref(),
+                    ResourceKind::Ports(count) => {
+                        let exact = wanted.exact_base.map(|base| port_block(base, count));
+                        port_holders.iter().find_map(|(block, job)| {
+                            exact
+                                .as_ref()
+                                .is_none_or(|exact| {
+                                    block.start < exact.end && exact.start < block.end
+                                })
+                                .then_some(*job)
+                        })
+                    }
                     _ => book.holders(&key).first().map(|holder| &holder.job),
                 };
                 // Without a holder around it, the refusal is not the nesting's doing.
@@ -2232,6 +2247,20 @@ fn rejoin_ms(options: &RequestOptions) -> Result<Option<u64>, EngineError> {
     Ok(options.rejoin_ms)
 }
 
+fn most_threads(config: &MachineConfig, host_threads: u32) -> u32 {
+    config
+        .profiles
+        .values()
+        .map(|profile| thread_ceiling(profile, host_threads, config.cpu.headroom_threads))
+        .max()
+        .unwrap_or_default()
+}
+
+fn port_block(base: u16, count: u16) -> Range<u32> {
+    let start = u32::from(base);
+    start..start + u32::from(count)
+}
+
 pub(crate) fn bad(detail: impl Into<String>) -> EngineError {
     EngineError::BadRequest(detail.into())
 }
@@ -2325,3 +2354,220 @@ fn read_lint_input(path: &Path) -> std::io::Result<String> {
 #[cfg(test)]
 #[path = "../tests/sim_support.rs"]
 pub(crate) mod sim_support;
+
+#[cfg(test)]
+mod tests {
+    use super::sim_support::{Sim, control};
+    use super::*;
+
+    const CPU: &str = "[cpu]\nwindow = '1ms'\nstart_charge = '0s'\nheadroom_threads = 0\n";
+
+    fn inside(job: &str) -> RequestOptions {
+        RequestOptions {
+            parent_job: Some(job.into()),
+            ..RequestOptions::default()
+        }
+    }
+
+    fn running(engine: &Engine, request: &RequestId) -> airspace_proto::RunningEntry {
+        engine
+            .status()
+            .running
+            .into_iter()
+            .find(|entry| entry.id == request.as_str())
+            .expect("request has a running job")
+    }
+
+    #[test]
+    fn an_exact_port_repro_names_the_ancestor_with_the_recorded_block() {
+        let sim = Sim::new(&format!("{CPU}[ports]\nrange = '21000-21003'\n"), None);
+        sim.declaration(
+            "version = 1\n[resources.web]\nports = 2\n[steps.web]\nrun = 'true'\n\
+             uses = ['web']\n[gates]\ndefault = ['web']\n",
+        );
+        let mut engine = sim.open();
+        let outer = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+        sim.tick(&mut engine, 2);
+        let outer_job = running(&engine, &outer).job;
+        let inner = engine
+            .submit_gate_with(sim.gate(Guard::Off), &inside(&outer_job))
+            .unwrap();
+        sim.tick(&mut engine, 2);
+        let inner_job = running(&engine, &inner).job;
+
+        for (original, holder) in [(outer, outer_job.as_str()), (inner, inner_job.as_str())] {
+            let repro = Request::SubmitRepro {
+                submission_token: None,
+                id: original.to_string(),
+                step: Some("web".into()),
+                shard: 1,
+                label: None,
+            };
+            let error = engine
+                .submit_repro_with(repro, &inside(&inner_job))
+                .unwrap_err();
+            assert_eq!(error.code(), "bad_request");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "gate default can never start inside job {inner_job}: step web needs web, \
+                     which job {holder} holds until it ends. Run it outside that job."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_nested_shard_can_fit_at_its_minimum_under_another_profile() {
+        let sim = Sim::new(
+            &format!("{CPU}[profiles.desk]\nmax_threads = 6\n[profiles.night]\nmax_threads = 8\n"),
+            None,
+        );
+        sim.declaration(
+            "version = 1\n[steps.flexible]\nrun = 'true'\nthreads = '3..4'\n\
+             [gates]\ndefault = ['flexible']\n",
+        );
+        let mut engine = sim.open();
+        let (parent, _) = sim.submit_run(&mut engine, 5, 5);
+        sim.tick(&mut engine, 2);
+        let parent = running(&engine, &parent);
+        assert_eq!(parent.threads, 5);
+        engine
+            .submit_gate_with(sim.gate(Guard::Off), &inside(&parent.job))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_flexible_parent_can_hold_every_thread() {
+        let sim = Sim::new(CPU, None);
+        let mut engine = sim.open();
+        let (parent, _) = sim.submit_run(&mut engine, 1, 8);
+        sim.tick(&mut engine, 2);
+        let parent = running(&engine, &parent);
+        assert_eq!(parent.threads, 8);
+        sim.declaration("version = 1\n[steps.one]\nrun = 'true'\n[gates]\ndefault = ['one']\n");
+        let error = engine
+            .submit_gate_with(sim.gate(Guard::Off), &inside(&parent.job))
+            .unwrap_err();
+        assert_eq!(error.code(), "bad_request");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "gate default can never start inside job {}: step one needs 1 threads and the jobs \
+                 around it hold 8 of 8. Run it outside that job, or start that job with fewer threads.",
+                parent.job
+            )
+        );
+    }
+
+    #[test]
+    fn a_later_step_that_needs_an_occupied_pool_is_refused_before_writing_the_manifest() {
+        let sim = Sim::new(CPU, None);
+        sim.declaration(
+            "version = 1\n[resources.db]\nsetup = 'true'\npool = 1\n\
+             [steps.first]\nrun = 'true'\n[steps.db]\nrun = 'true'\nuses = ['db']\n\
+             needs = ['first']\n[gates]\ndefault = ['db']\nhold = ['db']\n",
+        );
+        let mut engine = sim.open();
+        let mut hold = sim.gate(Guard::Off);
+        let Request::SubmitGate { gate, .. } = &mut hold else {
+            unreachable!()
+        };
+        *gate = "hold".into();
+        let holder = engine.submit_gate(hold).unwrap();
+        sim.tick(&mut engine, 2);
+        sim.finish(sim.spawner.running()[0], 0);
+        sim.tick(&mut engine, 2);
+        sim.finish(sim.spawner.running()[0], 0);
+        sim.tick(&mut engine, 2);
+        let holder = running(&engine, &holder).job;
+
+        let mut nested = sim.gate(Guard::Off);
+        let Request::SubmitGate { id, .. } = &mut nested else {
+            unreachable!()
+        };
+        let nested_id = RequestId("g-refused".into());
+        *id = Some(nested_id.to_string());
+        let error = engine
+            .submit_gate_with(nested, &inside(&holder))
+            .unwrap_err();
+        assert_eq!(error.code(), "bad_request");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "gate default can never start inside job {holder}: step db needs db, which job \
+                 {holder} holds until it ends. Run it outside that job."
+            )
+        );
+        assert!(RunManifest::read(&sim.state, &nested_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_run_waits_for_the_profile_that_can_grant_its_minimum() {
+        let sim = Sim::new(
+            &format!(
+                "{CPU}[profiles.desk]\nmax_threads = 4\n\
+                 [profiles.night]\nmax_threads = 8\nkeep_cpus = '6-7'\n\
+                 [profiles.gaming]\nmax_threads = 2\n"
+            ),
+            None,
+        );
+        let mut engine = sim.open();
+        let error = engine
+            .submit_run(sim.run(7, 7, false, true), sim.stdio())
+            .unwrap_err();
+        assert_eq!(error.code(), "bad_request");
+        assert_eq!(
+            error.to_string(),
+            "7 threads can never be free here: this machine gives a job at most 6"
+        );
+        let (id, _) = sim.submit_run(&mut engine, 6, 8);
+        sim.tick(&mut engine, 2);
+        assert_eq!(sim.spawner.spawns().len(), 0);
+        assert_eq!(engine.status().queued[0].id, id.as_str());
+
+        control(
+            &mut engine,
+            Request::ProfileUse {
+                name: "night".into(),
+                for_ms: None,
+                until: None,
+            },
+        );
+        sim.tick(&mut engine, 2);
+        assert_eq!(running(&engine, &id).threads, 6);
+    }
+
+    #[test]
+    fn attaching_a_gate_does_not_confirm_an_inactive_parent() {
+        let sim = Sim::new(CPU, None);
+        let mut engine = sim.open();
+        let (parent, _) = sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, 2);
+        let parent = running(&engine, &parent).job;
+        sim.finish(sim.spawner.running()[0], 0);
+        sim.tick(&mut engine, 2);
+        sim.declaration("version = 1\n[steps.one]\nrun = 'true'\n[gates]\ndefault = ['one']\n");
+
+        for job in ["j-unknown", &parent] {
+            let options = inside(job);
+            let id = engine
+                .submit_gate_with(sim.gate(Guard::Off), &options)
+                .unwrap();
+            let messages: Vec<_> = engine
+                .attach_with(id, &options, None)
+                .unwrap()
+                .events
+                .try_iter()
+                .collect();
+            assert!(matches!(
+                messages.first(),
+                Some(Message::Response(Response::Accepted { .. }))
+            ));
+            assert!(!messages.iter().any(|message| matches!(
+                message,
+                Message::Response(Response::Applied { op, .. }) if op == PARENT_JOB_OP
+            )));
+        }
+    }
+}

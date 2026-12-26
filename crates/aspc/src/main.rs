@@ -1492,6 +1492,13 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
             return Err(ctx.unreachable("--no-fallback refuses to run the command unmanaged"));
         }
         Connect::Absent => {
+            if args.threads.is_some()
+                && let Ok(facts) = local::host_facts()
+                && let Ok(config) = local::load_config(&ctx.paths, &facts)
+            {
+                airspace_engine::Engine::check_run_threads(&config, facts.threads, threads.min)
+                    .map_err(|error| local::engine_failure(&error))?;
+            }
             let unlimited = if mem_bytes.is_some() {
                 " and without the --mem limit"
             } else {
