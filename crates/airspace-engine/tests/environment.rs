@@ -1225,6 +1225,61 @@ fn a_serial_prove_gets_the_callers_home_and_path() {
 }
 
 #[test]
+fn a_forgotten_gate_keeps_the_callers_accepted_fingerprint() {
+    let sent = caller(CALLER_HOME, CALLER_PATH);
+    for (case, recorded) in [
+        ("joined before forgetting", RequestOptions::default()),
+        (
+            "only the recorded caller PATH changes",
+            caller(CALLER_HOME, CALLER_PATH),
+        ),
+    ] {
+        let sim = Sim::new("", None);
+        sim.declaration(ONE_STEP);
+        let mut request = sim.gate(Guard::Off);
+        if let Request::SubmitGate {
+            submission_token, ..
+        } = &mut request
+        {
+            *submission_token = Some("one-gate".into());
+        }
+        let mut engine = sim.open();
+        let id = engine.submit_gate_with(request.clone(), &recorded).unwrap();
+        let fingerprint = request.fingerprint_with(&sent).unwrap();
+        assert_eq!(
+            engine.submit_gate_with(request.clone(), &sent).unwrap(),
+            id,
+            "{case}"
+        );
+        let lookup = |engine: &Engine| engine.submission_id("one-gate", Some(&fingerprint));
+        assert_eq!(lookup(&engine).unwrap(), id, "{case}");
+        sim.tick(&mut engine, 1);
+        sim.finish(sim.spawner.spawns()[0].pid, 0);
+        sim.tick(&mut engine, 1);
+        sim.tick(&mut engine, 8 * 24 * 60 * 60 * 1000);
+        assert!(engine.remembered().contains(&("forgotten", 1)), "{case}");
+        assert_eq!(lookup(&engine).unwrap(), id, "{case}");
+        assert_eq!(
+            engine.submit_gate_with(request.clone(), &sent).unwrap(),
+            id,
+            "{case}"
+        );
+        if !recorded.caller_env.is_empty() {
+            let changed = caller(CALLER_HOME, OTHER_PATH);
+            let other = request.fingerprint_with(&changed).unwrap();
+            for refused in [
+                engine.submission_id("one-gate", Some(&other)),
+                engine.submit_gate_with(request, &changed),
+            ] {
+                assert_eq!(refused.unwrap_err().code(), "submission_conflict", "{case}");
+            }
+        }
+        sim.tick(&mut engine, 1);
+        assert_eq!(sim.spawner.spawns().len(), 1, "{case}");
+    }
+}
+
+#[test]
 fn a_retry_with_another_caller_path_is_a_different_submission() {
     let sim = Sim::new("", None);
     sim.declaration(ONE_STEP);

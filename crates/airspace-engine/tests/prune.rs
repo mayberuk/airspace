@@ -179,18 +179,39 @@ fn a_pruned_run_keeps_its_history_and_its_token() {
             .starts_with(&format!("the files of {id} are gone")),
         "{error}"
     );
+
+    drop(engine);
+    fs::write(&sim.config, "[sampler]\nrotate_bytes = '1KiB'\n").unwrap();
+    let mut engine = sim.open();
+    sim.tick(&mut engine, 1);
+    sim.tick(&mut engine, 24 * DAY);
+    drop(engine);
+    assert!(sim.rows("ledger.jsonl").is_empty());
+    assert!(
+        sim.rows("waits.jsonl")
+            .iter()
+            .any(|row| row["id"] == id.as_str())
+    );
+    assert_eq!(remembered(&sim.open()), [0; 5]);
 }
 
 #[test]
 fn a_run_is_forgotten_only_when_nobody_can_ask_for_its_details() {
-    // The result is still retained.
-    let sim = Sim::new("[queue]\nresult_retention = '240h'\n", None);
-    let mut engine = sim.open();
-    ended_run(&sim, &mut engine);
-    sim.tick(&mut engine, 8 * DAY);
-    assert_eq!(remembered(&engine)[0], 1);
-    sim.tick(&mut engine, 2 * DAY);
-    assert_eq!(remembered(&engine)[0], 0);
+    for (case, missing) in [
+        ("folder retained", false),
+        ("folder missing before expiration", true),
+    ] {
+        let sim = Sim::new("[queue]\nresult_retention = '240h'\n", None);
+        let mut engine = sim.open();
+        let id = ended_run(&sim, &mut engine);
+        if missing {
+            fs::remove_dir_all(folder(&sim, &id)).unwrap();
+        }
+        sim.tick(&mut engine, 8 * DAY);
+        assert_eq!(remembered(&engine)[0], 1, "{case}");
+        sim.tick(&mut engine, 2 * DAY);
+        assert_eq!(remembered(&engine)[0], 0, "{case}");
+    }
 
     // Something is in the place of its folder.
     let sim = Sim::new("", None);

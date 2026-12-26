@@ -379,6 +379,23 @@ fn a_reopened_daemon_goes_on_as_it_would_have_without_a_compaction_and_wherever_
 }
 
 #[test]
+fn a_token_survives_reopening_in_the_last_millisecond_of_thirty_days() {
+    let sim = Sim::new(TINY, None);
+    let mut engine = sim.open();
+    let request = token_run(&sim, "last-ms");
+    let id = finished(&sim, &mut engine, &request, 0);
+    sim.tick(&mut engine, 30 * DAY - 1);
+    assert_eq!(archives(&sim).len(), 1);
+    drop(engine);
+
+    let mut engine = sim.open();
+    assert_eq!(engine.submission_id("last-ms", None).unwrap(), id);
+    assert_eq!(submit(&sim, &mut engine, &request).unwrap(), id);
+    sim.tick(&mut engine, SETTLED);
+    assert_eq!(sim.spawner.spawns().len(), 1);
+}
+
+#[test]
 fn a_token_starts_no_second_job_until_thirty_days_after_the_end() {
     for (config, reopen) in [(NEVER, false), (NEVER, true), (TINY, false), (TINY, true)] {
         let case = format!("{config} {reopen}");
@@ -565,10 +582,22 @@ fn a_full_disk_is_reported_once_until_a_compaction_works_and_work_goes_on() {
         let after = fs::read_to_string(sim.state.join("ledger.jsonl")).unwrap();
         assert!(after.starts_with(&before) && after.contains(next.as_str()));
         assert_eq!(engine.submission_id("old-0", None).unwrap(), old[0]);
-        println!("FAILED TWICE");
+        for index in 0..15 {
+            let request = token_run(&sim, &format!("recent-{index}"));
+            finished(&sim, &mut engine, &request, 0);
+        }
+        let live = fs::read(sim.state.join("ledger.jsonl")).unwrap();
+        assert!(live.len() > 2 * before.len());
+        sim.tick(&mut engine, HOUR);
+        assert_eq!(archives(&sim), [""; 0], "cleanup without publishing");
+        assert_eq!(fs::read(sim.state.join("ledger.jsonl")).unwrap(), live);
+        full(&mut engine);
+        sim.tick(&mut engine, 8 * DAY);
+        assert_eq!(archives(&sim), [""; 0]);
 
         sim.tick(&mut engine, HOUR);
         assert_eq!(archives(&sim).len(), 1);
+        eprintln!("PUBLISHED");
         for index in 0..20 {
             let request = token_run(&sim, &format!("later-{index}"));
             finished(&sim, &mut engine, &request, 0);
@@ -580,6 +609,7 @@ fn a_full_disk_is_reported_once_until_a_compaction_works_and_work_goes_on() {
         return;
     }
     // The warnings go to stderr, which only another process can collect.
+    let dir = tempfile::tempdir().unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "a_full_disk_is_reported_once_until_a_compaction_works_and_work_goes_on",
@@ -587,18 +617,24 @@ fn a_full_disk_is_reported_once_until_a_compaction_works_and_work_goes_on() {
             "--nocapture",
         ])
         .env(CHILD, "1")
+        .env("AIRSPACE_STATE_DIR", dir.path().join("state"))
+        .env("AIRSPACE_SOCKET", dir.path().join("socket"))
+        .env("AIRSPACE_CONFIG", dir.path().join("machine.toml"))
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout}{stderr}");
     assert!(stdout.contains("FAILED AGAIN"), "{stdout}");
-    let warnings: Vec<_> = stderr
-        .lines()
-        .filter(|line| line.contains("could not be compacted"))
-        .collect();
-    assert_eq!(warnings.len(), 2, "{stderr}");
-    assert!(warnings[0].contains("No space left on device"), "{stderr}");
+    let (before, after) = stderr.split_once("PUBLISHED").unwrap();
+    for period in [before, after] {
+        let warnings: Vec<_> = period
+            .lines()
+            .filter(|line| line.contains("could not be compacted"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("No space left on device"), "{stderr}");
+    }
 }
 
 #[test]
@@ -749,6 +785,39 @@ fn rows_of_settings() -> Vec<(Value, Fate)> {
     ]
 }
 
+#[test]
+fn only_the_last_of_two_successive_limits_on_a_live_gate_is_kept() {
+    let sim = Sim::new(TINY, None);
+    sim.declaration(STEPS);
+    let mut engine = sim.open();
+    finished_runs(&sim, &mut engine, 5);
+    control(&mut engine, until_released(None));
+    let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    let _events = engine.attach(id.clone(), None).unwrap();
+    for threads in [1, 3] {
+        asked_by_aspc(
+            &mut engine,
+            Request::Limit {
+                id: id.to_string(),
+                threads: Some(threads),
+            },
+        );
+    }
+    let limits = |name| {
+        sim.rows(name)
+            .iter()
+            .map(|row| &row["rec"])
+            .filter(|row| row["type"] == "limit_set" && row["id"] == id.as_str())
+            .map(|row| row["threads"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    sim.tick(&mut engine, 8 * DAY);
+    let files = archives(&sim);
+    assert_eq!(files.len(), 1);
+    assert_eq!(limits(&files[0]), [1, 3]);
+    assert_eq!(limits("ledger.jsonl"), [3]);
+}
+
 fn rows_of_gates() -> Vec<(Value, Fate)> {
     use Fate::{Dropped, Kept, WithoutSteps};
     let mut rows = Vec::new();
@@ -830,9 +899,9 @@ fn every_kind_of_record_has_its_place_in_a_compaction() {
     use Fate::{Dropped, WithoutSteps};
     let sim = Sim::new(TINY, None);
     fs::create_dir_all(sim.state.join("runs/g-held")).unwrap();
-    let read = |rows: Vec<(Value, Fate)>| -> Vec<(LedgerRecord, Fate)> {
+    let read = |rows: Vec<(Value, Fate)>| -> Vec<(LedgerRecord, Value, Fate)> {
         rows.into_iter()
-            .map(|(row, fate)| (serde_json::from_value(row).unwrap(), fate))
+            .map(|(row, fate)| (serde_json::from_value(row.clone()).unwrap(), row, fate))
             .collect()
     };
     let rows = [
@@ -845,12 +914,12 @@ fn every_kind_of_record_has_its_place_in_a_compaction() {
     // Recorded once the daemon runs, since its start destroys every instance that no job holds.
     let instances = read(rows_of_instances());
     let (mut ledger, _) = Ledger::open(&sim.state).unwrap();
-    for (record, _) in &rows {
+    for (record, _, _) in &rows {
         ledger.append(record).unwrap();
     }
     drop(ledger);
     let mut engine = sim.open();
-    for (record, _) in &instances {
+    for (record, _, _) in &instances {
         engine.ledger_mut().append(record).unwrap();
     }
     sim.tick(&mut engine, 1);
@@ -860,19 +929,25 @@ fn every_kind_of_record_has_its_place_in_a_compaction() {
 
     let mut named = [false; KINDS];
     let mut expected = Vec::new();
-    for (mut record, fate) in rows.into_iter().chain(instances) {
+    let mut frames_020d5f7 = Vec::new();
+    for (mut record, mut row, fate) in rows.into_iter().chain(instances) {
         named[kind(&record)] = true;
         if fate == WithoutSteps {
             let (id, ts) = GATES[1];
-            let row = json!({"type": "request_finished", "ts": ts,
-                "result": gate_result(id, ts, false)});
-            record = serde_json::from_value(row).unwrap();
+            row["result"] = gate_result(id, ts, false);
+            record = serde_json::from_value(row.clone()).unwrap();
         }
         if fate != Dropped {
             expected.push(record);
+            frames_020d5f7.push(json!({"v": 1, "rec": row}));
         }
     }
     assert_eq!(named, [true; KINDS], "a kind has no record in this test");
+    let frames = sim.rows("ledger.jsonl");
+    assert_eq!(frames.len(), frames_020d5f7.len());
+    for (frame, expected) in frames.iter().zip(frames_020d5f7) {
+        assert_eq!(frame, &expected, "ledger wire format at 020d5f7");
+    }
     let (_, written) = Ledger::open(&sim.state).unwrap();
     assert_eq!(written, expected);
 }

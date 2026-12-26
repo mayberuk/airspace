@@ -213,15 +213,28 @@ fn rotation_preserves_each_archive_and_reopens_with_only_live_records() {
 
 #[test]
 fn a_ledger_that_would_stay_over_half_its_size_is_left_alone() {
-    for (rows, published) in [([1, 1, 2, 2], true), ([1, 1, 1, 2], false)] {
+    let just_over_half = [10, 10, 11, 2];
+    for (case, rows, published) in [
+        ("exactly half", [10, 10, 20, 20], true),
+        ("three quarters", [10, 10, 10, 20], false),
+        ("odd size, one byte above the floor", just_over_half, false),
+    ] {
         let state = tempdir().unwrap();
         let (mut ledger, _) = Ledger::open(state.path()).unwrap();
         for pid in rows {
             ledger.append(started(pid)).unwrap();
         }
         let before = fs::read(state.path().join(LEDGER)).unwrap();
-        let archive = keep_started(&mut ledger, &[1]).unwrap();
-        assert_eq!(archive.is_some(), published, "{rows:?}");
+        if rows == just_over_half {
+            let retained = before
+                .split_inclusive(|b| *b == b'\n')
+                .take(2)
+                .map(<[u8]>::len)
+                .sum::<usize>();
+            assert_eq!(2 * retained, before.len() + 1);
+        }
+        let archive = keep_started(&mut ledger, &[10]).unwrap();
+        assert_eq!(archive.is_some(), published, "{case}");
         assert_eq!(beside(state.path()).len(), usize::from(published));
         if !published {
             assert_eq!(fs::read(state.path().join(LEDGER)).unwrap(), before);
@@ -230,7 +243,7 @@ fn a_ledger_that_would_stay_over_half_its_size_is_left_alone() {
         drop(ledger);
         let mut expected: Vec<_> = rows
             .into_iter()
-            .filter(|pid| !published || *pid == 1)
+            .filter(|pid| !published || *pid == 10)
             .collect();
         expected.push(3);
         assert_eq!(
@@ -319,6 +332,80 @@ fn a_death_at_any_step_of_a_compaction_loses_no_live_record() {
 
 #[test]
 fn a_full_disk_leaves_the_ledger_as_it_was_and_open_for_appends() {
+    check_full_disk(|ledger| ledger.fail_next_compaction(CompactionFailure::DiskFull));
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_full_disk_during_the_pending_write_or_archive_link_preserves_the_ledger() {
+    fn fail_calls(case: &str, calls: [u32; 2]) {
+        #[repr(C)]
+        struct Instruction(u16, u8, u8, u32);
+        #[repr(C)]
+        struct Program {
+            len: u16,
+            filter: *const Instruction,
+        }
+        unsafe extern "C" {
+            fn prctl(option: i32, ...) -> i32;
+        }
+        const PR_SET_NO_NEW_PRIVS: i32 = 38;
+        const PR_SET_SECCOMP: i32 = 22;
+        const SECCOMP_MODE_FILTER: usize = 2;
+        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+        const LOAD_SYSCALL: u16 = 0x20;
+        const JUMP_IF_EQUAL: u16 = 0x15;
+        const RETURN: u16 = 0x06;
+        let no_space = u32::try_from(rustix::io::Errno::NOSPC.raw_os_error()).unwrap();
+        let filter = [
+            Instruction(LOAD_SYSCALL, 0, 0, 0),
+            Instruction(JUMP_IF_EQUAL, 1, 0, calls[0]),
+            Instruction(JUMP_IF_EQUAL, 0, 1, calls[1]),
+            Instruction(RETURN, 0, 0, SECCOMP_RET_ERRNO | no_space),
+            Instruction(RETURN, 0, 0, SECCOMP_RET_ALLOW),
+        ];
+        let program = Program {
+            len: u16::try_from(filter.len()).unwrap(),
+            filter: filter.as_ptr(),
+        };
+        // SAFETY: Linux copies the filter during prctl. Only this scoped thread gets it.
+        unsafe {
+            assert_eq!(
+                prctl(PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize),
+                0,
+                "{case}"
+            );
+            assert_eq!(
+                prctl(
+                    PR_SET_SECCOMP,
+                    SECCOMP_MODE_FILTER,
+                    &raw const program,
+                    0usize,
+                    0usize
+                ),
+                0,
+                "{case}"
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let (write, link, linkat) = (1, 86, 265);
+    #[cfg(target_arch = "aarch64")]
+    let (write, link, linkat) = (64, 37, 37);
+    for (case, calls) in [
+        ("pending write", [write, write]),
+        ("archive link", [link, linkat]),
+    ] {
+        check_full_disk(|_| fail_calls(case, calls));
+    }
+}
+
+fn check_full_disk(inject: impl FnOnce(&mut Ledger) + Send) {
     let state = tempdir().unwrap();
     let path = state.path().join(LEDGER);
     let (mut ledger, _) = Ledger::open(state.path()).unwrap();
@@ -326,8 +413,16 @@ fn a_full_disk_leaves_the_ledger_as_it_was_and_open_for_appends() {
         ledger.append(started(pid)).unwrap();
     }
     let before = fs::read(&path).unwrap();
-    ledger.fail_next_compaction(CompactionFailure::DiskFull);
-    let Err(StoreError::Io(error)) = keep_started(&mut ledger, &[1]) else {
+    let result = thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                inject(&mut ledger);
+                keep_started(&mut ledger, &[1])
+            })
+            .join()
+            .unwrap()
+    });
+    let Err(StoreError::Io(error)) = result else {
         panic!("expected an i/o error");
     };
     assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
