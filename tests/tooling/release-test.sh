@@ -92,8 +92,8 @@ release() {
     number=$((number + 1))
     echo "$(current)$number sha256:$(sha256sum <"$file" | cut -c1-64) ${file#assets/}"
   done | jq -Rn --argjson id "$(current)" --argjson draft "$(cat draft)" \
-    --argjson immutable "$(cat immutable)" '
-    {id: $id, tag_name: "v1.2.3", draft: $draft, immutable: $immutable,
+    --argjson immutable "$(cat immutable)" --arg tag "$(cat name 2>/dev/null || echo v1.2.3)" '
+    {id: $id, tag_name: $tag, draft: $draft, immutable: $immutable,
      assets: [inputs | split(" ") | {id: (.[0] | tonumber), digest: .[1], name: .[2]}]}'
 }
 publish() {
@@ -101,6 +101,7 @@ publish() {
   [ ! -e swaps.publish ] || echo 'unchecked bytes' >assets/install.sh
   [ ! -e fails.publish ] || broken
   [ ! -e forbids.publish ] || missing
+  [ ! -e revokes.publish ] || { : >revoked; missing; }
 }
 move() {
   git -C remote tag -f v1.2.3 "$(cat "$1")" >/dev/null
@@ -110,6 +111,7 @@ published() {
   [ -e mutable ] || echo true >immutable
   [ ! -e moves.publish ] || move moves.publish
   [ ! -e hides.publish ] || : >fails.tag
+  [ ! -e renames.publish ] || echo v9.9.9 >name
   [ ! -e unanswered.publish ] || broken
 }
 if [ "$1" = api ]; then
@@ -167,6 +169,7 @@ if [ "$1" = api ]; then
       [ "$accept" = 'Accept: application/octet-stream' ] || exit 99
       [ ! -e replaces.download ] || replace
       [ ! -e moves.download ] || move moves.download
+      [ ! -e unlocks.download ] || [ ! -e rulesets/2.json ] || mv rulesets/2.json unlocked.json
       [ ! -e fails.asset ] || broken
       asset=${path##*/}
       wanted=${asset#"$(current)"}
@@ -182,6 +185,7 @@ if [ "$1" = api ]; then
       missing ;;
     'GET repos/{owner}/{repo}/releases/'*)
       [ ! -e fails.readback ] || broken
+      [ ! -e revoked ] || missing
       [ -e draft ] && [ "${path##*/}" = "$(current)" ] || missing
       release | jq -r "$program"
       exit ;;
@@ -1055,7 +1059,7 @@ api GET repos/{owner}/{repo}/releases/assets/1011
 api GET repos/{owner}/{repo}/releases/assets/1012
 api GET repos/{owner}/{repo}/releases/assets/1013
 api GET repos/{owner}/{repo}/releases/assets/1014' \
-  "$(awk '/releases/' "$here/gh/calls" | tail -n 7 | head -n 5)"
+  "$(awk '/releases[?\/]/' "$here/gh/calls" | tail -n 7 | head -n 5)"
 
 setting='immutable releases are not confirmed as on; as a repository admin, run sh .github/scripts/apply-settings.sh --apply immutable'
 for answer in '{"enabled":false}' '{"enabled":null}' '{}' ''; do
@@ -1067,15 +1071,26 @@ fresh_draft
 mv "$here/gh/enabled" "$here/moved-setting"
 stops 'with an unreadable setting' "$setting"
 
+redraft='v1.2.3 is public but not immutable; run gh release edit v1.2.3 --draft=true, then turn on immutable releases and publish again'
 for immutable in true false; do
   fresh_draft
   echo false >"$here/gh/draft"
   echo "$immutable" >"$here/gh/immutable"
   case $immutable in
     true) why='v1.2.3 is not a draft; to check the published release, run this without --apply' ;;
-    false) why='v1.2.3 is not a draft, and it is public but not immutable; follow docs/releasing.md' ;;
+    false) why=$redraft ;;
   esac
   stops "of a public release (immutable $immutable)" "$why"
+done
+
+for flag in '' --apply; do
+  fresh_draft
+  echo false >"$here/gh/draft"
+  echo '{"enabled":false}' >"$here/gh/enabled"
+  mv "$here/gh/rulesets/2.json" "$here/moved-ruleset"
+  # shellcheck disable=SC2086
+  script publish-release $flag v1.2.3
+  refused "publish-release $flag of a mutable release with the setting and the tag lock off" "$redraft"
 done
 
 # Publishes the fixture's draft behind the script's back.
@@ -1092,6 +1107,10 @@ expect 'publish-release of a published release: says what it checked' \
   "$(masked)"
 ! grep -q '^api PATCH' "$here/gh/calls" || fail 'publish-release of a published release: edits it'
 fresh_published
+echo '{"enabled":false}' >"$here/gh/enabled"
+script publish-release v1.2.3
+accepted 'publish-release of a published release with the setting off'
+fresh_published
 echo other >"$here/gh/assets/install.sh"
 script publish-release v1.2.3
 refused 'publish-release of a published release with another file' \
@@ -1103,6 +1122,9 @@ refused 'publish-release of a published release with a moved tag' \
   "tag v1.2.3 names $other, but CI built $commit"
 
 unlocked='tag v1.2.3 is not confirmed as locked against moving and deleting; as a repository admin, run sh .github/scripts/apply-settings.sh --apply tags'
+fresh_draft
+: >"$here/gh/unlocks.download"
+stops 'after the tag lock is removed during the run' "$unlocked"
 for change in '.enforcement = "disabled"' '.enforcement = "evaluate"' '.target = "branch"' \
   '.rules = [{type: "update"}]' '.rules = [{type: "deletion"}]' \
   '.conditions.ref_name.include = ["refs/tags/release-*"]' '.conditions.ref_name.include = []' \
@@ -1236,10 +1258,14 @@ expect 'publish-release of a release that is not immutable: changes nothing furt
 fresh_draft
 : >"$here/gh/replaces.publish"
 script publish-release --apply v1.2.3
-refused 'publish-release of a draft replaced after the check' \
-  'the checked draft of v1.2.3 is gone, so nothing was published; run this again'
+unfound='GitHub answered 404 to publishing v1.2.3 and to reading it back, so nothing was published; the checked draft was deleted or replaced, or the gh token lost access to it: check gh auth status, then run this again'
+refused 'publish-release of a draft replaced after the check' "$unfound"
 expect 'publish-release of a draft replaced after the check: publishes nothing' 'true false' \
   "$(cat "$here/gh/draft" "$here/gh/immutable" | paste -sd ' ' -)"
+fresh_draft
+: >"$here/gh/revokes.publish"
+script publish-release --apply v1.2.3
+refused 'publish-release after access to the draft is lost' "$unfound"
 
 workflow='the gh token lacks the workflow permission, which GitHub needs when the commit changes workflow files'
 fresh_draft
@@ -1257,6 +1283,12 @@ fresh_draft
 script publish-release --apply v1.2.3
 refused 'publish-release of files changed after the check' \
   'v1.2.3 is public, but its files are not the ones checked; withdraw it as docs/releasing.md says'
+
+fresh_draft
+: >"$here/gh/renames.publish"
+script publish-release --apply v1.2.3
+refused 'publish-release of a release read back under another tag' \
+  'v1.2.3 may be public; check it with sh .github/scripts/publish-release.sh v1.2.3, then follow docs/releasing.md'
 
 fresh_draft
 : >"$here/gh/unanswered.publish"

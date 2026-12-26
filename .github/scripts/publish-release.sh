@@ -29,24 +29,22 @@ cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-enabled=$(gh api 'repos/{owner}/{repo}/immutable-releases' --jq .enabled) || enabled=unreadable
-[ "$enabled" = true ] ||
-  die 'immutable releases are not confirmed as on; as a repository admin, run sh .github/scripts/apply-settings.sh --apply immutable'
-
 # Publishing has no commit precondition, so only a ruleset can hold the tag still until the release
 # locks it. One with an exclusion or a bypass actor does not count, and neither does an unreadable one.
 locks="select(.target == \"tag\" and .enforcement == \"active\" and .bypass_actors == []
   and .conditions.ref_name.exclude == []
   and (.conditions.ref_name.include | any(. == \"~ALL\" or . == \"refs/tags/v*\" or . == \"refs/tags/$tag\")))
   | .rules[].type"
-rulesets=$(gh api --paginate 'repos/{owner}/{repo}/rulesets?targets=tag&per_page=100' --jq '.[].id') ||
-  rulesets=
-locked=$(for ruleset in $rulesets; do
-  rules=$(gh api "repos/{owner}/{repo}/rulesets/$ruleset" --jq "$locks") || continue
-  printf '%s\n' "$rules"
-done)
-{ printf '%s\n' "$locked" | grep -qx update && printf '%s\n' "$locked" | grep -qx deletion; } ||
-  die "tag $tag is not confirmed as locked against moving and deleting; as a repository admin, run sh .github/scripts/apply-settings.sh --apply tags"
+require_lock() {
+  rulesets=$(gh api --paginate 'repos/{owner}/{repo}/rulesets?targets=tag&per_page=100' --jq '.[].id') ||
+    rulesets=
+  locked=$(for ruleset in $rulesets; do
+    rules=$(gh api "repos/{owner}/{repo}/rulesets/$ruleset" --jq "$locks") || continue
+    printf '%s\n' "$rules"
+  done)
+  { printf '%s\n' "$locked" | grep -qx update && printf '%s\n' "$locked" | grep -qx deletion; } ||
+    die "tag $tag is not confirmed as locked against moving and deleting; as a repository admin, run sh .github/scripts/apply-settings.sh --apply tags"
+}
 
 # A rerun of CI can replace the draft under the same tag, so every later step names the id read here.
 # Only the list shows drafts: releases/tags/TAG finds published releases alone.
@@ -62,16 +60,24 @@ case $header in
 esac
 id=${header#release }
 id=${id%% *}
+redraft="$tag is public but not immutable; run gh release edit $tag --draft=true, then turn on immutable releases and publish again"
 published=no
+# Only a draft needs the setting and the lock to be reported: a public mutable release must reach its
+# instruction while either is off.
 case ${header#"release $id "} in
-  'true '*) ;;
+  'true '*)
+    enabled=$(gh api 'repos/{owner}/{repo}/immutable-releases' --jq .enabled) || enabled=unreadable
+    [ "$enabled" = true ] ||
+      die 'immutable releases are not confirmed as on; as a repository admin, run sh .github/scripts/apply-settings.sh --apply immutable'
+    ;;
   'false true '*)
     [ "$apply" = no ] || die "$tag is not a draft; to check the published release, run this without --apply"
     published=yes
     ;;
-  'false false '*) die "$tag is not a draft, and it is public but not immutable; follow docs/releasing.md" ;;
+  'false false '*) die "$redraft" ;;
   *) die "$tag is not a draft" ;;
 esac
+require_lock
 assets=$(printf '%s\n' "$draft" | sed -n '/^asset /p' | LC_ALL=C sort -k4)
 
 # GitHub itself records the pushed commit on the run, and neither moving the tag nor editing the
@@ -124,6 +130,7 @@ if [ "$apply" = no ]; then
   exit 0
 fi
 
+require_lock
 named=$(tag_commit) || die "the commit of tag $tag could not be read"
 [ "$named" = "$built" ] || die "tag $tag now names $named, but CI built $built; nothing was published"
 
@@ -145,7 +152,9 @@ if [ "$refused" = yes ]; then
     "release $id true "*)
       die "GitHub answered 404 to publishing, but the checked draft of $tag is still there, so nothing was published; probably $workflow: run gh auth refresh -s workflow, then publish again"
       ;;
-    gone) die "the checked draft of $tag is gone, so nothing was published; run this again" ;;
+    gone)
+      die "GitHub answered 404 to publishing $tag and to reading it back, so nothing was published; the checked draft was deleted or replaced, or the gh token lost access to it: check gh auth status, then run this again"
+      ;;
     unreadable)
       die "GitHub answered 404 to publishing $tag, and the release could not be read back: either the draft was deleted or replaced, or $workflow; see gh release view $tag"
       ;;
@@ -162,9 +171,7 @@ case $(printf '%s\n' "$state" | sed -n 1p) in
       die "$tag is public, but its tag names $named and CI built $built; withdraw it as docs/releasing.md says"
     echo "publish-release: $tag is published and immutable"
     ;;
-  "release $id false false "*)
-    die "$tag is public but not immutable; run gh release edit $tag --draft=true, then turn on immutable releases and publish again"
-    ;;
+  "release $id false false "*) die "$redraft" ;;
   "release $id true "*) die "$tag is still a draft; publish again" ;;
   *) die "$tag may be public; check it with sh .github/scripts/publish-release.sh $tag, then follow docs/releasing.md" ;;
 esac

@@ -65,11 +65,15 @@ sh .github/scripts/publish-release.sh --apply vX.Y.Z
 It publishes nothing unless immutable releases are on, an active tag ruleset with no exclusions or
 bypass actors forbids updating and deleting the tag, the release is still a draft, the tag names the
 commit that CI built, and the draft, downloaded again, holds exactly the expected files and matches
-`SHA256SUMS`. It reads the tag again just before publishing. It publishes that one release by its id,
-so a draft that replaced it in the meantime stays unpublished. Afterwards it checks that the release
-is public and immutable, holds the files it checked, and that the tag still names the same commit.
+`SHA256SUMS`. It checks the lock and reads the tag again just before publishing. It publishes that
+one release by its id, so a draft that replaced it in the meantime stays unpublished. Afterwards it
+checks that the release is public and immutable, holds the files it checked, and that the tag still
+names the same commit.
 
-On a published release, a run without `--apply` makes the same checks and changes nothing.
+GitHub's publish request takes no commit condition, so do not change the tag rules or move the tag during a publish; if the script then says "its tag names", [withdraw the release](#withdraw-a-release) (say so in its notes, mark it a pre-release) and cut a new version.
+
+On a published release, a run without `--apply` makes the same checks, except of the immutable
+releases setting, and changes nothing. A public release that is not immutable is reported at once.
 
 ## v0.1.0
 
@@ -137,8 +141,8 @@ Nothing is public yet.
 
 A refusal before publishing names the check that failed, and changes nothing.
 
-- "is gone, so nothing was published": the checked draft was deleted or replaced. Run the script
-  again.
+- "404 to publishing ... and to reading it back": the checked draft was deleted or replaced, or `gh`
+  lost access to it. Check `gh auth status`, then run the script again.
 - "lacks the workflow permission": run `gh auth refresh -s workflow`, then publish again.
 
 After publishing:
