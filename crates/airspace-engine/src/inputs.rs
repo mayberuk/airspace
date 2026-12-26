@@ -1,25 +1,30 @@
 //! What a launch needs that is never written to disk, kept in secret memory that the service
 //! manager holds, so that it can outlive the daemon.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 use airspace_decl::ResourceDecl;
 use airspace_gate::{GatePlan, ShardEnv};
-use airspace_host::{FdStore, ProtectedError, ProtectedFile, StoreFdError};
+use airspace_host::{Clock, FdStore, ProtectedError, ProtectedFile, StoreFdError};
 use airspace_model::RequestId;
 use airspace_proto::{QueuedSurvivesRestart, Request, RequestOptions};
+use airspace_store::LedgerRecord;
+use airspace_store::ledger::BootTime;
+use jiff::{SignedDuration, Timestamp};
 use rustix::rand::{GetRandomFlags, getrandom};
+use rustix::time::{ClockId, clock_gettime};
 use serde::{Deserialize, Serialize};
 
 use crate::EngineError;
 use crate::engine::Engine;
 use crate::exec::HookAction;
-use crate::requests::{Gate, bad};
+use crate::requests::{Gate, REFUSED_INPUTS, bad};
 
 const FORMAT: u32 = 1;
 /// More export slots than this would let one request take most of the daemon's locked memory.
@@ -36,6 +41,26 @@ pub trait InputStore: Send + Sync {
     fn get(&self, name: &str) -> Option<Arc<ProtectedFile>>;
     fn release(&self, name: &str);
     fn names(&self) -> Vec<String>;
+    /// The clock to keep queue ages and deadlines on, when the engine's own one starts again with
+    /// each daemon.
+    fn boot_clock(&self) -> Option<Arc<dyn Clock>> {
+        None
+    }
+}
+
+struct BootClock;
+
+impl Clock for BootClock {
+    fn now_ms(&self) -> u64 {
+        let now = clock_gettime(ClockId::Boottime);
+        let seconds = u64::try_from(now.tv_sec).unwrap_or_default();
+        let nanos = u64::try_from(now.tv_nsec).unwrap_or_default();
+        seconds * 1000 + nanos / 1_000_000
+    }
+
+    fn wall(&self) -> SystemTime {
+        SystemTime::now()
+    }
 }
 
 #[derive(Debug)]
@@ -78,6 +103,8 @@ pub struct LaunchInputs {
 pub struct ReproEnv {
     pub gate: BTreeMap<String, String>,
     pub shard: BTreeMap<String, String>,
+    /// The repro's own `caller_env`, which its fingerprint covers although nothing runs under it.
+    pub caller_env: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -142,6 +169,71 @@ fn templates(plan: &GatePlan) -> Vec<ShardTemplate> {
             }
         })
         .collect()
+}
+
+/// Puts back what a stored plan leaves out. False when the two are not of the same gate.
+pub(crate) fn refill(gate: &mut Gate, inputs: &LaunchInputs) -> bool {
+    if !refill_plan(&mut gate.plan, &inputs.templates) {
+        return false;
+    }
+    let proves = match (&mut gate.prove, &inputs.prove) {
+        (None, None) => true,
+        (Some(prove), Some(stored)) => {
+            prove.step == stored.step
+                && prove.unit == stored.unit
+                && prove.plans.len() == stored.plans.len()
+                && prove
+                    .plans
+                    .iter_mut()
+                    .zip(&stored.plans)
+                    .all(|(plan, templates)| refill_plan(plan, templates))
+        }
+        _ => false,
+    };
+    proves
+        && gate.resources.iter_mut().all(|(name, resource)| {
+            let ResourceDecl::Hooked {
+                setup,
+                teardown,
+                pool,
+            } = resource
+            else {
+                return true;
+            };
+            let stored = inputs
+                .hooks
+                .iter()
+                .find(|hook| hook.resource == *name && hook.pool == *pool);
+            if let Some(hook) = stored {
+                setup.clone_from(&hook.setup);
+                teardown.clone_from(&hook.teardown);
+            }
+            stored.is_some()
+        })
+}
+
+fn refill_plan(plan: &mut GatePlan, templates: &[ShardTemplate]) -> bool {
+    let mut templates = templates.iter();
+    let filled = plan
+        .steps
+        .iter_mut()
+        .flat_map(|step| &mut step.shards)
+        .all(|shard| {
+            let Some(template) = templates
+                .next()
+                .filter(|template| template.step == shard.step && template.id == shard.id.0)
+            else {
+                return false;
+            };
+            let env = template.env.clone();
+            shard.env = if template.recorded {
+                ShardEnv::Recorded(env)
+            } else {
+                ShardEnv::Declared(env)
+            };
+            true
+        });
+    filled && templates.next().is_none()
 }
 
 /// A serialized copy of the inputs, cleared when dropped.
@@ -293,6 +385,10 @@ impl InputStore for ServiceStore {
     fn names(&self) -> Vec<String> {
         self.held().keys().cloned().collect()
     }
+
+    fn boot_clock(&self) -> Option<Arc<dyn Clock>> {
+        Some(Arc::new(BootClock))
+    }
 }
 
 /// The engine's record of which request owns which file.
@@ -400,7 +496,7 @@ impl Engine {
                 caller_env: caller_env.clone(),
                 ..options.clone()
             },
-            repro_env: self.repro_env(request),
+            repro_env: self.repro_env(request, options),
             templates: gate.map_or_else(Vec::new, |gate| templates(&gate.plan)),
             hooks: gate.map_or_else(Vec::new, |gate| {
                 gate.resources
@@ -430,7 +526,7 @@ impl Engine {
         }
     }
 
-    fn repro_env(&self, request: &Request) -> Option<ReproEnv> {
+    fn repro_env(&self, request: &Request, options: &RequestOptions) -> Option<ReproEnv> {
         let Request::SubmitRepro {
             id, step, shard, ..
         } = request
@@ -453,7 +549,11 @@ impl Engine {
             })
             .map(|item| item.env.clone())
             .unwrap_or_default();
-        Some(ReproEnv { gate, shard })
+        Some(ReproEnv {
+            gate,
+            shard,
+            caller_env: options.caller_env.clone(),
+        })
     }
 
     /// Frees a file whose request was never recorded, or was recorded and then given up.
@@ -531,45 +631,137 @@ impl Engine {
         }
     }
 
-    /// Releases what a start finds in the store that no unfinished request of this boot and state
-    /// folder owns.
+    /// Releases what a start finds in the store that no unfinished request owns.
     pub(crate) fn reclaim_inputs(&mut self) {
         let Some(store) = self.keeping.store.clone() else {
             return;
         };
         let held: BTreeSet<String> = store.names().into_iter().collect();
         self.keeping.entries.retain(|_, name| held.contains(name));
-        let foreign: Vec<RequestId> = self
-            .keeping
-            .entries
-            .iter()
-            .filter(|(_, name)| !self.written_here(store.as_ref(), name))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in foreign {
-            self.discard_inputs_of(&id);
-        }
         let owned: BTreeSet<&String> = self.keeping.entries.values().collect();
-        for name in &held {
-            // A foreign file is gone already.
-            if !owned.contains(name) && store.get(name).is_some() {
-                store.release(name);
-            }
+        for name in held.iter().filter(|name| !owned.contains(name)) {
+            store.release(name);
         }
         self.release_inputs();
     }
 
-    fn written_here(&self, store: &dyn InputStore, name: &str) -> bool {
-        #[derive(Deserialize)]
-        struct Written {
-            boot_id: String,
-            state_dir: PathBuf,
-        }
-        let Some(payload) = store.get(name).and_then(|file| file.payload().ok()) else {
-            return false;
+    /// The stored inputs of every unfinished request that has some, or why they were refused.
+    pub(crate) fn stored_inputs(
+        &self,
+        records: &[LedgerRecord],
+        finished: &HashMap<RequestId, Timestamp>,
+    ) -> HashMap<RequestId, Result<LaunchInputs, String>> {
+        let Some(store) = &self.keeping.store else {
+            return HashMap::new();
         };
-        serde_json::from_slice::<Written>(&payload).is_ok_and(|written| {
-            written.boot_id == self.boot_id && written.state_dir == self.deps.state_dir
+        records
+            .iter()
+            .filter_map(|record| {
+                let LedgerRecord::RequestSubmitted {
+                    id,
+                    request,
+                    fingerprint,
+                    inputs: Some(name),
+                    ..
+                } = record
+                else {
+                    return None;
+                };
+                if finished.contains_key(id) {
+                    return None;
+                }
+                let file = store.get(name)?;
+                let checked = file.payload().map_err(|_| "content").and_then(|payload| {
+                    self.check_inputs(&payload, request, fingerprint.as_deref())
+                });
+                Some((id.clone(), checked.map_err(refused)))
+            })
+            .collect()
+    }
+
+    /// The error names the first check that failed.
+    fn check_inputs(
+        &self,
+        payload: &[u8],
+        request: &Request,
+        fingerprint: Option<&str>,
+    ) -> Result<LaunchInputs, &'static str> {
+        #[derive(Deserialize)]
+        struct Format {
+            format: u32,
+        }
+        // On its own, because the rest of another format may not parse.
+        let Format { format } = serde_json::from_slice(payload).map_err(|_| "content")?;
+        if format != FORMAT {
+            return Err("format");
+        }
+        let inputs: LaunchInputs = serde_json::from_slice(payload).map_err(|_| "content")?;
+        let mut sent = inputs.options.clone();
+        if let Some(repro) = &inputs.repro_env {
+            sent.caller_env.clone_from(&repro.caller_env);
+        }
+        let computed = inputs.request.fingerprint_with(&sent);
+        // The ledger's copy of the request has no environment values to compare.
+        let recorded = |request| airspace_store::record_bytes(request).ok();
+        for (check, agrees) in [
+            ("boot id", inputs.boot_id == self.boot_id),
+            ("state folder", inputs.state_dir == self.deps.state_dir),
+            (
+                "submission token",
+                inputs.submission_token.as_deref() == request.submission_token(),
+            ),
+            (
+                "fingerprint",
+                computed.as_deref() == fingerprint
+                    && inputs.fingerprint == computed.unwrap_or_default(),
+            ),
+            ("request", recorded(&inputs.request) == recorded(request)),
+        ] {
+            if !agrees {
+                return Err(check);
+            }
+        }
+        Ok(inputs)
+    }
+
+    /// Puts the engine on the clock that its stored times are on.
+    pub(crate) fn use_boot_clock(&mut self) {
+        if let Some(clock) = self
+            .keeping
+            .store
+            .as_ref()
+            .and_then(|store| store.boot_clock())
+        {
+            self.deps.clock = clock;
+            self.refresh_time();
+        }
+    }
+
+    /// A time of the engine's clock, for the ledger. `None` when no request waits out a restart,
+    /// since the clock may then start again with the next daemon.
+    pub(crate) fn boot_time(&self, ms: u64) -> Option<BootTime> {
+        self.keeping.store.is_some().then(|| BootTime {
+            boot_id: self.boot_id.clone(),
+            ms,
         })
     }
+
+    /// The other way round, for a time that this engine's clock can place.
+    pub(crate) fn engine_ms(&self, at: Option<&BootTime>) -> Option<u64> {
+        at.filter(|at| self.keeping.store.is_some() && at.boot_id == self.boot_id)
+            .map(|at| at.ms)
+    }
+
+    /// What the wall clock would have shown at a past time of the engine's clock.
+    pub(crate) fn wall_at(&self, ms: u64) -> Option<Timestamp> {
+        let ago = i64::try_from(self.time.ms.saturating_sub(ms)).ok()?;
+        self.time
+            .wall
+            .checked_sub(SignedDuration::from_millis(ago))
+            .ok()
+    }
+}
+
+pub(crate) fn refused(check: &str) -> String {
+    format!("{REFUSED_INPUTS}: its {check} does not match, resubmit the request")
 }

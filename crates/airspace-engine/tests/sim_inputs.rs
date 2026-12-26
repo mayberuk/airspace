@@ -634,10 +634,16 @@ fn a_start_releases_entries_that_no_unfinished_request_of_this_boot_and_folder_o
         let running = store.only_name();
         sim.tick(&mut engine, 1);
         let pid = sim.spawner.spawns()[0].pid;
-        // Never started, so it ends at the next start and its file goes with it.
-        engine
+        let cancelled = engine
             .submit_run(with_secret(sim.run(8, 8, false, false)), sim.stdio())
             .unwrap();
+        // Cancelled between two ticks, so only the next start can release its file.
+        control(
+            &mut engine,
+            Request::Cancel {
+                id: cancelled.to_string(),
+            },
+        );
         assert_eq!(store.names().len(), 2);
         drop(engine);
         let mut inputs = store.inputs(&running);

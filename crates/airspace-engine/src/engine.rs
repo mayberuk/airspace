@@ -19,6 +19,8 @@ use jiff::{SignedDuration, Timestamp};
 use crate::enforce::Enforcement;
 use crate::exec::{HookProcess, Job, RecordedExits, Running, StopReason, stated_limit_size};
 use crate::inputs::{InputStore, Keeping};
+use crate::maintenance::UPGRADING;
+use crate::prune::{Pruning, mark_pruned};
 use crate::reconcile::{WAIT_LOG, load_waits};
 use crate::requests::RequestState;
 use crate::sampler::Sampler;
@@ -60,6 +62,9 @@ pub struct Engine {
     pub(crate) replaying: bool,
     pub(crate) last_client: u64,
     pub(crate) keeping: Keeping,
+    /// What was last logged about `maintenance.json`, so that no tick repeats it.
+    pub(crate) maintenance_notice: Option<String>,
+    pub(crate) pruning: Pruning,
     _lock: StateDirLock,
 }
 
@@ -182,7 +187,7 @@ impl Engine {
             claim(&deps)?;
         }
         let unreadable_runs = crate::legacy::clean_run_artifacts(&deps.state_dir);
-        let (ledger, records) = Ledger::open(&deps.state_dir)?;
+        let (ledger, mut records) = Ledger::open(&deps.state_dir)?;
         let facts = deps.host.facts()?;
         let boot_id = deps.host.boot_id()?;
         let time = Time::read(&deps);
@@ -235,9 +240,13 @@ impl Engine {
             replaying: false,
             last_client: 0,
             keeping,
+            maintenance_notice: None,
+            pruning: Pruning::default(),
             _lock: lock,
         };
+        let pruned = mark_pruned(&engine.deps.state_dir, &mut records);
         engine.reconcile(records, &unreadable_runs)?;
+        engine.settle_pruned(&pruned);
         engine.quarantine_legacy_hooks();
         engine.reclaim_inputs();
         engine.expire_controls()?;
@@ -261,7 +270,15 @@ impl Engine {
         self.poll_jobs()?;
         self.poll_relays()?;
         self.note_setups();
-        self.poll_hooks()?;
+        let stopped = self.starts_stopped();
+        let parked = if stopped {
+            self.park_finished_setups()?
+        } else {
+            Vec::new()
+        };
+        let polled = self.poll_hooks();
+        self.hooks.extend(parked);
+        polled?;
         self.collect_retired_leaves();
         self.dispose_orphans()?;
         self.expire_requests()?;
@@ -274,9 +291,10 @@ impl Engine {
             self.record_decision(&decision)?;
         }
         self.maybe_stop()?;
-        self.admit()?;
+        self.admit(stopped)?;
         self.record_utilisation()?;
         self.release_inputs();
+        self.prune_runs();
         Ok(())
     }
 
@@ -368,13 +386,18 @@ impl Engine {
         Ok(())
     }
 
-    fn admit(&mut self) -> Result<(), EngineError> {
+    fn admit(&mut self, stopped: bool) -> Result<(), EngineError> {
         let reconciling = self.time.ms < self.reconciling_until
             && (!self.recovered_setups.is_empty()
                 || self
                     .jobs
                     .values()
                     .any(|job| job.running.as_ref().is_some_and(|running| running.adopted)));
+        let held = if stopped {
+            Some((WaitReason::Hold, UPGRADING))
+        } else {
+            reconciling.then_some((WaitReason::Reconciling, "waiting for restarted jobs"))
+        };
         let mut deferred = BTreeMap::new();
         let mut positions = BTreeMap::new();
         let waits = loop {
@@ -407,25 +430,26 @@ impl Engine {
                 if !self.jobs.contains_key(&id) {
                     continue;
                 }
-                if let Some(wait) = self.candidate_wait(candidate, reconciling)? {
+                if let Some(wait) = self.candidate_wait(candidate, held.as_ref())? {
                     self.scheduler.remove(&id);
                     deferred.insert(id, wait);
                     rejected = true;
                 }
             }
-            if !rejected || reconciling || plan.waits.is_empty() {
+            if !rejected || held.is_some() || plan.waits.is_empty() {
                 break plan.waits;
             }
         };
 
         let mut remaining = Vec::with_capacity(deferred.len() + waits.len());
         for wait in waits {
-            let (reason, need) = if reconciling {
-                (WaitReason::Reconciling, None)
-            } else {
-                (wait.reason, Some(wait.need))
+            let (reason, detail, need) = match &held {
+                Some((reason, detail)) => {
+                    (reason.clone(), stopped.then(|| String::from(*detail)), None)
+                }
+                None => (wait.reason, None, Some(wait.need)),
             };
-            remaining.push((wait.job, reason, None, need));
+            remaining.push((wait.job, reason, detail, need));
         }
         for (id, (reason, detail)) in deferred {
             let Some(job) = self.jobs.get(&id) else {
@@ -450,13 +474,10 @@ impl Engine {
     fn candidate_wait(
         &mut self,
         candidate: airspace_sched::Candidate,
-        reconciling: bool,
+        held: Option<&(WaitReason, &str)>,
     ) -> Result<Option<(WaitReason, String)>, EngineError> {
-        if reconciling {
-            return Ok(Some((
-                WaitReason::Reconciling,
-                "waiting for restarted jobs".into(),
-            )));
+        if let Some((reason, detail)) = held {
+            return Ok(Some((reason.clone(), String::from(*detail))));
         }
         let id = &candidate.job;
         if let Some(wait) = self.launch_wait(id) {

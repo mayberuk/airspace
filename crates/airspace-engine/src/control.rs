@@ -13,8 +13,8 @@ use airspace_model::{
     ActiveProfile, MachineConfig, ProfileSource, RequestId, StartsHold, ThreadsHold, parse_until,
 };
 use airspace_proto::{
-    ActiveProfileDoc, HistoryDoc, Message, PendingProposal, ProfileDoc, ProfilesDoc, Request,
-    Response, SerialDoc, SerialProposal, check_reason,
+    ActiveProfileDoc, HistoryDoc, MaintenanceAction, Message, PendingProposal, ProfileDoc,
+    ProfilesDoc, Request, Response, SerialDoc, SerialProposal, check_reason,
 };
 use airspace_store::history::summarise_before;
 use airspace_store::ledger::{APPLIED, CallerInfo};
@@ -317,6 +317,16 @@ impl Engine {
                 self.set_config(key, value)?;
                 ("config_set", "machine configuration updated".into())
             }
+            Request::Maintenance {
+                action,
+                level,
+                owner,
+                reason,
+                for_ms,
+            } => (
+                maintenance_op(action),
+                self.set_maintenance(action, level, owner, reason, for_ms)?,
+            ),
             Request::SerialAdd { .. }
             | Request::SerialRemove { .. }
             | Request::SerialDismiss { .. } => self.write_serial(request)?,
@@ -723,6 +733,14 @@ pub(crate) const fn profile_source(source: ProfileSource) -> airspace_proto::Pro
     }
 }
 
+const fn maintenance_op(action: MaintenanceAction) -> &'static str {
+    match action {
+        MaintenanceAction::Block => "maintenance_block",
+        MaintenanceAction::Open => "maintenance_open",
+        MaintenanceAction::Show => "maintenance_show",
+    }
+}
+
 fn load_serial(repo: &str) -> Result<SerialFile, EngineError> {
     let path = Path::new(repo);
     if !path.is_absolute() {
@@ -752,6 +770,11 @@ fn control_of(request: &Request) -> Option<(&'static str, Option<String>)> {
         Request::SerialAdd { unit, .. } => ("serial_add", unit.clone()),
         Request::SerialRemove { unit, .. } => ("serial_remove", unit.clone()),
         Request::SerialDismiss { unit, .. } => ("serial_dismiss", unit.clone()),
+        Request::Maintenance {
+            action: action @ (MaintenanceAction::Block | MaintenanceAction::Open),
+            owner,
+            ..
+        } => (maintenance_op(*action), owner.clone()),
         Request::DashboardToken { .. } => return Some(("dashboard_token", None)),
         _ => return None,
     };

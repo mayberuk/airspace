@@ -153,7 +153,13 @@ After a disconnect the client retries attachment or cancellation for `queue.clie
 acceptance on replacement connections uses the original reattachment window. A followed run is
 the exception: its acceptance and its output files, which come with every attach, start a new
 window if the connection that brought them lasted at least a second. Zero grace allows one attempt. A
-connected daemon can take longer to answer. A lost acceptance never triggers resubmission.
+connected daemon can take longer to answer.
+A submission that got no answer is waited for 20 minutes, or `--rejoin-for`, whatever `client_grace`
+says. The client attaches by its token and resends the same submission only if the daemon does not
+know the token. It never runs the command itself, and exits 72 with `SUBMISSION_TOKEN=` when the wait
+ends. A refusal of the attach or of the resend (`inputs_full` and the like, or `maintenance` with
+`--fail-fast`) also ends with 72, since it says nothing about the earlier send. `submission_conflict`
+still exits 64: the token belongs to another submission, so this one was never recorded.
 If the cancellation connection cannot confirm an outcome, the CLI checks the original
 connection for a terminal result already waiting to be read.
 Direct runs keep interactive input available to the foreground command. Ctrl-C cancels the run

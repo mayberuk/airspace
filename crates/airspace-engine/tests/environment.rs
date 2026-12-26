@@ -225,6 +225,38 @@ fn repro_hooks_get_the_original_environment_or_nothing_runs() {
 }
 
 #[test]
+fn a_queued_run_with_stored_inputs_runs_after_a_restart_with_its_environment() {
+    let sim = Sim::new("", None);
+    let store = Arc::new(Held::default());
+    let open = || Engine::open_with_inputs(sim.deps(), store.clone()).unwrap();
+    let mut engine = open();
+    let mut request = sim.run(1, 1, false, true);
+    let Request::SubmitRun { env, .. } = &mut request else {
+        unreachable!()
+    };
+    for (key, value) in VARIABLES {
+        env.insert(key.into(), value.into());
+    }
+    let id = engine.submit_run(request, sim.stdio()).unwrap();
+    drop(engine);
+    for _ in 0..2 {
+        drop(open());
+        check_files(&sim.state);
+    }
+    let mut engine = open();
+    let events = engine.attach(id, Some(sim.stdio())).unwrap();
+    sim.tick(&mut engine, 1);
+    let spawn = &sim.spawner.spawns()[0];
+    for (key, value) in VARIABLES {
+        assert_eq!(spawn.env[key], value);
+    }
+    sim.finish(spawn.pid, 23);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Failed, 23));
+    check_files(&sim.state);
+}
+
+#[test]
 fn queued_run_cannot_be_revived_by_attach_after_restart() {
     let sim = Sim::new("", None);
     let mut engine = sim.open();
@@ -246,11 +278,25 @@ fn queued_run_cannot_be_revived_by_attach_after_restart() {
 
 #[test]
 fn interrupted_prove_does_not_change_serial_evidence() {
+    for stored in [false, true] {
+        prove_across_a_restart(stored);
+    }
+}
+
+fn prove_across_a_restart(stored: bool) {
     let sim = Sim::new("", None);
+    let store = Arc::new(Held::default());
+    let open = || {
+        if stored {
+            Engine::open_with_inputs(sim.deps(), store.clone()).unwrap()
+        } else {
+            sim.open()
+        }
+    };
     sim.declaration("version = 1\n[steps.unit]\nrun = 'true'\nunits = ['*.case']\nenv = { EXTRA = 'private-template-331' }\n[gates]\ndefault = ['unit']\n");
     fs::write(sim.repo.join("one.case"), "").unwrap();
     let repo = sim.repo.display().to_string();
-    let mut engine = sim.open();
+    let mut engine = open();
     sim_support::control(
         &mut engine,
         Request::SerialAdd {
@@ -280,10 +326,21 @@ fn interrupted_prove_does_not_change_serial_evidence() {
     assert_eq!(sim.spawner.spawns()[0].env["EXTRA"], "private-template-331");
     check_files(&sim.state);
     drop(engine);
-    let mut engine = sim.open();
+    let mut engine = open();
     let events = engine.attach(id, None).unwrap();
     sim.finish(1000, 0);
     sim.tick(&mut engine, 1);
+    if stored {
+        assert_eq!(fs::read(&serial).unwrap(), original, "one run is still due");
+        assert_eq!(sim.spawner.spawns()[1].env["EXTRA"], "private-template-331");
+        sim.finish(1001, 0);
+        sim.tick(&mut engine, 1);
+        assert_eq!(outcome(&events), (Outcome::Passed, 0));
+        assert_eq!(sim.spawner.spawns().len(), 2);
+        let proved = fs::read_to_string(serial).unwrap();
+        assert!(!proved.contains("one.case"), "{proved}");
+        return;
+    }
     assert_eq!(outcome(&events), (Outcome::ResourceInterrupted, 71));
     assert_eq!(fs::read(serial).unwrap(), original);
     assert_eq!(sim.spawner.spawns().len(), 1);
@@ -306,6 +363,7 @@ fn rotated_and_archived_ledgers_omit_nested_environments() {
         request: Box::new(request),
         rejoin_ms: None,
         inputs: Some("aq-rotatedentry00000000".into()),
+        boot: None,
     };
     let (mut ledger, _) = airspace_store::Ledger::open(&sim.state).unwrap();
     ledger.append(&row).unwrap();

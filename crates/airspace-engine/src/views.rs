@@ -21,6 +21,7 @@ use jiff::Timestamp;
 use crate::control::{STARTS_TARGET, profile_source};
 use crate::engine::{count, elapsed};
 use crate::exec::{HookAction, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, TIMEOUT};
+use crate::maintenance::UPGRADING;
 use crate::requests::{Gate, RequestState, bad, proto_outcome};
 use crate::{Engine, EngineError};
 
@@ -401,7 +402,9 @@ impl Engine {
     fn wait_holder(&self, entry: &QueueEntry) -> Option<String> {
         let holds = &self.controls.holds;
         match entry.reason.as_str() {
-            "hold" if holds.starts.is_some() => self.held_by("hold_starts", STARTS_TARGET),
+            "hold" if holds.starts.is_some() && entry.detail != UPGRADING => {
+                self.held_by("hold_starts", STARTS_TARGET)
+            }
             "held" => {
                 let by: Vec<_> = holds
                     .threads
@@ -456,7 +459,11 @@ impl Engine {
                 None
             }
         });
-        self.holder_note().into_iter().chain(lost).collect()
+        self.maintenance_note()
+            .into_iter()
+            .chain(self.holder_note())
+            .chain(lost)
+            .collect()
     }
 
     pub fn queue(&self) -> Vec<QueueEntry> {
@@ -554,6 +561,17 @@ impl Engine {
             self.holder_note()
                 .map(|note| check("job-group", false, &note)),
         );
+        if self.pruning.unexplained > 0 {
+            checks.push(check(
+                "run-folders",
+                true,
+                &format!(
+                    "{} folders in {} are kept, because the ledger does not name their run",
+                    self.pruning.unexplained,
+                    self.deps.state_dir.join("runs").display()
+                ),
+            ));
+        }
         checks.extend(
             self.unit_limit_notes()
                 .iter()

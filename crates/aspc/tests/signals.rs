@@ -986,7 +986,6 @@ fn lost_acceptance_reattaches_by_token_without_resubmitting() {
 fn unresolved_gate_acceptance_never_claims_the_gate_did_not_start() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
-    fs::write(path.join("machine.toml"), "[queue]\nclient_grace = '0s'\n").unwrap();
     let socket = UnixListener::bind(path.join("sock")).unwrap();
     let child = launch(
         path,
@@ -994,6 +993,8 @@ fn unresolved_gate_acceptance_never_claims_the_gate_did_not_start() {
             "gate",
             "--submission-token",
             "stable",
+            "--rejoin-for",
+            "1s",
             "--json",
             "--report",
             "result",

@@ -36,7 +36,7 @@ use rustix::rand::{GetRandomFlags, getrandom};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{elapsed, millis};
-use crate::requests::{MISSING_ENV, safe_component};
+use crate::requests::{Inputs, inputs_lost, safe_component};
 use crate::{Engine, EngineError};
 use relay::{Client, InputSocket, RunOf, index_path, poll_clients, pump_clients};
 
@@ -475,14 +475,17 @@ impl Engine {
         let request = &self.requests[&job.spec.request];
         if job.spec.kind == JobKind::Run
             && job.requeued_start.is_none()
+            && !matches!(request.inputs, Inputs::Restored)
             && !request.clients.iter().any(Client::takes_output)
         {
-            if request.fail_fast && !request.fail_fast_pending {
-                self.jobs
-                    .get_mut(&id)
-                    .unwrap()
-                    .ready_at
-                    .get_or_insert(self.time.wall);
+            if request.fail_fast && !request.fail_fast_pending && job.ready_at.is_none() {
+                self.append(LedgerRecord::Detached {
+                    ts: self.time.wall,
+                    id: job.spec.request.clone(),
+                    told_queued: true,
+                    ready: self.boot_time(self.time.ms),
+                })?;
+                self.jobs.get_mut(&id).unwrap().ready_at = Some(self.time.wall);
             }
             return Ok(Some((
                 airspace_model::WaitReason::NotAttached,
@@ -599,7 +602,7 @@ impl Engine {
                     let job = self.jobs.get_mut(id).unwrap();
                     job.instances.push(instance.clone());
                     let path = job.spec.repo.clone().unwrap();
-                    self.record_instance(&instance)?;
+                    self.record_instance(&instance, id)?;
                     return self.start_setup(id, &instance, &path, setup, true);
                 }
                 Some(Ok(Acquire::Full)) => {
@@ -610,7 +613,7 @@ impl Engine {
         }
     }
 
-    fn record_instance(&mut self, name: &str) -> Result<(), EngineError> {
+    fn record_instance(&mut self, name: &str, job: &JobId) -> Result<(), EngineError> {
         let record = self
             .pools
             .records()
@@ -627,6 +630,7 @@ impl Engine {
             repo: record.repo.into(),
             resource: record.resource,
             name: name.into(),
+            job: Some(job.clone()),
         })
     }
 
@@ -1628,14 +1632,9 @@ impl Engine {
 
     pub(crate) fn requeue_unplaced(&mut self, id: &JobId) -> Result<(), EngineError> {
         let job = &self.jobs[id];
-        let adopted = job.running.as_ref().is_some_and(|run| run.adopted);
         let request = job.spec.request.clone();
         self.requeue_launch(id, "its group refused the command".into())?;
-        if adopted {
-            // The environment to start it with was only in the daemon that queued it.
-            self.fail_pending_jobs(&request)?;
-        }
-        Ok(())
+        self.fail_unlaunchable_jobs(&request)
     }
 
     /// Follows a process by its exit record, then its shim, then its group.
@@ -2040,11 +2039,16 @@ impl Engine {
                 );
                 reason.as_deref().filter(|r| {
                     job.shard.is_some() && cut_short
-                        || *r == MISSING_ENV
+                        || inputs_lost(r)
                         || r.starts_with(LIMIT_REASON)
                         || r.starts_with(LOST_REASON)
                 })
             })
+            .map(str::to_owned);
+        let requeue = job
+            .shard
+            .as_ref()
+            .and_then(|_| requeue_reason(&shard_outcome, reason.as_deref()))
             .map(str::to_owned);
         self.append(LedgerRecord::JobFinished {
             reason: told.clone(),
@@ -2054,8 +2058,15 @@ impl Engine {
             exit_code: code,
             duration_ms: duration,
             peak_bytes: peak,
+            requeue: requeue.clone(),
         })?;
-        self.record_requeue(id, finished_at, &shard_outcome, reason.as_deref())?;
+        if let Some(reason) = requeue {
+            self.append(LedgerRecord::JobRequeued {
+                ts: finished_at,
+                job: id.clone(),
+                reason,
+            })?;
+        }
         let request_id = self.jobs[id].spec.request.clone();
         self.leave_wait(id)?;
         self.scheduler.remove(id);
@@ -2082,19 +2093,8 @@ impl Engine {
             peak,
         });
         self.remove_job_tmpdir(&job);
-        if let Some(ShardOutcome::Interrupted {
-            kind: InterruptKind::MemoryCap,
-            ..
-        }) = job.shard.as_ref().map(|_| &shard_outcome)
-        {
-            job.retry_prior = Some(retry_estimate(
-                // Raising from the ceiling would reserve more than any job under it can use.
-                job.cap
-                    .filter(|_| job.ceiling.is_none())
-                    .unwrap_or_default(),
-                peak,
-                &self.deps.config.memory,
-            ));
+        if job.shard.is_some() {
+            self.raise_prior(&mut job, &shard_outcome);
         }
         if exit.is_some()
             && stop.is_none()
@@ -2106,35 +2106,23 @@ impl Engine {
         self.dispatch_finish(id, &request_id, shard_outcome, reason)
     }
 
-    fn record_requeue(
-        &mut self,
-        id: &JobId,
-        ts: Timestamp,
-        outcome: &ShardOutcome,
-        reason: Option<&str>,
-    ) -> Result<(), EngineError> {
-        if self.jobs[id].shard.is_none() {
-            return Ok(());
-        }
-        let reason = match outcome {
-            ShardOutcome::Stopped => reason.unwrap_or_default(),
-            // Programs from before the finish reason told the two apart know only this word.
-            ShardOutcome::Interrupted {
-                kind: InterruptKind::Lost | InterruptKind::LostUnproven,
-                ..
-            } => LOST,
-            // Programs from before the ceiling replay only this exact word as a step to run again.
-            ShardOutcome::Interrupted {
-                kind: InterruptKind::MemoryCap,
-                ..
-            } => "memory_cap",
-            _ => return Ok(()),
+    /// Gives a shard killed at the limit of its estimate a higher one for its next attempt.
+    pub(crate) fn raise_prior(&self, job: &mut Job, outcome: &ShardOutcome) {
+        let ShardOutcome::Interrupted {
+            kind: InterruptKind::MemoryCap,
+            ..
+        } = outcome
+        else {
+            return;
         };
-        self.append(LedgerRecord::JobRequeued {
-            ts,
-            job: id.clone(),
-            reason: reason.into(),
-        })
+        job.retry_prior = Some(retry_estimate(
+            // Raising from the ceiling would reserve more than any job under it can use.
+            job.cap
+                .filter(|_| job.ceiling.is_none())
+                .unwrap_or_default(),
+            job.finished.as_ref().map_or(0, |finished| finished.peak),
+            &self.deps.config.memory,
+        ));
     }
 
     fn release_instances(&mut self, job: &mut Job) -> Result<(), EngineError> {
@@ -2181,18 +2169,7 @@ impl Engine {
             };
             self.shard_event(id, state, Some(duration), Some(code), reason);
             let shard_id = self.jobs[id].shard.as_ref().unwrap().id;
-            let retry_prior = self.jobs[id].retry_prior;
             self.on_shard_result(request_id, shard_id, shard_outcome)?;
-            if let Some(new_id) = self.requests[request_id]
-                .gate
-                .as_ref()
-                .and_then(|gate| gate.attempts.get(&shard_id))
-                .filter(|new_id| *new_id != id)
-                .cloned()
-                && let Some(next) = self.jobs.get_mut(&new_id)
-            {
-                next.retry_prior = retry_prior;
-            }
         } else {
             if outcome == Outcome::Preempted {
                 self.emit(
@@ -2240,7 +2217,7 @@ impl Engine {
         if let Some((outcome, code, detail)) = failure {
             let shard = if outcome == Outcome::ResourceInterrupted {
                 ShardOutcome::Interrupted {
-                    kind: if detail == MISSING_ENV {
+                    kind: if inputs_lost(&detail) {
                         InterruptKind::Environment
                     } else {
                         InterruptKind::Setup
@@ -2716,6 +2693,24 @@ pub(crate) fn lost(kind: InterruptKind) -> ShardOutcome {
         detail.push_str("; its command may still run, so it is not started again");
     }
     ShardOutcome::Interrupted { kind, detail }
+}
+
+/// What a `JobRequeued` row says of a shard that ended this way, if it gets one.
+fn requeue_reason<'a>(outcome: &ShardOutcome, reason: Option<&'a str>) -> Option<&'a str> {
+    match outcome {
+        ShardOutcome::Stopped => Some(reason.unwrap_or_default()),
+        // Programs from before the finish reason told the two apart know only this word.
+        ShardOutcome::Interrupted {
+            kind: InterruptKind::Lost | InterruptKind::LostUnproven,
+            ..
+        } => Some(LOST),
+        // Programs from before the ceiling replay only this exact word as a step to run again.
+        ShardOutcome::Interrupted {
+            kind: InterruptKind::MemoryCap,
+            ..
+        } => Some("memory_cap"),
+        _ => None,
+    }
 }
 
 fn lost_mark(outcome: &ShardOutcome) -> Option<&'static str> {

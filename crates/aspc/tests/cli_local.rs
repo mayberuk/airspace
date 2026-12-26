@@ -3,7 +3,7 @@ use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -996,6 +996,47 @@ fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         .collect();
     found.sort();
     found
+}
+
+#[test]
+fn a_repro_without_a_daemon_says_when_the_files_of_the_run_are_gone() {
+    let env = Env::new("[queue]\nresult_retention = '0s'\n");
+    env.declare(TWO_STEPS);
+    let output = env.aspc(&["gate", "--report", env.path("r.json").to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let id = env.report("r.json")["id"].as_str().unwrap().to_owned();
+    fs::remove_dir_all(env.path("state/runs").join(&id)).unwrap();
+    let repro = env.aspc(&["repro", &id, "--shard", "1"]);
+    assert_eq!(repro.status.code(), Some(64), "{}", stderr(&repro));
+    assert!(
+        stderr(&repro).contains(&format!("the files of {id} are gone")),
+        "{}",
+        stderr(&repro)
+    );
+}
+
+#[test]
+fn a_run_on_a_folder_claimed_in_this_boot_waits_before_it_runs_directly() {
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let claimed = format!(
+        r#"{{"pid":1,"boot_id":"{}","starttime":2,"version":"0","unit":"airspace.service"}}"#,
+        boot_id.trim()
+    );
+    for owner in [claimed.as_str(), "{torn"] {
+        let env = Env::new("[queue]\nclient_grace = '1s'\n");
+        fs::create_dir(env.path("state")).unwrap();
+        fs::write(env.path("state/daemon.json"), owner).unwrap();
+        let started = Instant::now();
+        let run = env.aspc(&["run", "--", "printf", "direct"]);
+        assert!(started.elapsed() >= Duration::from_secs(1), "{owner}");
+        assert_eq!(run.status.code(), Some(0), "{}", stderr(&run));
+        assert_eq!(stdout(&run), "direct");
+        assert_eq!(stderr(&run).matches("waiting up to 1 s").count(), 1);
+
+        let refused = env.aspc(&["run", "--no-fallback", "--", "touch", "unwanted"]);
+        assert_eq!(refused.status.code(), Some(69), "{}", stderr(&refused));
+        assert!(!env.repo.join("unwanted").exists());
+    }
 }
 
 #[test]

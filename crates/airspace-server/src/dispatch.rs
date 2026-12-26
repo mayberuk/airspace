@@ -59,8 +59,9 @@ impl Dispatched {
 }
 
 enum Command {
-    HasSubmission {
-        token: String,
+    /// Whether a submission would be accepted as a new one.
+    TakesNew {
+        token: Option<String>,
         reply: Sender<bool>,
     },
     Serve {
@@ -110,8 +111,10 @@ fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool
         stop.store(false, Ordering::SeqCst);
         loop {
             match inbox.try_recv() {
-                Ok(Command::HasSubmission { token, reply }) => {
-                    let _ = reply.send(engine.submission_id(&token, None).is_ok());
+                Ok(Command::TakesNew { token, reply }) => {
+                    let known =
+                        token.is_some_and(|token| engine.submission_id(&token, None).is_ok());
+                    let _ = reply.send(!known && engine.refuse_during_maintenance().is_ok());
                 }
                 Ok(Command::Serve {
                     caller,
@@ -181,6 +184,16 @@ fn serve(
         }
         (id, stdio)
     } else {
+        if matches!(
+            request,
+            Request::SubmitRun { .. }
+                | Request::SubmitGate { .. }
+                | Request::SubmitRepro { .. }
+                | Request::SerialProve { .. }
+        ) {
+            engine.refuse_during_maintenance()?;
+            engine.refuse_pruned_repro(&request)?;
+        }
         match request {
             Request::Cancel { .. } | Request::CancelSubmission { .. } => {
                 let events = engine.cancel_and_wait_as(request, caller, info)?;
@@ -367,7 +380,7 @@ impl EngineHandle {
                 base: Some(base),
                 submission_token,
                 ..
-            } if !self.has_submission(submission_token.as_deref())? => {
+            } if self.takes_new_gate(submission_token.as_deref())? => {
                 Some(GateLint::scan(Path::new(repo), base))
             }
             _ => None,
@@ -436,16 +449,13 @@ impl EngineHandle {
         reply
     }
 
-    fn has_submission(&self, token: Option<&str>) -> Result<bool, ServeError> {
-        let Some(token) = token else {
-            return Ok(false);
-        };
-        let (reply, known) = mpsc::channel();
-        self.send(Command::HasSubmission {
-            token: token.to_owned(),
+    fn takes_new_gate(&self, token: Option<&str>) -> Result<bool, ServeError> {
+        let (reply, answer) = mpsc::channel();
+        self.send(Command::TakesNew {
+            token: token.map(str::to_owned),
             reply,
         })?;
-        known.recv().map_err(|_| ServeError::EngineStopped)
+        answer.recv().map_err(|_| ServeError::EngineStopped)
     }
 
     pub fn dashboard_token_matches(&self, token: &str) -> bool {

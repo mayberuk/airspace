@@ -42,6 +42,14 @@ pub struct JobStartToken {
     pub starttime: u64,
 }
 
+/// A moment that a later daemon can place, whatever happened to the wall clock since.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BootTime {
+    pub boot_id: String,
+    /// Milliseconds since that boot, time asleep included.
+    pub ms: u64,
+}
+
 /// The run of the job group's unit that a leaf was made under, since a leaf's name alone could mean
 /// a group in a later one.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -70,10 +78,14 @@ pub enum LedgerRecord {
         /// The name under which the launch inputs are held outside the state folder.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inputs: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boot: Option<BootTime>,
     },
     JobQueued {
         ts: Timestamp,
         job: Box<JobSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boot: Option<BootTime>,
     },
     JobStarted {
         ts: Timestamp,
@@ -93,6 +105,9 @@ pub enum LedgerRecord {
         exit_code: i32,
         duration_ms: u64,
         peak_bytes: u64,
+        /// The reason of the `JobRequeued` that follows, for a daemon that ends between the two.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requeue: Option<String>,
     },
     JobRequeued {
         ts: Timestamp,
@@ -163,6 +178,9 @@ pub enum LedgerRecord {
         repo: PathBuf,
         resource: String,
         name: String,
+        /// The job that the instance is set up for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job: Option<JobId>,
     },
     InstanceDestroyed {
         ts: Timestamp,
@@ -173,10 +191,20 @@ pub enum LedgerRecord {
     Attached {
         ts: Timestamp,
         id: RequestId,
+        /// The client takes the output of a ready run, which ends the wait that `Detached::ready`
+        /// began.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        output: bool,
     },
     Detached {
         ts: Timestamp,
         id: RequestId,
+        /// The client left because it was told that the request is queued, so none is expected back.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        told_queued: bool,
+        /// Since when the run could start and waits only for a client.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ready: Option<BootTime>,
     },
 }
 

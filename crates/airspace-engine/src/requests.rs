@@ -20,11 +20,12 @@ use airspace_proto::{
     ResourceInterruption, Response, RunResult, ShardState, write_line,
 };
 use airspace_sched::{ResourceKind, ResourceUse};
+use airspace_store::ledger::BootTime;
 use airspace_store::{Ledger, LedgerRecord, RequestResult, RunManifest};
 use jiff::Timestamp;
 use rustix::fs::{Mode, OFlags};
 
-use crate::engine::{add_ms, elapsed, millis};
+use crate::engine::{Time, add_ms, elapsed, millis};
 use crate::exec::relay::{Client, Follow, Output, OutputFiles, RunOf};
 use crate::exec::{Job, StopReason, atomic_write};
 use crate::{CallerKind, Engine, EngineError, FollowFiles, Stdio};
@@ -33,21 +34,47 @@ const MAX_PROVE_RUNS: u32 = 100;
 const MAX_REJOIN_MS: u64 = 30 * 60 * 1000;
 
 pub(crate) const MISSING_ENV: &str = "launch environment lost on restart, resubmit the request";
+/// Opens the reason of a request whose stored launch inputs are not its own.
+pub(crate) const REFUSED_INPUTS: &str = "stored launch environment refused";
+
+/// Whether a job that ended for this reason had no launch environment.
+pub(crate) fn inputs_lost(reason: &str) -> bool {
+    reason == MISSING_ENV || reason.starts_with(REFUSED_INPUTS)
+}
+
+/// Whether a request still has the environment to launch its jobs with.
+pub(crate) enum Inputs {
+    Submitted,
+    /// Taken over from an earlier daemon. The request needs no client to start.
+    Restored,
+    /// Nothing more can be launched, for this reason.
+    Lost(String),
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Origin {
-    Submission,
-    Ledger,
+pub(crate) enum Caller {
+    /// Gone from the moment in `RequestState::detached`, if any.
+    Known,
+    /// Told with exit 75 that the request is queued, so nobody is expected back.
+    ToldQueued,
+    /// Not back since the restart. The request may have started without a client, so starting does
+    /// not keep it from being cancelled as abandoned.
+    Unseen,
 }
 
 pub(crate) struct RequestState {
-    origin: Origin,
+    pub(crate) inputs: Inputs,
+    pub(crate) caller: Caller,
+    /// The gate environment that a resumed repro took from its original.
+    pub(crate) repro_env: Option<BTreeMap<String, String>>,
     fingerprint: Option<String>,
     queued_reply: Option<Response>,
     pub(crate) request: Request,
     /// The submitting client's HOME and PATH. Held in memory only, never stored.
     pub(crate) caller_env: BTreeMap<String, String>,
     pub(crate) submitted: Timestamp,
+    /// The submission on the engine's clock.
+    pub(crate) enqueued_ms: u64,
     pub(crate) started: Option<Timestamp>,
     pub(crate) finished: Option<Timestamp>,
     pub(crate) detached: Option<Timestamp>,
@@ -64,6 +91,15 @@ pub(crate) struct RequestState {
     cancel_waiters: Vec<(Sender<Message>, Option<Response>)>,
     pub(crate) expired: bool,
     proposals: ProposalState,
+}
+
+/// What the ledger keeps of a submission beside the request itself.
+pub(crate) struct Submission {
+    pub(crate) fingerprint: Option<String>,
+    pub(crate) rejoin_ms: Option<u64>,
+    pub(crate) submitted: Timestamp,
+    pub(crate) boot: Option<BootTime>,
+    pub(crate) inputs: Option<String>,
 }
 
 /// What an attached client reads, and the number by which it leaves.
@@ -110,6 +146,13 @@ struct GateLocation<'a> {
 }
 
 impl RequestState {
+    pub(crate) fn lost_inputs(&self) -> Option<&str> {
+        match &self.inputs {
+            Inputs::Lost(why) => Some(why),
+            Inputs::Submitted | Inputs::Restored => None,
+        }
+    }
+
     fn writes_serial(&self) -> bool {
         matches!(
             self.request,
@@ -301,7 +344,7 @@ impl Engine {
                 return Err(bad("invalid request id"));
             }
             if let Some(existing) = self.requests.get(id) {
-                if existing.origin == Origin::Ledger
+                if existing.lost_inputs().is_some()
                     || existing.request != request
                     || existing.expired
                 {
@@ -322,16 +365,15 @@ impl Engine {
         }
         let id = explicit.unwrap_or_else(|| self.request_id(RequestKind::Run));
         let inputs = self.keep_inputs(&request, options, None, &options.caller_env)?;
-        self.insert_request(
-            id.clone(),
-            request.fingerprint_with(options),
-            request,
-            None,
+        let submission = Submission {
+            fingerprint: request.fingerprint_with(options),
             rejoin_ms,
-            self.time.wall,
-            inputs.clone(),
-        )
-        .inspect_err(|_| self.discard_inputs(inputs.as_deref()))?;
+            submitted: self.time.wall,
+            boot: self.boot_time(self.time.ms),
+            inputs: inputs.clone(),
+        };
+        self.insert_request(id.clone(), request, None, submission)
+            .inspect_err(|_| self.discard_inputs(inputs.as_deref()))?;
         if let Some(stdio) = stdio {
             self.add_client(&id, None, Output::Waiting(stdio), None)?;
         }
@@ -527,21 +569,18 @@ impl Engine {
         };
         let caller_env = original.unwrap_or(&options.caller_env).clone();
         let inputs = self.keep_inputs(&request, options, Some(&gate), &caller_env)?;
+        let submission = Submission {
+            fingerprint: request.fingerprint_with(options),
+            rejoin_ms,
+            submitted: self.time.wall,
+            boot: self.boot_time(self.time.ms),
+            inputs: inputs.clone(),
+        };
         gate.manifest
             .write(&self.deps.state_dir)
             .map_err(EngineError::from)
             .and_then(|()| self.save_gate_plan(&id, &gate))
-            .and_then(|()| {
-                self.insert_request(
-                    id.clone(),
-                    request.fingerprint_with(options),
-                    request,
-                    Some(gate),
-                    rejoin_ms,
-                    self.time.wall,
-                    inputs.clone(),
-                )
-            })
+            .and_then(|()| self.insert_request(id.clone(), request, Some(gate), submission))
             .inspect_err(|_| self.discard_inputs(inputs.as_deref()))?;
         if let Some(state) = self.requests.get_mut(&id) {
             state.caller_env = caller_env;
@@ -572,17 +611,25 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert_request(
         &mut self,
         id: RequestId,
-        fingerprint: Option<String>,
         request: Request,
         gate: Option<Gate>,
-        rejoin_ms: Option<u64>,
-        submitted: Timestamp,
-        inputs: Option<String>,
+        submission: Submission,
     ) -> Result<(), EngineError> {
+        let Submission {
+            fingerprint,
+            rejoin_ms,
+            submitted,
+            boot,
+            inputs,
+        } = submission;
+        let enqueued_ms = self.engine_ms(boot.as_ref());
+        // The wall clock may have been set since the submission.
+        let from = enqueued_ms
+            .and_then(|ms| self.wall_at(ms))
+            .unwrap_or(submitted);
         let (fail_fast, deadline) = match &request {
             Request::SubmitRun { fail_fast, .. } => (*fail_fast, None),
             Request::SubmitGate {
@@ -591,7 +638,7 @@ impl Engine {
                 ..
             } => {
                 let deadline = deadline_ms
-                    .map(|ms| add_ms(submitted, ms).ok_or_else(|| bad("deadline is out of range")))
+                    .map(|ms| add_ms(from, ms).ok_or_else(|| bad("deadline is out of range")))
                     .transpose()?;
                 (*fail_fast, deadline)
             }
@@ -604,6 +651,7 @@ impl Engine {
             fingerprint: fingerprint.clone(),
             rejoin_ms,
             inputs: inputs.clone(),
+            boot,
         })?;
         if let Some(name) = inputs {
             self.keeping.record(id.clone(), name);
@@ -622,13 +670,12 @@ impl Engine {
                 fingerprint,
                 caller_env: BTreeMap::new(),
                 queued_reply: None,
-                origin: if self.replaying {
-                    Origin::Ledger
-                } else {
-                    Origin::Submission
-                },
+                inputs: Inputs::Submitted,
+                caller: Caller::Known,
+                repro_env: None,
                 request,
                 submitted,
+                enqueued_ms: enqueued_ms.unwrap_or(self.time.ms),
                 started: None,
                 finished: None,
                 detached: None,
@@ -911,11 +958,10 @@ impl Engine {
                 if matching.next().is_some() {
                     return Err(unknown());
                 }
-                // A request reloaded from the ledger has lost its environment.
                 let inputs_held = !shard.env.is_empty()
                     && self
                         .root_request(&RequestId(id.clone()))
-                        .is_some_and(|root| root.origin == Origin::Submission);
+                        .is_some_and(|root| root.lost_inputs().is_none());
                 if !inputs_held && !shard.generated_env_only {
                     return Err(bad(
                         "original shard environment unavailable, resubmit the gate",
@@ -967,13 +1013,14 @@ impl Engine {
         for shard in shards {
             self.enqueue_shard(id, shard)?;
         }
-        if self.requests[id].origin == Origin::Ledger {
-            self.fail_pending_jobs(id)?;
-        }
-        Ok(())
+        self.fail_unlaunchable_jobs(id)
     }
 
-    pub(crate) fn fail_pending_jobs(&mut self, id: &RequestId) -> Result<(), EngineError> {
+    /// Ends the waiting jobs of a request that has lost the environment to launch them with.
+    pub(crate) fn fail_unlaunchable_jobs(&mut self, id: &RequestId) -> Result<(), EngineError> {
+        let Some(why) = self.requests[id].lost_inputs().map(str::to_owned) else {
+            return Ok(());
+        };
         let jobs: Vec<_> = self
             .jobs
             .values()
@@ -991,7 +1038,7 @@ impl Engine {
             } else {
                 (Outcome::Error, 70)
             };
-            self.finish_process(&job, None, Some((outcome, code, MISSING_ENV.into())))?;
+            self.finish_process(&job, None, Some((outcome, code, why.clone())))?;
         }
         Ok(())
     }
@@ -1001,7 +1048,18 @@ impl Engine {
         id: &RequestId,
         shard: ShardSpec,
     ) -> Result<(), EngineError> {
+        self.enqueue_shard_at(id, shard, self.time)
+    }
+
+    /// `since` is when it began to wait, for a shard whose queueing an earlier daemon did not record.
+    pub(crate) fn enqueue_shard_at(
+        &mut self,
+        id: &RequestId,
+        shard: ShardSpec,
+        since: Time,
+    ) -> Result<(), EngineError> {
         let (spec, uses) = self.shard_job(id, &shard);
+        let retry_prior = self.raised_prior(id, shard.id);
         self.requests
             .get_mut(id)
             .unwrap()
@@ -1011,15 +1069,17 @@ impl Engine {
             .attempts
             .insert(shard.id, spec.id.clone());
         let job_id = spec.id.clone();
-        self.enqueue(Job::new(
-            spec,
-            Some(shard),
-            uses,
-            self.time.wall,
-            self.time.ms,
-        ))?;
+        let mut job = Job::new(spec, Some(shard), uses, since.wall, since.ms);
+        job.retry_prior = retry_prior;
+        self.enqueue(job)?;
         self.shard_event(&job_id, ShardState::Queued, None, None, None);
         Ok(())
+    }
+
+    /// The raised memory prior that the last attempt of a shard hands to the next one.
+    pub(crate) fn raised_prior(&self, id: &RequestId, shard: ShardId) -> Option<u64> {
+        let last = self.requests[id].gate.as_ref()?.attempts.get(&shard)?;
+        self.jobs.get(last)?.retry_prior
     }
 
     pub(crate) fn shard_resources(&self, id: &RequestId, shard: &ShardSpec) -> Vec<ResourceUse> {
@@ -1047,25 +1107,34 @@ impl Engine {
             .collect()
     }
 
+    /// The environment that the jobs of a request are queued with. A setup hook sees only this, not
+    /// the recorded one of a repro's shard.
+    pub(crate) fn job_env(&self, id: &RequestId) -> BTreeMap<String, String> {
+        let state = &self.requests[id];
+        match &state.request {
+            Request::SubmitRun { env, .. } | Request::SubmitGate { env, .. } => env.clone(),
+            Request::SubmitRepro { id, .. } => {
+                state.repro_env.clone().unwrap_or_else(|| {
+                    match self
+                        .root_request(&RequestId(id.clone()))
+                        .map(|root| &root.request)
+                    {
+                        Some(Request::SubmitGate { env, .. }) => env.clone(),
+                        _ => BTreeMap::new(),
+                    }
+                })
+            }
+            _ => BTreeMap::new(),
+        }
+    }
+
     fn shard_job(&self, id: &RequestId, shard: &ShardSpec) -> (JobSpec, Vec<ResourceUse>) {
         let request = &self.requests[id];
         let gate = request.gate.as_ref().unwrap();
-        let (label, client, env) = match &request.request {
-            Request::SubmitGate {
-                label, client, env, ..
-            } => (label.clone(), client.clone(), env.clone()),
-            Request::SerialProve { label, client, .. } => {
-                (label.clone(), client.clone(), BTreeMap::new())
-            }
-            // A setup hook sees only the job's environment, not the shard's recorded one.
-            Request::SubmitRepro { id, label, .. } => {
-                let root = self.root_request(&RequestId(id.clone()));
-                let env = match root.map(|root| &root.request) {
-                    Some(Request::SubmitGate { env, .. }) => env.clone(),
-                    _ => BTreeMap::new(),
-                };
-                (label.clone(), None, env)
-            }
+        let (label, client) = match &request.request {
+            Request::SubmitGate { label, client, .. }
+            | Request::SerialProve { label, client, .. } => (label.clone(), client.clone()),
+            Request::SubmitRepro { label, .. } => (label.clone(), None),
             _ => unreachable!(),
         };
         let uses = self.shard_resources(id, shard);
@@ -1080,7 +1149,7 @@ impl Engine {
                 kind: JobKind::Shard,
                 argv,
                 cwd: gate.repo.join(&shard.dir),
-                env,
+                env: self.job_env(id),
                 threads: shard.threads,
                 mem_bytes: shard.mem_prior,
                 preemptible: shard.rerunnable,
@@ -1105,6 +1174,7 @@ impl Engine {
         self.append(LedgerRecord::JobQueued {
             ts: job.queued,
             job: Box::new(job.spec.clone()),
+            boot: self.boot_time(job.enqueued_ms),
         })?;
         self.scheduler
             .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
@@ -1179,15 +1249,22 @@ impl Engine {
             self.output_files(&id)?
         };
         if !finished {
+            let ends_hold = self.run_job(&id).is_some_and(|job| job.ready_at.is_some())
+                && (!matches!(output, Output::None)
+                    || self.requests[&id].clients.iter().any(Client::takes_output));
             self.append(LedgerRecord::Attached {
                 ts: self.time.wall,
                 id: id.clone(),
+                output: ends_hold,
             })?;
         }
         let request = self.requests.get_mut(&id).unwrap();
         request.rejoin_ms = rejoin_ms.or(request.rejoin_ms);
         if !finished {
             request.detached = None;
+            if request.caller == Caller::Unseen {
+                request.caller = Caller::Known;
+            }
         }
         let (send, events) = mpsc::channel();
         let _ = send.send(Message::Response(accepted));
@@ -1334,7 +1411,12 @@ impl Engine {
         }
         let ts = self.time.wall;
         self.requests.get_mut(&id).unwrap().detached = Some(ts);
-        self.append(LedgerRecord::Detached { ts, id })
+        self.append(LedgerRecord::Detached {
+            ts,
+            id,
+            told_queued: false,
+            ready: None,
+        })
     }
 
     pub fn cancel_and_wait(
@@ -1472,7 +1554,7 @@ impl Engine {
                 }
             } else if request.deadline.is_some_and(|deadline| deadline <= now) {
                 cancel.push((id.clone(), StopReason::Deadline));
-            } else if request.started.is_none()
+            } else if (request.started.is_none() || request.caller == Caller::Unseen)
                 && request.detached.is_some_and(|since| {
                     elapsed(since, now) >= request.rejoin_ms.unwrap_or(client_grace)
                 })
@@ -1529,6 +1611,10 @@ impl Engine {
             .map(|(id, _)| id.clone())
             .collect();
         for id in queued {
+            // Nobody is there yet to be told.
+            if self.requests[&id].caller == Caller::Unseen {
+                continue;
+            }
             if self.requests[&id].started.is_some()
                 || self
                     .jobs
@@ -1545,17 +1631,52 @@ impl Engine {
             {
                 continue;
             }
-            let result = if self.requests[&id].gate.is_some() {
-                RequestResult::Gate(self.gate_result(&id, Outcome::Queued, 75))
-            } else {
-                RequestResult::Run(self.run_result(&id, Outcome::Queued, 75, 0, 0))
-            };
-            let reply = terminal(&result);
+            // Recorded first, so that no restart takes the caller for one that may come back.
+            let told = self.append(LedgerRecord::Detached {
+                ts: self.time.wall,
+                id: id.clone(),
+                told_queued: true,
+                ready: None,
+            });
+            if let Err(error) = told {
+                eprintln!("airspace: warning: {id} is not told yet that it is queued: {error}");
+                continue;
+            }
+            let reply = self.queued_reply(&id);
             self.emit(&id, reply.clone());
             let request = self.requests.get_mut(&id).unwrap();
+            request.caller = Caller::ToldQueued;
             request.queued_reply = Some(reply);
             request.fail_fast_pending = false;
             request.clients.clear();
+        }
+    }
+
+    fn queued_reply(&self, id: &RequestId) -> Response {
+        terminal(&if self.requests[id].gate.is_some() {
+            RequestResult::Gate(self.gate_result(id, Outcome::Queued, 75))
+        } else {
+            RequestResult::Run(self.run_result(id, Outcome::Queued, 75, 0, 0))
+        })
+    }
+
+    /// For a request that an earlier daemon left unfinished: who may still come back for it.
+    pub(crate) fn await_client(&mut self, id: &RequestId) {
+        let told = self.requests[id].caller == Caller::ToldQueued;
+        let reply = told.then(|| self.queued_reply(id));
+        let request = self.requests.get_mut(id).unwrap();
+        if request.lost_inputs().is_some() || request.started.is_some() {
+            request.fail_fast_pending = false;
+        }
+        if reply.is_some() {
+            request.queued_reply = reply;
+            return;
+        }
+        request.detached = Some(self.time.wall);
+        // A run that had started is not resumed: it goes on by itself, as after any client's leaving.
+        let runs_already = request.gate.is_none() && request.started.is_some();
+        if matches!(request.inputs, Inputs::Restored) && !runs_already {
+            request.caller = Caller::Unseen;
         }
     }
 
@@ -1582,7 +1703,7 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let request = self.requests.get_mut(id).unwrap();
         let gate = request.gate.as_mut().unwrap();
-        if request.origin == Origin::Ledger
+        if matches!(request.inputs, Inputs::Lost(_))
             && gate.prove.is_some()
             && gate
                 .run
@@ -1864,7 +1985,8 @@ mod tests {
     use super::*;
     use sim_support::Sim;
 
-    /// No request that waits outlives a restart today, so this one is made to look as if it did.
+    /// Without stored inputs no waiting request outlives a restart, so this one is made to look as
+    /// if it did.
     #[test]
     fn a_stored_rejoin_time_counts_after_a_restart() {
         let sim = Sim::new("[queue]\nclient_grace = '5ms'\n", None);

@@ -1,16 +1,16 @@
 mod sim_support;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixListener;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use airspace_engine::{Engine, EngineDeps};
+use airspace_engine::{Engine, EngineDeps, InputError, InputStore};
 use airspace_host::fake::{FakeCgroups, FakeSpawn, fake_holder_id};
 use airspace_host::{
     CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Controllers, HolderId, HolderState, HostError,
-    LeafId, LeafSettings, MemoryLimits, Signal, StartToken,
+    LeafId, LeafSettings, MemoryLimits, ProtectedFile, Signal, StartToken,
 };
 use airspace_proto::{EnforcementState, Guard, Message, Outcome, Request, Response};
 use serde_json::json;
@@ -46,6 +46,28 @@ fn placed(sim: &Sim, spawn: &FakeSpawn) -> String {
     let leaf = spawn.cgroup_procs.as_ref().unwrap();
     assert!(!groups.is_shims_group(leaf));
     groups.leaf_of(leaf).unwrap()
+}
+
+#[derive(Default)]
+struct Held(Mutex<BTreeMap<String, Arc<ProtectedFile>>>);
+
+impl InputStore for Held {
+    fn put(&self, name: &str, file: ProtectedFile) -> Result<(), InputError> {
+        self.0.lock().unwrap().insert(name.into(), Arc::new(file));
+        Ok(())
+    }
+
+    fn get(&self, name: &str) -> Option<Arc<ProtectedFile>> {
+        self.0.lock().unwrap().get(name).cloned()
+    }
+
+    fn release(&self, name: &str) {
+        assert!(self.0.lock().unwrap().remove(name).is_some(), "{name}");
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.0.lock().unwrap().keys().cloned().collect()
+    }
 }
 
 fn start_records(sim: &Sim) -> Vec<serde_json::Value> {
@@ -252,9 +274,23 @@ fn delegated_controllers_create_leaf_without_memory_limits_in_shadow() {
 
 #[test]
 fn adopted_shard_finishes_but_next_step_requires_resubmission() {
+    for stored in [false, true] {
+        next_step_after_an_adopted_shard(stored);
+    }
+}
+
+fn next_step_after_an_adopted_shard(stored: bool) {
     let sim = Sim::new("", None);
+    let store = Arc::new(Held::default());
+    let open = || {
+        if stored {
+            Engine::open_with_inputs(sim.deps(), store.clone()).unwrap()
+        } else {
+            sim.open()
+        }
+    };
     sim.declaration("version = 1\n[steps.first]\nrun = 'first'\n[steps.next]\nrun = 'original-next'\nneeds = ['first']\n[gates]\ndefault = ['next']\n");
-    let mut engine = sim.open();
+    let mut engine = open();
     let id = engine
         .submit_gate(sim.gate(airspace_proto::Guard::Off))
         .unwrap();
@@ -265,10 +301,18 @@ fn adopted_shard_finishes_but_next_step_requires_resubmission() {
     sim.declaration(
         "version = 1\n[steps.current]\nrun = 'changed'\n[gates]\ndefault = ['current']\n",
     );
-    let mut engine = sim.open();
+    let mut engine = open();
     let events = engine.attach(id, None).unwrap();
     sim.finish(1000, 0);
     sim.tick(&mut engine, 1);
+    if stored {
+        assert_eq!(sim.spawner.spawns()[1].command, "original-next");
+        sim.finish(1001, 0);
+        sim.tick(&mut engine, 1);
+        assert_eq!(outcome(&events), (Outcome::Passed, 0));
+        assert_eq!(sim.spawner.spawns().len(), 2);
+        return;
+    }
     assert_eq!(sim.spawner.spawns().len(), 1);
     assert_eq!(outcome(&events), (Outcome::ResourceInterrupted, 71));
     assert!(

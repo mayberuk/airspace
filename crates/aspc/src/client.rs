@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use airspace_proto::{
-    ExitCode, MAX_LINE_BYTES, MIN_PROTOCOL, Message, PROTOCOL, Request, RequestOptions, Response,
-    ServerFacts, read_line, write_line, write_request,
+    ExitCode, MAX_BLOCK_MS, MAX_LINE_BYTES, MIN_PROTOCOL, Message, PROTOCOL, Request,
+    RequestOptions, Response, ServerFacts, read_line, write_line, write_request,
 };
 #[cfg(target_os = "linux")]
 use rustix::net::SocketFlags;
@@ -42,6 +42,7 @@ pub fn socket_path(explicit: Option<&Path>, get: impl Fn(&str) -> Option<OsStrin
 
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(1);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+pub const LONGEST_BLOCK: Duration = Duration::from_millis(MAX_BLOCK_MS);
 const DRAIN_BUDGET: Duration = Duration::from_millis(50);
 
 #[cfg(target_os = "linux")]
@@ -481,6 +482,11 @@ pub fn check(response: Response) -> Result<Response, Failure> {
 
 pub struct Recovery {
     grace: Duration,
+    /// The wait for a submission that got no answer, and whether this loss is of one.
+    unanswered_grace: Duration,
+    unanswered: bool,
+    /// Whether an upgrade is keeping the daemon away, which takes longer than a restart.
+    upgrading: Box<dyn Fn() -> bool>,
     started: Option<Instant>,
     retry_after: Option<Instant>,
     backoff: Duration,
@@ -493,11 +499,33 @@ impl Recovery {
     pub fn new(grace: Duration) -> Self {
         Self {
             grace,
+            unanswered_grace: grace,
+            unanswered: false,
+            upgrading: Box::new(|| false),
             started: None,
             retry_after: None,
             backoff: INITIAL_BACKOFF,
             serving: None,
         }
+    }
+
+    pub fn unanswered_for(mut self, grace: Duration) -> Self {
+        self.unanswered_grace = grace;
+        self
+    }
+
+    pub fn longer_while(mut self, upgrading: impl Fn() -> bool + 'static) -> Self {
+        self.upgrading = Box::new(upgrading);
+        self
+    }
+
+    pub fn unanswered(&mut self, unanswered: bool) {
+        self.unanswered = unanswered;
+    }
+
+    /// Counts the time since an earlier loss, for a submission that is sent again.
+    pub fn lost_since(&mut self, lost: Option<Instant>) {
+        self.started = lost;
     }
 
     /// Acceptance and output files come with every attach, and a waiting run may bring nothing
@@ -526,8 +554,18 @@ impl Recovery {
     fn next_deadline(&mut self, idle: &mut Idle<'_>) -> Option<Instant> {
         let now = Instant::now();
         let started = *self.started.get_or_insert(now);
+        let grace = if self.unanswered {
+            self.unanswered_grace
+        } else {
+            self.grace
+        };
+        let grace = if (self.upgrading)() {
+            grace.max(LONGEST_BLOCK)
+        } else {
+            grace
+        };
         let limit = started
-            .checked_add(self.grace)
+            .checked_add(grace)
             .unwrap_or_else(|| now + HELLO_TIMEOUT);
         if let Some(retry_after) = self.retry_after {
             idle(None, Some(retry_after.min(limit)));
@@ -540,7 +578,7 @@ impl Recovery {
         self.retry_after = Some(now + self.backoff);
         self.backoff = (self.backoff * 2).min(HELLO_TIMEOUT);
         let hello = now + HELLO_TIMEOUT;
-        Some(if self.grace.is_zero() {
+        Some(if grace.is_zero() {
             hello
         } else {
             hello.min(limit)
@@ -577,8 +615,8 @@ pub fn attach_without_stdio(
 pub struct Rejoin<'a, 'b> {
     pub stdio: Option<[BorrowedFd<'a>; 3]>,
     pub options: RequestOptions,
-    /// Set for an attach the caller asked for and no daemon has accepted yet, where an unknown
-    /// id is the answer rather than a submission still being recorded.
+    /// Set until a daemon has accepted the request. An unknown id then answers an attach the
+    /// caller asked for, and tells a client that submitted to send its submission again.
     pub unknown_is_final: bool,
     /// Set while a followed request has not been handed its log yet.
     pub awaiting_log: bool,

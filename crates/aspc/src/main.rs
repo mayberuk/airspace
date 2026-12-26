@@ -18,6 +18,7 @@ mod repro_cmd;
 mod serial_cmd;
 mod top;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -30,6 +31,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use airspace_decl::{RepoDecl, SerialFile, load_repo};
+use airspace_engine::{Block, BlockState, EngineError, block_state};
+use airspace_host::{HostProbe as _, LinuxHost};
 use airspace_model::{
     IdSource as _, RequestKind, ThreadRange, WallIds, parse_duration, parse_size,
 };
@@ -37,9 +40,11 @@ use airspace_proto::{
     ExitCode, GateResult, Guard, Message, Outcome, PROTOCOL, Request, RequestOptions, Response,
     RunResult, Severity, Threads, TruncatedGateResult,
 };
+use airspace_store::{DaemonOwner, StoreError, read_owner};
 use airspace_term::{Level, render_guard, render_progress};
 use clap::Parser as _;
 use clap::error::ErrorKind;
+use jiff::Timestamp;
 use serde::Serialize;
 
 use output::{print_following, print_out};
@@ -51,6 +56,8 @@ use crate::local::{Backend, LocalEvents, Paths};
 
 /// How long to go on printing when the client gives up on a run that may still be writing.
 const LOST_DRAIN: Duration = Duration::from_secs(1);
+/// How often a submission that no daemon has taken is tried again.
+const SUBMIT_AGAIN: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub struct Failure {
@@ -83,6 +90,42 @@ pub struct Ctx {
     pub err_level: Level,
     /// `--rejoin-for`: how long to go on looking for a daemon that went away.
     pub rejoin_for: Option<Duration>,
+    /// Set once the caller has been told that an upgrade holds the submission up.
+    told_of_upgrade: Cell<bool>,
+}
+
+fn boot_id() -> Option<String> {
+    LinuxHost::new().ok()?.boot_id().ok()
+}
+
+/// The maintenance block in force, read from its file because no daemon may be there to ask.
+fn block_in(state_dir: &Path) -> Option<Block> {
+    let boot_id = boot_id()?;
+    match block_state(state_dir, &boot_id, Timestamp::now()) {
+        BlockState::Blocked(block) => Some(block),
+        BlockState::Open | BlockState::Ended(_) => None,
+    }
+}
+
+fn claimed_in_this_boot(state_dir: &Path) -> bool {
+    match read_owner(state_dir) {
+        Ok(Some(owner)) => boot_id().is_some_and(|boot_id| boot_id == owner.boot_id),
+        Ok(None) => false,
+        Err(error) => matches!(error, StoreError::Json(_)),
+    }
+}
+
+/// Sleeps in short steps, because a signal does not end a sleep.
+fn nap(time: Duration) -> Result<(), Failure> {
+    let started = Instant::now();
+    loop {
+        interrupt::check()?;
+        let left = time.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
 }
 
 fn env_var(name: &str) -> Option<OsString> {
@@ -100,6 +143,81 @@ impl Ctx {
             Connect::Absent => {}
         }
         Ok(connect)
+    }
+
+    fn rejoin_grace(&self) -> Duration {
+        self.rejoin_for.unwrap_or_else(|| {
+            self.config()
+                .map_or(Duration::from_secs(30), |config| config.queue.client_grace)
+        })
+    }
+
+    fn upgrade_limit(&self) -> Duration {
+        self.rejoin_for.unwrap_or(client::LONGEST_BLOCK)
+    }
+
+    fn tell_of_upgrade(&self) {
+        if !self.told_of_upgrade.replace(true) {
+            eprintln!(
+                "aspc: airspace is being upgraded; waiting up to {} to submit",
+                wait_text(self.upgrade_limit())
+            );
+        }
+    }
+
+    /// As [`Ctx::connect`], for work that was not sent yet. A daemon that is being replaced is
+    /// waited for, so `Absent` means that none is coming.
+    fn connect_to_submit(&self, fail_fast: bool) -> Result<Connect, Failure> {
+        let mut since = Instant::now();
+        let mut blocked = false;
+        let mut told = false;
+        loop {
+            let answer = client::connect(&self.socket);
+            interrupt::check()?;
+            match &answer {
+                Ok(Connect::Ready(conn)) => {
+                    conn.warn_version();
+                    return answer;
+                }
+                Err(failure) if failure.code != ExitCode::DaemonUnreachable => return answer,
+                _ => {}
+            }
+            let block = block_in(&self.paths.state_dir);
+            if blocked != block.is_some() {
+                blocked = block.is_some();
+                since = Instant::now();
+            }
+            let refused = block.map(|block| {
+                let error = EngineError::Maintenance { until: block.until };
+                Failure::new(ExitCode::Maintenance, error.to_string())
+            });
+            let limit = match (&refused, &answer) {
+                (Some(_), _) if fail_fast => Duration::ZERO,
+                (Some(_), _) => self.upgrade_limit(),
+                (None, Ok(_)) if claimed_in_this_boot(&self.paths.state_dir) => self.rejoin_grace(),
+                (None, _) => Duration::ZERO,
+            };
+            let left = limit.saturating_sub(since.elapsed());
+            if left.is_zero() {
+                return match (refused, answer) {
+                    (Some(refused), _) => Err(refused),
+                    (None, Ok(Connect::Absent)) if self.no_local => Err(self.local_refused()),
+                    (None, answer) => answer,
+                };
+            }
+            if blocked {
+                self.tell_of_upgrade();
+            } else if !told {
+                told = true;
+                eprintln!(
+                    "aspc: no daemon at {}, but one owns {}; waiting up to {} for it",
+                    self.socket.display(),
+                    self.paths.state_dir.display(),
+                    wait_text(limit)
+                );
+            }
+            nap(left.min(SUBMIT_AGAIN))?;
+        }
     }
 
     pub fn local_refused(&self) -> Failure {
@@ -238,6 +356,7 @@ fn main() {
     };
     let ctx = Ctx {
         rejoin_for,
+        told_of_upgrade: Cell::new(false),
         json: cli.json,
         no_local: cli.no_local || submission.is_some_and(Option::is_some),
         socket: client::socket_path(cli.socket.as_deref(), env_var),
@@ -377,7 +496,7 @@ pub enum Stream<'a> {
         conn: Box<Conn>,
         socket: PathBuf,
         grace: Duration,
-        recovery: Recovery,
+        recovery: Box<Recovery>,
         stdio: Option<StdHandles>,
         /// Set instead of `stdio` when the daemon hands over the output files.
         follower: Option<Box<Follower>>,
@@ -385,6 +504,8 @@ pub enum Stream<'a> {
         /// The attach the caller asked for; `None` when this client submitted the request.
         attach: Option<Box<Request>>,
         options: Box<RequestOptions>,
+        /// When the connection went away before any daemon accepted the request.
+        lost_unaccepted: Option<Instant>,
     },
     Local(LocalEvents<'a>),
 }
@@ -399,20 +520,23 @@ impl Stream<'_> {
         attach: Option<Request>,
         options: RequestOptions,
     ) -> Self {
-        let grace = ctx.rejoin_for.unwrap_or_else(|| {
-            ctx.config()
-                .map_or(Duration::from_secs(30), |config| config.queue.client_grace)
-        });
+        let grace = ctx.rejoin_grace();
+        let state_dir = ctx.paths.state_dir.clone();
+        let chosen = ctx.rejoin_for.is_some();
+        let recovery = Recovery::new(grace)
+            .unanswered_for(ctx.upgrade_limit())
+            .longer_while(move || !chosen && block_in(&state_dir).is_some());
         Self::Daemon {
             conn: Box::new(conn),
             socket: ctx.socket.clone(),
             grace,
-            recovery: Recovery::new(grace),
+            recovery: Box::new(recovery),
             fingerprint,
             stdio,
             follower,
             attach: attach.map(Box::new),
             options: Box::new(options),
+            lost_unaccepted: None,
         }
     }
 
@@ -439,6 +563,7 @@ impl Stream<'_> {
                 follower,
                 attach,
                 options,
+                lost_unaccepted,
                 ..
             } => {
                 loop {
@@ -473,12 +598,14 @@ impl Stream<'_> {
                             continue;
                         }
                     }
-                    if !matches!(message, Message::Response(Response::Accepted { .. })) {
-                        recovery.progressed();
-                    }
+                    recovery.progressed();
                     return Ok(Some(message));
                 }
                 recovery.lost();
+                if id.is_none() {
+                    lost_unaccepted.get_or_insert_with(Instant::now);
+                }
+                recovery.unanswered(id.is_none() && attach.is_none());
                 interrupt::check()?;
                 let request = match (token, id) {
                     (Some(token), _) => Request::AttachSubmission {
@@ -510,7 +637,7 @@ impl Stream<'_> {
                     client::Rejoin {
                         stdio: stdio.as_ref().map(StdHandles::fds),
                         options: (**options).clone(),
-                        unknown_is_final: attach.is_some() && id.is_none(),
+                        unknown_is_final: id.is_none(),
                         awaiting_log,
                         idle: &mut idle,
                     },
@@ -1087,10 +1214,18 @@ fn gate(ctx: &Ctx, args: GateArgs) -> Done {
 }
 
 pub fn submit_streaming(ctx: &Ctx, request: Request, options: &Follow) -> Done {
-    match local::backend(ctx)? {
-        Backend::Daemon(conn) => follow_daemon(ctx, conn, request, options, None),
+    let backend = match ctx.connect_to_submit(fails_fast(&request))? {
+        Connect::Ready(conn) => Backend::Daemon(conn),
+        Connect::Absent => local::backend(ctx)?,
+    };
+    match backend {
+        Backend::Daemon(conn) => follow_daemon(ctx, conn, &request, options, false),
         Backend::Local(mut engine) => {
             interrupt::check()?;
+            engine
+                .refuse_during_maintenance()
+                .and_then(|()| engine.refuse_pruned_repro(&request))
+                .map_err(|error| local::engine_failure(&error))?;
             let mut stream = Stream::Local(local::submit(&mut engine, request)?);
             follow(ctx, &mut stream, options, false, None)
         }
@@ -1198,7 +1333,7 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
         }
         return run_direct(ctx, &args.command, args.report.as_deref());
     }
-    let conn = match ctx.connect()? {
+    let conn = match ctx.connect_to_submit(args.fail_fast)? {
         Connect::Ready(conn) => conn,
         Connect::Absent if args.no_fallback => {
             return Err(ctx.unreachable("--no-fallback refuses to run the command unmanaged"));
@@ -1210,8 +1345,9 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
                 ""
             };
             eprintln!(
-                "aspc: no daemon at {}; running the command directly, unmanaged{unlimited}",
-                ctx.socket.display()
+                "aspc: no daemon at {} ({}); running the command directly, unmanaged{unlimited}",
+                ctx.socket.display(),
+                how_to_start(&ctx.paths.state_dir)
             );
             return run_direct(ctx, &args.command, args.report.as_deref());
         }
@@ -1242,7 +1378,7 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
         json_events: false,
         ..Follow::plain(PrintLogs::Failed, args.report)
     };
-    follow_daemon(ctx, conn, request, &options, Some(StdHandles::new()))
+    follow_daemon(ctx, conn, &request, &options, true)
 }
 
 /// Takes the events that are about a followed run's files; false for any other.
@@ -1273,57 +1409,142 @@ fn follow_event(
     Ok(true)
 }
 
-fn follow_daemon(
+fn fails_fast(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::SubmitRun {
+            fail_fast: true,
+            ..
+        } | Request::SubmitGate {
+            fail_fast: true,
+            ..
+        }
+    )
+}
+
+fn how_to_start(state_dir: &Path) -> String {
+    match read_owner(state_dir) {
+        Ok(Some(DaemonOwner {
+            unit: Some(unit), ..
+        })) => format!("start it with: systemctl --user start {unit}"),
+        _ => "start it with: airspaced".into(),
+    }
+}
+
+fn wait_text(time: Duration) -> String {
+    if time < Duration::from_secs(120) {
+        format!("{} s", time.as_secs_f64().ceil())
+    } else {
+        format!("{} minutes", time.as_secs().div_ceil(60))
+    }
+}
+
+/// Sends the submission until a daemon takes or refuses it. It never comes back to run the command
+/// here: a daemon can record a submission and die before its answer arrives, and the next one runs
+/// what was recorded.
+fn submit(
     ctx: &Ctx,
     mut conn: Conn,
-    request: Request,
+    request: &Request,
     options: &Follow,
-    stdio: Option<StdHandles>,
+    stdio: bool,
+    token: Option<&str>,
 ) -> Done {
-    let observer = matches!(
-        request,
-        Request::Attach { .. } | Request::AttachSubmission { .. }
-    );
-    let token = match &request {
+    let mut since = None;
+    let mut lost = None;
+    let mut unanswered = false;
+    loop {
+        let next = Instant::now() + SUBMIT_AGAIN;
+        let sent = follow_once(ctx, conn, request, options, stdio, token, lost)?;
+        match (&sent.result, sent.lost_unaccepted) {
+            (Err(failure), None)
+                if failure.code == ExitCode::Maintenance && !fails_fast(request) =>
+            {
+                lost = None;
+                ctx.tell_of_upgrade();
+            }
+            (Err(failure), Some(at)) if failure.code == ExitCode::UnknownId => {
+                unanswered = true;
+                lost = lost.or(Some(at));
+            }
+            // A refusal says nothing about the earlier send, which a daemon may have recorded. A token
+            // conflict does: the token is another submission's, so this one was never recorded.
+            (Err(failure), at)
+                if (unanswered || at.is_some())
+                    && !sent.accepted
+                    && !matches!(
+                        failure.code,
+                        ExitCode::Cancelled
+                            | ExitCode::ResultTruncated
+                            | ExitCode::SubmissionConflict
+                    ) =>
+            {
+                return Err(Failure::new(
+                    ExitCode::OutcomeUnknown,
+                    failure.message.clone(),
+                ));
+            }
+            _ => return sent.result,
+        }
+        let since = *since.get_or_insert_with(|| lost.unwrap_or_else(Instant::now));
+        conn = match connect_again(ctx, since, next, ctx.upgrade_limit()) {
+            Ok(Some(conn)) => conn,
+            Ok(None) if unanswered => {
+                return Err(Failure::new(
+                    ExitCode::OutcomeUnknown,
+                    "the daemon went away before it answered, and none has taken the submission since",
+                ));
+            }
+            Ok(None) => {
+                return Err(Failure::new(
+                    ExitCode::Maintenance,
+                    "airspace is still being upgraded; nothing was accepted, so submit again later",
+                ));
+            }
+            Err(failure) if unanswered && failure.code != ExitCode::Cancelled => {
+                return Err(Failure::new(ExitCode::OutcomeUnknown, failure.message));
+            }
+            Err(failure) => return Err(failure),
+        };
+    }
+}
+
+/// None once `limit` has passed since `since`.
+fn connect_again(
+    ctx: &Ctx,
+    since: Instant,
+    mut next: Instant,
+    limit: Duration,
+) -> Result<Option<Conn>, Failure> {
+    loop {
+        let left = limit.saturating_sub(since.elapsed());
+        nap(left.min(next.saturating_duration_since(Instant::now())))?;
+        if since.elapsed() >= limit {
+            return Ok(None);
+        }
+        next = Instant::now() + SUBMIT_AGAIN;
+        match client::connect(&ctx.socket) {
+            Ok(Connect::Ready(conn)) => return Ok(Some(conn)),
+            Err(failure) if failure.code != ExitCode::DaemonUnreachable => return Err(failure),
+            Ok(Connect::Absent) | Err(_) => {}
+        }
+    }
+}
+
+fn follow_daemon(ctx: &Ctx, conn: Conn, request: &Request, options: &Follow, stdio: bool) -> Done {
+    let observer = is_attach(request);
+    let token = match request {
         Request::AttachSubmission {
             submission_token, ..
         } => Some(submission_token.clone()),
         _ => request.submission_token().map(str::to_owned),
     };
     request.validate().map_err(Failure::usage)?;
-    let mut beside = caller_options(&conn, &request);
-    // Only a run or an attach comes with descriptors, and only those have output to follow.
-    let follower = (stdio.is_some() && conn.supports("follow")).then(Box::<Follower>::default);
-    let stdio = stdio.filter(|_| follower.is_none());
-    beside.follow = follower.is_some();
-    beside.rejoin_ms = ctx
-        .rejoin_for
-        .filter(|_| conn.supports("rejoin_ms"))
-        .and_then(|duration| u64::try_from(duration.as_millis()).ok());
-    let fingerprint = request.fingerprint_with(&beside);
-    let attach = observer.then(|| request.clone());
-    let rejoin = RequestOptions {
-        follow: beside.follow,
-        rejoin_ms: beside.rejoin_ms,
-        ..RequestOptions::default()
-    };
-    interrupt::check()?;
-    let sent = match &stdio {
-        Some(handles) => conn.send_with_stdio(&Message::Request(request), handles.fds()),
-        None => conn.send_request(&request, &beside),
-    };
-    let result = match sent {
-        Ok(()) => {
-            let mut stream =
-                Stream::daemon(ctx, conn, stdio, fingerprint, follower, attach, rejoin);
-            let result = follow(ctx, &mut stream, options, observer, token.as_deref());
-            stream.drain_output(Some(LOST_DRAIN));
-            result
-        }
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-            Err(Failure::usage(error.to_string()))
-        }
-        Err(error) => Err(client::lost(&error)),
+    let result = if observer {
+        follow_once(ctx, conn, request, options, stdio, token.as_deref(), None)
+            .and_then(|sent| sent.result)
+    } else {
+        submit(ctx, conn, request, options, stdio, token.as_deref())
     };
     if let Err(error) = &result
         && error.code == ExitCode::OutcomeUnknown
@@ -1341,6 +1562,84 @@ fn follow_daemon(
         }
     }
     result
+}
+
+struct Sent {
+    result: Done,
+    accepted: bool,
+    /// When the connection went away, if no daemon had accepted the request by then.
+    lost_unaccepted: Option<Instant>,
+}
+
+fn is_attach(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Attach { .. } | Request::AttachSubmission { .. }
+    )
+}
+
+/// Sends the request on one connection and follows it. Fails only when nothing was sent.
+fn follow_once(
+    ctx: &Ctx,
+    mut conn: Conn,
+    request: &Request,
+    options: &Follow,
+    stdio: bool,
+    token: Option<&str>,
+    lost: Option<Instant>,
+) -> Result<Sent, Failure> {
+    let observer = is_attach(request);
+    let stdio = stdio.then(StdHandles::new);
+    let mut beside = caller_options(&conn, request);
+    // Only a run or an attach comes with descriptors, and only those have output to follow.
+    let follower = (stdio.is_some() && conn.supports("follow")).then(Box::<Follower>::default);
+    let stdio = stdio.filter(|_| follower.is_none());
+    beside.follow = follower.is_some();
+    beside.rejoin_ms = ctx
+        .rejoin_for
+        .filter(|_| conn.supports("rejoin_ms"))
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok());
+    let fingerprint = request.fingerprint_with(&beside);
+    let attach = observer.then(|| request.clone());
+    let rejoin = RequestOptions {
+        follow: beside.follow,
+        rejoin_ms: beside.rejoin_ms,
+        ..RequestOptions::default()
+    };
+    interrupt::check()?;
+    let sent = match &stdio {
+        Some(handles) => conn.send_with_stdio(&Message::Request(request.clone()), handles.fds()),
+        None => conn.send_request(request, &beside),
+    };
+    match sent {
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            return Err(Failure::usage(error.to_string()));
+        }
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            return Err(client::lost(&error));
+        }
+        // A part of it may have arrived, so the reads that follow find the connection gone.
+        Ok(()) | Err(_) => {}
+    }
+    let mut stream = Stream::daemon(ctx, conn, stdio, fingerprint, follower, attach, rejoin);
+    if let Stream::Daemon { recovery, .. } = &mut stream {
+        recovery.lost_since(lost);
+    }
+    let result = follow(ctx, &mut stream, options, observer, token);
+    stream.drain_output(Some(LOST_DRAIN));
+    let (accepted, lost_unaccepted) = match stream {
+        Stream::Daemon {
+            conn,
+            lost_unaccepted,
+            ..
+        } => (conn.accepted(), lost_unaccepted),
+        Stream::Local(_) => (false, None),
+    };
+    Ok(Sent {
+        result,
+        accepted,
+        lost_unaccepted,
+    })
 }
 
 /// HOME and PATH for the submissions whose steps would otherwise get the daemon's. Nothing else of
@@ -1429,13 +1728,12 @@ fn attach(ctx: &Ctx, args: cli::AttachArgs) -> Done {
     let Connect::Ready(conn) = ctx.connect()? else {
         return Err(ctx.unreachable("attach needs a running daemon"));
     };
-    let (request, stdio, json_events) = if let Some(submission_token) = args.submission_token {
+    let (request, json_events) = if let Some(submission_token) = args.submission_token {
         (
             Request::AttachSubmission {
                 submission_token,
                 fingerprint: None,
             },
-            Some(StdHandles::new()),
             true,
         )
     } else {
@@ -1443,14 +1741,14 @@ fn attach(ctx: &Ctx, args: cli::AttachArgs) -> Done {
         // carry no prefix), so always offer stdio and let the daemon drop
         // it for gates; json_events self-corrects from Accepted.run.
         let id = args.id.unwrap();
-        (Request::Attach { id }, Some(StdHandles::new()), true)
+        (Request::Attach { id }, true)
     };
     let options = Follow {
         serial: SerialWrite::Unclaimed,
         json_events,
         ..Follow::plain(PrintLogs::Failed, args.report)
     };
-    follow_daemon(ctx, conn, request, &options, stdio)
+    follow_daemon(ctx, conn, &request, &options, true)
 }
 
 #[cfg(test)]

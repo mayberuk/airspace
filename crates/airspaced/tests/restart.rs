@@ -659,3 +659,50 @@ seq -f 'out %g' 1 30000; echo last >&2; exit 4
         ["last"]
     );
 }
+
+/// Moves every ledger record back, as if the daemon had written it that long ago.
+fn age_the_ledger(state: &Path, by: jiff::SignedDuration) {
+    let path = state.join("ledger.jsonl");
+    let then = jiff::Timestamp::now().checked_sub(by).unwrap().to_string();
+    let aged: String = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            row["rec"]["ts"] = then.as_str().into();
+            row.to_string() + "\n"
+        })
+        .collect();
+    fs::write(&path, aged).unwrap();
+}
+
+#[test]
+fn a_pruned_gate_that_is_retained_again_does_not_stop_the_daemon() {
+    let scope = Scope::new();
+    fs::write(
+        scope.repo().join("airspace.toml"),
+        "version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n",
+    )
+    .unwrap();
+    let mut daemon = TestDaemon::start(&scope);
+    let gate = daemon.aspc(&["gate", "--guard", "off"]).output().unwrap();
+    assert!(gate.status.success(), "{gate:?}");
+    daemon.terminate();
+
+    age_the_ledger(daemon.state(), jiff::SignedDuration::from_hours(8 * 24));
+    let runs = daemon.state().join("runs");
+    let folders = || fs::read_dir(&runs).unwrap().count();
+    assert_eq!(folders(), 1);
+    daemon.restart();
+    wait_for("the run folder to be removed", || {
+        (folders() == 0).then_some(())
+    });
+    daemon.terminate();
+
+    let machine = scope.path("machine.toml");
+    let text = fs::read_to_string(&machine).unwrap();
+    fs::write(&machine, text + "[queue]\nresult_retention = '720h'\n").unwrap();
+    daemon.restart();
+    let status = daemon.aspc(&["status", "--json"]).output().unwrap();
+    assert!(status.status.success(), "{status:?}");
+}

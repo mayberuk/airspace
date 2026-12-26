@@ -63,6 +63,7 @@ pub(crate) fn serve(
     };
     let facts = ServerFacts {
         status_pages: true,
+        maintenance: true,
         ..facts.clone()
     };
     let reply = server_hello_with(proto, SERVER_VERSION, std::process::id(), facts);

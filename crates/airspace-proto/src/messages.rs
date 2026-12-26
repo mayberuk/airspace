@@ -210,8 +210,38 @@ pub enum Request {
         after: Option<String>,
         limit: u32,
     },
+    /// Stops new work for an upgrade. Only a local caller may send it.
+    Maintenance {
+        action: MaintenanceAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<BlockLevel>,
+        owner: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_ms: Option<u64>,
+    },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintenanceAction {
+    Block,
+    Open,
+    Show,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockLevel {
+    /// Accepts no submission, and lets everything already accepted go on.
+    Drain,
+    /// Starts nothing new either.
+    Stop,
+}
+
+/// The longest a maintenance block lasts, so that an upgrade that died cannot keep airspace closed.
+pub const MAX_BLOCK_MS: u64 = 20 * 60 * 1_000;
 pub const MAX_STATUS_PAGE: u32 = 200;
 pub const MAX_REASON_CHARS: usize = 200;
 
@@ -367,6 +397,23 @@ impl Request {
             Self::StatusPage { limit, .. } if !(1..=MAX_STATUS_PAGE).contains(limit) => {
                 Err("status_page takes a limit of 1 to 200")
             }
+            Self::Maintenance {
+                action: MaintenanceAction::Block | MaintenanceAction::Open,
+                owner,
+                ..
+            } if check_reason(owner).is_err() => {
+                Err("a maintenance owner is 1 to 200 characters without control characters")
+            }
+            Self::Maintenance {
+                for_ms: Some(for_ms),
+                ..
+            } if !(1..=MAX_BLOCK_MS).contains(for_ms) => {
+                Err("a maintenance block lasts 1 ms to 20 minutes")
+            }
+            Self::Maintenance {
+                reason: Some(reason),
+                ..
+            } => check_reason(reason),
             _ => Ok(()),
         }
     }
@@ -400,6 +447,10 @@ pub fn is_write(message: &Message) -> bool {
                 | Request::SubmitRepro { .. }
                 | Request::ConfigSet { .. }
                 | Request::DashboardToken { .. }
+                | Request::Maintenance {
+                    action: MaintenanceAction::Block | MaintenanceAction::Open,
+                    ..
+                }
         )
     )
 }
@@ -420,7 +471,8 @@ pub fn remote_allowed(message: &Message) -> bool {
         | Request::AttachSubmission { .. }
         | Request::CancelSubmission { .. }
         | Request::Attach { .. }
-        | Request::DashboardToken { .. } => false,
+        | Request::DashboardToken { .. }
+        | Request::Maintenance { .. } => false,
         Request::ConfigSet { key, .. } => {
             let table = key.split('.').next().unwrap_or_default().trim();
             // Restrict the first component to an unambiguous bare TOML key before authorizing edits.

@@ -212,6 +212,30 @@ const REQUESTS: &[RequestCase] = request_cases![
         true,
         false,
     ),
+    (
+        Maintenance,
+        r#"{"type":"maintenance","action":"block","level":"drain","owner":"upgrade-1","reason":"aspc upgrade","for_ms":1200000}"#,
+        true,
+        false,
+    ),
+    (
+        Maintenance,
+        r#"{"type":"maintenance","action":"block","level":"stop","owner":"upgrade-1"}"#,
+        true,
+        false,
+    ),
+    (
+        Maintenance,
+        r#"{"type":"maintenance","action":"open","owner":"upgrade-1"}"#,
+        true,
+        false,
+    ),
+    (
+        Maintenance,
+        r#"{"type":"maintenance","action":"show","owner":""}"#,
+        false,
+        false,
+    ),
 ];
 
 #[test]
@@ -314,6 +338,14 @@ fn rejects_malformed_requests() {
         json!({"type":"hold_starts","for_ms":10,"until":"2026-12-11T15:40:00Z"}),
         json!({"type":"hold_threads","purpose":"build","threads":1,"for_ms":null,"until":null}),
         json!({"type":"hold_threads","purpose":"build","threads":1,"for_ms":10,"until":"2026-12-11T15:40:00Z"}),
+        json!({"type":"maintenance","action":"block","level":"drain"}),
+        json!({"type":"maintenance","action":"block","level":"drain","owner":""}),
+        json!({"type":"maintenance","action":"open","owner":"two\nlines"}),
+        json!({"type":"maintenance","action":"block","level":"pause","owner":"upgrade-1"}),
+        json!({"type":"maintenance","action":"close","owner":"upgrade-1"}),
+        json!({"type":"maintenance","action":"block","level":"drain","owner":"upgrade-1","for_ms":0}),
+        json!({"type":"maintenance","action":"block","level":"drain","owner":"upgrade-1","for_ms":1_200_001}),
+        json!({"type":"maintenance","action":"block","level":"drain","owner":"upgrade-1","reason":""}),
     ] {
         assert!(decode(&document).is_err(), "{document}");
     }
@@ -902,6 +934,7 @@ fn exit_codes_match_the_contract() {
         ("resource_interrupted", 71),
         ("queued", 75),
         ("inputs_full", 75),
+        ("maintenance", 75),
         ("preempted", 76),
         ("version_skew", 78),
         ("deadline", 124),
@@ -1023,6 +1056,10 @@ const STORED_FIELDS: &[(&str, &[&str])] = &[
     ("log", &["id", "step", "shard", "offset", "max_bytes"]),
     ("history", &["days"]),
     ("status_page", &["section", "after", "limit"]),
+    (
+        "maintenance",
+        &["action", "level", "owner", "reason", "for_ms"],
+    ),
 ];
 
 /// The names serde lists when it refuses an unknown one, which include fields that are left

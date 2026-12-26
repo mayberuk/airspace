@@ -250,21 +250,97 @@ fn with_more_than_a_thousand_stored_requests_clients_connect_and_jobs_start() {
 }
 
 #[test]
-fn a_restart_releases_what_the_ended_requests_left_in_the_store() {
+fn a_restart_releases_only_what_no_waiting_request_owns() {
     with_file_store(
-        "a_restart_releases_what_the_ended_requests_left_in_the_store",
+        "a_restart_releases_only_what_no_waiting_request_owns",
         2048,
         || {
             let scope = Scope::new();
             let mut daemon = TestDaemon::start(&scope);
             hold_starts(&daemon);
             submit(&daemon, &scope.repo(), &["true"]);
+            let waiting = scope.manager().stored();
+            assert_eq!(waiting.len(), 1);
+            let ledger = daemon.state().join("ledger.jsonl");
+            let before = fs::read(&ledger).unwrap();
             submit(&daemon, &scope.repo(), &["true"]);
             assert_eq!(scope.manager().stored().len(), 2);
             daemon.kill();
+            // As if the daemon had been killed between storing the file and recording the request.
+            fs::write(&ledger, before).unwrap();
 
             daemon.restart();
 
+            wait_until("the release", || scope.manager().stored().len() == 1);
+            assert_eq!(scope.manager().stored(), waiting);
+        },
+    );
+}
+
+#[test]
+fn a_queued_run_and_gate_finish_for_their_clients_after_the_daemon_is_killed() {
+    with_file_store(
+        "a_queued_run_and_gate_finish_for_their_clients_after_the_daemon_is_killed",
+        2048,
+        || {
+            let scope = Scope::new();
+            fs::write(
+                scope.repo().join("airspace.toml"),
+                "version = 1\n\
+                 [steps.first]\nrun = 'echo \"first $QUEUED_FOR\"'\n\
+                 [steps.second]\nrun = 'echo \"second $QUEUED_FOR\"; exit 3'\nneeds = ['first']\n\
+                 [gates]\ndefault = ['second']\n",
+            )
+            .unwrap();
+            let mut daemon = TestDaemon::start(&scope);
+            hold_starts(&daemon);
+            let client = |args: &[&str], value: &str| {
+                daemon
+                    .aspc(args)
+                    .env("QUEUED_FOR", value)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            };
+            let script = r#"echo "run $QUEUED_FOR"; echo "error $QUEUED_FOR" >&2; exit 7"#;
+            let run = client(&["--no-local", "run", "--", "sh", "-c", script], "the-run");
+            let gate = [
+                "--no-local",
+                "gate",
+                "default",
+                "--env",
+                "QUEUED_FOR=the-gate",
+                "--print-logs",
+                "all",
+            ];
+            let gate = client(&gate, "unsent");
+            wait_until("both requests", || submitted(daemon.state()).len() == 2);
+            daemon.kill();
+
+            daemon.restart();
+            assert_eq!(scope.manager().stored().len(), 2);
+            succeed(&mut daemon.aspc(&["release", "starts"]));
+
+            let finished = |mut client: Child| {
+                let code = wait_bounded(&mut client).code();
+                let output = client.wait_with_output().unwrap();
+                let text = |bytes| String::from_utf8(bytes).unwrap();
+                (code, text(output.stdout), text(output.stderr))
+            };
+            let (code, stdout, stderr) = finished(run);
+            assert_eq!(
+                (code, stdout.as_str()),
+                (Some(7), "run the-run\n"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("error the-run\n"), "{stderr}");
+            let (code, stdout, stderr) = finished(gate);
+            assert_eq!(code, Some(1), "{stdout}{stderr}");
+            let printed = format!("{stdout}{stderr}");
+            for line in ["first the-gate", "second the-gate"] {
+                assert_eq!(printed.matches(line).count(), 1, "{line} in {printed}");
+            }
             wait_until("the release", || scope.manager().stored().is_empty());
         },
     );
@@ -450,7 +526,8 @@ default = ['unit']
             };
             let go = |name: &str| fs::write(probe.join(name), "").unwrap();
 
-            let script = r#"echo $$ > "$PROBE/run"; cat "$PROBE/run-go""#;
+            // Without the `exit` the shell becomes `cat`, and its environment reads as empty meanwhile.
+            let script = r#"echo $$ > "$PROBE/run"; cat "$PROBE/run-go"; exit"#;
             let mut run = client(&["--no-local", "run", "--", "sh", "-c", script], "run");
             assert_unseen(&scope, &daemon, written_pid(&probe.join("run")), "run");
             go("run-go");
