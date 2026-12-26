@@ -1,0 +1,242 @@
+#!/bin/sh
+# usage: release-workflow-test.sh [WORKFLOW_DIR]
+# With a folder, checks only the release.yml in it. The expected lines quote the workflow's own
+# expressions, so they must not expand.
+# shellcheck disable=SC2016
+set -eu
+
+self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+root=$(git -C "$(dirname "$self")" rev-parse --show-toplevel)
+dir=${1:-$root/.github/workflows}
+file=$dir/release.yml
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+failed=0
+
+fail() {
+  printf 'FAIL %s\n' "$1"
+  failed=1
+}
+
+# block INDENT KEY: that key's lines, without comments and blank lines.
+block() {
+  awk -v indent="$1" -v key="$2:" '
+    /^ *(#|$)/ { next }
+    { depth = match($0, /[^ ]/) - 1 }
+    depth <= indent { inside = (depth == indent && index(substr($0, depth + 1), key) == 1) }
+    inside
+  ' "$file"
+}
+
+has() {
+  printf '%s\n' "$2" | grep -qxF -e "$3" || fail "$1"
+}
+
+same() {
+  [ "$2" = "$3" ] || fail "$1"
+}
+
+[ -f "$file" ] || {
+  fail "$file is missing"
+  exit 1
+}
+
+same 'triggers: v* tags, by hand, and pull requests that touch the release' "$(block 0 on)" \
+  'on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/release.sh
+      - .config/about.*
+      - packaging/bundle.sh
+      - packaging/make-bootstrap.sh'
+same 'concurrency is per ref and never cancels' "$(block 0 concurrency)" \
+  'concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false'
+
+jobs=$(awk '
+  /^[a-z]/ { inside = /^jobs:/ }
+  inside && /^  [A-Za-z0-9_-]+:/ { sub(/:.*/, ""); print substr($0, 3) }
+' "$file" | paste -sd ' ' -)
+same 'the jobs are check, build, smoke, assets and publish' "$jobs" 'check build smoke assets publish'
+
+same 'only publish has contents write: the default is read' "$(block 0 permissions)" \
+  'permissions:
+  contents: read'
+for job in check build smoke assets; do
+  ! block 2 "$job" | grep -q '^    permissions:' ||
+    fail "only publish has contents write: $job sets permissions"
+done
+publish=$(block 2 publish)
+same 'only publish has contents write: publish has it' \
+  "$(printf '%s\n' "$publish" | awk '/^    [^ ]/ { inside = /^    permissions:/ } inside')" \
+  '    permissions:
+      contents: write'
+
+same 'publish has exactly the tag push guard, and nothing else is conditional' \
+  "$(grep -E '^ *(- )?if:' "$file" || true)" \
+  "    if: github.event_name == 'push' && github.ref_type == 'tag'"
+has 'publish has exactly the tag push guard: on the publish job' "$publish" \
+  "    if: github.event_name == 'push' && github.ref_type == 'tag'"
+! grep -v '^ *#' "$file" | grep -q 'continue-on-error' ||
+  fail 'a failed job stops the release: continue-on-error'
+
+! grep -v '^ *#' "$file" | grep -Eq 'uses:.*cache|^ *[a-z-]*cache[a-z-]*:' ||
+  fail 'no cache'
+
+has 'build needs check' "$(block 2 build)" '    needs: check'
+has 'smoke needs build' "$(block 2 smoke)" '    needs: [check, build]'
+has 'assets needs smoke' "$(block 2 assets)" '    needs: [check, smoke]'
+has 'publish needs assets' "$publish" '    needs: assets'
+
+matrix='        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm'
+for job in build smoke; do
+  text=$(block 2 "$job")
+  same "$job runs both targets on 24.04" "$(printf '%s\n' "$text" |
+    awk '/^ {0,7}[^ ]/ { inside = 0 } /^        include:/ { inside = 1 } inside')" "$matrix"
+  has "$job runs on the matrix runner" "$text" '    runs-on: ${{ matrix.runner }}'
+done
+for job in check assets publish; do
+  has "$job runs on 24.04" "$(block 2 "$job")" '    runs-on: ubuntu-24.04'
+done
+
+injected=$(awk '
+  /^ *(#|$)/ { next }
+  { depth = match($0, /[^ ]/) - 1 }
+  script && depth <= column { script = 0 }
+  /^ *(- )?run:/ { script = 1; column = index($0, "run:") - 1 }
+  script && index($0, "${{")
+' "$file")
+same 'event values reach scripts through env' "$injected" ''
+
+has 'build archives its target' "$(block 2 build)" \
+  '        run: sh .github/scripts/release.sh archive "$TARGET" dist'
+smoke=$(block 2 smoke)
+has 'smoke runs release.sh smoke' "$smoke" \
+  '        run: sh .github/scripts/release.sh smoke "dist/airspace-$VERSION-$TARGET.tar.gz" "$VERSION" "$COMMIT"'
+has 'smoke gets the version' "$smoke" '          VERSION: ${{ needs.check.outputs.version }}'
+has 'smoke gets the commit' "$smoke" '          COMMIT: ${{ needs.check.outputs.commit }}'
+
+assets=$(block 2 assets)
+has 'assets takes both archives' "$assets" '          pattern: archive-*'
+has 'assets takes both archives into one folder' "$assets" '          merge-multiple: true'
+has 'assets runs release.sh assets' "$assets" \
+  '        run: sh .github/scripts/release.sh assets "$VERSION" archives release-assets'
+has 'the rehearsal result is the artifact release-assets' "$assets" '          name: release-assets'
+has 'the artifact holds the assets folder' "$assets" '          path: release-assets'
+
+has 'publish downloads release-assets' "$publish" '          name: release-assets'
+has 'publish publishes what it downloaded' "$publish" \
+  '        run: sh .github/scripts/release.sh publish "$TAG" release-assets'
+has 'publish passes the tag name' "$publish" '          TAG: ${{ github.ref_name }}'
+has 'publish has a token for gh' "$publish" '          GH_TOKEN: ${{ github.token }}'
+
+check=$(block 2 check)
+has 'check sees all history, to know what is on main' "$check" '          fetch-depth: 0'
+has 'check reads the ref type' "$check" '          REF_TYPE: ${{ github.ref_type }}'
+has 'check reads the tag name' "$check" '          TAG: ${{ github.ref_name }}'
+has 'check outputs the version' "$check" '      version: ${{ steps.version.outputs.version }}'
+has 'check outputs the commit' "$check" '      commit: ${{ steps.version.outputs.commit }}'
+
+printf '%s\n' "$check" |
+  awk 'inside { print substr($0, 11) } /^        run: \|$/ { inside = 1 }' >"$tmp/step.sh"
+repo=$tmp/repo
+mkdir -p "$repo/.github/scripts"
+printf '[other]\nversion = "9.9.9"\n[workspace.package]\nversion = "1.2.3"\n' >"$repo/Cargo.toml"
+cat >"$repo/.github/scripts/release.sh" <<'STUB'
+echo "$*" >>calls
+[ "$*" = 'check v1.2.3' ] || exit 1
+printf 'version=1.2.3\nprerelease=false\n'
+STUB
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
+export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
+git -C "$repo" init -q
+git -C "$repo" commit -q --allow-empty -m one
+head=$(git -C "$repo" rev-parse HEAD)
+
+# Runs the check job's script as Actions does, and sets status, calls and output.
+step() {
+  : >"$repo/calls"
+  : >"$tmp/output"
+  status=0
+  (cd "$repo" && REF_TYPE=$1 TAG=$2 GITHUB_OUTPUT=$tmp/output bash -e "$tmp/step.sh") \
+    >"$tmp/log" 2>&1 || status=$?
+  calls=$(cat "$repo/calls")
+  output=$(grep -E '^(version|commit)=' "$tmp/output" || true)
+}
+
+step tag v1.2.3
+same 'a tag run checks the tag' "$status/$calls" '0/check v1.2.3'
+same 'a tag run outputs version and commit' "$output" "version=1.2.3
+commit=$head"
+step tag v2.0.0
+[ "$status" -ne 0 ] || fail 'a refused tag fails the check job'
+step branch main
+same 'any other run does not check a tag' "$status/$calls" '0/'
+same 'any other run outputs the workspace version and commit' "$output" "version=1.2.3
+commit=$head"
+
+[ "$#" -eq 0 ] || exit "$failed"
+
+# broken NAME FAILURE PROGRAM: the awk program's copy of release.yml must be refused for FAILURE.
+broken() {
+  copy=$(mktemp -d "$tmp/broken.XXXXXX")
+  awk '/^  [a-z]+:$/ { job = substr($1, 1, length($1) - 1) }'"$3" \
+    "$file" >"$copy/release.yml"
+  if cmp -s "$file" "$copy/release.yml"; then
+    fail "broken copy '$1' changes nothing"
+    return
+  fi
+  status=0
+  said=$(sh "$self" "$copy") || status=$?
+  if [ "$status" -ne 1 ] || ! printf '%s\n' "$said" | grep -qF -e "FAIL $2"; then
+    fail "broken copy '$1' is not refused for: $2"
+    printf 'exit %s\n%s\n' "$status" "$said"
+  fi
+}
+
+broken 'write by default' 'only publish has contents write: the default' \
+  '/^  contents: read$/ { sub(/read/, "write") } { print }'
+broken 'write on build' 'only publish has contents write: build' \
+  '{ print } /^  build:$/ { print "    permissions:\n      contents: write" }'
+broken 'publish without write' 'only publish has contents write: publish' \
+  '/^      contents: write$/ { sub(/write/, "read") } { print }'
+broken 'no guard' 'publish has exactly the tag push guard' \
+  '!/^    if:/ { print }'
+broken 'guard that lets a manual run on a tag publish' 'publish has exactly the tag push guard' \
+  '/^    if:/ { $0 = "    if: github.ref_type == \047tag\047" } { print }'
+broken 'guard that ignores failures' 'publish has exactly the tag push guard' \
+  '/^    if:/ { sub(/if: /, "if: always() \\&\\& ") } { print }'
+broken 'smoke that may fail' 'a failed job stops the release' \
+  '{ print } /^  smoke:$/ { print "    continue-on-error: true" }'
+broken 'rust cache' 'no cache' \
+  '{ print } job == "build" && /^    steps:$/ { print "      - uses: Swatinem/rust-cache@x" }'
+broken 'publish without assets' 'publish needs assets' \
+  'job == "publish" && /needs:/ { sub(/assets/, "smoke") } { print }'
+broken 'assets without smoke' 'assets needs smoke' \
+  'job == "assets" && /needs:/ { sub(/smoke/, "build") } { print }'
+broken 'smoke without build' 'smoke needs build' \
+  'job == "smoke" && /needs:/ { sub(/, build/, "") } { print }'
+broken 'build without check' 'build needs check' \
+  '!(job == "build" && /needs:/) { print }'
+broken 'old arm runner' 'build runs both targets on 24.04' \
+  'job == "build" { sub(/ubuntu-24.04-arm/, "ubuntu-22.04-arm") } { print }'
+broken 'moving x86 runner' 'smoke runs both targets on 24.04' \
+  'job == "smoke" && /runner: ubuntu-24.04$/ { sub(/ubuntu-24.04/, "ubuntu-latest") } { print }'
+broken 'shallow check' 'check sees all history' \
+  '!/fetch-depth/ { print }'
+broken 'swallowed refusal' 'a refused tag fails the check job' \
+  '/release.sh check/ { $0 = $0 " || true" } { print }'
+broken 'expression in a script' 'event values reach scripts through env' \
+  '/release.sh publish/ { sub(/"\$TAG"/, "${{ github.ref_name }}") } { print }'
+
+exit "$failed"
