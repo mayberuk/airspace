@@ -7,6 +7,11 @@ set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 pkg=$(dirname "$here")
+if ! bwrap_error=$(bwrap --die-with-parent --unshare-pid --unshare-net --unshare-ipc \
+  --ro-bind / / --proc /proc --dev /dev --tmpfs /run true 2>&1); then
+  echo "rehearse-upgrade-self-test.sh: needs bwrap (package bubblewrap), allowed to make namespaces: $bwrap_error" >&2
+  exit 1
+fi
 bin=${CARGO_TARGET_DIR:-$(dirname "$pkg")/target}/debug
 for name in aspc airspaced; do
   [ -x "$bin/$name" ] || {

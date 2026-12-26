@@ -21,8 +21,8 @@ just check           # lint, test and packaging-test
 ```
 
 `just test` needs `jq` on `PATH`.
-`just packaging-test` needs `python3` and `git` on `PATH`; it stands in for systemd and leaves the
-installed service alone.
+`just packaging-test`, and so `just check`, needs `python3`, `git` and `bwrap` (package
+`bubblewrap`) on `PATH`; it stands in for systemd and leaves the installed service alone.
 `just lint` needs `cargo-deny` and `cargo-machete` on `PATH`.
 
 ## Binaries

@@ -291,14 +291,19 @@ fn rewrite(command: &str, heavy: &[String]) -> Option<String> {
         }
     }
     let commands = commands(&tokens);
+    let whole = expansions_are_whole(command);
     let mut inserts = Vec::new();
-    for (index, command) in commands.iter().enumerate() {
-        if let Some(at) = executable(&command.words)
-            && is_heavy(&command.words[at..], heavy)
+    for (index, part) in commands.iter().enumerate() {
+        if let Some(at) = executable(&part.words)
+            && is_heavy(&part.words[at..], heavy)
         {
-            inserts.push((command.words[at].start, PREFIX));
-            if takes_loop_input(&commands, index) {
-                inserts.push((command.end, NO_INPUT));
+            inserts.push((part.words[at].start, PREFIX));
+            // `(` right behind a word continues it, as in `tests/(unit|e2e)`.
+            let cut = command[part.end..]
+                .trim_start_matches([' ', '\t'])
+                .starts_with('(');
+            if whole && !cut && takes_loop_input(&commands, index) {
+                inserts.push((part.end, NO_INPUT));
             }
         }
     }
@@ -310,6 +315,16 @@ fn rewrite(command: &str, heavy: &[String]) -> Option<String> {
         rewritten.insert_str(at, text);
     }
     Some(rewritten)
+}
+
+/// The lexer reads neither `${…}` nor `$'…\'…'` as a unit, so it can end a word in the middle of
+/// one. A `${…}` with nothing to split or quote before its `}` is safe.
+fn expansions_are_whole(command: &str) -> bool {
+    !(command.contains("$'") && command.contains("\\'"))
+        && command.split("${").skip(1).all(|rest| {
+            rest.find(|ch| "} \t\n|&;()<>'\"\\`".contains(ch))
+                .is_some_and(|at| rest[at..].starts_with('}'))
+        })
 }
 
 /// The words between two control operators, without redirections.
@@ -414,11 +429,12 @@ fn reads_stdin(command: &Command<'_>) -> bool {
     let Some(at) = executable(&command.words) else {
         return false;
     };
+    // Any later `-…u…` counts, as telling options from their values is not needed to err towards
+    // no redirect.
     command.words[at].plain() == Some("read")
         && !command.words[at + 1..]
             .iter()
-            .take_while(|word| word.value.starts_with('-'))
-            .any(|word| word.value.contains('u'))
+            .any(|word| word.value.starts_with('-') && word.value.contains('u'))
 }
 
 /// Every scope, and for each command the scope whose stdin it has; `None` for a command with input
@@ -717,6 +733,14 @@ mod tests {
                 "for d in a b; do make; while read t; do :; done; done <y",
                 "for d in a b; do aspc run -- make </dev/null; while read t; do :; done; done <y",
             ),
+            (
+                "while read -r t; do make \"${t%.rs}\" ${t#tests/}; done <y",
+                "while read -r t; do aspc run -- make \"${t%.rs}\" ${t#tests/} </dev/null; done <y",
+            ),
+            (
+                "while IFS=$'\\t' read -r a b; do make \"$a\"; done <y",
+                "while IFS=$'\\t' read -r a b; do aspc run -- make \"$a\" </dev/null; done <y",
+            ),
         ] {
             assert_eq!(heavy(command).as_deref(), Some(expected));
         }
@@ -748,8 +772,33 @@ mod tests {
             "while true; do make; done",
             "for d in a b; do make; while read t; do :; done <y; done",
             "read -r t; make",
+            "while read -t 5 -u 3 t; do make; done 3<y",
+            "while read -r -d '' -u 3 f; do make; done 3<y",
+            "while read -p x -u 3 t; do make; done 3<y",
         ] {
             let expected = command.replace("make", "aspc run -- make");
+            assert_eq!(heavy(command), Some(expected));
+        }
+        // The hook's lexer ends a word inside each of these.
+        for (command, program) in [
+            (
+                "while read -r l; do cargo test ${l%%|*}; done < list",
+                "cargo",
+            ),
+            (
+                "while read -r l; do make \"${l:-\"a|b\"}\"; done < list",
+                "make",
+            ),
+            (
+                "while read -r t; do pytest tests/(unit|e2e)/$t; done < list",
+                "pytest",
+            ),
+            (
+                "while read -r t; do make $'a\\'|b' \\'; done < list",
+                "make",
+            ),
+        ] {
+            let expected = command.replace(program, &format!("aspc run -- {program}"));
             assert_eq!(heavy(command), Some(expected));
         }
     }

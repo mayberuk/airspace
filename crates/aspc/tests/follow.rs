@@ -14,7 +14,6 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::ioctl_fionread;
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
-use rustix::pipe::fcntl_setpipe_size;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 
@@ -997,12 +996,24 @@ fn a_frame_half_sent_when_its_connection_fails_is_sent_whole_on_the_next() {
 
 #[test]
 fn at_most_64_kib_of_input_is_read_ahead_of_the_shim() {
-    const GIVEN: usize = 256 << 10;
+    const OFFERED: usize = 256 << 10;
     let fixture = Fixture::new();
     let (input, mut writer) = std::io::pipe().unwrap();
-    fcntl_setpipe_size(&writer, GIVEN).unwrap();
-    writer.write_all(&vec![b'x'; GIVEN]).unwrap();
-    let taken = || GIVEN as u64 - ioctl_fionread(&input).unwrap();
+    // Refilled rather than enlarged: past `pipe-user-pages-soft` the kernel refuses to grow a pipe.
+    fcntl_setfl(&writer, OFlags::NONBLOCK).unwrap();
+    let mut given = 0;
+    let mut taken = || {
+        while given < OFFERED {
+            match writer.write(&[b'x'; 4096]) {
+                Ok(written) => given += written,
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                    break;
+                }
+            }
+        }
+        given as u64 - ioctl_fionread(&input).unwrap()
+    };
     let _aspc = fixture.launch_with(&RUN, input.try_clone().unwrap());
     let (mut peer, _) = fixture.request();
     let log = Log::new(&fixture, "run");
@@ -1011,8 +1022,13 @@ fn at_most_64_kib_of_input_is_read_ahead_of_the_shim() {
     peer.output(&log, Some(&client));
     wait_for("the first input", || taken() > 0);
     // Long enough for a client without a limit to take all of it.
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(taken() <= 64 << 10, "{}", taken());
+    let until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < until {
+        taken();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let taken = taken();
+    assert!(taken <= 64 << 10, "{taken}");
 }
 
 #[test]

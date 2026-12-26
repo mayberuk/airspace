@@ -305,6 +305,7 @@ grep -qF -- "--bundle DIR" "$work/err" || fail "the refusal does not name --bund
 
 uninstall_plan="+ systemctl --user stop airspace.service
 + systemctl --user disable --no-reload airspace.service
++ systemctl --user reset-failed airspace.service
 + systemctl --user clean --what=fdstore airspace.service
 + rm -f -- $work/home/.local/state/airspace/daemon.json
 + rm -f -- $work/prefix/bin/aspc $work/prefix/bin/airspaced $work/units/airspace.service
@@ -392,9 +393,12 @@ expect_eq "a dry run removes no version file" 40 "$(find "$versions" -type f | w
 [ -L "$versions/current" ] || fail "a dry run removed a link"
 
 # A shim of a job that outlived the daemon still runs from its version.
-cp "$(command -v sleep)" "$versions/$commit-dirty/bin/aspc"
+# A copy of bash, as a multi-call coreutils binary exits under another name. It waits on a FIFO so
+# that it stays one process with no child.
+cp "$BASH" "$versions/$commit-dirty/bin/aspc"
 chmod +x "$versions/$commit-dirty/bin/aspc"
-"$versions/$commit-dirty/bin/aspc" 30 &
+mkfifo "$work/shim.fifo"
+"$versions/$commit-dirty/bin/aspc" -c 'read -rt 30 _ <>"$0"' "$work/shim.fifo" &
 shim=$!
 kill -0 "$shim" || fail "the stand-in shim did not start"
 run_script uninstall.sh
@@ -447,8 +451,9 @@ case $verb in
       *NFileDescriptorStore*) [ ! -e "$FAKE/stored" ] || cat "$FAKE/stored" ;;
       *) cat "$FAKE/group.$unit" ;;
     esac ;;
+  reset-failed) rm -f "$FAKE/failed.$unit" ;;
   clean)
-    [ ! -e "$FAKE/active.$unit" ] || exit 1
+    [ ! -e "$FAKE/active.$unit" ] && [ ! -e "$FAKE/failed.$unit" ] || exit 1
     [ ! -e "$SYSTEMD_USER_DIR/airspace.service" ] || echo present >"$FAKE/unit-at-clean" ;;
   is-active) [ -e "$FAKE/active.$unit" ] ;;
   start) : >"$FAKE/active.$unit" ;;
@@ -494,6 +499,7 @@ holder_calls="systemctl --user disable --no-reload airspace.service
 systemctl --user daemon-reload
 systemctl --user stop airspace-jobs.service
 systemctl --user is-active --quiet airspace-jobs.service
+systemctl --user reset-failed airspace.service
 systemctl --user clean --what=fdstore airspace.service"
 announcement="uninstall.sh: reloading the user manager once, which acts on every service of this account, so that airspace-jobs.service can be stopped"
 
@@ -535,6 +541,7 @@ $announcement
 + systemctl --user daemon-reload
 + systemctl --user stop airspace-jobs.service
 + rm -f -- $dropin
++ systemctl --user reset-failed airspace.service
 + systemctl --user clean --what=fdstore airspace.service
 + rm -f -- $machine/state/daemon.json
 + rm -f -- $machine/prefix/bin/aspc $machine/prefix/bin/airspaced $machine/units/airspace.service $machine/units/airspace-jobs.service
@@ -619,13 +626,14 @@ uninstall_on_machine --stop-jobs
 expect_uninstalled "--stop-jobs with queued work"
 grep -qF "dropping 2 queued jobs" "$work/err" || fail "--stop-jobs does not say what it drops"
 
-# A stopped daemon leaves its queue in the store of the service manager.
-for how in stopped silent; do
+# A daemon that is not there to answer leaves its queue in the store of the service manager.
+for how in stopped failed silent; do
   holder_machine
-  if [ "$how" = stopped ]; then
-    mv "$fake/active.airspace.service" "$fake/was-active"
-  else
+  if [ "$how" = silent ]; then
     touch "$fake/no-answer"
+  else
+    mv "$fake/active.airspace.service" "$fake/was-active"
+    [ "$how" != failed ] || touch "$fake/failed.airspace.service"
   fi
   echo 3 >"$fake/stored"
   uninstall_on_machine

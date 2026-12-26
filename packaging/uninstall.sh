@@ -187,7 +187,9 @@ fi
 if [ -n "$waiting" ]; then
   echo "uninstall.sh: dropping $waiting" >&2
 fi
-# The store, with the secrets in it, outlives the stop and the removal of the unit file.
+# The store, with the secrets in it, outlives the stop and the removal of the unit file. systemd
+# cleans only an inactive unit, so a failed one is reset first.
+soft systemctl --user reset-failed "$unit"
 run systemctl --user clean --what=fdstore "$unit" ||
   echo "uninstall.sh: systemd may keep stored launch inputs until logout" >&2
 

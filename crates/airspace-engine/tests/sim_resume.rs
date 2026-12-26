@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime};
 use airspace_engine::{Engine, EngineDeps, InputError, InputStore, LaunchInputs, ServiceStore};
 use airspace_host::fake::{FakeClock, FakeSpawn, FakeSpawner};
 use airspace_host::{
-    CgroupSupport, CgroupUsage, Clock, Controllers, ExitRecord, FdStore, ProtectedFile, Signal,
+    CgroupSupport, CgroupUsage, Clock, Controllers, ExitRecord, FdStore, HeldRequest, HeldShim,
+    HostError, ProtectedFile, Signal, SpawnRequest, Spawned, Spawner,
 };
 use airspace_model::{PressureLine, RequestId};
 use airspace_proto::{Guard, Message, Outcome, Request, RequestOptions, Response};
@@ -1470,24 +1471,74 @@ fn a_step_stopped_at_its_time_limit_has_failed_even_if_it_exits_0_after_a_restar
     }
 }
 
+/// Notes, at each signal, whether the reason for it could be read by a later daemon.
+struct ReasonAtSignal {
+    spawner: Arc<FakeSpawner>,
+    on_disk: Mutex<Vec<bool>>,
+}
+
+impl Spawner for ReasonAtSignal {
+    fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError> {
+        self.spawner.spawn(request)
+    }
+
+    fn hold(&self, request: HeldRequest) -> Result<HeldShim, HostError> {
+        self.spawner.hold(request)
+    }
+
+    fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
+        let spawns = self.spawner.spawns();
+        let exit = &spawns
+            .iter()
+            .find(|spawn| spawn.pid == sid)
+            .unwrap()
+            .exit_file;
+        let written = exit.with_extension("stop-reason").is_file();
+        self.on_disk.lock().unwrap().push(written);
+        self.spawner.signal_session(sid, signal)
+    }
+
+    fn read_exit(&self, exit_file: &Path) -> Result<Option<ExitRecord>, HostError> {
+        self.spawner.read_exit(exit_file)
+    }
+}
+
 #[test]
-fn a_job_is_not_signalled_before_the_reason_is_on_disk() {
+fn the_reason_is_written_before_a_job_is_signalled() {
+    let sim = Sim::new("", None);
+    let store = Arc::new(Held::default());
+    let watching = Arc::new(ReasonAtSignal {
+        spawner: sim.spawner.clone(),
+        on_disk: Mutex::default(),
+    });
+    let mut deps = sim.deps();
+    deps.spawner = watching.clone();
+    let mut engine = Engine::open_with_inputs(deps, store).unwrap();
+    submit(&sim, &mut engine, secret_gate(&sim, TIME_LIMITED));
+    sim.tick(&mut engine, 1);
+    sim.tick(&mut engine, 60_000);
+    assert_eq!(*watching.on_disk.lock().unwrap(), [true]);
+}
+
+#[test]
+fn a_reason_that_cannot_be_written_does_not_hold_the_signal_back() {
     let sim = Sim::new("", None);
     let store = Arc::new(Held::default());
     let mut engine = open(&sim, &store);
-    submit(&sim, &mut engine, secret_gate(&sim, TIME_LIMITED));
+    let id = submit(&sim, &mut engine, secret_gate(&sim, TIME_LIMITED));
     sim.tick(&mut engine, 1);
     let exit = sim.spawner.spawns()[0].exit_file.clone();
     // A folder in its place refuses the file.
-    let in_the_way = exit.with_extension("stop-reason");
-    fs::create_dir(&in_the_way).unwrap();
+    fs::create_dir(exit.with_extension("stop-reason")).unwrap();
     sim.clock.advance(Duration::from_secs(60));
-    assert!(engine.tick().is_err());
-    assert_eq!(sim.spawner.signals(), []);
-
-    fs::remove_dir(&in_the_way).unwrap();
     engine.tick().unwrap();
-    assert_eq!(sim.spawner.signals().len(), 1);
+    let pid = sim.spawner.running()[0];
+    assert_eq!(sim.spawner.signals(), [(pid, Signal::TERM)]);
+
+    sim.finish(pid, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(records(&sim, "job_finished")[0]["reason"], "timeout");
+    assert_eq!(ended(&sim, &id), as_ended("failed", 1));
 }
 
 const MIB: u64 = 1 << 20;

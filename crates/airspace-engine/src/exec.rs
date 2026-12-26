@@ -1927,13 +1927,19 @@ impl Engine {
         if running.stop.is_some() {
             return Ok(());
         }
-        // Before the signal: a daemon that finds only the exit record takes a stopped command for
-        // one that ended by itself. The other reasons are in the request's `cancel.json` by now.
-        if matches!(reason, StopReason::Pressure | StopReason::Timeout) {
-            atomic_write(
-                &running.exit.with_extension(STOP_REASON),
-                &airspace_store::record_bytes(&reason)?,
-            )?;
+        // Written first, or a later daemon takes a stopped command for one that ended by itself; a
+        // failed write must not leave it running. Other reasons are in `cancel.json` by now.
+        if matches!(reason, StopReason::Pressure | StopReason::Timeout)
+            && let Err(error) = airspace_store::record_bytes(&reason)
+                .map_err(EngineError::from)
+                .and_then(|bytes| {
+                    Ok(atomic_write(
+                        &running.exit.with_extension(STOP_REASON),
+                        &bytes,
+                    )?)
+                })
+        {
+            eprintln!("airspace: warning: a restart will not know why a job was stopped: {error}");
         }
         let shim_lost = running.watch.shim_lost;
         let killed = (shim_lost || !running.advisory) && self.kill_leaf(running);

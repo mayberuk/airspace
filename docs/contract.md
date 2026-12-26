@@ -1043,7 +1043,10 @@ Every key is optional; `airspaced --print-config` prints the resolved table for 
   (with their options) are skipped when locating the executable.
 - In a loop that takes lines from its stdin with `read`, the hook also appends ` </dev/null` to the
   rewritten command. It does not when the command or an enclosing group has its own pipe or input
-  redirection, or the command line contains `case`, `coproc` or a function.
+  redirection, or the command line contains `case`, `coproc` or a function. Nor does it when `(`
+  follows the command, or the line has a `${…}` or `$'…\'…'` that the hook cannot read as one word:
+  a `${…}` with a blank, newline, quote, backslash, backquote or one of `|&;()<>` before its `}`, or
+  no `}`; and `$'` with `\'` anywhere on the line.
 - Heavy executables (built-in list, carried from the referee hook): `go test|build|vet|install`;
   `cargo build|test|check|clippy|nextest|bench`; `npm|pnpm|bun test` and
   `npm|pnpm|bun|yarn run test|build|lint|typecheck|type-check|check|e2e|compile` (with `:` suffixes);
