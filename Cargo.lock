@@ -67,6 +67,7 @@ name = "airspace-host"
 version = "0.1.0"
 dependencies = [
  "airspace-model",
+ "blake3",
  "jiff",
  "libc",
  "rustix",

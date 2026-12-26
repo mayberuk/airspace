@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 
 use super::World;
 use super::journal::{Before, Job};
-use crate::layout::{Version, sha256_of};
+use crate::layout::{Version, sha256_of, systemd_words};
 
 /// Bounds a daemon that hangs. The client's own connection is not used here, because it gives up
 /// on a pending signal, and a switch that has begun must go on after one.
@@ -163,12 +163,18 @@ pub struct Expected<'a> {
     pub before: Option<&'a Before>,
     /// A process that must be gone.
     pub replaced: Option<u32>,
-    /// Queued work has to be safe from a restart.
-    pub store: bool,
+    /// The previous version runs again. Work that the failed one lost, or a store that stopped
+    /// working, is then no reason to call the service down.
+    pub back: bool,
 }
 
-/// One look at whether `version` serves this install.
-pub fn check(world: &World<'_>, version: &Version, expected: &Expected<'_>) -> Result<(), String> {
+/// One look at whether `version` serves this install. Returns what is wrong without being a
+/// reason to replace it.
+pub fn check(
+    world: &World<'_>,
+    version: &Version,
+    expected: &Expected<'_>,
+) -> Result<Vec<String>, String> {
     let unit = &world.layout.unit;
     let active = world.service.show(unit, "ActiveState")?;
     if active != "active" {
@@ -190,7 +196,7 @@ pub fn check(world: &World<'_>, version: &Version, expected: &Expected<'_>) -> R
         ));
     }
     if version.is_legacy() {
-        return check_legacy(world, version, pid);
+        return check_legacy(world, version, pid).map(|()| Vec::new());
     }
     if hello.server.commit.as_ref() != Some(&version.manifest.commit) {
         return Err(format!(
@@ -204,13 +210,18 @@ pub fn check(world: &World<'_>, version: &Version, expected: &Expected<'_>) -> R
         return Err("airspaced uses another state folder".into());
     }
     let doc = status(world.socket)?;
-    if expected.store
+    let mut tolerated = Vec::new();
+    if version.manifest.inputs_format > 0
         && let Some(why) = store_fault(&doc)
     {
-        return Err(format!("queued work would not survive a restart: {why}"));
+        let why = format!("queued work would not survive a restart: {why}");
+        if !expected.back && expected.before.is_some_and(|before| before.store) {
+            return Err(why);
+        }
+        tolerated.push(why);
     }
     let Some(before) = expected.before else {
-        return Ok(());
+        return Ok(tolerated);
     };
     if before.enforcement == EnforcementState::Cgroup
         && doc.enforcement.state == EnforcementState::Advisory
@@ -220,14 +231,19 @@ pub fn check(world: &World<'_>, version: &Version, expected: &Expected<'_>) -> R
             doc.enforcement.reason
         ));
     }
-    for job in &before.running {
-        check_job(world.socket, &doc, job)?;
+    let jobs = before.running.iter();
+    let jobs = jobs.filter_map(|job| check_job(world.socket, &doc, job).err());
+    let requests = before.queued.iter().filter_map(|id| {
+        let error = ask(world.socket, &Request::Why { id: id.clone() }).err()?;
+        Some(format!("queued request {id}: {error}"))
+    });
+    let mut lost = jobs.chain(requests);
+    if expected.back {
+        tolerated.extend(lost);
+    } else if let Some(why) = lost.next() {
+        return Err(why);
     }
-    for id in &before.queued {
-        ask(world.socket, &Request::Why { id: id.clone() })
-            .map_err(|error| format!("queued request {id}: {error}"))?;
-    }
-    Ok(())
+    Ok(tolerated)
 }
 
 /// A captured version sends neither its commit nor its state folder, so its program and its unit
@@ -313,7 +329,7 @@ fn unit_state_dir(text: &str, home: &Path) -> Option<PathBuf> {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let words = words(value.trim());
+        let words = systemd_words(value.trim());
         match key.trim() {
             "Environment" if words.is_empty() => variable = None,
             "Environment" => {
@@ -335,26 +351,4 @@ fn unit_state_dir(text: &str, home: &Path) -> Option<PathBuf> {
     }
     let folder = flag.or(variable)?;
     Some(PathBuf::from(folder.replace("%h", &home.to_string_lossy())))
-}
-
-/// Splits a unit file's value the way systemd does: quotes around a word, `\` before a character.
-fn words(value: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = None::<String>;
-    let mut quote = None;
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => word.get_or_insert_default().extend(chars.next()),
-            '"' | '\'' if quote.is_none() => {
-                quote = Some(c);
-                word.get_or_insert_default();
-            }
-            _ if quote == Some(c) => quote = None,
-            ' ' | '\t' if quote.is_none() => words.extend(word.take()),
-            _ => word.get_or_insert_default().push(c),
-        }
-    }
-    words.extend(word);
-    words
 }

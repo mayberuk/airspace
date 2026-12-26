@@ -127,6 +127,8 @@ struct State {
     log: Vec<String>,
     requests: Vec<String>,
     lost: Vec<String>,
+    /// Jobs that ended in an error of airspace's own.
+    errors: Vec<String>,
     at: Vec<(u64, Hook)>,
     on_step: Vec<(Step, bool, Hook)>,
     steps: Vec<(Step, bool)>,
@@ -268,8 +270,12 @@ impl Machine {
 
     /// A machine that already runs version A.
     fn versioned() -> Fixture {
+        Self::versioned_with("")
+    }
+
+    fn versioned_with(traits: &str) -> Fixture {
         let machine = Self::new();
-        machine.import(A, "");
+        machine.import(A, traits);
         let version = machine.layout.version(A).unwrap();
         machine.layout.install_units(&version).unwrap();
         machine.layout.activate(A, None).unwrap();
@@ -537,7 +543,10 @@ impl Machine {
                 let id = request["id"].as_str().unwrap();
                 let state = self.state();
                 let waits = state.queued.iter().any(|work| work.id == id);
-                if waits && fault != "queue" {
+                if state.errors.iter().any(|error| error == id) {
+                    json!({"type": "why", "id": id, "waits": [], "finish":
+                        {"outcome": "error", "cause": "scripted", "run_dir": ""}})
+                } else if waits && fault != "queue" {
                     json!({"type": "why", "id": id, "waits": []})
                 } else {
                     error("unknown_id")
@@ -661,6 +670,14 @@ impl Machine {
             let ends_ms = now + work.step_ms;
             state.running.push(Running { work, ends_ms });
         }
+    }
+
+    fn lose_running_jobs(&self) {
+        let mut state = self.state();
+        let running = std::mem::take(&mut state.running);
+        state
+            .errors
+            .extend(running.into_iter().map(|running| running.work.id));
     }
 
     fn submit(&self, id: &str, steps: u32, step_ms: u64) {
@@ -1808,6 +1825,127 @@ fn a_new_version_that_is_not_healthy_is_replaced_by_the_old_one() {
 }
 
 #[test]
+fn a_job_the_new_version_lost_is_only_mentioned_on_the_way_back() {
+    let machine = Machine::versioned();
+    machine.import(B, "");
+    machine.submit("run@1", 1, 60 * MINUTE);
+    machine.on_step(Step::Start, true, Machine::lose_running_jobs);
+
+    let ended = machine.upgrade();
+
+    assert_code(&ended, 1);
+    let lost = "job j-run@1 of run@1 was lost";
+    assert!(message(&ended).contains(lost), "{ended:?}");
+    let note = format!("{A} is running, but {lost}");
+    assert!(machine.state().notes.contains(&note));
+    assert!(machine.clock.now_ms() < 2 * MINUTE);
+    machine.assert_settled(A);
+}
+
+#[test]
+fn an_unfinished_switch_answers_for_lost_jobs_only_while_its_block_lasts() {
+    type Pass = fn(&Machine);
+    let cases: [(&str, Pass, i32, &str); 4] = [
+        ("at once", |_| {}, 1, A),
+        (
+            "after a reboot",
+            |machine| write(&machine.path("proc/sys/kernel/random/boot_id"), "boot-2\n"),
+            0,
+            B,
+        ),
+        (
+            "after a reboot, with the block already written again",
+            |machine| {
+                write(&machine.path("proc/sys/kernel/random/boot_id"), "boot-2\n");
+                let path = machine.path("state/maintenance.json");
+                write(&path, &read(&path).replace("boot-1", "boot-2"));
+            },
+            0,
+            B,
+        ),
+        (
+            "after 21 minutes",
+            |machine| machine.state().clock_jump = Duration::from_secs(21 * 60),
+            0,
+            B,
+        ),
+    ];
+    for (name, pass, code, version) in cases {
+        let machine = Machine::versioned();
+        machine.import(B, "");
+        machine.submit("run@1", 1, 60 * MINUTE);
+        machine.on_step(Step::Health, false, |machine| {
+            machine.state().dead = true;
+            resume_unwind(Box::new(Killed));
+        });
+        assert!(catch_unwind(AssertUnwindSafe(|| machine.upgrade())).is_err());
+        machine.state().dead = false;
+        machine.lose_running_jobs();
+        pass(&machine);
+
+        let ended = machine.upgrade();
+
+        assert_eq!(self::code(&ended), code, "{name}: {ended:?}");
+        machine.assert_settled(version);
+        let stopped = machine.state().log.contains(&"stop".to_owned());
+        assert_eq!(stopped, version == A, "{name}");
+    }
+}
+
+#[test]
+fn a_switch_ended_after_a_reboot_blocks_with_the_new_boot_id() {
+    let machine = Machine::versioned();
+    machine.import(B, "");
+    machine.on_step(Step::Replace, false, |machine| {
+        machine.state().dead = true;
+        resume_unwind(Box::new(Killed));
+    });
+    assert!(catch_unwind(AssertUnwindSafe(|| machine.upgrade())).is_err());
+    machine.state().dead = false;
+    machine.end_daemon();
+    write(&machine.path("proc/sys/kernel/random/boot_id"), "boot-2\n");
+    let (seen, mark) = std::sync::mpsc::channel();
+    machine.on_step(Step::Start, false, move |machine| {
+        let text = read(&machine.path("state/maintenance.json"));
+        seen.send(serde_json::from_str::<Value>(&text).unwrap())
+            .unwrap();
+    });
+
+    assert_code(&machine.upgrade(), 0);
+
+    assert_eq!(mark.try_recv().unwrap()["boot_id"], "boot-2");
+    machine.assert_settled(B);
+}
+
+#[test]
+fn a_host_that_cannot_keep_queued_work_is_upgraded_with_a_note() {
+    let why = "queued work would not survive a restart: no secret memory";
+    let running = Machine::versioned_with("fault=store");
+    let down = Machine::versioned_with("fault=store");
+    down.end_daemon();
+    for machine in [running, down] {
+        machine.import(B, "fault=store");
+
+        assert_code(&machine.upgrade(), 0);
+
+        let note = format!("{B} is running, but {why}");
+        assert!(machine.state().notes.contains(&note));
+        machine.assert_settled(B);
+    }
+
+    let machine = Machine::legacy();
+    machine.import(A, "fault=store");
+    assert_code(&machine.upgrade(), 0);
+    machine.assert_settled(A);
+
+    let machine = Machine::versioned_with("fault=store");
+    machine.end_daemon();
+    machine.import(B, "broken");
+    assert_code(&machine.upgrade(), 1);
+    machine.assert_settled(A);
+}
+
+#[test]
 fn a_switch_that_cannot_be_put_in_place_names_the_step_that_failed() {
     type Spoil = fn(&Machine);
     let cases: [(Spoil, String); 3] = [
@@ -2437,6 +2575,7 @@ fn the_command_reports_each_step_and_its_result_and_exits_by_the_signal() {
     for (signal, code) in [
         (rustix::process::Signal::INT, 130),
         (rustix::process::Signal::TERM, 143),
+        (rustix::process::Signal::HUP, 129),
     ] {
         let machine = Machine::legacy();
         machine.end_daemon();
@@ -2479,6 +2618,41 @@ fn the_command_reports_each_step_and_its_result_and_exits_by_the_signal() {
         assert_eq!(machine.picture(), before);
         assert!(!machine.path("fenced").exists());
     }
+}
+
+#[test]
+fn an_upgrade_under_nohup_goes_on_after_a_hangup() {
+    let machine = Machine::legacy();
+    machine.end_daemon();
+    machine.import(A, "");
+    fs::write(machine.path("runner"), "75").unwrap();
+    let direct = command(machine.dir.path());
+    let mut shell = Command::new("sh");
+    shell
+        .args(["-c", "trap '' HUP; exec \"$0\" upgrade --when-safe"])
+        .arg(direct.get_program())
+        .current_dir(machine.dir.path())
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for (name, value) in direct.get_envs() {
+        shell.env(name, value.unwrap());
+    }
+    let mut child = shell.spawn().unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("waiting until the CI runners are idle") {
+        line.clear();
+        assert_ne!(stderr.read_line(&mut line).unwrap(), 0, "it ended early");
+    }
+    let pid = rustix::process::Pid::from_child(&child);
+    for signal in [rustix::process::Signal::HUP, rustix::process::Signal::TERM] {
+        rustix::process::kill_process(pid, signal).unwrap();
+        thread::sleep(Duration::from_millis(50));
+    }
+    // The first signal that is noticed names the exit code.
+    assert_eq!(child.wait().unwrap().code(), Some(143));
 }
 
 #[test]

@@ -133,31 +133,102 @@ fn lease_under(
 }
 
 #[test]
-fn an_idle_instance_set_up_under_another_gate_environment_is_replaced() {
+fn gates_with_different_environments_keep_their_instances_while_the_pool_has_room() {
+    let mut pools = pools();
+    let hook = hook(2);
+    let environments = [gate_env(&[("PATH", "/a")]), gate_env(&[("PATH", "/b")])];
+    let instances: Vec<_> = environments
+        .iter()
+        .map(|env| {
+            let instance = lease_under(&mut pools, &hook, env, "DSN=one\n");
+            pools.release(&instance, true, 1_000);
+            instance
+        })
+        .collect();
+
+    for _ in 0..2 {
+        for (env, instance) in environments.iter().zip(&instances) {
+            let (acquired, teardowns) = pools
+                .acquire(REPO, "mysql", &hook, &job("j-2"), env)
+                .unwrap();
+            assert!(
+                matches!(&acquired, Acquire::Ready { instance: got, .. } if got == instance),
+                "{acquired:?}"
+            );
+            assert_eq!(teardowns, Vec::new());
+            pools.release(instance, true, 2_000);
+        }
+    }
+}
+
+#[test]
+fn only_the_longest_idle_instances_of_other_environments_make_room_for_a_new_one() {
     let mut pools = pools();
     let hook = hook(4);
-    let first = lease_under(&mut pools, &hook, &gate_env(&[("TOKEN", "a")]), "DSN=one\n");
-    pools.release(&first, true, 1_000);
+    let leased: Vec<_> = ["a", "b", "c", "d"]
+        .map(|token| lease_under(&mut pools, &hook, &gate_env(&[("TOKEN", token)]), ""))
+        .into();
+    // The first one stays leased.
+    for (instance, since) in leased[1..].iter().zip([3_000, 1_000, 2_000]) {
+        pools.release(instance, true, since);
+    }
+
+    for (token, oldest) in [("e", &leased[2]), ("f", &leased[3]), ("g", &leased[1])] {
+        let (acquired, teardowns) = pools
+            .acquire(
+                REPO,
+                "mysql",
+                &hook,
+                &job("j-2"),
+                &gate_env(&[("TOKEN", token)]),
+            )
+            .unwrap();
+        needs_setup(acquired);
+        assert_eq!(
+            teardowns,
+            [teardown(oldest, &format!("drop.sh {oldest}"))],
+            "{token}"
+        );
+    }
+    let (full, teardowns) = pools
+        .acquire(
+            REPO,
+            "mysql",
+            &hook,
+            &job("j-3"),
+            &gate_env(&[("TOKEN", "h")]),
+        )
+        .unwrap();
+    assert_eq!((full, teardowns), (Acquire::Full, Vec::new()));
+
+    assert_eq!(pools.records().len(), 7);
+    for instance in &leased[1..] {
+        pools.teardown_finished(instance);
+    }
+    assert_eq!(pools.records().len(), 4);
+}
+
+#[test]
+fn a_pool_that_was_made_smaller_gives_up_as_many_idle_instances_as_it_takes() {
+    let mut pools = pools();
+    let leased = ["a", "b", "c"]
+        .map(|token| lease_under(&mut pools, &hook(3), &gate_env(&[("TOKEN", token)]), ""));
+    for (instance, since) in leased.iter().zip([1_000, 2_000, 3_000]) {
+        pools.release(instance, true, since);
+    }
 
     let (acquired, teardowns) = pools
         .acquire(
             REPO,
             "mysql",
-            &hook,
+            &hook(2),
             &job("j-2"),
-            &gate_env(&[("TOKEN", "b")]),
+            &gate_env(&[("TOKEN", "d")]),
         )
         .unwrap();
-    let (second, _) = needs_setup(acquired);
-    assert_ne!(second, first);
-    assert_eq!(
-        teardowns,
-        vec![teardown(&first, &format!("drop.sh {first}"))]
-    );
-    assert_eq!(pools.records().len(), 2);
-
-    pools.teardown_finished(&first);
-    assert_eq!(pools.records().len(), 1);
+    needs_setup(acquired);
+    let expected = [&leased[0], &leased[1]].map(|old| teardown(old, &format!("drop.sh {old}")));
+    assert_eq!(teardowns, expected);
 }
 
 #[test]

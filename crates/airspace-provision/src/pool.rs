@@ -125,8 +125,8 @@ impl Pools {
 
     /// Leases an instance of `resource` in `repo` to `job`: the most recently idled one set up
     /// under `gate_env` when there is one, else a new one if the pool has room. Idle instances
-    /// set up under another environment are torn down; the returned teardowns are for the caller
-    /// to run.
+    /// set up under another environment are torn down, longest idle first, until the new one fits
+    /// in the pool; the returned teardowns are for the caller to run.
     pub fn acquire(
         &mut self,
         repo: &str,
@@ -188,7 +188,7 @@ impl Pools {
         };
         let setup = template(&hook.setup)?;
         let teardown = hook.teardown.as_deref().map(template).transpose()?;
-        let teardowns = self.replace_idle(repo, resource);
+        let teardowns = self.replace_idle(repo, resource, hook.pool as usize);
         self.instances.insert(
             name.clone(),
             Instance {
@@ -443,22 +443,24 @@ impl Pools {
             .collect()
     }
 
-    fn replace_idle(&mut self, repo: &str, resource: &str) -> Vec<Teardown> {
-        let stale: Vec<String> = self
+    /// Leaves room for one more instance in a pool of `limit`.
+    fn replace_idle(&mut self, repo: &str, resource: &str, limit: usize) -> Vec<Teardown> {
+        let mut idle: Vec<(u64, String)> = self
             .instances
             .iter()
-            .filter(|(_, instance)| {
-                instance.repo == repo
-                    && instance.resource == resource
-                    && matches!(instance.state, State::Idle { .. })
+            .filter(|(_, instance)| instance.repo == repo && instance.resource == resource)
+            .filter_map(|(name, instance)| match instance.state {
+                State::Idle { since_ms } => Some((since_ms, name.clone())),
+                _ => None,
             })
-            .map(|(name, _)| name.clone())
             .collect();
-        stale
-            .iter()
-            .filter_map(|name| {
-                let teardown = self.condemn(name)?;
-                self.instances.get_mut(name)?.state = State::Replaced;
+        idle.sort_unstable();
+        let excess = (self.in_use(repo, resource) + idle.len() + 1).saturating_sub(limit);
+        idle.into_iter()
+            .take(excess)
+            .filter_map(|(_, name)| {
+                let teardown = self.condemn(&name)?;
+                self.instances.get_mut(&name)?.state = State::Replaced;
                 Some(teardown)
             })
             .collect()

@@ -641,7 +641,7 @@ mod workspace {
         ),
         (
             "airspace-host",
-            "airspace-model jiff libc rustix serde serde_json",
+            "airspace-model blake3 jiff libc rustix serde serde_json",
             "tempfile",
         ),
         ("airspace-lint", "airspace-proto globset", "tempfile"),

@@ -335,7 +335,9 @@ fn a_shard_found_without_its_shim_at_start_runs_on_until_its_group_is_empty() {
     for state in [HolderState::Ready(fake_holder_id()), HolderState::NotActive] {
         let (sim, groups) = sim(CONFIG);
         let mut engine = sim.open();
-        let (id, _) = start_gate(&sim, &mut engine, ONE_STEP);
+        // Its time limit must not end it within the 80 s that pass here.
+        let step = ONE_STEP.replace("'1m'", "'5m'");
+        let (id, _) = start_gate(&sim, &mut engine, &step);
         let leaf = leaf_of(&sim, 1000);
         drop(engine);
         groups.set_leaf_populated(&leaf, Some(true));

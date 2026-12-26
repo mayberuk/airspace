@@ -697,10 +697,13 @@ impl<'a> Switch<'a> {
     /// daemon to start with.
     fn write_block(&self) -> Result<(), String> {
         let wall: SystemTime = self.world.timer.wall() + BLOCK;
+        // Not the journal's: a switch ended after a restart of the machine would write a block
+        // that everyone ignores.
+        let boot_id = self.world.processes.boot_id();
         let mark = MaintenanceMark {
             owner: self.journal.id.clone(),
             reason: self.reason(),
-            boot_id: self.journal.boot_id.clone(),
+            boot_id: boot_id.ok_or("the boot id cannot be read")?,
             until: jiff::Timestamp::try_from(wall).map_err(|error| error.to_string())?,
             level: BlockLevel::Stop,
         };
@@ -799,7 +802,7 @@ impl<'a> Switch<'a> {
             self.note(&failure.message);
         }
         let from = self.from.clone();
-        match self.wait_healthy(&from, None) {
+        match self.wait_healthy(true, None) {
             Ok(()) => {
                 self.close(&from);
                 Failure::new(
@@ -894,19 +897,24 @@ impl<'a> Switch<'a> {
         }
     }
 
-    fn wait_healthy(&self, version: &Version, replaced: Option<u32>) -> Result<(), String> {
-        let before = self.journal.before.as_ref();
-        // A store that did not work before the switch is no reason not to go back.
-        let excused = version.name == self.from.name && before.is_some_and(|before| !before.store);
+    /// Waits for the new version, or for the previous one on the way `back`.
+    fn wait_healthy(&self, back: bool, replaced: Option<u32>) -> Result<(), String> {
+        let version = if back { &self.from } else { &self.to };
         let expected = health::Expected {
-            before,
+            before: self.journal.before.as_ref(),
             replaced,
-            store: version.manifest.inputs_format > 0 && !excused,
+            back,
         };
         let until = self.world.timer.now_ms() + millis(HEALTH_LIMIT);
         loop {
-            let Err(why) = health::check(self.world, version, &expected) else {
-                return Ok(());
+            let why = match health::check(self.world, version, &expected) {
+                Ok(tolerated) => {
+                    for what in tolerated {
+                        self.note(&format!("{} is running, but {what}", version.name));
+                    }
+                    return Ok(());
+                }
+                Err(why) => why,
             };
             let state = self.world.service.show(self.unit(), "ActiveState");
             let over = matches!(state.as_deref(), Ok("failed" | "inactive"));
@@ -921,7 +929,7 @@ impl<'a> Switch<'a> {
     fn judge(&mut self) -> Result<String, Failure> {
         self.record_or_note(Step::Health, false);
         let to = self.to.clone();
-        if let Err(why) = self.wait_healthy(&to, self.old_pid()) {
+        if let Err(why) = self.wait_healthy(false, self.old_pid()) {
             let failed = format!("{} failed its health check", to.name);
             return Err(self.go_back(&failed, &why));
         }
@@ -936,8 +944,11 @@ impl<'a> Switch<'a> {
 
     /// The old process, unless a restart of the machine may have given its number away.
     fn old_pid(&self) -> Option<u32> {
-        let same_boot = self.world.processes.boot_id().as_ref() == Some(&self.journal.boot_id);
-        self.journal.old_pid.filter(|_| same_boot)
+        self.journal.old_pid.filter(|_| self.same_boot())
+    }
+
+    fn same_boot(&self) -> bool {
+        self.world.processes.boot_id().as_ref() == Some(&self.journal.boot_id)
     }
 
     fn restore(&self) -> Result<(), String> {
@@ -981,7 +992,7 @@ impl<'a> Switch<'a> {
     fn judge_back(&mut self, failed: &str, failed_pid: Option<u32>) -> Failure {
         self.record_or_note(Step::Health, false);
         let from = self.from.clone();
-        if let Err(why) = self.wait_healthy(&from, failed_pid) {
+        if let Err(why) = self.wait_healthy(true, failed_pid) {
             return self.give_up(&format!("{failed}; {} failed too: {why}", from.name));
         }
         self.record_or_note(Step::Open, false);
@@ -1006,6 +1017,23 @@ impl<'a> Switch<'a> {
             })
     }
 
+    /// Whether a job that is missing now was lost in the switch. The new version takes no work
+    /// while the switch's block lasts; later, or after a reboot, jobs end for other reasons.
+    fn block_lasts(&self) -> bool {
+        let world = self.world;
+        let now = jiff::Timestamp::try_from(world.timer.wall());
+        // The mark alone does not tell: a command after a restart writes it with the new boot id.
+        self.same_boot()
+            && read_mark(world.state_dir)
+                .ok()
+                .flatten()
+                .is_some_and(|mark| {
+                    mark.owner == self.journal.id
+                        && mark.boot_id == self.journal.boot_id
+                        && now.is_ok_and(|now| mark.until > now)
+                })
+    }
+
     /// Ends what an earlier command left, going by what runs now. Returns why the new version was
     /// taken back, if it was.
     fn recover(&mut self) -> Result<Option<Failure>, Failure> {
@@ -1013,6 +1041,12 @@ impl<'a> Switch<'a> {
         if self.journal.step < Step::Stop {
             self.undo();
             return Ok(None);
+        }
+        if !self.block_lasts()
+            && let Some(before) = &mut self.journal.before
+        {
+            before.running.clear();
+            before.queued.clear();
         }
         if let Err(failure) = self.show_socket() {
             self.note(&failure.message);

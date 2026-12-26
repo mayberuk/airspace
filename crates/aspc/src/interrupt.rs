@@ -13,15 +13,25 @@ extern "C" fn remember(signal: i32) {
     let _ = SIGNAL.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
 }
 
+/// `hangup` is for a command that must not end half-way when its terminal closes.
 #[allow(unsafe_code)]
-pub fn install() -> io::Result<()> {
+pub fn install(hangup: bool) -> io::Result<()> {
     // The handler runs asynchronously and touches only a lock-free atomic. Exec resets it in children.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = remember as *const () as libc::sighandler_t;
         action.sa_flags = libc::SA_RESTART;
         libc::sigemptyset(&raw mut action.sa_mask);
-        for signal in [libc::SIGINT, libc::SIGTERM] {
+        let mut signals = vec![libc::SIGINT, libc::SIGTERM];
+        let mut inherited: libc::sigaction = std::mem::zeroed();
+        // `nohup` ignores the signal so that the command goes on.
+        if hangup
+            && libc::sigaction(libc::SIGHUP, std::ptr::null(), &raw mut inherited) == 0
+            && inherited.sa_sigaction != libc::SIG_IGN
+        {
+            signals.push(libc::SIGHUP);
+        }
+        for signal in signals {
             if libc::sigaction(signal, &raw const action, std::ptr::null_mut()) != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -44,6 +54,7 @@ pub fn pending() -> Option<Signal> {
     match SIGNAL.load(Ordering::Relaxed) {
         libc::SIGINT => Some(Signal::INT),
         libc::SIGTERM => Some(Signal::TERM),
+        libc::SIGHUP => Some(Signal::HUP),
         _ => None,
     }
 }

@@ -165,7 +165,7 @@ all_flags() {
 all_flags | sort -u >"$work/every_flag"
 # Flags of airspaced, systemctl and the packaging scripts, which documents also name on their own.
 printf '%s\n' --state-dir --print-config --user --enable --dry-run --bundle --allow-dirty \
-    >"$work/other_flags"
+    --stop-jobs >"$work/other_flags"
 
 flag_of() {
     printf '%s\n' "$1" | sed -n 's/^\(--[a-z][a-z0-9-]*\).*/\1/p'

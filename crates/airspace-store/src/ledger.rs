@@ -195,6 +195,9 @@ pub enum LedgerRecord {
         /// began.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         output: bool,
+        /// Replaces the rejoin time of the submission.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rejoin_ms: Option<u64>,
     },
     Detached {
         ts: Timestamp,

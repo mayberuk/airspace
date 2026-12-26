@@ -418,6 +418,20 @@ fn a_second_import_keeps_the_version_and_refuses_a_different_or_damaged_one() {
 }
 
 #[test]
+fn an_import_makes_its_version_the_newest_also_when_it_was_there() {
+    let env = Env::new();
+    let other = "f".repeat(40);
+    for commit in [COMMIT, &other, COMMIT, &other] {
+        make_bundle(&env.bundle(), commit);
+        assert_ok(&env.import());
+        let newest = layout_in(env.0.path()).newest_import().unwrap().unwrap();
+        assert_eq!(newest.name, commit);
+        // File times come from a clock that moves only every few milliseconds.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn an_import_replaces_the_empty_folders_an_uninstall_leaves() {
     let env = Env::new();
     fs::create_dir_all(env.version().join("saved/airspace.service.d")).unwrap();

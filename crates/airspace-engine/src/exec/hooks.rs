@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Placement, ProcessState, Running, Stop, StopReason, Watch, atomic_write, over_caller_env,
-    private_dir, remove_if_present, stop_detail,
+    private_dir, recorded_stop, remove_if_present, stop_detail,
 };
 use crate::engine::{elapsed, millis};
 use crate::requests::safe_component;
@@ -131,8 +131,8 @@ pub(crate) struct HookRecord {
     /// The instances that shard has by now, which others may have set up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) holds: Vec<String>,
-    /// A stopped setup can still end with exit 0, which is no success.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// From a file of its own. A stopped setup can still end with exit 0, which is no success.
+    #[serde(skip)]
     stop: Option<StopReason>,
     /// The shard went back to the queue after its setup, so a restart must not launch it from here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -141,11 +141,13 @@ pub(crate) struct HookRecord {
 
 impl HookRecord {
     pub(crate) fn read(path: &Path) -> Result<Option<Self>, EngineError> {
-        match fs::read(path) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+        let mut record: Self = match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        record.stop = recorded_stop(&record.exit)?;
+        Ok(Some(record))
     }
 
     fn into_running(self, now_ms: u64) -> Running {
@@ -162,11 +164,7 @@ impl HookRecord {
             started: self.started,
             resident: 0,
             peak: 0,
-            stop: self.stop.map(|reason| Stop {
-                reason,
-                since: now_ms,
-                killed: false,
-            }),
+            stop: self.stop.map(|reason| Stop::resumed(reason, now_ms)),
             adopted: true,
             oom_kills: 0,
             limit_ooms: 0,
@@ -237,7 +235,7 @@ impl Engine {
             slot: hook.slot(),
             threads: job.and_then(|job| job.granted_threads),
             holds: job.map_or_else(Vec::new, |job| job.instances.clone()),
-            stop: process.stop.map(|stop| stop.reason),
+            stop: None,
             requeued: false,
         };
         atomic_write(&path, &airspace_store::record_bytes(&record)?)?;
@@ -514,11 +512,7 @@ impl Engine {
             } else {
                 resources.teardown_timeout
             };
-            let was_stopped = hook.running.stop.is_some();
             let state = self.poll_hook(&mut hook.running, timeout)?;
-            if is_setup && !was_stopped && hook.running.stop.is_some() {
-                self.record_hook(&hook)?;
-            }
             if let Exports::Pipe(capture) = &mut hook.exports {
                 capture.drain();
             }

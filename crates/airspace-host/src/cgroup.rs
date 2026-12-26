@@ -22,6 +22,7 @@ const SUBTREE_CONTROL: &str = "cgroup.subtree_control";
 const SUBTREE_CONTROLLERS: &str = "+cpu +memory +pids";
 const MAX_CPU_WEIGHT: u64 = 10_000;
 const MAX_ID: usize = 200;
+const MAX_HASHED_ID: usize = 1024;
 
 /// cgroup v2 access confined to the holder's own folder: shims share `jobs/shims`, and every
 /// command gets a leaf at `jobs/req-<request>/<job>`.
@@ -395,78 +396,10 @@ fn can_name_a_group(job: &str) -> bool {
 }
 
 fn digest(id: &str) -> Result<String, HostError> {
-    blake3_128(id.as_bytes()).ok_or_else(|| HostError::InvalidName(id.to_owned()))
-}
-
-/// The first 32 hex characters of the BLAKE3 sum of at most one 1024-byte chunk, which is all an id
-/// can fill. Checked against the `blake3` crate, which this crate does not depend on.
-fn blake3_128(input: &[u8]) -> Option<String> {
-    const IV: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    const PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-    const LANES: [[usize; 4]; 8] = [
-        [0, 4, 8, 12],
-        [1, 5, 9, 13],
-        [2, 6, 10, 14],
-        [3, 7, 11, 15],
-        [0, 5, 10, 15],
-        [1, 6, 11, 12],
-        [2, 7, 8, 13],
-        [3, 4, 9, 14],
-    ];
-    const CHUNK_START: u32 = 1;
-    const CHUNK_END: u32 = 2;
-    const ROOT: u32 = 8;
-    if input.len() > 1024 {
-        return None;
+    if id.len() > MAX_HASHED_ID {
+        return Err(HostError::InvalidName(id.to_owned()));
     }
-    let mut chain = IV;
-    let last = input.len().saturating_sub(1) / 64;
-    for index in 0..=last {
-        let block = &input[index * 64..input.len().min((index + 1) * 64)];
-        let mut words = [0_u32; 16];
-        for (at, byte) in block.iter().enumerate() {
-            words[at / 4] |= u32::from(*byte) << (8 * (at % 4));
-        }
-        let mut flags = 0;
-        if index == 0 {
-            flags |= CHUNK_START;
-        }
-        if index == last {
-            flags |= CHUNK_END | ROOT;
-        }
-        let mut state = [0_u32; 16];
-        state[..8].copy_from_slice(&chain);
-        state[8..12].copy_from_slice(&IV[..4]);
-        state[14] = u32::try_from(block.len()).ok()?;
-        state[15] = flags;
-        for round in 0..7 {
-            if round > 0 {
-                words = PERMUTATION.map(|from| words[from]);
-            }
-            for (lane, [a, b, c, d]) in LANES.into_iter().enumerate() {
-                for (word, turn_d, turn_b) in
-                    [(words[lane * 2], 16, 12), (words[lane * 2 + 1], 8, 7)]
-                {
-                    state[a] = state[a].wrapping_add(state[b]).wrapping_add(word);
-                    state[d] = (state[d] ^ state[a]).rotate_right(turn_d);
-                    state[c] = state[c].wrapping_add(state[d]);
-                    state[b] = (state[b] ^ state[c]).rotate_right(turn_b);
-                }
-            }
-        }
-        chain = std::array::from_fn(|at| state[at] ^ state[at + 8]);
-    }
-    let [a, b, c, d, ..] = chain.map(u32::swap_bytes);
-    Some(format!("{a:08x}{b:08x}{c:08x}{d:08x}"))
+    Ok(blake3::hash(id.as_bytes()).to_hex()[..32].to_owned())
 }
 
 #[derive(Debug)]

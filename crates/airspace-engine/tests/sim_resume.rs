@@ -13,7 +13,7 @@ use airspace_host::fake::{FakeClock, FakeSpawn, FakeSpawner};
 use airspace_host::{
     CgroupSupport, CgroupUsage, Clock, Controllers, ExitRecord, FdStore, ProtectedFile, Signal,
 };
-use airspace_model::RequestId;
+use airspace_model::{PressureLine, RequestId};
 use airspace_proto::{Guard, Message, Outcome, Request, RequestOptions, Response};
 use jiff::Timestamp;
 use serde_json::Value;
@@ -31,6 +31,14 @@ const HOOKED: &str = "version = 1\n[resources.db]\nsetup = 'make {name}'\n\
      env = { EXTRA = 'template-331' }\n[gates]\ndefault = ['unit']\n";
 /// One job at a time, so that the order of the queue is the order of the starts.
 const ONE_AT_A_TIME: &str = "[cpu]\nwindow = '1ms'\nstart_charge = '0s'\nheadroom_threads = 1\n";
+const DELEGATED: CgroupSupport = CgroupSupport {
+    controllers: Controllers {
+        cpu: true,
+        memory: true,
+        pids: true,
+    },
+    can_create_child: true,
+};
 const GRACE_MS: u64 = 30_000;
 const READY_HOLD_MS: u64 = 120_000;
 
@@ -893,6 +901,34 @@ fn a_request_whose_client_does_not_come_back_is_cancelled() {
     }
 }
 
+#[test]
+fn a_rejoin_time_given_at_an_attach_counts_after_a_restart() {
+    let attach = |engine: &mut Engine, id: &RequestId, rejoin_ms| {
+        let options = RequestOptions {
+            rejoin_ms,
+            ..RequestOptions::default()
+        };
+        engine.attach_with(id.clone(), &options, None).unwrap();
+    };
+    for (submitted, limit) in [(None, 1_200_000), (Some(7_000), 1_200_000)] {
+        let (sim, store, mut engine) = waiting_world();
+        let options = RequestOptions {
+            rejoin_ms: submitted,
+            ..RequestOptions::default()
+        };
+        let request = secret_gate(&sim, ONE_STEP);
+        let id = engine.submit_gate_with(request, &options).unwrap();
+        attach(&mut engine, &id, Some(limit));
+        // A client that states no time does not take the other's back.
+        attach(&mut engine, &id, None);
+        let mut engine = restart(&sim, &store, engine, 0);
+        sim.tick(&mut engine, limit - 1);
+        assert!(results(&sim).is_empty(), "{submitted:?}");
+        sim.tick(&mut engine, 1);
+        assert_eq!(ended(&sim, &id), as_ended("cancelled", 130));
+    }
+}
+
 /// Ends a held command as its shim does when the daemon dies before releasing it.
 fn end_unreleased(sim: &Sim, pid: u32) {
     let record = ExitRecord {
@@ -1251,6 +1287,209 @@ fn a_next_step_that_was_not_recorded_as_queued_has_waited_since_the_step_before_
     }
 }
 
+#[test]
+fn a_step_that_becomes_ready_at_a_restart_has_waited_since_the_steps_it_needs_ended() {
+    const A_ENDS_MS: u64 = 10_000;
+    const C_ENDS_MS: u64 = 100_000;
+    // A serial step also has to wait for `c`, because it runs alone.
+    for (serial, since) in [(false, A_ENDS_MS), (true, C_ENDS_MS)] {
+        for order in ["'b', 'c'", "'c', 'b'"] {
+            let sim = Sim::new("", None);
+            let store = Arc::new(Held::default());
+            let mut engine = open(&sim, &store);
+            fs::write(sim.repo.join("one.case"), "").unwrap();
+            let declaration = format!(
+                "version = 1\n[steps.a]\nrun = 'a'\n[steps.c]\nrun = 'c'\n\
+                 [steps.b]\nrun = 'b {{units}}'\nunits = ['*.case']\nneeds = ['a']\n\
+                 [gates]\ndefault = [{order}]\n"
+            );
+            sim.declaration(&declaration);
+            if serial {
+                let entry = Request::SerialAdd {
+                    repo: sim.repo.display().to_string(),
+                    step: "b".into(),
+                    unit: "one.case".into(),
+                    reason: "interference".into(),
+                    evidence: None,
+                    note: None,
+                };
+                control(&mut engine, entry);
+            }
+            submit(&sim, &mut engine, secret_gate(&sim, &declaration));
+            sim.tick(&mut engine, 1);
+            let started = sim.spawner.spawns();
+            assert_eq!(started.len(), 2);
+            drop(engine);
+            for (command, at) in [("a", A_ENDS_MS), ("c", C_ENDS_MS)] {
+                sim.clock
+                    .advance(Duration::from_millis(at - sim.clock.now_ms()));
+                let mut spawns = started.iter();
+                let spawn = spawns.find(|spawn| spawn.command == command).unwrap();
+                sim.finish(spawn.pid, 0);
+            }
+            sim.clock.advance(Duration::from_secs(60));
+            let _engine = open(&sim, &store);
+            let queued = records(&sim, "job_queued");
+            let next = queued.last().unwrap();
+            assert_eq!((queued.len(), &next["job"]["step"]), (3, &"b".into()));
+            assert_eq!(next["boot"]["ms"], since, "serial: {serial}, {order}");
+        }
+    }
+}
+
+const ENFORCE_PRESSURE: &str = "[memory]\nmode = 'enforce'\n[pressure]\nwindow = '100ms'\n\
+     stop_windows = 2\nresume_windows = 1\n";
+/// Only `unit` may be stopped to free memory.
+const RERUNNABLE: &str = "version = 1\n[steps.unit]\nrun = 'unit'\nrerunnable = true\n\
+     [steps.other]\nrun = 'other'\nrerunnable = false\n[gates]\ndefault = ['other', 'unit']\n";
+
+fn under_pressure(sim: &Sim, engine: &mut Engine) {
+    for total_us in [0, 50_000, 100_000] {
+        let mut snapshot = Sim::snapshot(0, GIB);
+        snapshot.psi_memory.some = Some(PressureLine {
+            avg10: 50.0,
+            total_us,
+        });
+        snapshot.psi_memory.full = Some(PressureLine {
+            avg10: 0.0,
+            total_us: 0,
+        });
+        sim.host.set_snapshot(snapshot);
+        sim.tick(engine, 100);
+    }
+    sim.host.set_snapshot(Sim::snapshot(0, 16 * GIB));
+}
+
+/// Ends a process as a kill of its group does.
+fn end_killed(sim: &Sim, pid: u32) {
+    let record = ExitRecord {
+        exit_code: None,
+        signal: Some(Signal::KILL.as_raw()),
+        ended_at: Timestamp::try_from(sim.clock.wall()).unwrap(),
+        max_rss_kib: 0,
+        not_launched: false,
+        output_lost: false,
+    };
+    assert!(sim.spawner.finish(pid, record));
+    sim.host.set_start_token(pid, None);
+}
+
+#[test]
+fn a_job_killed_for_memory_pressure_just_before_a_restart_has_not_failed() {
+    for gate in [true, false] {
+        let sim = Sim::new(ENFORCE_PRESSURE, Some(DELEGATED));
+        let groups = sim.groups.clone().unwrap();
+        let store = Arc::new(Held::default());
+        let mut engine = open(&sim, &store);
+        sim.tick(&mut engine, 1);
+        let request = if gate {
+            secret_gate(&sim, RERUNNABLE)
+        } else {
+            sim.run(1, 1, false, true)
+        };
+        let id = submit(&sim, &mut engine, request);
+        let mut leaves = Vec::new();
+        for _ in 0..if gate { 2 } else { 1 } {
+            // A start counts against the memory for 2 s.
+            sim.tick(&mut engine, 2_001);
+            sim.tick(&mut engine, 1);
+            let spawn = sim.spawner.spawns().pop().unwrap();
+            let leaf = groups.leaf_of(spawn.cgroup_procs.as_ref().unwrap());
+            let usage = CgroupUsage {
+                anon: GIB,
+                memory_current: GIB,
+                ..CgroupUsage::default()
+            };
+            groups.script_usage(leaf.as_ref().unwrap(), [usage]);
+            leaves.push((spawn, leaf.unwrap()));
+        }
+        let (stopped, leaf) = leaves.pop().unwrap();
+        under_pressure(&sim, &mut engine);
+        assert_eq!(groups.kills(), [leaf]);
+        drop(engine);
+        end_killed(&sim, stopped.pid);
+        let killed_ms = sim.clock.now_ms();
+        sim.clock.advance(Duration::from_secs(5));
+        if let Some((other, _)) = leaves.pop() {
+            assert_eq!([&*other.command, &*stopped.command], ["other", "unit"]);
+            sim.finish(other.pid, 0);
+        }
+
+        let mut engine = open(&sim, &store);
+        if !gate {
+            assert_eq!(ended(&sim, &id), as_ended("preempted", 76));
+            continue;
+        }
+        let finished = records(&sim, "job_finished");
+        let stopped = finished.iter().find(|row| row["requeue"] == "pressure");
+        assert_eq!(stopped.unwrap()["exit_code"], 76);
+        let again = records(&sim, "job_queued").pop().unwrap();
+        assert_eq!(again["job"]["step"], "unit");
+        assert_eq!(again["boot"]["ms"], killed_ms);
+        sim.tick(&mut engine, 1);
+        assert_eq!(finish_newest(&sim, &mut engine, 0).command, "unit");
+        assert_eq!(sim.spawner.spawns().len(), 3);
+        assert_eq!(ended(&sim, &id), as_ended("passed", 0));
+    }
+}
+
+const TIME_LIMITED: &str = "version = 1\n[steps.unit]\nrun = 'unit'\ntimeout = '1m'\n[gates]\n\
+     default = ['unit']\n";
+
+#[test]
+fn a_step_stopped_at_its_time_limit_has_failed_even_if_it_exits_0_after_a_restart() {
+    for ended_while_down in [true, false] {
+        let sim = Sim::new("[stop]\ngrace = '10s'\n", None);
+        let store = Arc::new(Held::default());
+        let mut engine = open(&sim, &store);
+        let id = submit(&sim, &mut engine, secret_gate(&sim, TIME_LIMITED));
+        sim.tick(&mut engine, 1);
+        sim.tick(&mut engine, 60_000);
+        let pid = sim.spawner.running()[0];
+        assert_eq!(sim.spawner.signals(), [(pid, Signal::TERM)]);
+        drop(engine);
+        if ended_while_down {
+            sim.finish(pid, 0);
+        }
+        let mut engine = open(&sim, &store);
+        if !ended_while_down {
+            engine.attach(id.clone(), None).unwrap();
+            sim.tick(&mut engine, 9_999);
+            assert_eq!(sim.spawner.signals(), [(pid, Signal::TERM)]);
+            sim.tick(&mut engine, 1);
+            let sent = [(pid, Signal::TERM), (pid, Signal::KILL)];
+            assert_eq!(sim.spawner.signals(), sent);
+            sim.finish(pid, 0);
+            sim.tick(&mut engine, 1);
+        }
+        let finished = &records(&sim, "job_finished")[0];
+        assert_eq!(finished["reason"], "timeout", "{ended_while_down}");
+        assert_eq!(finished["exit_code"], 124);
+        assert_eq!(ended(&sim, &id), as_ended("failed", 1));
+        assert_eq!(sim.spawner.spawns().len(), 1);
+    }
+}
+
+#[test]
+fn a_job_is_not_signalled_before_the_reason_is_on_disk() {
+    let sim = Sim::new("", None);
+    let store = Arc::new(Held::default());
+    let mut engine = open(&sim, &store);
+    submit(&sim, &mut engine, secret_gate(&sim, TIME_LIMITED));
+    sim.tick(&mut engine, 1);
+    let exit = sim.spawner.spawns()[0].exit_file.clone();
+    // A folder in its place refuses the file.
+    let in_the_way = exit.with_extension("stop-reason");
+    fs::create_dir(&in_the_way).unwrap();
+    sim.clock.advance(Duration::from_secs(60));
+    assert!(engine.tick().is_err());
+    assert_eq!(sim.spawner.signals(), []);
+
+    fs::remove_dir(&in_the_way).unwrap();
+    engine.tick().unwrap();
+    assert_eq!(sim.spawner.signals().len(), 1);
+}
+
 const MIB: u64 = 1 << 20;
 
 #[test]
@@ -1261,14 +1500,7 @@ fn a_shard_to_run_again_keeps_its_count_and_its_larger_estimate() {
         let sim = Sim::new(
             "[memory]\nmode = 'shadow'\nunstated_ceiling = '64MiB'\nunknown_estimate = '1MiB'\n\
              [queue]\nmax_requeues = 1\n[enforcement]\nconflicts = []\n",
-            Some(CgroupSupport {
-                controllers: Controllers {
-                    cpu: true,
-                    memory: true,
-                    pids: true,
-                },
-                can_create_child: true,
-            }),
+            Some(DELEGATED),
         );
         let store = Arc::new(Held::default());
         let mut engine = open(&sim, &store);

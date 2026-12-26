@@ -323,8 +323,6 @@ impl Conn {
         write_line(self.reader.get_mut(), message)
     }
 
-    // No command sets an option yet.
-    #[allow(dead_code)]
     pub fn supports(&self, option: &str) -> bool {
         self.server.options.iter().any(|name| name == option)
     }

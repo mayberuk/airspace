@@ -81,8 +81,8 @@ pub fn start(config: ServerConfig, engine: Engine) -> Result<Running, ServeError
         commit: Some(airspace_build::COMMIT.into()),
         state_dir: Some(config.state_dir.to_string_lossy().into_owned()),
         options: SUPPORTED_OPTIONS.iter().map(|&name| name.into()).collect(),
-        status_pages: false,
-        maintenance: false,
+        status_pages: true,
+        maintenance: true,
     });
     thread::Builder::new()
         .name("airspace-accept".into())

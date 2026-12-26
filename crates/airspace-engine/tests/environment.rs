@@ -1263,6 +1263,55 @@ fn a_retry_with_another_caller_path_is_a_different_submission() {
 }
 
 #[test]
+fn a_submission_recorded_without_a_caller_environment_is_found_by_a_client_that_sends_one() {
+    let sim = Sim::new("", None);
+    sim.declaration(ONE_STEP);
+    let request = |token: &str| {
+        let mut request = sim.gate(Guard::Off);
+        if let Request::SubmitGate {
+            submission_token, ..
+        } = &mut request
+        {
+            *submission_token = Some(token.into());
+        }
+        request
+    };
+    let sent = caller(CALLER_HOME, CALLER_PATH);
+    let mut engine = sim.open();
+    let id = engine.submit_gate(request("one-gate")).unwrap();
+    sim.tick(&mut engine, 1);
+    for restart in [false, true] {
+        if restart {
+            drop(engine);
+            engine = sim.open();
+        }
+        let found = engine.submit_gate_with(request("one-gate"), &sent);
+        assert_eq!(found.unwrap(), id, "restart: {restart}");
+
+        let mut other = request("one-gate");
+        if let Request::SubmitGate { gate, .. } = &mut other {
+            *gate = "another".into();
+        }
+        let refused = engine.submit_gate_with(other, &sent).unwrap_err();
+        assert_eq!(refused.code(), "submission_conflict", "restart: {restart}");
+    }
+
+    // The client goes on to name the submission by the fingerprint of what it sent.
+    let cancel = |options: &RequestOptions| Request::CancelSubmission {
+        submission_token: "one-gate".into(),
+        fingerprint: request("one-gate").fingerprint_with(options).unwrap(),
+    };
+    let stranger = cancel(&caller(OTHER_HOME, OTHER_PATH));
+    let refused = engine.cancel_and_wait(stranger, CallerKind::Local);
+    assert_eq!(refused.unwrap_err().code(), "submission_conflict");
+    assert!(!engine.cancelling(&id));
+    engine
+        .cancel_and_wait(cancel(&sent), CallerKind::Local)
+        .unwrap();
+    assert!(engine.cancelling(&id));
+}
+
+#[test]
 fn a_run_gets_its_granted_thread_count_unless_its_environment_states_one() {
     for (name, (min, max), busy_cpus, stated, expected) in [
         ("fixed request", (3, 3), 0, None, "3"),

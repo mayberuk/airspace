@@ -61,12 +61,7 @@ pub(crate) fn serve(
         let _ = conn.send(&error_message("bad_request", "expected hello"));
         return;
     };
-    let facts = ServerFacts {
-        status_pages: true,
-        maintenance: true,
-        ..facts.clone()
-    };
-    let reply = server_hello_with(proto, SERVER_VERSION, std::process::id(), facts);
+    let reply = server_hello_with(proto, SERVER_VERSION, std::process::id(), facts.clone());
     let skew = matches!(reply, Message::Response(Response::Error { .. }));
     if conn.send(&reply).is_err() || skew {
         return;

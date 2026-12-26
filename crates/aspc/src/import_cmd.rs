@@ -7,13 +7,14 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 use airspace_proto::ExitCode;
 
 use crate::client::{self, Connect};
 use crate::layout::{
     Layout, MANIFEST_FILE, Manifest, copy_file, damaged, io_failure, publish, read_manifest,
-    sha256, sync_dir,
+    sha256, sync_dir, systemd_words,
 };
 use crate::output::print_out;
 use crate::{Ctx, Done, Failure, env_var};
@@ -159,6 +160,12 @@ fn install_version(
         }
         return Err(failure);
     }
+    if !created {
+        let path = target.join(MANIFEST_FILE);
+        fs::File::open(&path)
+            .and_then(|manifest| manifest.set_modified(SystemTime::now()))
+            .map_err(|error| io_failure(&path, &error))?;
+    }
     Ok(target)
 }
 
@@ -280,7 +287,7 @@ fn folder_from_systemd(unit: &str) -> Option<PathBuf> {
         let found = text
             .lines()
             .filter_map(|line| line.strip_prefix("Environment="))
-            .flat_map(words)
+            .flat_map(systemd_words)
             .find_map(|word| {
                 word.strip_prefix("AIRSPACE_STATE_DIR=")
                     .filter(|value| !value.is_empty())
@@ -291,33 +298,4 @@ fn folder_from_systemd(unit: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-/// Splits systemd's quoting of a list: `"…"` or `$'…'` around a word, `\` before a character.
-fn words(line: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quote = None;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => word.extend(chars.next()),
-            '$' if quote.is_none() && chars.peek() == Some(&'\'') => {
-                chars.next();
-                quote = Some('\'');
-            }
-            '"' | '\'' if quote.is_none() => quote = Some(c),
-            _ if quote == Some(c) => quote = None,
-            ' ' if quote.is_none() => {
-                if !word.is_empty() {
-                    words.push(std::mem::take(&mut word));
-                }
-            }
-            _ => word.push(c),
-        }
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    words
 }

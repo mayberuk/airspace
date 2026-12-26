@@ -44,6 +44,7 @@ use relay::{Client, InputSocket, RunOf, index_path, poll_clients, pump_clients};
 /// The extensions of the files that one launch of a job has to itself.
 const EXIT: &str = "exit";
 const INPUT: &str = "sock";
+const STOP_REASON: &str = "stop-reason";
 /// Opens the reason of a job that was killed for memory.
 pub(crate) const LIMIT_REASON: &str = "memory_cap:";
 /// Opens the reason of such a run that ended unseen while the daemon was down.
@@ -222,6 +223,27 @@ pub(crate) struct Stop {
     reason: StopReason,
     since: u64,
     killed: bool,
+}
+
+impl Stop {
+    /// A stop that an earlier daemon began. Its grace period starts again, because how far it got
+    /// is not known.
+    pub(crate) fn resumed(reason: StopReason, now_ms: u64) -> Self {
+        Self {
+            reason,
+            since: now_ms,
+            killed: false,
+        }
+    }
+}
+
+/// Why an earlier daemon stopped the launch that writes its exit record to `exit`.
+pub(crate) fn recorded_stop(exit: &Path) -> Result<Option<StopReason>, EngineError> {
+    match fs::read(exit.with_extension(STOP_REASON)) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1904,6 +1926,14 @@ impl Engine {
     fn signal_stop(&self, running: &mut Running, reason: StopReason) -> Result<(), EngineError> {
         if running.stop.is_some() {
             return Ok(());
+        }
+        // Before the signal: a daemon that finds only the exit record takes a stopped command for
+        // one that ended by itself. The other reasons are in the request's `cancel.json` by now.
+        if matches!(reason, StopReason::Pressure | StopReason::Timeout) {
+            atomic_write(
+                &running.exit.with_extension(STOP_REASON),
+                &airspace_store::record_bytes(&reason)?,
+            )?;
         }
         let shim_lost = running.watch.shim_lost;
         let killed = (shim_lost || !running.advisory) && self.kill_leaf(running);

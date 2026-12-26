@@ -50,9 +50,13 @@ authority until the note is resolved.
   names one, and imports it. On a machine with no install it also installs both units and the
   links and starts the service; `--enable` enables it. On an installed machine it only imports, and
   prints the `aspc upgrade --when-safe` command that switches. It writes no machine config.
-- `packaging/uninstall.sh [--dry-run]` stops, disables and removes `airspace.service`, and removes
-  the links and the version folders that no process runs from. It never stops, changes or removes
-  `airspace-jobs.service`, and it keeps the state folder.
+- `packaging/uninstall.sh [--dry-run] [--stop-jobs]` removes `airspace.service` and
+  `airspace-jobs.service`, releases the stored launch inputs, and removes the links and the version
+  folders that no process runs from. It keeps the state folder. While jobs run or requests are queued
+  it exits 75 and removes nothing, and a daemon it stopped is started again. With no daemon to ask,
+  stored launch inputs count as queued work. `--stop-jobs` kills every job, drops queued requests and
+  says how many. It reloads the user manager once, which acts on every service of the account: with
+  the holder installed, before stopping it, with `RefuseManualStop` lifted for that unit.
 - Environment read by `aspc`: `AIRSPACE_SOCKET`, `AIRSPACE_STATE_DIR`, `AIRSPACE_CONFIG`,
   `AIRSPACE_NO_ROUTE=1` (the hook rewrites nothing), `AIRSPACE_JOB_ID` (set inside every job; the
   hook rewrites nothing and `aspc run` executes directly, so nested work is never queued twice).
@@ -121,7 +125,7 @@ running a command directly. The state directory stays unchanged. Local-only comm
 | repro | `aspc repro ID --shard N [--step S] [--rejoin-for DUR] [--submission-token TOKEN] [--report FILE]` | Re-runs one shard with its units, port blocks and seed. A shard with custom environment inputs requires the original engine to still hold them, and its resource setup hooks get the original submission's environment. Otherwise it exits 64 before any hook or step runs. Resubmit the gate. |
 | report | `aspc report [--days N]` | Summary of the last N days (7): gates, hourly thread use, held windows, waiting added per day, slowest units, memory-model decisions. Reads the state directory directly, so it works with no daemon. |
 | import | `aspc import DIR` | Checks every checksum of the bundle in DIR and copies it into the install layout. Changes nothing that is active. See Install layout and upgrade. |
-| upgrade | `aspc upgrade --when-safe [--to COMMIT] [--no-ci-fence]` | Switches to an imported version (default: the newest) once no work can be lost. |
+| upgrade | `aspc upgrade --when-safe [--to COMMIT] [--no-ci-fence]` | Switches to an imported version (default: the one imported last) once no work can be lost. |
 | doctor | `aspc doctor` | Runs the checks listed under Doctor and exits 1 if any check fails. |
 | hook | `aspc hook pre-tool-use` | Claude Code PreToolUse hook body (see Plugin). |
 | version | `aspc version` | Client version, protocol version, and the daemon's when reachable. With `--json`, also reports `repro_env_guard` (`null` without a daemon). |
@@ -140,7 +144,10 @@ same way. While a maintenance block is in force
 (`maintenance.json` in the state directory, for at most 20 minutes), they wait up to 20 minutes and
 then exit 75 with `maintenance`. Without a block, but with a `daemon.json` from this boot there, they
 wait for `queue.client_grace`. `--rejoin-for` replaces either time, and `--fail-fast` skips only the
-wait for a block. The in-process engine never opens a state directory that holds a `daemon.json`: it
+wait for a block. `attach` waits for an absent daemon in the same way: the limit is `--rejoin-for`,
+else `queue.client_grace`, or 20 minutes during an upgrade. It then exits 69 with
+`daemon_unreachable`, never 75 with `maintenance`. With no block and no `daemon.json` from this boot
+it exits 69 at once. The in-process engine never opens a state directory that holds a `daemon.json`: it
 exits 69 with `daemon_owned`.
 
 Every `run`, `gate`, `repro` and `serial prove` submission gets a fresh UUID by default.
@@ -202,15 +209,20 @@ not send a cancellation.
 When the daemon's hello lists `follow`, `run` and `attach` send no descriptors. The daemon sends
 `{"type":"output","id","job","input":true|false}` with read-only descriptors for the run's log and
 index, in that order, and with a connection to the job's input when `input` is true. The input can
-come in a later `output` event. The client prints the job's output from the log. While the daemon
-is away it keeps printing what the job writes, and after rejoining it continues at its own next
-byte. It reports the loss and the return on stderr, one line each. It exits 72 if the files offered
+come in a later `output` event. The client prints the job's output from the log. When the reader of
+the client's stdout or stderr goes away, the job keeps running until it ends or is cancelled. While
+the daemon is away the client keeps printing what the job writes, and after rejoining it continues at
+its own next byte. It reports the loss and the return on stderr, one line each. It exits 72 if the files offered
 then are not the ones it was reading. A reattachment leaves out `rejoin_ms` when the daemon it
 reaches does not list it, and leaves out `follow` there only for a gate or when the client already
 holds the log. Several clients may follow one run. One of them owns the
 input: it sends its stdin on the input connection as frames of a 4-byte little-endian length and
 that many bytes, and a frame of length 0 once, at end of input. When the owner leaves, input stays
-open for the next owner. If output could not be stored, the daemon sends
+open for the next owner. The client relays its caller's stdin. From a pipe or a terminal it may read
+up to 64 KiB ahead, even if the command reads nothing; redirect `</dev/null` to keep that input. When
+stdin is a regular file, the client reads from the current offset and does not move it, so a later
+command on the same descriptor sees the same bytes. The plugin hook adds that redirect in some loops
+(see Plugin). If output could not be stored, the daemon sends
 `{"type":"output_lost","id","job"}`; the client warns that the log is incomplete and keeps the
 job's exit code.
 
@@ -440,7 +452,10 @@ the current attempt. A prior attempt with the same token could still be running.
     `action` is `block`, `open` or `show`; `level` is `drain` (accept nothing new) or `stop` (also
     start nothing), and a first `block` requires it. `owner` is 1 to 200 characters, and `for_ms`
     at most 20 minutes, the default. While a block is in force only its owner may change or open it;
-    another owner gets `forbidden`. The request is socket-only. See Maintenance block.
+    another owner gets `forbidden`. The request is socket-only. The reply is `applied`, with `op`
+    `maintenance_block`, `maintenance_open` or `maintenance_show` after the action. For `show`,
+    `detail` is `open`, or one sentence giving the block's level, end, owner and reason. See
+    Maintenance block.
   - Serial lane: `{"type":"serial_list","repo":"/abs"}`,
     `{"type":"serial_add","repo":"/abs","step":"unit","unit":"…","reason":"…","evidence":null,"note":null}`,
     `{"type":"serial_remove","repo":"/abs","step":"unit","unit":"…"}`,
@@ -458,7 +473,8 @@ the current attempt. A prior attempt with the same token could still be running.
   followed by the events below. Run acknowledgements also include `"run":true`.
   Queries receive one object of type `status`, `queue`, `why`,
   `doctor`, `profiles`, `serial`, `token`, `gate_detail`, `log`, `history`; for control writes
-  `{"type":"applied","op":"<request type>","detail":"<short text>"}`; errors
+  `{"type":"applied","op":"<request type>","detail":"<short text>"}` (`maintenance` names its
+  action, above); errors
   `{"type":"error","code":"<slug>","message":"…"}` with codes `version_skew`, `bad_request`,
   `unknown_id`, `decl_invalid`, `forbidden`, `internal`, `token_required`, `too_late`,
   `unknown_profile`, `submission_conflict`, `lint_unknown`, `outcome_unknown`, `result_truncated`,
@@ -669,7 +685,8 @@ line:
 `packaging/bundle.sh [--allow-dirty] OUT` builds a bundle.
 
 `aspc upgrade --when-safe [--to COMMIT] [--no-ci-fence] [--json]` switches to an imported version,
-the newest without `--to`. It refuses to run inside an airspace job. It goes in this order:
+without `--to` the one imported last; importing a version again makes it the newest. It refuses to
+run inside an airspace job. It goes in this order:
 
 1. Runs every fence program with `fence`, then asks each `status` until all are idle.
 2. Blocks submissions. It uses `stop` at once, and jobs keep running, when both versions are
@@ -677,7 +694,9 @@ the newest without `--to`. It refuses to run inside an airspace job. It goes in 
    is the installed one, the holder unit is active and queued work would survive. Otherwise it uses
    `drain` until accepted work has finished, then `stop`, and waits until the old job group is empty.
 3. Switches units and links, starts the daemon and checks its health. A version that fails the check
-   is replaced by the previous one.
+   is replaced by the previous one. The new version must keep queued work over a restart only if the
+   running version did; otherwise that is a note. On the way back, lost jobs, lost queued requests
+   and a store that does not work are notes, and the exit code is 1.
 4. Removes the block and runs every fence program with `release`.
 
 It waits at most 15 minutes for the fences and accepted work. `release` runs on every path that ends
@@ -686,8 +705,9 @@ block cannot be blocked: upgrade waits until accepted work has finished, the old
 and the fences are idle, then moves its socket aside, waits up to 45 seconds for connected clients
 to leave, looks again, and only then stops it. If a client stays or new work has appeared, the socket
 goes back and upgrade tries again. A switch that did not finish is recorded in `<state>/switch.json`,
-and the next `aspc upgrade` finishes or undoes it first. To roll back, pass `--to` with the name
-that the `previous` link points to.
+and the next `aspc upgrade` finishes or undoes it first. It holds the new version to the earlier
+jobs and queued requests only in the same boot and while the switch's block lasts (at most 20
+minutes). To roll back, pass `--to` with the name that the `previous` link points to.
 
 | Exit | Meaning |
 |---|---|
@@ -697,7 +717,7 @@ that the `previous` link points to.
 | 70 | The service is down and needs a person, or an internal error ended the command, such as an unreadable boot id, a failed `systemctl` query or a switch journal that cannot be written. Only an outage says `<unit> needs a person` and names the folders, the unit, the command that starts it and any process left. An internal error does not mean that upgrade stopped the service. |
 | 64 | Usage error, or no fence program. |
 | 65 | The bundle or version folder is damaged. |
-| 130, 143 | Interrupted before the service was touched. |
+| 129, 130, 143 | Interrupted before the service was touched. SIGHUP acts like SIGTERM, with 129; under `nohup` it is ignored. |
 
 With `--json` it prints a `{"type":"step","step":…}` line for each step and a last
 `{"type":"result","exit_code","message","from","to","outside"}` line. `outside` lists commands that
@@ -835,10 +855,10 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   same gate environment (`--env`, `--env-file`) and caller `HOME` and `PATH`, since its setup ran
   with that environment. Its teardown gets that `HOME` and `PATH`, except after a daemon restart,
   which does not keep them. An idle
-  instance set up under another environment is torn down when a gate needs the resource, and does
-  not count against `pool`. An instance is also torn down after `idle_teardown` (10 min) unused
-  or when its setup output fails. A non-zero setup exit
-  or a timeout (`setup_timeout`, 5 min) is a resource interruption for that shard. Instances left by
+  instance set up under another environment is kept while `pool` has room for a new one. When it has
+  none, such instances are torn down, longest idle first, until the new one fits; one being torn down
+  this way does not count against `pool`. An instance is also torn down after `idle_teardown`
+  (10 min) unused or when its setup output fails. A non-zero setup exit or a timeout (`setup_timeout`, 5 min) is a resource interruption for that shard. Instances left by
   a crash are torn down at daemon start.
 
 ## Serial lane: airspace.serial.toml
@@ -1021,6 +1041,9 @@ Every key is optional; `airspaced --print-config` prints the resolved table for 
 - Rewrite: insert `aspc run -- ` before each heavy executable in the command, keeping pipes,
   chains, redirections and leading `cd`; leading `VAR=value`, `env`, `time`, `nice` and `timeout`
   (with their options) are skipped when locating the executable.
+- In a loop that takes lines from its stdin with `read`, the hook also appends ` </dev/null` to the
+  rewritten command. It does not when the command or an enclosing group has its own pipe or input
+  redirection, or the command line contains `case`, `coproc` or a function.
 - Heavy executables (built-in list, carried from the referee hook): `go test|build|vet|install`;
   `cargo build|test|check|clippy|nextest|bench`; `npm|pnpm|bun test` and
   `npm|pnpm|bun|yarn run test|build|lint|typecheck|type-check|check|e2e|compile` (with `:` suffixes);

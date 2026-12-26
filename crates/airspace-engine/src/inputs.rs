@@ -102,7 +102,6 @@ pub struct LaunchInputs {
 #[derive(Serialize, Deserialize)]
 pub struct ReproEnv {
     pub gate: BTreeMap<String, String>,
-    pub shard: BTreeMap<String, String>,
     /// The repro's own `caller_env`, which its fingerprint covers although nothing runs under it.
     pub caller_env: BTreeMap<String, String>,
 }
@@ -533,31 +532,16 @@ impl Engine {
     }
 
     fn repro_env(&self, request: &Request, options: &RequestOptions) -> Option<ReproEnv> {
-        let Request::SubmitRepro {
-            id, step, shard, ..
-        } = request
-        else {
+        let Request::SubmitRepro { id, .. } = request else {
             return None;
         };
-        let id = RequestId(id.clone());
-        let gate = match self.root_request(&id).map(|root| &root.request) {
+        let root = self.root_request(&RequestId(id.clone()));
+        let gate = match root.map(|root| &root.request) {
             Some(Request::SubmitGate { env, .. }) => env.clone(),
             _ => BTreeMap::new(),
         };
-        let shard = self
-            .requests
-            .get(&id)
-            .and_then(|original| original.gate.as_ref())
-            .and_then(|original| {
-                original.manifest.shards.iter().find(|item| {
-                    item.shard == *shard && step.as_ref().is_none_or(|step| &item.step == step)
-                })
-            })
-            .map(|item| item.env.clone())
-            .unwrap_or_default();
         Some(ReproEnv {
             gate,
-            shard,
             caller_env: options.caller_env.clone(),
         })
     }

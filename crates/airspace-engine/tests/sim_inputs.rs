@@ -477,11 +477,36 @@ fn a_repro_stores_the_environments_it_took_from_the_original() {
         repro.gate,
         BTreeMap::from([(VARIABLE.into(), SECRET.into())])
     );
-    assert_eq!(repro.shard["EXTRA"], "private-template-331");
     assert_eq!(inputs.options.caller_env, options.caller_env);
     assert_eq!(inputs.templates.len(), 1);
     assert!(inputs.templates[0].recorded);
     assert_eq!(inputs.templates[0].env["EXTRA"], "private-template-331");
+}
+
+#[test]
+fn a_repro_of_a_shard_with_a_large_environment_keeps_one_copy_of_it() {
+    let sim = Sim::new("", None);
+    let store = MemoryStore::new(&sim);
+    let mut engine = open(&sim, &store);
+    // Over half of the 2 MiB that a request may need.
+    let large = "x".repeat(1_200_000);
+    let declaration = format!(
+        "version = 1\n[steps.unit]\nrun = 'true'\nenv = {{ LARGE = '{large}' }}\n\
+         [gates]\ndefault = ['unit']\n"
+    );
+    let id = engine.submit_gate(secret_gate(&sim, &declaration)).unwrap();
+    sim.tick(&mut engine, 1);
+    sim.finish(sim.spawner.running()[0], 0);
+    sim.tick(&mut engine, 1);
+    engine
+        .submit_repro(Request::SubmitRepro {
+            submission_token: None,
+            id: id.to_string(),
+            step: Some("unit".into()),
+            shard: 1,
+            label: None,
+        })
+        .unwrap();
 }
 
 fn add_serial(sim: &Sim, engine: &mut Engine) {

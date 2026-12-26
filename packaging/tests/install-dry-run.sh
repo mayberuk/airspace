@@ -305,6 +305,7 @@ grep -qF -- "--bundle DIR" "$work/err" || fail "the refusal does not name --bund
 
 uninstall_plan="+ systemctl --user stop airspace.service
 + systemctl --user disable --no-reload airspace.service
++ systemctl --user clean --what=fdstore airspace.service
 + rm -f -- $work/home/.local/state/airspace/daemon.json
 + rm -f -- $work/prefix/bin/aspc $work/prefix/bin/airspaced $work/units/airspace.service
 + systemctl --user daemon-reload"
@@ -433,12 +434,22 @@ holder_machine() {
     "$machine/prefix/bin/aspc" "$machine/prefix/bin/airspaced" \
     "$machine/state/daemon.json" "$machine/state/ledger.jsonl"
   echo "$machine/state" >"$machine/home/.config/airspace/state-dir"
+  stub "$machine/prefix/bin/aspc" 'echo "aspc $*" >>"$STUB_CALLS"
+[ ! -e "$FAKE/no-answer" ] || exit 69
+[ ! -e "$FAKE/queue" ] || cat "$FAKE/queue"'
   stub "$machine/systemctl" 'echo "systemctl $*" >>"$STUB_CALLS"
 [ "$1" = --user ] || exit 64
 verb=$2
 for unit; do :; done
 case $verb in
-  show) cat "$FAKE/group.$unit" ;;
+  show)
+    case "$*" in
+      *NFileDescriptorStore*) [ ! -e "$FAKE/stored" ] || cat "$FAKE/stored" ;;
+      *) cat "$FAKE/group.$unit" ;;
+    esac ;;
+  clean)
+    [ ! -e "$FAKE/active.$unit" ] || exit 1
+    [ ! -e "$SYSTEMD_USER_DIR/airspace.service" ] || echo present >"$FAKE/unit-at-clean" ;;
   is-active) [ -e "$FAKE/active.$unit" ] ;;
   start) : >"$FAKE/active.$unit" ;;
   disable) ;;
@@ -476,12 +487,14 @@ show_calls="systemctl --user show -p ControlGroup --value airspace-jobs.service
 systemctl --user show -p ControlGroup --value airspace.service
 systemctl --user show -p ControlGroup --value airspace-jobs.service
 systemctl --user is-active --quiet airspace.service
+aspc --no-local queue --json
 systemctl --user stop airspace.service
 systemctl --user is-active --quiet airspace.service"
 holder_calls="systemctl --user disable --no-reload airspace.service
 systemctl --user daemon-reload
 systemctl --user stop airspace-jobs.service
-systemctl --user is-active --quiet airspace-jobs.service"
+systemctl --user is-active --quiet airspace-jobs.service
+systemctl --user clean --what=fdstore airspace.service"
 announcement="uninstall.sh: reloading the user manager once, which acts on every service of this account, so that airspace-jobs.service can be stopped"
 
 expect_uninstalled() {
@@ -496,6 +509,8 @@ expect_uninstalled() {
   expect_eq "$name: the drop-in was in place at the reload" "[Unit]
 RefuseManualStop=no" "$(cat "$fake/at-reload")"
   expect_eq "$name: the holder unit file was there when it stopped" present "$(cat "$fake/unit-at-stop")"
+  expect_eq "$name: the store is cleaned while the unit file is there" present \
+    "$(cat "$fake/unit-at-clean")"
   case $out in
     *"$announcement"*"+ systemctl --user daemon-reload"*) ;;
     *) fail "$name: the reload is not announced before it happens: $out" ;;
@@ -520,6 +535,7 @@ $announcement
 + systemctl --user daemon-reload
 + systemctl --user stop airspace-jobs.service
 + rm -f -- $dropin
++ systemctl --user clean --what=fdstore airspace.service
 + rm -f -- $machine/state/daemon.json
 + rm -f -- $machine/prefix/bin/aspc $machine/prefix/bin/airspaced $machine/units/airspace.service $machine/units/airspace-jobs.service
 + rm -f -- $machine/home/.config/airspace/state-dir
@@ -585,6 +601,48 @@ expect_eq "a service that does not stop: nothing after the stop" "$show_calls" "
 [ ! -e "$service_group/cgroup.kill" ] || fail "a service that does not stop was killed"
 kept "a service that does not stop"
 
+queue_of_two='{"type":"queue","entries":[{"position":1,"id":"a"},{"position":2,"id":"b"}]}'
+before_stop=${show_calls%$'\n'systemctl --user stop airspace.service*}
+
+holder_machine
+echo "$queue_of_two" >"$fake/queue"
+uninstall_on_machine
+expect_eq "queued work: refused with 75" 75 "$status"
+grep -qF "drop 2 queued jobs" "$work/err" || fail "queued work: the refusal does not count it"
+grep -qF -- "--stop-jobs" "$work/err" || fail "queued work: the refusal does not name --stop-jobs"
+expect_eq "queued work: the daemon is not stopped" "$before_stop" "$(calls)"
+kept "queued work"
+
+holder_machine
+echo "$queue_of_two" >"$fake/queue"
+uninstall_on_machine --stop-jobs
+expect_uninstalled "--stop-jobs with queued work"
+grep -qF "dropping 2 queued jobs" "$work/err" || fail "--stop-jobs does not say what it drops"
+
+# A stopped daemon leaves its queue in the store of the service manager.
+for how in stopped silent; do
+  holder_machine
+  if [ "$how" = stopped ]; then
+    mv "$fake/active.airspace.service" "$fake/was-active"
+  else
+    touch "$fake/no-answer"
+  fi
+  echo 3 >"$fake/stored"
+  uninstall_on_machine
+  expect_eq "stored inputs, daemon $how: refused with 75" 75 "$status"
+  grep -qF "drop 3 stored launch inputs" "$work/err" ||
+    fail "stored inputs, daemon $how: the refusal does not count them"
+  if grep -qF "user stop" "$machine/calls"; then
+    fail "stored inputs, daemon $how: stopped a unit"
+  fi
+  kept "stored inputs, daemon $how"
+
+  uninstall_on_machine --stop-jobs
+  expect_uninstalled "--stop-jobs with stored inputs, daemon $how"
+  grep -qF "dropping 3 stored launch inputs" "$work/err" ||
+    fail "stored inputs, daemon $how: --stop-jobs does not say what it drops"
+done
+
 # Without an answer there is no telling whether jobs run, so a machine with a holder keeps it all.
 holder_machine
 rm -f -- "$fake"/group.*
@@ -642,8 +700,10 @@ if command -v systemd-analyze >/dev/null 2>&1; then
   for unit in airspace.service airspace-jobs.service; do
     sed "s|%h|$work/verify|" "$pkg/$unit" >"$work/verify/$unit"
   done
-  if ! verify_out=$(systemd-analyze --user verify "$work/verify/airspace.service" \
-    "$work/verify/airspace-jobs.service" 2>&1); then
+  # A CI runner has no user session, and systemd-analyze needs a runtime folder.
+  mkdir -p "$work/verify/run"
+  if ! verify_out=$(XDG_RUNTIME_DIR="$work/verify/run" systemd-analyze --user verify \
+    "$work/verify/airspace.service" "$work/verify/airspace-jobs.service" 2>&1); then
     fail "systemd-analyze rejected a unit: $verify_out"
   fi
   if [ -n "$verify_out" ]; then

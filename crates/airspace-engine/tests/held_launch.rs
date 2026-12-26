@@ -738,12 +738,15 @@ fn a_request_waits_its_own_rejoin_time_for_a_client() {
         assert_eq!(engine.queue(), [], "{submitted:?} {attached:?}");
         let finished = &records(&sim, "request_finished")[0]["result"];
         assert_eq!(finished["outcome"], "cancelled");
-        // What a later client chose stays in memory.
         let stored = &records(&sim, "request_submitted")[0];
         assert_eq!(stored.get("rejoin_ms"), submitted.map(Value::from).as_ref());
         assert_eq!(stored["request"].get("rejoin_ms"), None);
-        for row in records(&sim, "attached") {
-            assert_eq!(row.as_object().unwrap().len(), 3, "{row}");
+        let rows = records(&sim, "attached");
+        assert_eq!(rows.len(), 2);
+        for (row, sent) in rows.iter().zip([submitted, attached]) {
+            assert_eq!(row.get("rejoin_ms"), sent.map(Value::from).as_ref());
+            let fields = 3 + usize::from(sent.is_some());
+            assert_eq!(row.as_object().unwrap().len(), fields, "{row}");
         }
     }
 }

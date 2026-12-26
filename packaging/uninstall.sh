@@ -104,6 +104,27 @@ if [ "$dry_run" -eq 0 ]; then
   fi
 fi
 
+# Removing the unit drops what systemd stores for queued work. The daemon's queue says how much;
+# with no daemon to answer, the stored files are counted.
+waiting=
+if [ "$dry_run" -eq 0 ]; then
+  if [ "$was_active" -eq 1 ] && listing=$("$bindir/aspc" --no-local queue --json); then
+    entries=$(grep -o '"position":' <<<"$listing" || true)
+    if [ -n "$entries" ]; then
+      waiting="$(wc -l <<<"$entries") queued jobs"
+    fi
+  else
+    stored=$(systemctl --user show -p NFileDescriptorStore --value "$unit" 2>/dev/null || true)
+    if [[ $stored =~ ^[1-9][0-9]*$ ]]; then
+      waiting="$stored stored launch inputs of unfinished work"
+    fi
+  fi
+fi
+if [ -n "$waiting" ] && [ "$stop_jobs" -eq 0 ]; then
+  echo "uninstall.sh: this would drop $waiting; wait for them or pass --stop-jobs" >&2
+  exit 75
+fi
+
 soft systemctl --user stop "$unit"
 if [ "$dry_run" -eq 0 ] && systemctl --user is-active --quiet "$unit"; then
   echo "uninstall.sh: $unit did not stop; nothing was removed" >&2
@@ -162,6 +183,13 @@ if [ -e "$unitdir/$holder" ]; then
     exit 1
   fi
 fi
+
+if [ -n "$waiting" ]; then
+  echo "uninstall.sh: dropping $waiting" >&2
+fi
+# The store, with the secrets in it, outlives the stop and the removal of the unit file.
+run systemctl --user clean --what=fdstore "$unit" ||
+  echo "uninstall.sh: systemd may keep stored launch inputs until logout" >&2
 
 # The owner file keeps local commands out of the folder, and no daemon is left to serve it.
 run rm -f -- "$state_dir/daemon.json"

@@ -158,18 +158,18 @@ impl Ctx {
         self.rejoin_for.unwrap_or(client::LONGEST_BLOCK)
     }
 
-    fn tell_of_upgrade(&self) {
+    fn tell_of_upgrade(&self, goal: &str) {
         if !self.told_of_upgrade.replace(true) {
             eprintln!(
-                "aspc: airspace is being upgraded; waiting up to {} to submit",
+                "aspc: airspace is being upgraded; waiting up to {} to {goal}",
                 wait_text(self.upgrade_limit())
             );
         }
     }
 
-    /// As [`Ctx::connect`], for work that was not sent yet. A daemon that is being replaced is
+    /// As [`Ctx::connect`], for a request that was not sent yet. A daemon that is being replaced is
     /// waited for, so `Absent` means that none is coming.
-    fn connect_to_submit(&self, fail_fast: bool) -> Result<Connect, Failure> {
+    fn connect_or_wait(&self, goal: &str, fail_fast: bool) -> Result<Connect, Failure> {
         let mut since = Instant::now();
         let mut blocked = false;
         let mut told = false;
@@ -208,7 +208,7 @@ impl Ctx {
                 };
             }
             if blocked {
-                self.tell_of_upgrade();
+                self.tell_of_upgrade(goal);
             } else if !told {
                 told = true;
                 eprintln!(
@@ -368,13 +368,12 @@ fn main() {
         out_level: level(io::stdout().is_terminal()),
         err_level: level(io::stderr().is_terminal()),
     };
-    if (submitting || matches!(cli.command, Verb::Attach(_) | Verb::Upgrade { .. }))
-        && let Err(error) = interrupt::install()
-    {
-        fail(&Failure::new(
-            ExitCode::Internal,
-            format!("signal handler: {error}"),
-        ));
+    let upgrading = matches!(cli.command, Verb::Upgrade { .. });
+    if submitting || upgrading || matches!(cli.command, Verb::Attach(_)) {
+        interrupt::install(upgrading).unwrap_or_else(|error| {
+            let detail = format!("signal handler: {error}");
+            fail(&Failure::new(ExitCode::Internal, detail))
+        });
     }
     let result = dispatch(&ctx, cli.command);
     if let Some(signal) = interrupt::pending() {
@@ -1319,7 +1318,7 @@ fn gate(ctx: &Ctx, args: GateArgs) -> Done {
 }
 
 pub fn submit_streaming(ctx: &Ctx, request: Request, options: &Follow) -> Done {
-    let backend = match ctx.connect_to_submit(fails_fast(&request))? {
+    let backend = match ctx.connect_or_wait("submit", fails_fast(&request))? {
         Connect::Ready(conn) => Backend::Daemon(conn),
         Connect::Absent => local::backend(ctx)?,
     };
@@ -1438,7 +1437,7 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
         }
         return run_direct(ctx, &args.command, args.report.as_deref());
     }
-    let conn = match ctx.connect_to_submit(args.fail_fast)? {
+    let conn = match ctx.connect_or_wait("submit", args.fail_fast)? {
         Connect::Ready(conn) => conn,
         Connect::Absent if args.no_fallback => {
             return Err(ctx.unreachable("--no-fallback refuses to run the command unmanaged"));
@@ -1566,7 +1565,7 @@ fn submit(
                 if failure.code == ExitCode::Maintenance && !fails_fast(request) =>
             {
                 lost = None;
-                ctx.tell_of_upgrade();
+                ctx.tell_of_upgrade("submit");
             }
             (Err(failure), Some(at)) if failure.code == ExitCode::UnknownId => {
                 unanswered = true;
@@ -1830,8 +1829,13 @@ fn spawn_failure(program: &str, error: &io::Error) -> Failure {
 }
 
 fn attach(ctx: &Ctx, args: cli::AttachArgs) -> Done {
-    let Connect::Ready(conn) = ctx.connect()? else {
-        return Err(ctx.unreachable("attach needs a running daemon"));
+    let absent = || ctx.unreachable("attach needs a running daemon");
+    let conn = match ctx.connect_or_wait("attach", false) {
+        Ok(Connect::Ready(conn)) => conn,
+        Ok(Connect::Absent) => return Err(absent()),
+        // The code says that nothing was accepted, but this request may have been.
+        Err(failure) if failure.code == ExitCode::Maintenance => return Err(absent()),
+        Err(failure) => return Err(failure),
     };
     let (request, json_events) = if let Some(submission_token) = args.submission_token {
         (

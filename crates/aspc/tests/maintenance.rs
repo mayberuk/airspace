@@ -396,6 +396,31 @@ fn a_client_that_meets_the_block_submits_again_with_the_same_token() {
 }
 
 #[test]
+fn an_attach_waits_for_a_daemon_that_is_away() {
+    let by_id: &[&str] = &["attach", "r-1"];
+    let by_token: &[&str] = &["attach", "--submission-token", "tok"];
+    for (upgrading, by) in [(false, by_id), (true, by_token)] {
+        let mut fixture = Fixture::without_daemon();
+        fixture.claim(&this_boot());
+        if upgrading {
+            fixture.block(&this_boot(), Duration::from_secs(60));
+        }
+        let mut aspc = fixture.launch(&[by, &["--rejoin-for", "8s"]]);
+        wait_for("the wait", || aspc.lines_with("waiting up to 8 s") == 1);
+        fixture.listen();
+        let (mut peer, _) = fixture.request();
+        peer.run_to_the_end();
+        assert_eq!(aspc.exit(), 0, "{}", aspc.stderr());
+        fixture.stop();
+
+        let mut aspc = fixture.launch(&[by, &["--rejoin-for", "1s"]]);
+        assert_eq!(aspc.exit(), 69, "{}", aspc.stderr());
+        assert_eq!(aspc.codes(), ["daemon_unreachable"]);
+        assert_eq!(aspc.lines_with("waiting up to 1 s"), 1);
+    }
+}
+
+#[test]
 fn a_block_that_outlasts_the_wait_is_reported_as_nothing_accepted() {
     let gate = ["gate", "--fail-fast"];
     let fail_fast = ["run", "--fail-fast"];

@@ -119,8 +119,8 @@ impl Layout {
         }
     }
 
-    /// The version imported last. The manifest is never written again after the import, while the
-    /// folder's own time changes with `saved/`.
+    /// The version imported last. Only an import sets the time of the manifest, while the folder's
+    /// own time changes with `saved/`.
     pub fn newest_import(&self) -> Result<Option<Version>, Failure> {
         let entries = match fs::read_dir(&self.lib) {
             Ok(entries) => entries,
@@ -390,7 +390,9 @@ impl Layout {
                 .ok()
                 .filter(|real| real.starts_with(&root));
             if real.is_none() {
-                eprintln!(
+                // `eprintln` would end a switch half-way once the terminal is gone.
+                let _ = writeln!(
+                    io::stderr(),
                     "aspc: not saved, it leads out of the unit folder: {}",
                     path.display()
                 );
@@ -497,6 +499,30 @@ pub fn replace_file(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     file.sync_all()?;
     fs::rename(&new, path)?;
     sync_dir(parent)
+}
+
+/// Splits a value the way systemd does in a unit file and in what `systemctl show` prints:
+/// quotes, `$'…'` too, around a word and `\` before a character.
+pub fn systemd_words(value: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = None::<String>;
+    let mut quote = None;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => word.get_or_insert_default().extend(chars.next()),
+            '$' if quote.is_none() && chars.peek() == Some(&'\'') => {}
+            '"' | '\'' if quote.is_none() => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            _ if quote == Some(c) => quote = None,
+            ' ' | '\t' if quote.is_none() => words.extend(word.take()),
+            _ => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    words
 }
 
 fn plain_name(name: &str) -> bool {

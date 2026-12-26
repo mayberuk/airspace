@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read as _;
@@ -68,6 +68,8 @@ pub(crate) struct RequestState {
     /// The gate environment that a resumed repro took from its original.
     pub(crate) repro_env: Option<BTreeMap<String, String>>,
     pub(crate) fingerprint: Option<String>,
+    /// The fingerprints sent by clients that joined although no `caller_env` was recorded.
+    joined_as: BTreeSet<String>,
     queued_reply: Option<Response>,
     pub(crate) request: Request,
     /// The submitting client's HOME and PATH. Held in memory only, never stored.
@@ -84,7 +86,7 @@ pub(crate) struct RequestState {
     pub(crate) fail_fast_pending: bool,
     pub(crate) clients: Vec<Client>,
     /// Replaces the configured `client_grace`.
-    rejoin_ms: Option<u64>,
+    pub(crate) rejoin_ms: Option<u64>,
     pub(crate) result: Option<RequestResult>,
     pub(crate) gate: Option<Box<Gate>>,
     pub(crate) cancellation: Option<StopReason>,
@@ -264,29 +266,45 @@ impl Engine {
             .submissions
             .get(token)
             .ok_or_else(|| EngineError::UnknownId(RequestId(token.to_owned())))?;
-        if fingerprint.is_some() && self.requests[id].fingerprint.as_deref() != fingerprint {
+        let state = &self.requests[id];
+        if let Some(fingerprint) = fingerprint
+            && state.fingerprint.as_deref() != Some(fingerprint)
+            && !state.joined_as.contains(fingerprint)
+        {
             return Err(EngineError::SubmissionConflict);
         }
         Ok(id.clone())
     }
 
-    pub fn existing_submission(&self, request: &Request) -> Result<Option<RequestId>, EngineError> {
+    pub fn existing_submission(
+        &mut self,
+        request: &Request,
+    ) -> Result<Option<RequestId>, EngineError> {
         self.existing_submission_with(request, &RequestOptions::default())
     }
 
+    /// Also finds a submission recorded without a `caller_env`, as a daemon that did not know the
+    /// option records it, for a client that now sends one.
     pub fn existing_submission_with(
-        &self,
+        &mut self,
         request: &Request,
         options: &RequestOptions,
     ) -> Result<Option<RequestId>, EngineError> {
-        let Some(token) = request
+        let Some(id) = request
             .submission_token()
-            .filter(|token| self.submissions.contains_key(*token))
+            .and_then(|token| self.submissions.get(token))
         else {
             return Ok(None);
         };
-        self.submission_id(token, request.fingerprint_with(options).as_deref())
-            .map(Some)
+        let state = self.requests.get_mut(id).unwrap();
+        let sent = request.fingerprint_with(options);
+        if state.fingerprint != sent {
+            if state.fingerprint != request.submission_fingerprint() {
+                return Err(EngineError::SubmissionConflict);
+            }
+            state.joined_as.extend(sent);
+        }
+        Ok(Some(id.clone()))
     }
 
     pub fn queued_retry(&self, id: &RequestId) -> Option<Receiver<Message>> {
@@ -361,6 +379,7 @@ impl Engine {
                             ts: self.time.wall,
                             id: id.clone(),
                             output: true,
+                            rejoin_ms: None,
                         })?;
                     }
                     self.add_client(&id, None, Output::Waiting(stdio), files)?;
@@ -676,6 +695,7 @@ impl Engine {
             id,
             RequestState {
                 fingerprint,
+                joined_as: BTreeSet::new(),
                 caller_env: BTreeMap::new(),
                 queued_reply: None,
                 inputs: Inputs::Submitted,
@@ -1057,18 +1077,28 @@ impl Engine {
         shard: ShardSpec,
     ) -> Result<(), EngineError> {
         let since = if self.recovering {
-            self.ready_since(id)
+            self.ready_since(id, &shard)
         } else {
             self.time
         };
         self.enqueue_shard_at(id, shard, since)
     }
 
-    /// When the request's last job to finish did so.
-    fn ready_since(&self, id: &RequestId) -> Time {
+    /// When the last job ended that the shard had to wait for: one of a step it needs, its own
+    /// earlier attempt, or any job when one of the two has to run alone.
+    fn ready_since(&self, id: &RequestId, shard: &ShardSpec) -> Time {
+        let gate = self.requests[id].gate.as_ref().unwrap();
+        let step = gate.plan.steps.iter().find(|step| step.id == shard.step);
+        let needs = step.map_or(&[][..], |step| step.needs.as_slice());
+        let waited_for = |other: &ShardSpec| {
+            shard.exclusive()
+                || other.exclusive()
+                || other.id == shard.id
+                || needs.contains(&other.step)
+        };
         self.jobs
             .values()
-            .filter(|job| job.spec.request == *id)
+            .filter(|job| job.spec.request == *id && job.shard.as_ref().is_some_and(waited_for))
             .filter_map(|job| Some((job, job.finished.as_ref()?.at)))
             .max_by_key(|(_, at)| *at)
             .map_or(self.time, |(job, at)| {
@@ -1286,6 +1316,7 @@ impl Engine {
                 ts: self.time.wall,
                 id: id.clone(),
                 output: ends_hold,
+                rejoin_ms,
             })?;
         }
         let request = self.requests.get_mut(&id).unwrap();
@@ -2009,38 +2040,3 @@ fn read_lint_input(path: &Path) -> std::io::Result<String> {
 #[cfg(test)]
 #[path = "../tests/sim_support.rs"]
 pub(crate) mod sim_support;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sim_support::Sim;
-
-    /// Without stored inputs no waiting request outlives a restart, so this one is made to look as
-    /// if it did.
-    #[test]
-    fn a_stored_rejoin_time_counts_after_a_restart() {
-        let sim = Sim::new("[queue]\nclient_grace = '5ms'\n", None);
-        let options = RequestOptions {
-            rejoin_ms: Some(7),
-            ..RequestOptions::default()
-        };
-        let mut engine = sim.open();
-        let request = sim.run(1, 1, false, true);
-        let id = engine
-            .submit_run_with(request, &options, Some(sim.stdio()))
-            .unwrap();
-        sim.tick(&mut engine, 1);
-        drop(engine);
-
-        let mut engine = sim.open();
-        let request = engine.requests.get_mut(&id).unwrap();
-        request.started = None;
-        request.detached = Some(engine.time.wall);
-        for (passed, cancelled) in [(6, false), (1, true)] {
-            sim.clock.advance(std::time::Duration::from_millis(passed));
-            engine.refresh_time();
-            engine.expire_requests().unwrap();
-            assert_eq!(engine.requests[&id].cancellation.is_some(), cancelled);
-        }
-    }
-}

@@ -13,13 +13,16 @@ at a glance what is running, what is waiting, and why.
 Requires Rust 1.88 or newer. The recipes are in the `justfile`:
 
 ```sh
-just build    # build the locked workspace
-just test     # nextest, then doctests
-just lint     # format check, clippy, cargo-deny, cargo-machete, comments gate
-just check    # lint and test
+just build           # build the locked workspace
+just test            # nextest, then doctests
+just lint            # format check, clippy, cargo-deny, cargo-machete, comments gate
+just packaging-test  # the packaging scripts and the documents
+just check           # lint, test and packaging-test
 ```
 
 `just test` needs `jq` on `PATH`.
+`just packaging-test` needs `python3` and `git` on `PATH`; it stands in for systemd and leaves the
+installed service alone.
 `just lint` needs `cargo-deny` and `cargo-machete` on `PATH`.
 
 ## Binaries

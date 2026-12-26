@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead as _, BufReader, IoSlice, Read as _, Seek as _, Write as _};
+use std::io::{BufRead as _, BufReader, IoSlice, Read as _, Write as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::io::ioctl_fionread;
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+use rustix::pipe::fcntl_setpipe_size;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 
@@ -995,31 +997,29 @@ fn a_frame_half_sent_when_its_connection_fails_is_sent_whole_on_the_next() {
 
 #[test]
 fn at_most_64_kib_of_input_is_read_ahead_of_the_shim() {
+    const GIVEN: usize = 256 << 10;
     let fixture = Fixture::new();
-    fs::write(fixture.path("input"), vec![b'x'; 1 << 20]).unwrap();
-    let mut input = File::open(fixture.path("input")).unwrap();
+    let (input, mut writer) = std::io::pipe().unwrap();
+    fcntl_setpipe_size(&writer, GIVEN).unwrap();
+    writer.write_all(&vec![b'x'; GIVEN]).unwrap();
+    let taken = || GIVEN as u64 - ioctl_fionread(&input).unwrap();
     let _aspc = fixture.launch_with(&RUN, input.try_clone().unwrap());
     let (mut peer, _) = fixture.request();
     let log = Log::new(&fixture, "run");
     let (client, _shim) = shim_pair();
     peer.accepted();
     peer.output(&log, Some(&client));
-    let mut read = 0;
-    wait_for("the first input", || {
-        read = input.stream_position().unwrap();
-        read > 0
-    });
-    // Long enough for a client without a limit to take the whole file.
+    wait_for("the first input", || taken() > 0);
+    // Long enough for a client without a limit to take all of it.
     std::thread::sleep(Duration::from_millis(500));
-    read = input.stream_position().unwrap();
-    assert!(read <= 64 << 10, "{read}");
+    assert!(taken() <= 64 << 10, "{}", taken());
 }
 
 #[test]
 fn a_follower_that_does_not_own_the_input_leaves_stdin_alone() {
     let fixture = Fixture::new();
-    fs::write(fixture.path("input"), "not yours\n").unwrap();
-    let mut input = File::open(fixture.path("input")).unwrap();
+    let (mut input, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"not yours\n").unwrap();
     let mut aspc = fixture.launch_with(&RUN, input.try_clone().unwrap());
     let (mut peer, _) = fixture.request();
     let mut log = Log::new(&fixture, "run");
@@ -1029,7 +1029,44 @@ fn a_follower_that_does_not_own_the_input_leaves_stdin_alone() {
     wait_for("output", || aspc.stdout() == "watching\n");
     peer.finished("passed", 0);
     assert_eq!(aspc.exit(), 0);
-    assert_eq!(input.stream_position().unwrap(), 0);
+    drop(writer);
+    let mut left = String::new();
+    input.read_to_string(&mut left).unwrap();
+    assert_eq!(left, "not yours\n");
+}
+
+#[test]
+fn a_loop_over_the_lines_of_a_file_runs_each_of_them() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("tests.txt"), "one\ntwo\nthree\n").unwrap();
+    let mut shell = Command::new("sh")
+        .args([
+            "-c",
+            "read -r title; while read -r t; do \"$ASPC\" run -- tool \"$t\"; done",
+        ])
+        .env("ASPC", env!("CARGO_BIN_EXE_aspc"))
+        .env("AIRSPACE_SOCKET", fixture.path("sock"))
+        .env("AIRSPACE_STATE_DIR", fixture.path("state"))
+        .env("AIRSPACE_CONFIG", fixture.path("machine.toml"))
+        .env_remove("AIRSPACE_JOB_ID")
+        .stdin(File::open(fixture.path("tests.txt")).unwrap())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    for (name, input) in [("two", &b"three\n"[..]), ("three", b"")] {
+        let (mut peer, request) = fixture.request();
+        assert_eq!(request["request"]["argv"], json!(["tool", name]));
+        let log = Log::new(&fixture, name);
+        let (client, mut shim) = shim_pair();
+        peer.accepted();
+        peer.output(&log, Some(&client));
+        drop(client);
+        assert_eq!(payload(&mut shim, input.len()), input);
+        assert_eq!(frame(&mut shim), b"");
+        peer.finished("passed", 0);
+    }
+    wait_for("the loop to end", || shell.try_wait().unwrap().is_some());
 }
 
 #[test]

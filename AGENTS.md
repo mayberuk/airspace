@@ -44,7 +44,8 @@ and copy.
 | `just fmt` | Format all crates with stable rustfmt |
 | `just lint` | Check formatting, Clippy, dependencies, and comments |
 | `just test` | Run nextest and Cargo doctests |
-| `just check` | Run lint and test |
+| `just packaging-test` | Build `aspc` and `airspaced` and run the packaging tests |
+| `just check` | Run lint, test and packaging-test |
 | `just shellcheck` | Check every tracked shell script |
 
 Use `sh tests/tooling/comments-gate.sh PATH ...` to check specific files or directories.

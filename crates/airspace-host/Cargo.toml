@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 airspace-model = { path = "../airspace-model" }
+blake3.workspace = true
 jiff.workspace = true
 libc.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "mm", "net", "param", "pipe", "process", "rand", "thread", "time"] }

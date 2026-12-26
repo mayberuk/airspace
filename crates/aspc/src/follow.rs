@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use airspace_host::{Channel, LogFollower};
 use airspace_proto::{ExitCode, Message};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::fs::{FileType, Mode, OFlags, fstat, open};
-use rustix::io::Errno;
+use rustix::fs::{FileType, Mode, OFlags, fstat, open, tell};
+use rustix::io::{Errno, pread};
 use rustix::net::{SendFlags, send, sockopt::set_socket_send_buffer_size};
 use rustix::process::getpgrp;
 use rustix::termios::tcgetpgrp;
@@ -58,6 +58,8 @@ struct Input {
     frame: Vec<u8>,
     sent: usize,
     ended: bool,
+    /// How far a regular file was read, once it is known to be one.
+    position: Option<u64>,
 }
 
 /// How to write to stdout or stderr without blocking. Their status flags are shared with every
@@ -382,11 +384,18 @@ impl Input {
 
     fn read(&mut self, stdin: BorrowedFd<'_>) {
         let mut bytes = [0; FRAME];
-        let read = match rustix::io::read(stdin, &mut bytes) {
+        // The caller shares the offset, as a loop does that reads the list of its commands here.
+        self.position = self.position.or_else(|| file_offset(stdin));
+        let read = match self.position {
+            Some(position) => pread(stdin, &mut bytes, position),
+            None => rustix::io::read(stdin, &mut bytes),
+        };
+        let read = match read {
             Ok(read) => read,
             Err(Errno::AGAIN | Errno::INTR) => return,
             Err(_) => 0,
         };
+        self.position = self.position.map(|position| position + read as u64);
         self.ended = read == 0;
         self.frame.clear();
         self.frame
@@ -407,6 +416,13 @@ impl Input {
             Err(_) => self.fail(),
         }
     }
+}
+
+fn file_offset(stdin: BorrowedFd<'_>) -> Option<u64> {
+    let stat = fstat(stdin).ok()?;
+    (FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
+        .then(|| tell(stdin).ok())
+        .flatten()
 }
 
 fn slot(channel: Channel) -> usize {

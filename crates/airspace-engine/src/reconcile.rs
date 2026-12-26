@@ -17,7 +17,7 @@ use crate::control::STARTS;
 use crate::engine::{Time, elapsed, millis};
 use crate::exec::{
     Finished, HookAction, HookRecord, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, LaunchRecord,
-    ProcessState, Running, StopReason, Watch, exit_path, lost,
+    ProcessState, Running, Stop, StopReason, Watch, exit_path, lost, recorded_stop,
 };
 use crate::inputs::{LaunchInputs, refill, refused};
 use crate::requests::{Caller, Inputs, MISSING_ENV, Submission, inputs_lost, safe_component};
@@ -296,9 +296,15 @@ impl Engine {
             }
             LedgerRecord::HoldReleased { purpose, .. } => self.release(&purpose)?,
             LedgerRecord::LimitSet { id, threads, .. } => self.apply_limit(id, threads),
-            LedgerRecord::Attached { id, output, .. } => {
+            LedgerRecord::Attached {
+                id,
+                output,
+                rejoin_ms,
+                ..
+            } => {
                 if let Some(request) = self.requests.get_mut(&id) {
                     request.detached = None;
+                    request.rejoin_ms = rejoin_ms.or(request.rejoin_ms);
                 }
                 if output {
                     self.end_ready_hold(&id);
@@ -863,6 +869,8 @@ impl Engine {
             .map_or(job.spec.threads.min, |record| record.threads);
         let request = job.spec.request.clone();
         let exit = exit_path(&dir, id.as_str(), record.as_ref());
+        let stop = recorded_stop(&exit)?;
+        let now_ms = self.time.ms;
         let job = self.jobs.get_mut(id).unwrap();
         job.started = Some(ts);
         job.log = Some(log);
@@ -883,7 +891,7 @@ impl Engine {
             started: ts,
             resident: 0,
             peak: 0,
-            stop: None,
+            stop: stop.map(|reason| Stop::resumed(reason, now_ms)),
             adopted: true,
             oom_kills: 0,
             limit_ooms: 0,
