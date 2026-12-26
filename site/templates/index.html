@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block page_id %}{{ section.extra.id }}{% endblock %}
+{% block main %}
+{%- set home = load_data(path="data/home.json") %}
+<h1>{{ home.hero.title | markdown(inline=true) | safe }}</h1>
+{{ home.hero.lede | markdown | safe }}
+{{ home.hero.motto | markdown | safe }}
+<pre><code>{{ home.hero.command }}</code></pre>
+{% for part in home.sections %}
+<section id="{{ part.id }}">
+<h2>{{ part.title | markdown(inline=true) | safe }}</h2>
+{{ part.body | markdown | safe }}
+{% for item in part.items %}
+<h3>{% if item.link %}<a href="{{ item.link }}">{{ item.title | markdown(inline=true) | safe }}</a>{% else %}{{ item.title | markdown(inline=true) | safe }}{% endif %}</h3>
+{{ item.body | markdown | safe }}
+{% endfor %}
+{% for command in part.commands %}<pre><code>{{ command }}</code></pre>
+{% endfor %}
+{% for figure in part.captures %}{{ figure | safe }}
+{% endfor %}
+</section>
+{% endfor %}
+{% if home.faq %}
+<section id="questions">
+<h2>Questions</h2>
+{% for faq in home.faq %}
+<h3>{{ faq.question | markdown(inline=true) | safe }}</h3>
+{{ faq.answer | markdown | safe }}
+{% endfor %}
+</section>
+{% endif %}
+{% endblock %}

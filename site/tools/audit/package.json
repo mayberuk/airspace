@@ -1,0 +1,11 @@
+{
+  "name": "airspace-site-audit",
+  "private": true,
+  "engines": {
+    "node": ">=22.19"
+  },
+  "dependencies": {
+    "lighthouse": "13.9.1",
+    "puppeteer-core": "26.3.0"
+  }
+}

@@ -1,0 +1,17 @@
+version = 1
+
+[defaults]
+threads = 1
+timeout = "4m30s"
+
+[resources.preview-ports]
+ports = 4
+
+[steps.e2e]
+run = "for spec in {units}; do sh \"$spec\" || exit 1; done"
+units = ["specs/*.sh"]
+uses = ["preview-ports"]
+shards = 2
+
+[gates]
+e2e = ["e2e"]

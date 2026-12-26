@@ -1,0 +1,38 @@
+[[capture]]
+id = "guard"
+kind = "terminal"
+file = "captures/guard"
+caption = "Demo data. Look for the unit that failed beside another shard and then passed when run alone."
+alt = "Terminal output of the orders-api check gate. checks/unit/invoice-numbers.sh fails in parallel, passes alone and becomes a serial proposal; the gate passes with 2 of 2 steps."
+
+[[capture]]
+id = "status"
+kind = "terminal"
+file = "captures/status"
+caption = "Demo data. Look at the queued line, which names the waiting shard and the resource it needs."
+alt = "Output of aspc status on a 32-thread host named workstation: 3 shards running, 4 threads held for video-call, 20 threads idle, and 1 orders-api integration shard waiting for the database."
+
+[[capture]]
+id = "why"
+kind = "terminal"
+file = "captures/why"
+caption = "Demo data. Each wait record says when the gate waited and names the database as the reason."
+alt = "Output of aspc why for the orders-api gate: 1 wait record naming the database resource, with queue position, busy threads and available memory."
+
+[[capture]]
+id = "now"
+kind = "image"
+file = "img/now.webp"
+width = 2560
+height = 1600
+caption = "Demo data. Look at the waiting row, where one shard waits for the database while two gates run."
+alt = "The dashboard's Now page: the orders-api and storefront gates running, one orders-api shard waiting for the database, 19 of 32 threads free and 4 held for video-call."
+
+[[capture]]
+id = "now-phone"
+kind = "image"
+file = "img/now-phone.webp"
+width = 780
+height = 1688
+caption = "Demo data. Look at how the Now page fits its running work onto a phone screen."
+alt = "The dashboard's Now page at phone width: the orders-api and storefront gates running, one orders-api shard waiting for the database, 19 of 32 threads free and 4 held for video-call."

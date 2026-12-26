@@ -1,0 +1,23 @@
+{%- set site = load_data(path="data/site.json") -%}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+{% include "head.html" %}
+</head>
+<body data-page="{% block page_id %}{% endblock %}">
+<a href="#main">Skip to content</a>
+<header>
+<nav aria-label="Main">
+<ul>
+{% for item in site.pages %}<li><a href="{{ item.url }}">{{ item.nav }}</a></li>
+{% endfor %}</ul>
+</nav>
+</header>
+<main id="main">
+{% block main %}{% endblock %}
+</main>
+<footer>
+<p><a href="{{ config.extra.repo }}">Source code</a>, under the <a href="https://www.gnu.org/licenses/agpl-3.0.html">GNU Affero General Public License</a>.</p>
+</footer>
+</body>
+</html>

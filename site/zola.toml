@@ -1,0 +1,17 @@
+base_url = "https://mayberuk.github.io/airspace/"
+title = "airspace"
+default_language = "en"
+compile_sass = false
+build_search_index = false
+generate_feeds = false
+generate_robots_txt = false
+# Rendered documents hold literal double braces, which Zola would otherwise run as templates.
+skip_content_templating = ["**/*.md"]
+
+[markdown.highlighting]
+style = "class"
+light_theme = "github-light"
+dark_theme = "github-dark"
+
+[extra]
+repo = "https://github.com/mayberuk/airspace"

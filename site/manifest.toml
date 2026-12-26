@@ -1,0 +1,107 @@
+[[page]]
+id = "home"
+path = "/"
+source = "data/home.toml"
+group = "home"
+nav = "Home"
+title = "airspace: run parallel coding agents on one Linux machine"
+description = "airspace runs the builds and tests of Claude Code, Codex and other agents on your machine's idle cores, and says why anything waits."
+
+[[page]]
+id = "get-started"
+path = "/get-started/"
+source = "content/get-started.md"
+group = "start"
+nav = "Get started"
+title = "Install airspace on Linux and run a first job"
+description = "Install airspace on Linux with its systemd user services, run your first build or test job and read what the scheduler is doing."
+
+[[page]]
+id = "how-it-works"
+path = "/how-it-works/"
+source = "content/how-it-works.md"
+group = "learn"
+nav = "How it works"
+title = "How airspace schedules builds and tests"
+description = "How airspace schedules parallel builds and tests: shards, measured idle cores, memory estimates and a recorded reason for each wait."
+
+[[page]]
+id = "agents"
+path = "/agents/"
+source = "content/agents.md"
+group = "use"
+nav = "Agents"
+title = "Use airspace with Claude Code, Codex and MCP clients"
+description = "Run the builds and tests of Claude Code, Codex and Model Context Protocol (MCP) clients through one scheduler on a Linux machine."
+
+[[page]]
+id = "gates"
+path = "/gates/"
+source = "content/gates.md"
+group = "use"
+nav = "Test gates"
+title = "Split a slow test suite into shards with airspace.toml"
+description = "Split a slow test suite into parallel shards with airspace.toml, and keep the tests that cannot run together in a serial lane."
+
+[[page]]
+id = "memory"
+path = "/memory/"
+source = "content/memory.md"
+group = "use"
+nav = "Memory"
+title = "Memory limits for parallel builds and tests"
+description = "Set memory limits for parallel builds and tests on Linux: estimates from past runs, sizes per job, and record-only or enforce mode."
+
+[[page]]
+id = "troubleshooting"
+path = "/troubleshooting/"
+source = "content/troubleshooting.md"
+group = "use"
+nav = "Troubleshooting"
+title = "Fix slow machines, killed jobs and load-only test failures"
+description = "Find out why a build waits, why a job was killed or why tests fail only under load, and what to do about each on a Linux machine."
+
+[[page]]
+id = "compare"
+path = "/compare/"
+source = "content/compare.md"
+group = "learn"
+nav = "Compare"
+title = "airspace compared with other queues and test runners"
+description = "Compare airspace with job queues, build tools and test runners for scheduling parallel builds and tests on one Linux machine."
+
+[[page]]
+id = "reference"
+path = "/reference/"
+source = "content/reference.md"
+group = "reference"
+nav = "Reference"
+title = "airspace reference"
+description = "Reference pages for airspace: commands, exit codes, airspace.toml, every machine.toml setting and how to open the dashboard."
+
+[[page]]
+id = "contract"
+path = "/reference/contract/"
+source = "repo:docs/contract.md"
+group = "reference"
+nav = "Commands and files"
+title = "Commands, exit codes and airspace.toml reference"
+description = "Every airspace command, exit code and airspace.toml key, with the socket protocol, state folder, wait reasons and install layout."
+
+[[page]]
+id = "machine-config"
+path = "/reference/machine-config/"
+source = "repo:docs/machine-config.md"
+group = "reference"
+nav = "Machine settings"
+title = "machine.toml reference: every setting and its default"
+description = "Every key in machine.toml with its default: cores, memory, pressure, queue, profiles, dashboard, test gates and command routing."
+
+[[page]]
+id = "dashboard"
+path = "/reference/dashboard/"
+source = "repo:docs/dashboard/README.md"
+group = "reference"
+nav = "Dashboard"
+title = "Open the airspace dashboard from another device"
+description = "Open the airspace web dashboard on the same machine, or from another device over Tailscale, an SSH tunnel or your local network."

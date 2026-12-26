@@ -1,0 +1,19 @@
+aspc: g-20261226T184552-0001 started
+aspc: gate g-20261226T184552-0001 typecheck 1/1 running
+aspc: g-20261226T184552-0001 started
+aspc: gate g-20261226T184552-0001 unit 1/2 running
+aspc: g-20261226T184552-0001 started
+aspc: gate g-20261226T184552-0001 unit 2/2 running
+aspc: gate g-20261226T184552-0001 unit 2/2 failed 40ms
+aspc: gate g-20261226T184552-0001 typecheck 1/1 passed 2.013s
+aspc: gate g-20261226T184552-0001 unit 1/2 passed 6.024s
+aspc: gate g-20261226T184552-0001 unit 2/2 queued
+aspc: g-20261226T184552-0001 started
+aspc: gate g-20261226T184552-0001 unit 2/2 running
+aspc: gate g-20261226T184552-0001 unit 2/2 passed 4.073s
+aspc: gate g-20261226T184552-0001 1 serial proposal(s) written to /tmp/airspace-demo.YYeYZFfx/repos/orders-api/airspace.serial.toml
+aspc: gate g-20261226T184552-0001 guard checks/unit/invoice-numbers.sh alone → passed (serial proposal)
+=== airspace unit shard 2/2 (1 units) ===
+invoice numbers: expecting an unused sequence
+invoice numbers: another shard is using the sequence
+aspc: gate g-20261226T184552-0001 passed — 2/2 steps passed in 10.393s

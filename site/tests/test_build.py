@@ -1,0 +1,244 @@
+"""build.sh and zola.sh, run as child processes.
+
+`WholeSite` builds the real tree with the pinned Zola, so its first run downloads it.
+"""
+
+import html.parser
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import tomllib
+import unittest
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+BUILD = REPO / "site" / "build.sh"
+ZOLA = REPO / "site" / "tools" / "zola.sh"
+BASE = "https://preview.test/airspace/"
+OVERRIDES = ("ZOLA", "AIRSPACE_SITE_URL", "AIRSPACE_SITE_CACHE", "AIRSPACE_SITE_ZOLA_URL")
+
+
+def run(*command, env=None, path_first=None):
+    environment = {k: v for k, v in os.environ.items() if k not in OVERRIDES}
+    environment.update(env or {})
+    if path_first:
+        environment["PATH"] = f"{path_first}{os.pathsep}{environment['PATH']}"
+    return subprocess.run(
+        ["sh", *map(str, command)], capture_output=True, text=True, env=environment, timeout=120
+    )
+
+
+def temporary(case):
+    folder = tempfile.TemporaryDirectory()
+    case.addCleanup(folder.cleanup)
+    return pathlib.Path(folder.name).resolve()
+
+
+def script(path, body):
+    path.write_text(f"#!/bin/sh\n{body}\n")
+    path.chmod(0o755)
+    return path
+
+
+class Refusals(unittest.TestCase):
+    def test_usage(self):
+        result = run(BUILD)
+        self.assertEqual(
+            (result.returncode, result.stderr), (2, "usage: sh site/build.sh OUT_DIR\n")
+        )
+
+    def test_foreign_folder_is_left_alone(self):
+        out = temporary(self)
+        (out / "keep.txt").write_text("mine")
+        result = run(BUILD, out)
+        self.assertEqual(
+            (result.returncode, result.stderr),
+            (2, f"site: OUT_DIR is not empty and was not built by this script: {out}\n"),
+        )
+        self.assertEqual([p.name for p in out.iterdir()], ["keep.txt"])
+        self.assertEqual((out / "keep.txt").read_text(), "mine")
+
+    def test_repository_and_its_parents_are_refused(self):
+        for out in (REPO, REPO.parent, pathlib.Path("/"), REPO / "site" / ".."):
+            with self.subTest(out=out):
+                result = run(BUILD, out)
+                self.assertEqual(
+                    (result.returncode, result.stderr),
+                    (2, f"site: OUT_DIR is the repository root or above it: {out}\n"),
+                )
+
+    def test_a_file_is_refused(self):
+        out = temporary(self) / "file"
+        out.write_text("mine")
+        result = run(BUILD, out)
+        self.assertEqual(
+            (result.returncode, result.stderr), (2, f"site: OUT_DIR is not a folder: {out}\n")
+        )
+        self.assertEqual(out.read_text(), "mine")
+
+
+class PinnedZola(unittest.TestCase):
+    def test_wrong_digest_keeps_nothing(self):
+        folder = temporary(self)
+        archive = folder / "bad.tar.gz"
+        archive.write_bytes(b"not zola")
+        cache = folder / "cache"
+        result = run(
+            ZOLA,
+            env={
+                "AIRSPACE_SITE_CACHE": str(cache),
+                "AIRSPACE_SITE_ZOLA_URL": archive.as_uri(),
+            },
+        )
+        machine = os.uname().machine
+        self.assertEqual(
+            (result.returncode, result.stderr, result.stdout),
+            (
+                1,
+                f"site: checksum mismatch for zola-v0.23.6-{machine}-unknown-linux-gnu.tar.gz\n",
+                "",
+            ),
+        )
+        self.assertFalse(cache.exists())
+
+    def test_failed_download_keeps_nothing(self):
+        folder = temporary(self)
+        url = (folder / "absent.tar.gz").as_uri()
+        cache = folder / "cache"
+        result = run(
+            ZOLA, env={"AIRSPACE_SITE_CACHE": str(cache), "AIRSPACE_SITE_ZOLA_URL": url}
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.splitlines()[-1], f"site: cannot download {url}")
+        self.assertFalse(cache.exists())
+
+    def test_other_systems_are_refused(self):
+        folder = temporary(self)
+        script(folder / "uname", 'case $1 in -s) echo Darwin ;; -m) echo arm64 ;; esac')
+        result = run(ZOLA, env={"AIRSPACE_SITE_CACHE": str(folder / "c")}, path_first=folder)
+        self.assertEqual(
+            (result.returncode, result.stderr),
+            (2, "site: no pinned Zola for Darwin arm64; set ZOLA to a 0.23.6 binary\n"),
+        )
+
+    def test_local_binary_needs_the_pinned_version(self):
+        folder = temporary(self)
+        right = script(folder / "right", "echo 'zola 0.23.6'")
+        result = run(ZOLA, env={"ZOLA": str(right)})
+        self.assertEqual((result.returncode, result.stdout), (0, f"{right}\n"))
+        wrong = script(folder / "wrong", "echo 'zola 0.23.60'")
+        result = run(ZOLA, env={"ZOLA": str(wrong)})
+        self.assertEqual(
+            (result.returncode, result.stdout, result.stderr),
+            (2, "", f"site: ZOLA is not a 0.23.6 binary: {wrong}\n"),
+        )
+
+
+class Links(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.body_page = None
+        self.text = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "body":
+            self.body_page = dict(attrs).get("data-page")
+
+    def handle_data(self, data):
+        self.text.append(data)
+
+
+class WholeSite(unittest.TestCase):
+    """A copy of the real tree, with a line added to a document and a token added to a page."""
+
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        repo = pathlib.Path(folder.name).resolve() / "repo"
+        for part in ("site", "docs", "crates/airspace-web/assets/fonts", "packaging/icons"):
+            shutil.copytree(
+                REPO / part, repo / part, ignore=shutil.ignore_patterns("node_modules")
+            )
+        with (repo / "docs/contract.md").open("a") as document:
+            document.write("\nAdded line {{ units }} {% raw %} {# note #}.\n")
+        with (repo / "site/content/get-started.md").open("a") as source:
+            source.write("\n@cmd(run-mem)\n")
+        cls.out = repo.parent / "out"
+        cls.out.mkdir()
+        cls.manifest = tomllib.loads((repo / "site/manifest.toml").read_text())["page"]
+        env = {
+            "AIRSPACE_SITE_URL": BASE.rstrip("/"),
+            "AIRSPACE_SITE_CACHE": os.environ.get(
+                "AIRSPACE_SITE_CACHE", str(REPO / "target/site-cache")
+            ),
+        }
+        if "ZOLA" in os.environ:
+            env["ZOLA"] = os.environ["ZOLA"]
+        cls.results = [run(repo / "site/build.sh", cls.out, env=env) for _ in range(2)]
+
+    def setUp(self):
+        for result in self.results:
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def parse(self, name):
+        parser = Links()
+        parser.feed((self.out / name).read_text(encoding="utf-8"))
+        return parser
+
+    def test_every_manifest_entry_has_a_page_and_a_copy(self):
+        for entry in self.manifest:
+            with self.subTest(entry["id"]):
+                folder = entry["path"].strip("/")
+                self.assertEqual(
+                    self.parse(pathlib.Path(folder, "index.html")).body_page, entry["id"]
+                )
+                copy = (self.out / folder / "index.md").read_text()
+                self.assertTrue(copy.startswith(f"# {entry['title']}\n\n> "))
+        for name in ("sitemap.xml", "404.html", "llms.txt", "llms-full.txt", ".airspace-site"):
+            self.assertTrue((self.out / name).is_file(), name)
+        self.assertFalse((self.out / "robots.txt").exists())
+
+    def test_document_changes_and_braces_come_through(self):
+        line = "Added line {{ units }} {% raw %} {# note #}."
+        self.assertIn(line, "".join(self.parse("reference/contract/index.html").text))
+        self.assertIn(line, (self.out / "reference/contract/index.md").read_text())
+
+    def test_command_reaches_page_and_copy(self):
+        command = "aspc run --mem 8GiB -- cargo build"
+        self.assertIn(command, "".join(self.parse("get-started/index.html").text))
+        self.assertIn(f"```sh\n{command}\n```", (self.out / "get-started/index.md").read_text())
+
+    def test_preview_url_replaces_the_public_one(self):
+        self.assertIn(f"<loc>{BASE}</loc>", (self.out / "sitemap.xml").read_text())
+        self.assertIn(f"({BASE}index.md)", (self.out / "llms.txt").read_text())
+
+    def test_structured_data(self):
+        def data(name):
+            text = (self.out / name).read_text()
+            return [
+                json.loads(part.split("</script>")[0])
+                for part in text.split('<script type="application/ld+json">')[1:]
+            ]
+
+        application, questions = data("index.html")
+        self.assertEqual(application["@type"], "SoftwareApplication")
+        self.assertEqual(application["operatingSystem"], "Linux")
+        self.assertEqual(application["applicationCategory"], "DeveloperApplication")
+        self.assertEqual(application["offers"]["price"], "0")
+        self.assertEqual(questions["@type"], "FAQPage")
+        visible = " ".join("".join(self.parse("index.html").text).split())
+        for entry in questions["mainEntity"]:
+            self.assertIn(entry["name"], visible)
+            self.assertIn(" ".join(entry["acceptedAnswer"]["text"].split()), visible)
+        (crumbs,) = data("reference/contract/index.html")
+        self.assertEqual(
+            [(c["position"], c["item"]) for c in crumbs["itemListElement"]],
+            [(1, BASE), (2, f"{BASE}reference/"), (3, f"{BASE}reference/contract/")],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

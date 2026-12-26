@@ -1,0 +1,23 @@
+[hero]
+title = "Run agent builds and tests on your machine's idle cores"
+lede = "airspace is a standalone, unprivileged Linux scheduler. It runs builds and tests as graphs of shards on the host's measured idle capacity, and records each wait with its reason."
+motto = "Nothing waits while a core sits idle."
+command = "status"
+
+[[section]]
+id = "see-why"
+title = "See what is running and why something waits"
+body = "Ask for the host, the active profile and the queue, or why one entry is waiting."
+commands = ["status", "queue", "why"]
+
+[[faq]]
+question = "Does airspace need a daemon?"
+answer = "The daemon, `airspaced`, does the scheduling. Without it, a gate still runs inside `aspc` with advisory enforcement, and a single run starts directly and unmanaged, with a one-line note."
+
+[[faq]]
+question = "Which systems does airspace run on?"
+answer = "Linux. It runs as two systemd user units and needs systemd 254 or later."
+
+[[faq]]
+question = "Does airspace send anything over the network?"
+answer = "The command-line client talks to the daemon over a Unix socket that only your user can use. The dashboard listens on `127.0.0.1` by default, and access from your local network is off until you set it."
