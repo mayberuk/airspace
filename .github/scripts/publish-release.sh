@@ -33,6 +33,21 @@ enabled=$(gh api 'repos/{owner}/{repo}/immutable-releases' --jq .enabled) || ena
 [ "$enabled" = true ] ||
   die 'immutable releases are not confirmed as on; as a repository admin, run sh .github/scripts/apply-settings.sh --apply immutable'
 
+# Publishing has no commit precondition, so only a ruleset can hold the tag still until the release
+# locks it. One with an exclusion or a bypass actor does not count, and neither does an unreadable one.
+locks="select(.target == \"tag\" and .enforcement == \"active\" and .bypass_actors == []
+  and .conditions.ref_name.exclude == []
+  and (.conditions.ref_name.include | any(. == \"~ALL\" or . == \"refs/tags/v*\" or . == \"refs/tags/$tag\")))
+  | .rules[].type"
+rulesets=$(gh api --paginate 'repos/{owner}/{repo}/rulesets?targets=tag&per_page=100' --jq '.[].id') ||
+  rulesets=
+locked=$(for ruleset in $rulesets; do
+  rules=$(gh api "repos/{owner}/{repo}/rulesets/$ruleset" --jq "$locks") || continue
+  printf '%s\n' "$rules"
+done)
+{ printf '%s\n' "$locked" | grep -qx update && printf '%s\n' "$locked" | grep -qx deletion; } ||
+  die "tag $tag is not confirmed as locked against moving and deleting; as a repository admin, run sh .github/scripts/apply-settings.sh --apply tags"
+
 # A rerun of CI can replace the draft under the same tag, so every later step names the id read here.
 # Only the list shows drafts: releases/tags/TAG finds published releases alone.
 releases='repos/{owner}/{repo}/releases'
@@ -44,11 +59,19 @@ header=$(printf '%s\n' "$draft" | grep '^release ') || die "there is no release 
 case $header in
   *'
 '*) die "$tag has more than one release; delete the extra drafts by hand" ;;
-  *' true '*) ;;
-  *) die "$tag is not a draft" ;;
 esac
 id=${header#release }
 id=${id%% *}
+published=no
+case ${header#"release $id "} in
+  'true '*) ;;
+  'false true '*)
+    [ "$apply" = no ] || die "$tag is not a draft; to check the published release, run this without --apply"
+    published=yes
+    ;;
+  'false false '*) die "$tag is not a draft, and it is public but not immutable; follow docs/releasing.md" ;;
+  *) die "$tag is not a draft" ;;
+esac
 assets=$(printf '%s\n' "$draft" | sed -n '/^asset /p' | LC_ALL=C sort -k4)
 
 # GitHub itself records the pushed commit on the run, and neither moving the tag nor editing the
@@ -61,8 +84,10 @@ case $run in
   *) die "the newest release run of $tag has not succeeded" ;;
 esac
 
-named=$(gh api "repos/{owner}/{repo}/commits/refs/tags/$tag" --jq .sha) ||
-  die "the commit of tag $tag could not be read"
+tag_commit() {
+  gh api "repos/{owner}/{repo}/commits/refs/tags/$tag" --jq .sha
+}
+named=$(tag_commit) || die "the commit of tag $tag could not be read"
 [ "$named" = "$built" ] || die "tag $tag names $named, but CI built $built"
 
 bootstrap=$(git ls-tree --name-only "$built" packaging/make-bootstrap.sh) ||
@@ -89,30 +114,57 @@ done)
 (cd "$tmp/files" && sha256sum --check --strict --quiet SHA256SUMS) ||
   die "a file of $tag does not match SHA256SUMS"
 
-echo "publish-release: $tag is a draft of $built, and its files match SHA256SUMS"
+what="a draft of"
+[ "$published" = no ] || what="published and immutable from"
+sums=$(sha256sum <"$tmp/files/SHA256SUMS" | cut -c1-64)
+echo "publish-release: $tag is $what $built, and its files match SHA256SUMS (sha256:$sums)"
+[ "$published" = no ] || exit 0
 if [ "$apply" = no ]; then
   echo "publish-release: would run: gh api -X PATCH $releases/$id -F draft=false -f tag_name=$tag"
   exit 0
 fi
 
-# GitHub may apply a change whose answer was lost, so the release read back decides. A 404 is the
-# exception: that release is gone, so nothing was published.
+named=$(tag_commit) || die "the commit of tag $tag could not be read"
+[ "$named" = "$built" ] || die "tag $tag now names $named, but CI built $built; nothing was published"
+
+# GitHub may apply a change whose answer was lost, so the release read back decides.
+refused=no
 if ! gh api -X PATCH "$releases/$id" -F draft=false -f "tag_name=$tag" >/dev/null 2>"$tmp/patch"; then
   cat "$tmp/patch" >&2
-  ! grep -q 'HTTP 404' "$tmp/patch" ||
-    die "the checked draft of $tag is gone, so nothing was published; run this again"
+  ! grep -q 'HTTP 404' "$tmp/patch" || refused=yes
 fi
-state=$(gh api "$releases/$id" --jq "$lines") || state=unreadable
+if ! state=$(gh api "$releases/$id" --jq "$lines" 2>"$tmp/readback"); then
+  cat "$tmp/readback" >&2
+  state=unreadable
+  ! grep -q 'HTTP 404' "$tmp/readback" || state=gone
+fi
+# GitHub answers 404 both for a release that is gone and for a token that may not publish it.
+if [ "$refused" = yes ]; then
+  workflow='the gh token lacks the workflow permission, which GitHub needs when the commit changes workflow files'
+  case $state in
+    "release $id true "*)
+      die "GitHub answered 404 to publishing, but the checked draft of $tag is still there, so nothing was published; probably $workflow: run gh auth refresh -s workflow, then publish again"
+      ;;
+    gone) die "the checked draft of $tag is gone, so nothing was published; run this again" ;;
+    unreadable)
+      die "GitHub answered 404 to publishing $tag, and the release could not be read back: either the draft was deleted or replaced, or $workflow; see gh release view $tag"
+      ;;
+  esac
+fi
 now=$(printf '%s\n' "$state" | sed -n '/^asset /p' | LC_ALL=C sort -k4)
 case $(printf '%s\n' "$state" | sed -n 1p) in
   "release $id false true $tag")
     [ "$now" = "$assets" ] ||
       die "$tag is public, but its files are not the ones checked; withdraw it as docs/releasing.md says"
+    named=$(tag_commit) ||
+      die "$tag is published and immutable, but its tag could not be read back; check it with sh .github/scripts/publish-release.sh $tag"
+    [ "$named" = "$built" ] ||
+      die "$tag is public, but its tag names $named and CI built $built; withdraw it as docs/releasing.md says"
     echo "publish-release: $tag is published and immutable"
     ;;
   "release $id false false "*)
     die "$tag is public but not immutable; run gh release edit $tag --draft=true, then turn on immutable releases and publish again"
     ;;
   "release $id true "*) die "$tag is still a draft; publish again" ;;
-  *) die "$tag may be public; run gh release view $tag --json isDraft,isImmutable, then follow docs/releasing.md" ;;
+  *) die "$tag may be public; check it with sh .github/scripts/publish-release.sh $tag, then follow docs/releasing.md" ;;
 esac

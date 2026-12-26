@@ -52,7 +52,9 @@ A pull request that changes the workflow, `.github/scripts/release.sh`, `.config
 
 Publishing cannot be undone, so it is the maintainer's own decision: no agent ever runs this script
 with `--apply`. It needs `gh` signed in as a repository admin, because only an admin can read the
-immutable releases setting. Without `--apply` it makes every check and prints its plan:
+immutable releases setting and who may bypass a tag ruleset. A release whose commit changes files
+under `.github/workflows/` also needs the `workflow` scope (`gh auth refresh -s workflow`). Without
+`--apply` it makes every check and prints its plan:
 
 ```sh
 git fetch --tags origin
@@ -60,11 +62,14 @@ sh .github/scripts/publish-release.sh vX.Y.Z
 sh .github/scripts/publish-release.sh --apply vX.Y.Z
 ```
 
-It publishes nothing unless immutable releases are on, the release is still a draft, the tag names
-the commit that CI built, and the draft, downloaded again, holds exactly the expected files and
-matches `SHA256SUMS`. It publishes that one release by its id, so a draft that replaced it in the
-meantime stays unpublished. Afterwards it checks that the release is public, immutable and holds the
-files it checked.
+It publishes nothing unless immutable releases are on, an active tag ruleset with no exclusions or
+bypass actors forbids updating and deleting the tag, the release is still a draft, the tag names the
+commit that CI built, and the draft, downloaded again, holds exactly the expected files and matches
+`SHA256SUMS`. It reads the tag again just before publishing. It publishes that one release by its id,
+so a draft that replaced it in the meantime stays unpublished. Afterwards it checks that the release
+is public and immutable, holds the files it checked, and that the tag still names the same commit.
+
+On a published release, a run without `--apply` makes the same checks and changes nothing.
 
 ## v0.1.0
 
@@ -130,12 +135,23 @@ Nothing is public yet.
 
 ## When publishing fails
 
-A refusal before publishing names the check that failed, and changes nothing. "nothing was
-published" means the checked draft was deleted or replaced: run the script again. After publishing:
+A refusal before publishing names the check that failed, and changes nothing.
+
+- "is gone, so nothing was published": the checked draft was deleted or replaced. Run the script
+  again.
+- "lacks the workflow permission": run `gh auth refresh -s workflow`, then publish again.
+
+After publishing:
 
 - "is still a draft": GitHub refused or did not answer. Publish again.
 - "is public but not immutable": run `gh release edit TAG --draft=true` at once. Then turn on immutable
   releases as in [Before the first release](#before-the-first-release), and publish again.
-- "its files are not the ones checked": [withdraw it](#withdraw-a-release) and cut a new version.
-- "may be public": see what `gh release view TAG --json isDraft,isImmutable` says. If only
-  `isImmutable` is true, the release is good. Otherwise it is one of the two cases above.
+- "its files are not the ones checked", or "its tag names": [withdraw it](#withdraw-a-release) and
+  cut a new version.
+- "may be public", or "its tag could not be read back": run the script again without `--apply`.
+  - "is published and immutable": the release is good if the `SHA256SUMS` digest it prints is the one
+    the publishing run printed. If not, [withdraw it](#withdraw-a-release).
+  - "is a draft": publish again.
+  - "public but not immutable": run `gh release edit TAG --draft=true`, as above.
+  - Any other refusal after the release is public: [withdraw it](#withdraw-a-release). A read that
+    failed is not such a refusal, so run it again.
