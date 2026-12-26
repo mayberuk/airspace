@@ -64,29 +64,115 @@ cat >"$work/stubs/objdump" <<'STUB'
 cat "$STUB_SYMBOLS/${2##*/}"
 STUB
 
-# Holds one release in $STUB_GH: draft (true or false), immutable, assets/ and the repository remote;
-# and the repository's setting in enabled and its newest release run in run.
+# Holds one release in $STUB_GH: draft (true or false), immutable, assets/, its id if not 101, and the
+# repository remote; and the repository's setting in enabled and its newest release run in run.
 cat >"$work/stubs/gh" <<'STUB'
 #!/bin/sh
 cd "$STUB_GH" || exit 99
+current() { cat id 2>/dev/null || echo 101; }
+missing() {
+  echo '{"message":"Not Found","status":"404"}'
+  echo 'gh: Not Found (HTTP 404)' >&2
+  exit 1
+}
+broken() {
+  echo "HTTP 502: Bad Gateway" >&2
+  exit 1
+}
+# A CI rerun deletes the draft and makes another under the same tag.
+replace() {
+  echo 102 >id
+  echo 'unchecked bytes' >assets/install.sh
+}
+release() {
+  number=0
+  for file in assets/* assets/.[!.]*; do
+    [ -f "$file" ] || continue
+    number=$((number + 1))
+    echo "$(current)$number sha256:$(sha256sum <"$file" | cut -c1-64) ${file#assets/}"
+  done | jq -Rn --argjson id "$(current)" --argjson draft "$(cat draft)" \
+    --argjson immutable "$(cat immutable)" '
+    {id: $id, tag_name: "v1.2.3", draft: $draft, immutable: $immutable,
+     assets: [inputs | split(" ") | {id: (.[0] | tonumber), digest: .[1], name: .[2]}]}'
+}
+publish() {
+  [ ! -e replaces.publish ] || replace
+  [ ! -e swaps.publish ] || echo 'unchecked bytes' >assets/install.sh
+  [ ! -e fails.publish ] || broken
+}
+published() {
+  echo false >draft
+  [ -e mutable ] || echo true >immutable
+  [ ! -e unanswered.publish ] || broken
+}
 if [ "$1" = api ]; then
-  echo "$*" >>calls
-  [ "$#" -eq 4 ] && [ "$3" = --jq ] || exit 99
-  case "$2 $4" in
-    'repos/{owner}/{repo}/commits/refs/tags/'*' .sha')
-      git -C remote rev-parse --verify --quiet "refs/${2#*/commits/refs/}^{commit}" && exit
+  shift
+  method=GET path= program= fields= accept=
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --paginate) ;;
+      -X) shift; method=$1 ;;
+      -H) shift; accept=$1 ;;
+      -F | -f) shift; fields="$fields $1" ;;
+      --jq) shift; program=$1 ;;
+      *) [ -z "$path" ] || exit 99; path=$1 ;;
+    esac
+    shift
+  done
+  case $path in
+    'repos/{owner}/{repo}/releases'*) echo "api $method $path$fields" >>calls ;;
+    *) echo "api $path --jq $program" >>calls ;;
+  esac
+  case "$method $path" in
+    'GET repos/{owner}/{repo}/commits/refs/tags/'*)
+      [ "$program" = .sha ] || exit 99
+      git -C remote rev-parse --verify --quiet "refs/${path#*/commits/refs/}^{commit}" && exit
       echo 'gh: No commit found (HTTP 422)' >&2
       exit 1 ;;
-    'repos/{owner}/{repo}/immutable-releases .enabled') answer=enabled ;;
-    'repos/{owner}/{repo}/actions/workflows/release.yml/runs?event=push&branch=v1.2.3&per_page=1 '*) answer=run ;;
+    'GET repos/{owner}/{repo}/immutable-releases') answer=enabled ;;
+    'GET repos/{owner}/{repo}/actions/workflows/release.yml/runs?event=push&branch=v1.2.3&per_page=1') answer=run ;;
+    'GET repos/{owner}/{repo}/releases?per_page=100')
+      [ ! -e fails.list ] || broken
+      if [ ! -e draft ]; then
+        echo '[]'
+      elif [ -e second ]; then
+        release | jq -s '. + .'
+      else
+        release | jq -s .
+      fi | jq -r "$program"
+      exit ;;
+    'GET repos/{owner}/{repo}/releases/assets/'*)
+      [ "$accept" = 'Accept: application/octet-stream' ] || exit 99
+      [ ! -e replaces.download ] || replace
+      [ ! -e fails.asset ] || broken
+      asset=${path##*/}
+      wanted=${asset#"$(current)"}
+      [ "$wanted" != "$asset" ] || missing
+      number=0
+      for file in assets/* assets/.[!.]*; do
+        [ -f "$file" ] || continue
+        number=$((number + 1))
+        [ "$number" = "$wanted" ] || continue
+        if [ -e cuts.asset ]; then head -c 3 "$file"; else cat "$file"; fi
+        exit
+      done
+      missing ;;
+    'GET repos/{owner}/{repo}/releases/'*)
+      [ ! -e fails.readback ] || broken
+      [ -e draft ] && [ "${path##*/}" = "$(current)" ] || missing
+      release | jq -r "$program"
+      exit ;;
+    'PATCH repos/{owner}/{repo}/releases/'*)
+      [ "$fields" = ' draft=false tag_name=v1.2.3' ] || exit 99
+      publish
+      [ "${path##*/}" = "$(current)" ] || missing
+      published
+      release | jq -r "${program:-.}"
+      exit ;;
     *) exit 99 ;;
   esac
-  if [ ! -e "$answer" ]; then
-    echo '{"message":"Not Found","status":"404"}'
-    echo 'gh: Not Found (HTTP 404)' >&2
-    exit 1
-  fi
-  jq -r "$4" "$answer"
+  [ -e "$answer" ] || missing
+  jq -r "$program" "$answer"
   exit
 fi
 [ "$1" = release ] || exit 99
@@ -144,21 +230,6 @@ case $verb in
       esac
       shift
     done ;;
-  edit)
-    [ "$*" = --draft=false ] || exit 99
-    echo false >draft
-    [ -e mutable ] || echo true >immutable
-    if [ -e unanswered.edit ]; then
-      echo "HTTP 502: Bad Gateway" >&2
-      exit 1
-    fi ;;
-  download)
-    [ "$#" -eq 2 ] && [ "$1" = --dir ] || exit 99
-    cp assets/* assets/.[!.]* "$2" 2>/dev/null || : ;;
-  delete)
-    [ "$*" = --yes ] || exit 99
-    mv draft deleted-draft
-    mv assets deleted-assets ;;
   *) exit 99 ;;
 esac
 STUB
@@ -776,14 +847,12 @@ expect 'draft a prerelease: the unreleased notes' '- Not out yet.' "$(cat "$here
 fresh_assets 1.2.3
 existing_release true false
 run draft v1.2.3 "$commit" "$here/assets"
-accepted 'draft over a leftover draft'
-expect 'draft over a leftover draft: replaces it' "$tag_call
-view v1.2.3 $look
-delete v1.2.3 --yes
-$create_call
-view v1.2.3 assets" "$(calls gh/calls)"
-diff -r "$here/assets" "$here/gh/assets" >&2 ||
-  fail 'draft over a leftover draft: old files stay'
+refused 'draft over a leftover draft' \
+  'v1.2.3 already has a draft release; delete it with gh release delete v1.2.3, then rerun this run'
+expect 'draft over a leftover draft: only looks' "$tag_call
+view v1.2.3 $look" "$(calls gh/calls)"
+expect 'draft over a leftover draft: leaves it' 'true old' \
+  "$(cat "$here/gh/draft" "$here/gh/assets/old.tar.gz" | paste -sd ' ' -)"
 
 for immutable in true false; do
   fresh_assets 1.2.3
@@ -848,15 +917,6 @@ fresh_assets 1.2.3
 : >"$here/gh/fails.create"
 run draft v1.2.3 "$commit" "$here/assets"
 refused 'draft when the draft fails' 'the draft of v1.2.3 was not created'
-
-fresh_assets 1.2.3
-existing_release true false
-: >"$here/gh/fails.delete"
-run draft v1.2.3 "$commit" "$here/assets"
-refused 'draft when the leftover stays' 'the leftover draft of v1.2.3 was not deleted'
-expect 'draft when the leftover stays: makes no second draft' "$tag_call
-view v1.2.3 $look
-delete v1.2.3 --yes" "$(calls gh/calls)"
 
 fresh_assets 1.2.3
 echo 'other bytes' >"$here/assets/airspace-1.2.3-$arm.tar.gz"
@@ -924,7 +984,7 @@ resum() {
 stops() {
   script publish-release --apply v1.2.3
   refused "publish-release $1" "$2"
-  ! grep -q '^edit' "$here/gh/calls" || fail "publish-release $1: publishes"
+  ! grep -q '^api PATCH' "$here/gh/calls" || fail "publish-release $1: publishes"
 }
 checked="publish-release: v1.2.3 is a draft of COMMIT, and its files match SHA256SUMS"
 
@@ -940,18 +1000,26 @@ from=$here
 script publish-release v1.2.3
 accepted 'publish-release without the flag'
 expect 'publish-release without the flag: prints its plan' "$checked
-publish-release: would run: gh release edit v1.2.3 --draft=false" \
+publish-release: would run: gh api -X PATCH repos/{owner}/{repo}/releases/101 -F draft=false -f tag_name=v1.2.3" \
   "$(printf '%s\n' "$out" | sed "s/$commit/COMMIT/")"
 expect 'publish-release without the flag: publishes nothing' 'true false' \
   "$(cat "$here/gh/draft" "$here/gh/immutable" | paste -sd ' ' -)"
-! grep -q '^edit' "$here/gh/calls" || fail 'publish-release without the flag: edits the release'
+! grep -q '^api PATCH' "$here/gh/calls" || fail 'publish-release without the flag: edits the release'
 
 script publish-release --apply v1.2.3
 accepted 'publish-release'
 expect 'publish-release: says so' "$checked
 publish-release: v1.2.3 is published and immutable" "$(printf '%s\n' "$out" | sed "s/$commit/COMMIT/")"
-expect 'publish-release: publishes, then only reads' 'edit v1.2.3 --draft=false
-view v1.2.3 isDraft,isImmutable' "$(tail -n 2 "$here/gh/calls")"
+publish_calls='api PATCH repos/{owner}/{repo}/releases/101 draft=false tag_name=v1.2.3
+api GET repos/{owner}/{repo}/releases/101'
+expect 'publish-release: publishes, then only reads' "$publish_calls" "$(tail -n 2 "$here/gh/calls")"
+expect 'publish-release: reads the draft once, then takes its files by id' \
+  'api GET repos/{owner}/{repo}/releases?per_page=100
+api GET repos/{owner}/{repo}/releases/assets/1011
+api GET repos/{owner}/{repo}/releases/assets/1012
+api GET repos/{owner}/{repo}/releases/assets/1013
+api GET repos/{owner}/{repo}/releases/assets/1014' \
+  "$(awk '/releases/' "$here/gh/calls" | tail -n 7 | head -n 5)"
 
 setting='immutable releases are not confirmed as on; as a repository admin, run sh .github/scripts/apply-settings.sh --apply immutable'
 for answer in '{"enabled":false}' '{"enabled":null}' '{}' ''; do
@@ -968,7 +1036,20 @@ echo false >"$here/gh/draft"
 stops 'of a public release' 'v1.2.3 is not a draft'
 fresh_draft
 mv "$here/gh/draft" "$here/moved-draft"
-stops 'without a release' 'the release v1.2.3 could not be read'
+stops 'without a release' 'there is no release v1.2.3'
+fresh_draft
+: >"$here/gh/fails.list"
+stops 'when the releases cannot be listed' 'the release v1.2.3 could not be read'
+fresh_draft
+: >"$here/gh/second"
+stops 'with two releases of one tag' \
+  'v1.2.3 has more than one release; delete the extra drafts by hand'
+fresh_draft
+: >"$here/gh/cuts.asset"
+stops 'when a download is not what the release lists' 'a file of v1.2.3 is not the one its release lists'
+fresh_draft
+: >"$here/gh/replaces.download"
+stops 'of a draft replaced while downloading' 'the files of v1.2.3 could not be downloaded'
 
 for conclusion in failure cancelled null; do
   fresh_draft
@@ -996,7 +1077,7 @@ ran success "$other"
 stops 'from a checkout without the commit' "this checkout does not have $other; run git fetch"
 
 fresh_draft
-: >"$here/gh/fails.download"
+: >"$here/gh/fails.asset"
 stops 'when the download fails' 'the files of v1.2.3 could not be downloaded'
 for missing in SHA256SUMS install.sh "airspace-1.2.3-$arm.tar.gz"; do
   fresh_draft
@@ -1037,19 +1118,32 @@ script publish-release --apply v1.2.3
 refused 'publish-release of a release that is not immutable' \
   'v1.2.3 is public but not immutable; run gh release edit v1.2.3 --draft=true, then turn on immutable releases and publish again'
 expect 'publish-release of a release that is not immutable: changes nothing further' \
-  'edit v1.2.3 --draft=false
-view v1.2.3 isDraft,isImmutable' "$(tail -n 2 "$here/gh/calls")"
+  "$publish_calls" "$(tail -n 2 "$here/gh/calls")"
 
 fresh_draft
-: >"$here/gh/unanswered.edit"
+: >"$here/gh/replaces.publish"
+script publish-release --apply v1.2.3
+refused 'publish-release of a draft replaced after the check' \
+  'the checked draft of v1.2.3 is gone, so nothing was published; run this again'
+expect 'publish-release of a draft replaced after the check: publishes nothing' 'true false' \
+  "$(cat "$here/gh/draft" "$here/gh/immutable" | paste -sd ' ' -)"
+
+fresh_draft
+: >"$here/gh/swaps.publish"
+script publish-release --apply v1.2.3
+refused 'publish-release of files changed after the check' \
+  'v1.2.3 is public, but its files are not the ones checked; withdraw it as docs/releasing.md says'
+
+fresh_draft
+: >"$here/gh/unanswered.publish"
 script publish-release --apply v1.2.3
 expect 'publish-release when the answer is lost: the release read back decides' 0 "$status"
 fresh_draft
-: >"$here/gh/fails.edit"
+: >"$here/gh/fails.publish"
 script publish-release --apply v1.2.3
 refused 'publish-release when GitHub refuses' 'v1.2.3 is still a draft; publish again'
 fresh_draft
-: >"$here/gh/fails.view.isDraft,isImmutable"
+: >"$here/gh/fails.readback"
 script publish-release --apply v1.2.3
 refused 'publish-release when the release cannot be read back' \
   'v1.2.3 may be public; run gh release view v1.2.3 --json isDraft,isImmutable, then follow docs/releasing.md'

@@ -62,7 +62,9 @@ sh .github/scripts/publish-release.sh --apply vX.Y.Z
 
 It publishes nothing unless immutable releases are on, the release is still a draft, the tag names
 the commit that CI built, and the draft, downloaded again, holds exactly the expected files and
-matches `SHA256SUMS`. Afterwards it checks that the release is public and immutable.
+matches `SHA256SUMS`. It publishes that one release by its id, so a draft that replaced it in the
+meantime stays unpublished. Afterwards it checks that the release is public, immutable and holds the
+files it checked.
 
 ## v0.1.0
 
@@ -118,17 +120,22 @@ Always cut a new version. A deleted release's tag name can never be used again.
 
 Nothing is public yet.
 
-- Rerun it with `gh run rerun RUN_ID --failed`. A leftover draft is replaced.
+- Rerun it with `gh run rerun RUN_ID --failed`.
+- "already has a draft release": CI never deletes a release. Delete the draft with
+  `gh release delete TAG`, then rerun.
+- "is already published": leave it, and cut a new version.
 - "names ..., not the tested commit": the tag moved during the run. Pushing the moved tag started a
   run of its own, which makes the draft. If nobody meant to move the tag, cancel that run, delete any
   draft with `gh release delete TAG`, and cut a new version.
 
 ## When publishing fails
 
-A refusal before publishing names the check that failed, and changes nothing. After publishing:
+A refusal before publishing names the check that failed, and changes nothing. "nothing was
+published" means the checked draft was deleted or replaced: run the script again. After publishing:
 
 - "is still a draft": GitHub refused or did not answer. Publish again.
 - "is public but not immutable": run `gh release edit TAG --draft=true` at once. Then turn on immutable
   releases as in [Before the first release](#before-the-first-release), and publish again.
+- "its files are not the ones checked": [withdraw it](#withdraw-a-release) and cut a new version.
 - "may be public": see what `gh release view TAG --json isDraft,isImmutable` says. If only
   `isImmutable` is true, the release is good. Otherwise it is one of the two cases above.

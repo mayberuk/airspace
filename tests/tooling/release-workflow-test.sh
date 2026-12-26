@@ -110,6 +110,135 @@ for job in check assets draft; do
   has "$job runs on 24.04" "$(block 2 "$job")" '    runs-on: ubuntu-24.04'
 done
 
+# Any step or key can write a release, so both lists are exact.
+same 'no key but the reviewed ones' \
+  "$(awk '!/^ *(#|$)/ && match($0, /[^ ]/) <= 5' "$file")" "$(cat <<'KEYS'
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+    steps:
+  build:
+    needs: check
+    strategy:
+    runs-on: ${{ matrix.runner }}
+    steps:
+  smoke:
+    needs: [check, build]
+    strategy:
+    runs-on: ${{ matrix.runner }}
+    steps:
+  assets:
+    needs: [check, smoke]
+    runs-on: ubuntu-24.04
+    steps:
+  draft:
+    needs: [check, assets]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+    steps:
+KEYS
+)"
+same 'no step but the reviewed ones' "$(awk '
+  /^ *(#|$)/ { next }
+  match($0, /[^ ]/) <= 5 { inside = /^    steps:/ }
+  inside
+' "$file")" "$(cat <<'STEPS'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            sh .github/scripts/release.sh check "$TAG" >>"$GITHUB_OUTPUT"
+          else
+            version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+            echo "version=$version" >>"$GITHUB_OUTPUT"
+          fi
+          echo "commit=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
+        with:
+          tool: cargo-about@0.9.3
+      - name: Install stable toolchain
+        run: rustup toolchain install stable --profile minimal
+      - env:
+          TARGET: ${{ matrix.target }}
+        run: sh .github/scripts/release.sh archive "$TARGET" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist
+      - env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.check.outputs.version }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: sh .github/scripts/release.sh smoke "dist/airspace-$VERSION-$TARGET.tar.gz" "$VERSION" "$COMMIT"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: archive-*
+          path: archives
+          merge-multiple: true
+      - env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: sh .github/scripts/release.sh assets "$VERSION" archives release-assets
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-assets
+          path: release-assets
+          if-no-files-found: error
+          overwrite: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-assets
+          path: release-assets
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: sh .github/scripts/release.sh draft "$TAG" "$COMMIT" release-assets
+STEPS
+)"
+
 injected=$(awk '
   /^ *(#|$)/ { next }
   { depth = match($0, /[^ ]/) - 1 }
@@ -215,6 +344,16 @@ broken 'draft without write' 'only draft has contents write: draft' \
   '/^      contents: write$/ { sub(/write/, "read") } { print }'
 broken 'a step that publishes' 'the workflow never publishes' \
   '{ print } job == "draft" && /release.sh draft/ { print "      - run: gh release edit \"$TAG\" --draft=false" }'
+broken 'a step that releases without the script' 'no step but the reviewed ones' \
+  '{ print } job == "draft" && /release.sh draft/ { print "      - run: gh release create \"$TAG\" release-assets/*" }'
+broken 'a second command in a reviewed step' 'no step but the reviewed ones' \
+  '/release.sh draft/ { $0 = $0 " && gh release create \"$TAG\"" } { print }'
+broken 'an action that releases' 'no step but the reviewed ones' \
+  '{ print } job == "draft" && /release.sh draft/ { print "      - uses: softprops/action-gh-release@x" }'
+broken 'a shell of its own for every step' 'no key but the reviewed ones' \
+  '{ print } /^  draft:$/ { print "    defaults:\n      run:\n        shell: gh release create {0}" }'
+broken 'a job under a quoted name' 'no key but the reviewed ones' \
+  '{ print } END { print "  \"publish\":\n    uses: ./.github/workflows/publish.yml" }'
 broken 'no guard' 'draft has exactly the tag push guard' \
   '!/^    if:/ { print }'
 broken 'guard that lets a manual run on a tag make a draft' 'draft has exactly the tag push guard' \

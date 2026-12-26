@@ -225,16 +225,18 @@ draft() {
     die 'a file does not match SHA256SUMS'
   notes "$version" >"$tmp/notes"
 
-  # Before the draft is touched, so that rerunning an old run cannot replace a moved tag's draft.
+  # A rerun of an old run must not make a draft for a tag that has since moved.
   # GitHub finds no commit for an annotated tag under the shorter commits/tags/TAG.
   named=$(gh api "repos/{owner}/{repo}/commits/refs/tags/$tag" --jq .sha) ||
     die "the commit of tag $tag could not be looked up"
   [ "$named" = "$commit" ] || die "tag $tag names $named, not the tested commit $commit"
 
+  # Never delete here: a maintainer may publish between the look and the delete, and an immutable
+  # release's tag name is then lost for good.
   state=$(is_draft "$tag") || die "the release for $tag could not be looked up"
   case $state in
     absent) ;;
-    true) gh release delete "$tag" --yes || die "the leftover draft of $tag was not deleted" ;;
+    true) die "$tag already has a draft release; delete it with gh release delete $tag, then rerun this run" ;;
     false) die "$tag is already published; cut a new version" ;;
     *) die "the release for $tag has an unknown state: $state" ;;
   esac
