@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use airspace_engine::{Engine, InputError, InputStore};
-use airspace_host::fake::FakeSpawner;
 use airspace_host::{
     CgroupSupport, Controllers, ExitRecord, HostError, ProtectedFile, Signal, SpawnRequest,
     Spawned, Spawner,
@@ -126,7 +125,7 @@ impl InputStore for Held {
 }
 
 #[test]
-fn the_instance_of_a_readopted_job_stays_leased_until_the_next_step_can_have_one() {
+fn the_instance_of_a_readopted_job_keeps_its_exports_for_the_next_step() {
     let sim = Sim::new("", None);
     sim.declaration(
         "version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n\
@@ -142,6 +141,7 @@ fn the_instance_of_a_readopted_job_stays_leased_until_the_next_step_can_have_one
     };
     let mut engine = open();
     let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.spawner.set_next_stdout("RESOURCE_DSN=lease\n");
     sim.tick(&mut engine, 1);
     sim.finish(1000, 0);
     sim.tick(&mut engine, 1);
@@ -154,22 +154,12 @@ fn the_instance_of_a_readopted_job_stays_leased_until_the_next_step_can_have_one
     let events = engine.attach(id, None).unwrap();
     sim.tick(&mut engine, 30_000);
     assert_eq!(commands(), expected, "the running step still has it");
-    // The teardown is started and looked at in one tick, before `Sim::tick` gives out tokens.
-    sim.host
-        .set_start_token(1002, Some(FakeSpawner::start_token_for(1002)));
     sim.finish(1001, 0);
     sim.tick(&mut engine, 1);
-    expected.push(format!("drop {name}"));
-    sim.tick(&mut engine, 1);
-    assert_eq!(commands(), expected, "the pool of one is still in use");
-    for made in ["make", "second"] {
-        sim.finish(sim.spawner.running()[0], 0);
-        sim.tick(&mut engine, 1);
-        let last = commands().pop().unwrap();
-        assert!(last.starts_with(made), "{last}");
-        expected.push(last);
-    }
-    sim.finish(sim.spawner.running()[0], 0);
+    expected.push(format!("second {name}"));
+    assert_eq!(commands(), expected);
+    assert_eq!(sim.spawner.spawns()[2].env["RESOURCE_DSN"], "lease");
+    sim.finish(1002, 0);
     sim.tick(&mut engine, 1);
     assert_eq!(outcome(&events), (Outcome::Passed, 0));
     assert_eq!(commands(), expected);

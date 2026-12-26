@@ -152,9 +152,18 @@ fn gate_and_repro(protected: bool) {
 
 #[test]
 fn repro_hooks_get_the_original_environment_or_nothing_runs() {
+    for restarted in [None, Some(0), Some(1), Some(2)] {
+        repro_hooks(restarted);
+    }
+}
+
+/// Restarts the daemon in round `restarted`, once its request is queued.
+fn repro_hooks(restarted: Option<usize>) {
     let sim = Sim::new("[resources]\nidle_teardown = '1ms'\n", None);
+    let store = Arc::new(Held::default());
+    let open = || Engine::open_with_inputs(sim.deps(), store.clone()).unwrap();
     sim.declaration("version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n");
-    let mut engine = sim.open();
+    let mut engine = open();
     let mut request = sim.gate(Guard::Off);
     let Request::SubmitGate { env, .. } = &mut request else {
         unreachable!()
@@ -171,10 +180,14 @@ fn repro_hooks_get_the_original_environment_or_nothing_runs() {
     };
     let mut ids = vec![engine.submit_gate(request).unwrap()];
     // The original gate, a repro of it, then a repro of that repro.
-    for round in 0..3 {
+    for round in 0..=restarted.unwrap_or(2) {
         if round > 0 {
             let source = ids[round - 1].to_string();
             ids.push(engine.submit_repro(repro(&source)).unwrap());
+        }
+        if restarted == Some(round) {
+            drop(engine);
+            engine = open();
         }
         let events = engine.attach(ids[round].clone(), None).unwrap();
         sim.tick(&mut engine, 1);
@@ -212,7 +225,7 @@ fn repro_hooks_get_the_original_environment_or_nothing_runs() {
     manifest["shards"][0]["env"] = serde_json::json!({"STALE": "value"});
     fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     fs::set_permissions(&run, fs::Permissions::from_mode(0o500)).unwrap();
-    let mut engine = sim.open();
+    let mut engine = open();
     fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
     let spawned = sim.spawner.spawns().len();
     for id in &ids {

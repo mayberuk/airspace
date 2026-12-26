@@ -18,11 +18,12 @@ use rustix::net::{
 use rustix::time::{ClockId, clock_gettime};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::capture::Relay;
+use crate::capture::{ExportSlot, Exports, Relay, Sink};
 use crate::output_log::CHUNK;
+use crate::protected::ProtectedFile;
 use crate::shim::{self, EXIT_INTERNAL, inherited};
 use crate::spawn::cpu_set_for;
-use crate::traits::{Capture, HostError, Spawned};
+use crate::traits::{Capture, HeldRequest, HostError, Spawned};
 
 pub(crate) const HELD_ARG: &str = "--held";
 pub(crate) const CONTROL_FD: RawFd = 3;
@@ -39,7 +40,9 @@ pub struct HeldShim {
 }
 
 impl HeldShim {
-    pub(crate) fn new(
+    /// For a [`Spawner`](crate::Spawner) of its own kind. A shim dropped without `release` must not
+    /// run its command.
+    pub fn new(
         spawned: Spawned,
         release: impl FnOnce(Option<u64>) -> Result<(), HostError> + Send + 'static,
     ) -> Self {
@@ -61,6 +64,24 @@ impl fmt::Debug for HeldShim {
         f.debug_struct("HeldShim")
             .field("spawned", &self.spawned)
             .finish_non_exhaustive()
+    }
+}
+
+impl HeldRequest {
+    /// Makes the shim keep the command's stdout in `slot` of `file`, and nowhere else. The slot is
+    /// complete before the exit record of a success is written. More than 64 KiB, or a slot that
+    /// cannot be written, makes the record a failure that says `output_lost`.
+    pub fn keep_stdout(&mut self, file: &ProtectedFile, slot: u32) -> Result<(), HostError> {
+        if self.capture.is_some() {
+            return Err(HostError::InvalidRequest(
+                "a launch cannot keep its stdout in both a log and a slot".into(),
+            ));
+        }
+        let described = ExportSlot::describe(file, slot)
+            .map_err(|err| HostError::io("the slot for a command's stdout", err))?;
+        // First, because that is where the shim looks for them.
+        self.extra.splice(0..0, described);
+        Ok(())
     }
 }
 
@@ -219,14 +240,17 @@ pub(crate) fn held_main() -> i32 {
     };
     let mut descriptors = descriptors.into_iter();
     let group = record.group.then(|| descriptors.next());
-    let _extra: Vec<OwnedFd> = descriptors.collect();
-    let relay = record.capture.as_ref().map(Relay::open);
+    let extra: Vec<OwnedFd> = descriptors.collect();
+    let sink = match &record.capture {
+        Some(capture) => Some(Sink::Log(Relay::open(capture).into())),
+        None => ExportSlot::find(&extra).map(|slot| Sink::Slot(Exports::open(slot))),
+    };
     let released = !matches!(group, Some(None)) && wait_for_release(control);
     if !released {
-        drop(relay);
+        drop(sink);
         return shim::unreleased(&record.exit_file);
     }
-    launch(record, group.flatten(), relay)
+    launch(record, group.flatten(), sink)
 }
 
 /// Takes the control socket, so that it is closed before the command starts.
@@ -251,7 +275,7 @@ fn boot_ms() -> u64 {
     seconds * 1000 + nanos / 1_000_000
 }
 
-fn launch(record: LaunchRecord, group: Option<OwnedFd>, relay: Option<Relay>) -> i32 {
+fn launch(record: LaunchRecord, group: Option<OwnedFd>, sink: Option<Sink>) -> i32 {
     let LaunchRecord {
         command,
         cwd,
@@ -261,11 +285,11 @@ fn launch(record: LaunchRecord, group: Option<OwnedFd>, relay: Option<Relay>) ->
         ..
     } = record;
     if let Err(err) = affinity.as_ref().map_or(Ok(()), pin) {
-        return shim::not_started(&exit_file, relay, "cannot use the job's CPUs", &err);
+        return shim::not_started(&exit_file, sink, "cannot use the job's CPUs", &err);
     }
     if let Err(err) = rustix::fs::access(&cwd, Access::EXEC_OK) {
         let what = format!("cannot enter {}", cwd.display());
-        return shim::not_started(&exit_file, relay, &what, &err.into());
+        return shim::not_started(&exit_file, sink, &what, &err.into());
     }
     let mut shell = Command::new("/bin/sh");
     shell
@@ -274,7 +298,7 @@ fn launch(record: LaunchRecord, group: Option<OwnedFd>, relay: Option<Relay>) ->
         .current_dir(cwd)
         .env_clear()
         .envs(env);
-    shim::run(shell, group, &exit_file, relay)
+    shim::run(shell, group, &exit_file, sink)
 }
 
 fn pin(cpus: &CpuList) -> io::Result<()> {

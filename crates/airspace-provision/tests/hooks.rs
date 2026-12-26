@@ -1,4 +1,4 @@
-use airspace_provision::{HookError, parse_hook_output};
+use airspace_provision::{HookError, HookOutput, parse_hook_output};
 
 fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
     items
@@ -103,4 +103,29 @@ fn an_empty_key_is_an_error() {
 fn the_first_bad_line_wins() {
     let error = parse_hook_output("oops\nAIRSPACE_X=1\n").unwrap_err();
     assert_eq!(error, HookError::MissingEquals { line: 1 });
+}
+
+#[test]
+fn the_bytes_a_setup_left_in_its_slot_are_read_as_its_exports() {
+    for (exit_code, stdout, expected) in [
+        (
+            Some(0),
+            &b"DB_URL=mysql://h/db\nDB_NAME=app_1\n"[..],
+            Ok(pairs(&[("DB_URL", "mysql://h/db"), ("DB_NAME", "app_1")])),
+        ),
+        (Some(0), b"", Ok(pairs(&[]))),
+        (Some(0), b"A=\xff\n", Err(HookError::Unreadable)),
+        (
+            Some(3),
+            b"A=1\n",
+            Err(HookError::Failed { exit_code: Some(3) }),
+        ),
+        (None, b"A=1\n", Err(HookError::Failed { exit_code: None })),
+    ] {
+        let output = HookOutput {
+            exit_code,
+            stdout: stdout.to_vec(),
+        };
+        assert_eq!(output.into_env(), expected);
+    }
 }

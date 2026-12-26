@@ -67,7 +67,7 @@ pub(crate) struct RequestState {
     pub(crate) caller: Caller,
     /// The gate environment that a resumed repro took from its original.
     pub(crate) repro_env: Option<BTreeMap<String, String>>,
-    fingerprint: Option<String>,
+    pub(crate) fingerprint: Option<String>,
     queued_reply: Option<Response>,
     pub(crate) request: Request,
     /// The submitting client's HOME and PATH. Held in memory only, never stored.

@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::io;
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 
@@ -12,8 +12,11 @@ use rustix::pipe::PipeFlags;
 use rustix::process::{Pid, PidfdFlags};
 
 use crate::output_log::{CHUNK, Channel, LogWriter};
+use crate::protected::ProtectedFile;
 use crate::traits::{Capture, HostError};
 
+/// The most a setup may print, which is also what a slot holds.
+const MAX_EXPORTS: usize = 64 * 1024;
 const CHANNELS: [Channel; 2] = [Channel::Stdout, Channel::Stderr];
 const WAITING_OWNERS: i32 = 64;
 /// How long the command's end can go unnoticed when the kernel gives no descriptor to wait on.
@@ -160,6 +163,183 @@ impl Frames {
     }
 }
 
+/// The slot of protected memory that takes a command's stdout.
+#[derive(Debug)]
+pub(crate) struct ExportSlot {
+    file: ProtectedFile,
+    slot: u32,
+}
+
+impl ExportSlot {
+    /// Descriptors that name the slot to a shim: a pipe that holds its number, then the file.
+    pub(crate) fn describe(file: &ProtectedFile, slot: u32) -> io::Result<[OwnedFd; 2]> {
+        let (number, writer) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC)?;
+        rustix::io::write(&writer, &slot.to_le_bytes())?;
+        Ok([number, file.as_fd().try_clone_to_owned()?])
+    }
+
+    /// Reads what [`ExportSlot::describe`] made; `None` when `extra` does not start with it.
+    pub(crate) fn find(extra: &[OwnedFd]) -> Option<io::Result<Self>> {
+        let number = extra.first()?;
+        let stat = rustix::fs::fstat(number).ok()?;
+        (FileType::from_raw_mode(stat.st_mode) == FileType::Fifo)
+            .then(|| Self::read(number, extra.get(1)))
+    }
+
+    fn read(number: &OwnedFd, file: Option<&OwnedFd>) -> io::Result<Self> {
+        let file = file.ok_or(io::ErrorKind::InvalidData)?;
+        let mut slot = [0; size_of::<u32>()];
+        if rustix::io::retry_on_intr(|| rustix::io::read(number, &mut slot[..]))? != slot.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self {
+            file: ProtectedFile::from_fd(file.try_clone()?).map_err(io::Error::other)?,
+            slot: u32::from_le_bytes(slot),
+        })
+    }
+
+    /// Leaves the slot complete, or says why not. The reason never quotes the output.
+    pub(crate) fn store(&self, exports: &[u8]) -> Result<(), String> {
+        if exports.len() > MAX_EXPORTS {
+            return Err("the setup printed more than 64 KiB".into());
+        }
+        self.file
+            .write_slot(self.slot, exports)
+            .map_err(|err| format!("the setup's output cannot be stored: {err}"))
+    }
+}
+
+/// Carries a command's stdout into a slot, and nowhere else.
+pub(crate) struct Exports {
+    slot: io::Result<ExportSlot>,
+    stdout: Option<OwnedFd>,
+    /// Has its full size from the start, because a buffer that grows leaves copies behind.
+    bytes: Box<[u8]>,
+    length: usize,
+}
+
+impl Exports {
+    /// A slot that cannot be used is reported by [`Exports::connect`], as for [`Relay::open`].
+    pub(crate) fn open(slot: io::Result<ExportSlot>) -> Self {
+        Self {
+            slot,
+            stdout: None,
+            bytes: vec![0; MAX_EXPORTS + 1].into(),
+            length: 0,
+        }
+    }
+
+    fn connect(&mut self, command: &mut Command) -> io::Result<()> {
+        if let Err(err) = &self.slot {
+            return Err(io::Error::new(err.kind(), err.to_string()));
+        }
+        let (from_stdout, stdout) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC)?;
+        rustix::io::ioctl_fionbio(&from_stdout, true)?;
+        command.stdout(stdout);
+        self.stdout = Some(from_stdout);
+        Ok(())
+    }
+
+    fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
+        let exit = exit_of(child);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            let watched = [exit.as_ref(), self.stdout.as_ref()];
+            let mut fds: Vec<PollFd<'_>> = watched
+                .into_iter()
+                .flatten()
+                .map(|fd| PollFd::new(fd, PollFlags::IN))
+                .collect();
+            match poll(&mut fds, exit.is_none().then_some(&EXIT_CHECK)) {
+                Ok(_) | Err(Errno::INTR) => {}
+                Err(err) => return Err(err.into()),
+            }
+            self.read();
+        }
+    }
+
+    /// Takes what the pipe holds now. Closing it after too much output ends a command that goes on.
+    fn read(&mut self) {
+        while let Some(pipe) = &self.stdout {
+            let free = &mut self.bytes[self.length..];
+            match rustix::io::retry_on_intr(|| rustix::io::read(pipe, &mut *free)) {
+                Ok(count) if count > 0 => self.length += count,
+                Err(Errno::AGAIN) => return,
+                _ => self.stdout = None,
+            }
+        }
+    }
+
+    /// Whether there was too much output, or that of a command that ended well was not stored.
+    fn finish(mut self, succeeded: bool) -> bool {
+        self.read();
+        let printed = &self.bytes[..self.length];
+        let stored = match &self.slot {
+            Ok(slot) if succeeded || printed.len() > MAX_EXPORTS => slot.store(printed),
+            Ok(_) => Ok(()),
+            // `connect` has told why.
+            Err(_) => return true,
+        };
+        if let Err(why) = &stored {
+            eprintln!("airspace shim: {why}");
+        }
+        stored.is_err()
+    }
+}
+
+impl Drop for Exports {
+    fn drop(&mut self) {
+        self.bytes.fill(0);
+        std::hint::black_box(&self.bytes);
+    }
+}
+
+/// Where a shim puts the output of its command.
+pub(crate) enum Sink {
+    Log(Box<Relay>),
+    Slot(Exports),
+}
+
+impl Sink {
+    pub(crate) fn connect(&mut self, command: &mut Command) -> io::Result<()> {
+        match self {
+            Self::Log(relay) => relay.connect(command),
+            Self::Slot(exports) => exports.connect(command),
+        }
+    }
+
+    pub(crate) fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
+        match self {
+            Self::Log(relay) => relay.wait(child),
+            Self::Slot(exports) => exports.wait(child),
+        }
+    }
+
+    /// Records a message of the shim's own where the command's stderr goes.
+    pub(crate) fn note(&mut self, message: &str) {
+        match self {
+            Self::Log(relay) => relay.note(&format!("{message}\n")),
+            Self::Slot(_) => eprintln!("{message}"),
+        }
+    }
+
+    /// Returns whether any output was lost.
+    pub(crate) fn finish(self, succeeded: bool) -> bool {
+        match self {
+            Self::Log(relay) => relay.finish(),
+            Self::Slot(exports) => exports.finish(succeeded),
+        }
+    }
+}
+
+/// A descriptor that becomes readable when the command ends.
+fn exit_of(child: &Child) -> Option<OwnedFd> {
+    let pid = i32::try_from(child.id()).ok().and_then(Pid::from_raw)?;
+    rustix::process::pidfd_open(pid, PidfdFlags::empty()).ok()
+}
+
 /// Carries a command's output into the log and an owner's input to the command.
 pub(crate) struct Relay {
     log: LogWriter,
@@ -203,7 +383,7 @@ impl Relay {
         }
     }
 
-    pub(crate) fn connect(&mut self, command: &mut Command) -> io::Result<()> {
+    fn connect(&mut self, command: &mut Command) -> io::Result<()> {
         if let Some(refusal) = self.refusal.take() {
             return Err(refusal);
         }
@@ -221,15 +401,12 @@ impl Relay {
     }
 
     /// Records a message of the shim's own as if the command had written it to stderr.
-    pub(crate) fn note(&mut self, message: &str) {
+    fn note(&mut self, message: &str) {
         self.log.append(Channel::Stderr, message.as_bytes());
     }
 
-    pub(crate) fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
-        let exit = i32::try_from(child.id())
-            .ok()
-            .and_then(Pid::from_raw)
-            .and_then(|pid| rustix::process::pidfd_open(pid, PidfdFlags::empty()).ok());
+    fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
+        let exit = exit_of(child);
         loop {
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
@@ -350,7 +527,7 @@ impl Relay {
     /// Stores what the command left in its pipes and returns whether any output was lost. A pipe
     /// holds no more than its size, so reading that much is enough, and a background child that
     /// keeps writing cannot hold up the exit record.
-    pub(crate) fn finish(mut self) -> bool {
+    fn finish(mut self) -> bool {
         for channel in 0..self.outputs.len() {
             let size = self.outputs[channel]
                 .as_ref()

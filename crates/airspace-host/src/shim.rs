@@ -14,7 +14,7 @@ use jiff::Timestamp;
 use rustix::io::FdFlags;
 
 use crate::LinuxHost;
-use crate::capture::Relay;
+use crate::capture::Sink;
 use crate::held::{HELD_ARG, held_main};
 use crate::procfs::ProcFs;
 use crate::traits::{ExitRecord, Signal, Spawner as _};
@@ -87,12 +87,12 @@ where
     run(shell, group, &exit_file, None)
 }
 
-/// Runs `shell` to its end and writes its [`ExitRecord`], keeping its output if there is a `relay`.
+/// Runs `shell` to its end and writes its [`ExitRecord`], keeping its output if there is a `sink`.
 pub(crate) fn run(
     mut shell: Command,
     group: Option<OwnedFd>,
     exit_file: &Path,
-    mut relay: Option<Relay>,
+    mut sink: Option<Sink>,
 ) -> i32 {
     // The command gets its own process group so a signal sent to the session's job groups
     // spares the shim, which must outlive the command to record how it ended.
@@ -100,9 +100,9 @@ pub(crate) fn run(
     if let Some(procs) = group {
         place(&mut shell, procs, REFUSED_BY_GROUP);
     }
-    if let Some(Err(err)) = relay.as_mut().map(|relay| relay.connect(&mut shell)) {
+    if let Some(Err(err)) = sink.as_mut().map(|sink| sink.connect(&mut shell)) {
         let what = "cannot connect the command's input and output";
-        return not_started(exit_file, relay, what, &err);
+        return not_started(exit_file, sink, what, &err);
     }
     let spawned = shell.spawn();
     // Holds the shim's last copy of the group's descriptor and of the command's ends of the pipes.
@@ -114,15 +114,15 @@ pub(crate) fn run(
             if refusal > 0 {
                 let err = io::Error::from_raw_os_error(refusal);
                 let what = "cannot start /bin/sh in the command's group";
-                return not_launched(exit_file, relay, what, &err);
+                return not_launched(exit_file, sink, what, &err);
             }
-            return not_started(exit_file, relay, "cannot start /bin/sh", &err);
+            return not_started(exit_file, sink, "cannot start /bin/sh", &err);
         }
     };
 
     let sampler = PeakSampler::start();
-    let status = match &mut relay {
-        Some(relay) => relay.wait(&mut child),
+    let status = match &mut sink {
+        Some(sink) => sink.wait(&mut child),
         None => child.wait(),
     };
     let max_rss_kib = sampler.finish();
@@ -140,10 +140,17 @@ pub(crate) fn run(
     {
         let _ = host.signal_session(std::process::id(), Signal::KILL);
     }
-    let output_lost = relay.is_some_and(Relay::finish);
+    let exports = matches!(sink, Some(Sink::Slot(_)));
+    let output_lost = sink.is_some_and(|sink| sink.finish(status.success()));
+    // Whoever reads a success goes on to read the exports.
+    let exit_code = if exports && output_lost {
+        Some(EXIT_INTERNAL)
+    } else {
+        status.code()
+    };
     let record = ExitRecord {
-        exit_code: status.code(),
-        signal: if status.code().is_some() {
+        exit_code,
+        signal: if exit_code.is_some() {
             None
         } else {
             status.signal()
@@ -190,11 +197,11 @@ fn place(command: &mut Command, procs: OwnedFd, mark: i32) {
 
 pub(crate) fn not_started(
     exit_file: &Path,
-    relay: Option<Relay>,
+    sink: Option<Sink>,
     what: &str,
     err: &io::Error,
 ) -> i32 {
-    let output_lost = report(relay, what, err);
+    let output_lost = report(sink, what, err);
     let record = ExitRecord {
         exit_code: Some(EXIT_SPAWN_FAILED),
         not_launched: false,
@@ -204,8 +211,8 @@ pub(crate) fn not_started(
     finish(exit_file, &record, EXIT_SPAWN_FAILED)
 }
 
-fn not_launched(exit_file: &Path, relay: Option<Relay>, what: &str, err: &io::Error) -> i32 {
-    let output_lost = report(relay, what, err);
+fn not_launched(exit_file: &Path, sink: Option<Sink>, what: &str, err: &io::Error) -> i32 {
+    let output_lost = report(sink, what, err);
     let record = ExitRecord {
         output_lost,
         ..never_ran()
@@ -231,14 +238,14 @@ fn never_ran() -> ExitRecord {
 }
 
 /// Puts the failure where the command's stderr would have gone, and returns whether it was lost.
-fn report(relay: Option<Relay>, what: &str, err: &io::Error) -> bool {
+fn report(sink: Option<Sink>, what: &str, err: &io::Error) -> bool {
     let message = format!("airspace shim: {what}: {err}");
-    let Some(mut relay) = relay else {
+    let Some(mut sink) = sink else {
         eprintln!("{message}");
         return false;
     };
-    relay.note(&format!("{message}\n"));
-    relay.finish()
+    sink.note(&message);
+    sink.finish(false)
 }
 
 fn finish(exit_file: &Path, record: &ExitRecord, code: i32) -> i32 {

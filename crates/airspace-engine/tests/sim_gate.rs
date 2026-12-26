@@ -1,7 +1,11 @@
 mod sim_support;
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::sync::{Arc, Mutex};
 
+use airspace_engine::{Engine, InputError, InputStore};
+use airspace_host::ProtectedFile;
 use airspace_model::RequestId;
 use airspace_proto::{Guard, Outcome, Request, Response};
 use sim_support::{GIB, Sim, control, outcome};
@@ -228,8 +232,45 @@ fn age_limit_reserves_idle_threads_for_the_oldest_fittable_request() {
     assert_eq!(engine.status().running[0].id, older.as_str());
 }
 
+#[derive(Default)]
+struct Held(Mutex<BTreeMap<String, Arc<ProtectedFile>>>);
+
+impl InputStore for Held {
+    fn put(&self, name: &str, file: ProtectedFile) -> Result<(), InputError> {
+        self.0.lock().unwrap().insert(name.into(), Arc::new(file));
+        Ok(())
+    }
+
+    fn get(&self, name: &str) -> Option<Arc<ProtectedFile>> {
+        self.0.lock().unwrap().get(name).cloned()
+    }
+
+    fn release(&self, name: &str) {
+        assert!(self.0.lock().unwrap().remove(name).is_some(), "{name}");
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.0.lock().unwrap().keys().cloned().collect()
+    }
+}
+
+/// With `slots`, a setup prints into a slot in secret memory, else into a pipe to the daemon.
+fn open(sim: &Sim, slots: bool) -> Engine {
+    if slots {
+        Engine::open_with_inputs(sim.deps(), Arc::new(Held::default())).unwrap()
+    } else {
+        sim.open()
+    }
+}
+
 #[test]
 fn provisioning_runs_before_the_shard_and_reuses_hook_environment() {
+    for slots in [false, true] {
+        provisioning(slots);
+    }
+}
+
+fn provisioning(slots: bool) {
     let sim = Sim::new("", None);
     sim.declaration(
         r#"
@@ -245,7 +286,7 @@ env = { CONFIG = "{name}" }
 default = ["unit"]
 "#,
     );
-    let mut engine = sim.open();
+    let mut engine = open(&sim, slots);
     let first = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
     let first_events = engine.attach(first.clone(), None).unwrap();
     let second = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
@@ -287,6 +328,12 @@ default = ["unit"]
 
 #[test]
 fn a_gate_with_another_environment_gets_its_own_instance_not_the_idle_one() {
+    for slots in [false, true] {
+        another_environment(slots);
+    }
+}
+
+fn another_environment(slots: bool) {
     let sim = Sim::new("", None);
     sim.declaration(
         r#"
@@ -301,7 +348,7 @@ uses = ["db"]
 default = ["unit"]
 "#,
     );
-    let mut engine = sim.open();
+    let mut engine = open(&sim, slots);
     let gate = |token: &str| {
         let mut request = sim.gate(Guard::Off);
         let Request::SubmitGate { env, .. } = &mut request else {
@@ -363,9 +410,15 @@ default = ["unit"]
 
 #[test]
 fn refused_setup_interrupts_only_its_shard_and_waits_for_teardown() {
+    for slots in [false, true] {
+        refused_setup(slots);
+    }
+}
+
+fn refused_setup(slots: bool) {
     let sim = Sim::new("", None);
     sim.declaration("version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n");
-    let mut engine = sim.open();
+    let mut engine = open(&sim, slots);
     let first = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
     let first_events = engine.attach(first, None).unwrap();
     let next = engine.submit_gate(sim.gate(Guard::Off)).unwrap();

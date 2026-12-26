@@ -13,10 +13,12 @@ use jiff::Timestamp;
 
 use airspace_model::{CpuList, HostFacts, HostSnapshot, PressureLine, PressureSample};
 
+use crate::capture::ExportSlot;
 use crate::cgroup::LeafName;
 use crate::held::HeldShim;
 use crate::holder::{HolderId, HolderState};
 use crate::output_log::{Channel, LogWriter};
+use crate::shim::EXIT_INTERNAL;
 use crate::traits::{
     Capture, CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Clock, CpuTimes, ExitRecord,
     HeldRequest, HostError, HostProbe, LeafId, LeafSettings, MemInfo, PortProbe, Pressure, PsiLine,
@@ -625,6 +627,8 @@ struct FakeSpawnState {
     fail_signals: bool,
     fail_next: Option<HostError>,
     next_stdout: Option<String>,
+    /// The slot that a held command's stdout goes to, and that stdout.
+    exports: BTreeMap<u32, (ExportSlot, String)>,
 }
 
 impl FakeSpawnState {
@@ -662,6 +666,22 @@ impl FakeSpawnState {
             pid,
             start_token: FakeSpawner::start_token_for(pid),
         })
+    }
+
+    /// Completes the slot of a command that ended well before its record exists, as a shim does.
+    fn store_exports(&mut self, pid: u32, record: ExitRecord) -> ExitRecord {
+        match self.exports.remove(&pid) {
+            Some((slot, stdout))
+                if record.exit_code == Some(0) && slot.store(stdout.as_bytes()).is_err() =>
+            {
+                ExitRecord {
+                    exit_code: Some(EXIT_INTERNAL),
+                    output_lost: true,
+                    ..record
+                }
+            }
+            _ => record,
+        }
     }
 
     fn end(&mut self, pid: u32, record: ExitRecord) -> bool {
@@ -741,6 +761,7 @@ impl Default for FakeSpawner {
                 fail_signals: false,
                 fail_next: None,
                 next_stdout: None,
+                exports: BTreeMap::new(),
             })),
         }
     }
@@ -796,6 +817,16 @@ impl FakeSpawner {
         locked(&self.state).next_stdout = Some(output.into());
     }
 
+    /// Makes the command of `pid` print `output` before it ends; false when its stdout does not go
+    /// to a slot.
+    pub fn print_to_slot(&self, pid: u32, output: &str) -> bool {
+        let mut state = locked(&self.state);
+        let exports = state.exports.get_mut(&pid);
+        exports
+            .map(|(_, stdout)| output.clone_into(stdout))
+            .is_some()
+    }
+
     pub fn fail_next_spawn(&self, message: impl Into<String>) {
         locked(&self.state).fail_next = Some(HostError::InvalidRequest(message.into()));
     }
@@ -815,7 +846,10 @@ impl FakeSpawner {
     /// Ends job `pid` with `record`; false when `pid` is not a running fake job.
     pub fn finish(&self, pid: u32, record: ExitRecord) -> bool {
         let mut state = locked(&self.state);
-        state.running.remove(&pid) && state.end(pid, record)
+        state.running.remove(&pid) && {
+            let record = state.store_exports(pid, record);
+            state.end(pid, record)
+        }
     }
 
     pub fn start_token_for(pid: u32) -> StartToken {
@@ -836,8 +870,13 @@ impl Spawner for FakeSpawner {
 
     fn hold(&self, request: HeldRequest) -> Result<HeldShim, HostError> {
         let mut state = locked(&self.state);
+        let slot = ExportSlot::find(&request.extra)
+            .transpose()
+            .map_err(|err| HostError::io("/fake-slot", err))?;
+        let exports = slot.map(|slot| (slot, state.next_stdout.take().unwrap_or_default()));
         let spawned = state.start(request.spawn, request.capture.clone())?;
         let pid = spawned.pid;
+        state.exports.extend(exports.map(|exports| (pid, exports)));
         state.held.insert(pid);
         if let Some(Capture { log, index, .. }) = &request.capture {
             state.outputs.insert(pid, LogWriter::open(log, index));

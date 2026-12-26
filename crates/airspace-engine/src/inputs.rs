@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use airspace_decl::ResourceDecl;
 use airspace_gate::{GatePlan, ShardEnv};
-use airspace_host::{Clock, FdStore, ProtectedError, ProtectedFile, StoreFdError};
+use airspace_host::{Clock, FdStore, ProtectedError, ProtectedFile, Slot, StoreFdError};
 use airspace_model::RequestId;
 use airspace_proto::{QueuedSurvivesRestart, Request, RequestOptions};
 use airspace_store::LedgerRecord;
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::EngineError;
 use crate::engine::Engine;
-use crate::exec::HookAction;
+use crate::exec::{HookAction, HookRecord, over_caller_env};
 use crate::requests::{Gate, REFUSED_INPUTS, bad};
 
 const FORMAT: u32 = 1;
@@ -397,8 +397,14 @@ pub(crate) struct Keeping {
     /// Why there is no store.
     why_not: String,
     entries: BTreeMap<RequestId, String>,
-    /// The request whose environment set each pool instance up, which its teardown runs under.
-    setups: BTreeMap<String, RequestId>,
+    setups: BTreeMap<String, SetupOwner>,
+}
+
+/// Whose environment set a pool instance up, which its teardown runs under too.
+struct SetupOwner {
+    request: RequestId,
+    /// Where that request's file has the exports of the instance.
+    slot: Option<u32>,
 }
 
 impl Keeping {
@@ -574,11 +580,83 @@ impl Engine {
             if let HookAction::Setup { job, instance } = &hook.action
                 && let Some(job) = self.jobs.get(job)
             {
-                self.keeping
-                    .setups
-                    .insert(instance.clone(), job.spec.request.clone());
+                let owner = SetupOwner {
+                    request: job.spec.request.clone(),
+                    slot: hook.slot(),
+                };
+                self.keeping.setups.insert(instance.clone(), owner);
             }
         }
+    }
+
+    /// Takes over what an earlier daemon recorded of an instance's setup.
+    pub(crate) fn note_recorded_setup(&mut self, instance: &str, record: &HookRecord) {
+        if let Some(request) = &record.request {
+            let owner = SetupOwner {
+                request: request.clone(),
+                slot: record.slot,
+            };
+            self.keeping.setups.insert(instance.to_owned(), owner);
+        }
+    }
+
+    pub(crate) fn setup_owner(&self, instance: &str) -> Option<RequestId> {
+        let owner = self.keeping.setups.get(instance)?;
+        Some(owner.request.clone())
+    }
+
+    fn file_of(&self, request: &RequestId) -> Option<Arc<ProtectedFile>> {
+        let name = self.keeping.entries.get(request)?;
+        self.keeping.store.as_ref()?.get(name)
+    }
+
+    /// An empty slot for the exports of a setup, or `None` when its request has no file.
+    pub(crate) fn claim_slot(
+        &mut self,
+        request: &RequestId,
+        instance: &str,
+    ) -> Result<Option<(Arc<ProtectedFile>, u32)>, EngineError> {
+        // An instance set up a moment ago may not have been noted yet.
+        self.note_setups();
+        let Some(file) = self.file_of(request) else {
+            return Ok(None);
+        };
+        let setups = self.keeping.setups.iter();
+        let taken: BTreeSet<u32> = setups
+            .filter(|(name, owner)| {
+                *name != instance && owner.request == *request && self.pools.is_live(name)
+            })
+            .filter_map(|(_, owner)| owner.slot)
+            .collect();
+        let slot = (0..=u32::MAX).find(|slot| !taken.contains(slot)).unwrap();
+        file.clear_slot(slot)
+            .map_err(|error| EngineError::Internal(format!("no place for its exports: {error}")))?;
+        Ok(Some((file, slot)))
+    }
+
+    /// What the setup of an instance printed, once its slot is complete.
+    pub(crate) fn stored_exports(&self, instance: &str) -> Option<Vec<u8>> {
+        let owner = self.keeping.setups.get(instance)?;
+        match self.file_of(&owner.request)?.read_slot(owner.slot?) {
+            Ok(Slot::Complete(exports)) => Some(exports.to_vec()),
+            Ok(Slot::Empty | Slot::Incomplete) | Err(_) => None,
+        }
+    }
+
+    /// The environment an instance was set up in, from the file of the request it was set up for.
+    pub(crate) fn stored_setup_env(&self, instance: &str) -> Option<BTreeMap<String, String>> {
+        let request = &self.keeping.setups.get(instance)?.request;
+        let state = self.requests.get(request)?;
+        let payload = self.file_of(request)?.payload().ok()?;
+        let inputs = self
+            .check_inputs(&payload, &state.request, state.fingerprint.as_deref())
+            .ok()?;
+        let env = match (inputs.repro_env, inputs.request) {
+            (Some(repro), _) => repro.gate,
+            (None, Request::SubmitGate { env, .. }) => env,
+            _ => BTreeMap::new(),
+        };
+        Some(over_caller_env(&inputs.options.caller_env, &env))
     }
 
     /// Frees the file of every finished request that no job, hook or teardown still needs. A
@@ -606,7 +684,12 @@ impl Engine {
             .pools
             .records()
             .into_iter()
-            .filter(|record| record.teardown.is_some())
+            .filter(|record| {
+                let owner = self.keeping.setups.get(&record.instance);
+                record.teardown.is_some()
+                    || owner.is_some_and(|owner| owner.slot.is_some())
+                        && self.pools.is_live(&record.instance)
+            })
             .map(|record| record.instance)
             .collect();
         instances.extend(self.hooks.iter().map(|hook| match &hook.action {
@@ -614,10 +697,12 @@ impl Engine {
             HookAction::Teardown(teardown) => teardown.instance.clone(),
         }));
         instances.extend(self.recovered_setups.keys().cloned());
+        instances.extend(self.orphans.keys().cloned());
         self.keeping
             .setups
             .retain(|instance, _| instances.contains(instance));
-        let mut busy: BTreeSet<RequestId> = self.keeping.setups.values().cloned().collect();
+        let owners = self.keeping.setups.values();
+        let mut busy: BTreeSet<RequestId> = owners.map(|owner| owner.request.clone()).collect();
         busy.extend(
             self.jobs
                 .values()

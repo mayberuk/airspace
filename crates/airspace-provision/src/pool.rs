@@ -167,16 +167,7 @@ impl Pools {
             ));
         }
 
-        let alive = self
-            .instances
-            .values()
-            .filter(|instance| {
-                instance.repo == repo
-                    && instance.resource == resource
-                    && !matches!(instance.state, State::Idle { .. } | State::Replaced)
-            })
-            .count();
-        if alive >= hook.pool as usize {
+        if self.in_use(repo, resource) >= hook.pool as usize {
             return Ok((Acquire::Full, Vec::new()));
         }
 
@@ -257,22 +248,72 @@ impl Pools {
         }
     }
 
-    /// Restores a running job's lease before orphan cleanup. The ledger does not retain the
-    /// setup environment, so the instance is torn down when the lease ends.
+    /// Restores a running job's lease before orphan cleanup. Its exports are lost, so the instance is
+    /// torn down when the lease ends.
     pub fn adopt_busy(&mut self, record: &InstanceRecord, job: JobId) {
+        let state = State::Busy {
+            job,
+            reusable: false,
+        };
+        self.adopt(record, Vec::new(), BTreeMap::new(), state);
+    }
+
+    /// Restores an instance whose setup has not been reported yet; [`Pools::setup_finished`] takes
+    /// it from there.
+    pub fn adopt_setup(
+        &mut self,
+        record: &InstanceRecord,
+        job: JobId,
+        gate_env: BTreeMap<String, String>,
+    ) {
+        self.adopt(record, Vec::new(), gate_env, State::Setup(job));
+    }
+
+    /// Restores an instance that is set up and has kept its exports: leased to `job`, or idle since
+    /// `now_ms`. It is reused like any other.
+    pub fn adopt_ready(
+        &mut self,
+        record: &InstanceRecord,
+        job: Option<JobId>,
+        env: Vec<(String, String)>,
+        gate_env: BTreeMap<String, String>,
+        now_ms: u64,
+    ) {
+        let state = job.map_or(State::Idle { since_ms: now_ms }, |job| State::Busy {
+            job,
+            reusable: true,
+        });
+        self.adopt(record, env, gate_env, state);
+    }
+
+    fn adopt(
+        &mut self,
+        record: &InstanceRecord,
+        env: Vec<(String, String)>,
+        gate_env: BTreeMap<String, String>,
+        state: State,
+    ) {
         self.instances
             .entry(record.instance.clone())
             .or_insert_with(|| Instance {
                 repo: record.repo.clone(),
                 resource: record.resource.clone(),
                 teardown: record.teardown.clone(),
-                env: Vec::new(),
-                gate_env: BTreeMap::new(),
-                state: State::Busy {
-                    job,
-                    reusable: false,
-                },
+                env,
+                gate_env,
+                state,
             });
+    }
+
+    /// Frees the name of an instance whose setup never ran, which leaves nothing to tear down.
+    pub fn never_set_up(&mut self, instance: &str) {
+        if let Some(Instance {
+            state: State::Setup(_),
+            ..
+        }) = self.instances.get(instance)
+        {
+            self.instances.remove(instance);
+        }
     }
 
     /// Tears down every idle instance unused for at least `idle_teardown`.
@@ -337,6 +378,40 @@ impl Pools {
 
     pub fn gate_env(&self, instance: &str) -> Option<&BTreeMap<String, String>> {
         self.instances.get(instance).map(|entry| &entry.gate_env)
+    }
+
+    /// Whether the instance is there to be used or is being set up, rather than torn down.
+    pub fn is_live(&self, instance: &str) -> bool {
+        self.instances
+            .get(instance)
+            .is_some_and(|entry| !matches!(entry.state, State::Tearing | State::Replaced))
+    }
+
+    /// The exports of the set-up instance of `resource` that `job` already has.
+    pub fn exports_for(&self, job: &JobId, resource: &str) -> Option<&[(String, String)]> {
+        self.instances
+            .values()
+            .find(|instance| {
+                instance.resource == resource
+                    && matches!(&instance.state, State::Busy { job: holder, .. } if holder == job)
+            })
+            .map(|instance| instance.env.as_slice())
+    }
+
+    /// How much of the pool of `resource` in `repo` no other job can have now.
+    pub fn in_use(&self, repo: &str, resource: &str) -> usize {
+        self.instances
+            .values()
+            .filter(|instance| {
+                instance.repo == repo
+                    && instance.resource == resource
+                    && !matches!(instance.state, State::Idle { .. } | State::Replaced)
+            })
+            .count()
+    }
+
+    pub fn contains(&self, instance: &str) -> bool {
+        self.instances.contains_key(instance)
     }
 
     /// The instances currently leased to `job`, including ones still in setup.

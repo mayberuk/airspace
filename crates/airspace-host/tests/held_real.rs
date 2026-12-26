@@ -15,7 +15,8 @@ mod support;
 use airspace_host::fake::{FakeRelease, FakeSpawner};
 use airspace_host::{
     Capture, Channel, ExitRecord, HeldRequest, HeldShim, HostError, HostProbe as _, JobStdio,
-    LinuxHost, LogFollower, ShimProgram, Signal, SpawnRequest, Spawned, Spawner, connect_input,
+    LinuxHost, LogFollower, ProtectedFile, ShimProgram, Signal, Slot, SpawnRequest, Spawned,
+    Spawner, connect_input,
 };
 use airspace_model::CpuList;
 use rustix::process::Pid;
@@ -695,6 +696,144 @@ fn the_shim_keeps_extra_descriptors_and_the_command_does_not_get_them() {
     assert!(command.starts_with("command\n"), "{command}");
     assert!(command.contains("0 -> pipe:"), "{command}");
     assert!(!command.contains("extra."), "{command}");
+}
+
+/// Runs `command` with its stdout going to slot 1 of a file that has two.
+fn run_into_slot(command: &str) -> (Job, ExitRecord, ProtectedFile) {
+    let (host, job) = (host(), Job::new());
+    let file = ProtectedFile::create(b"payload", 2).unwrap();
+    file.write_slot(0, b"another instance").unwrap();
+    let mut request = job.plain(command);
+    request.keep_stdout(&file, 1).unwrap();
+    job.start(&host, request);
+    let record = job.wait(&host);
+    assert!(
+        matches!(file.read_slot(0).unwrap(), Slot::Complete(kept) if *kept == *b"another instance")
+    );
+    assert_eq!(*file.payload().unwrap(), *b"payload");
+    (job, record, file)
+}
+
+fn stored(file: &ProtectedFile) -> Option<Vec<u8>> {
+    match file.read_slot(1).unwrap() {
+        Slot::Complete(bytes) => Some(bytes.to_vec()),
+        Slot::Empty => None,
+        Slot::Incomplete => panic!("a slot was left half written"),
+    }
+}
+
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(dir).unwrap();
+    entries.map(|entry| entry.unwrap().path()).collect()
+}
+
+#[test]
+fn a_held_command_can_print_into_a_slot_and_nowhere_else() {
+    let (job, record, file) =
+        run_into_slot("printf 'DB_URL=private-value\\n'; echo a-note >&2; ls -l /proc/$$/fd >&2");
+    assert_eq!((record.exit_code, record.output_lost), (Some(0), false));
+    assert_eq!(stored(&file).unwrap(), b"DB_URL=private-value\n");
+    let log = fs::read_to_string(job.path("plain.log")).unwrap();
+    assert!(log.contains("a-note\n") && log.contains(" -> "), "{log}");
+    assert!(!log.contains("secretmem"), "{log}");
+    for path in files_under(job.dir.path()) {
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("private-value"), "{}", path.display());
+    }
+}
+
+#[test]
+fn a_slot_takes_64_kib_and_one_byte_more_fails_the_command() {
+    let (_, record, file) = run_into_slot("head -c 65536 /dev/zero");
+    assert_eq!((record.exit_code, record.output_lost), (Some(0), false));
+    assert_eq!(stored(&file).unwrap(), vec![0; 65536]);
+
+    for command in ["head -c 65537 /dev/zero", "head -c 65537 /dev/zero; exit 5"] {
+        let (_, record, file) = run_into_slot(command);
+        assert_eq!(
+            (record.exit_code, record.signal, record.output_lost),
+            (Some(70), None, true),
+            "{command}"
+        );
+        assert_eq!(stored(&file), None, "{command}");
+    }
+}
+
+#[test]
+fn a_command_that_failed_leaves_its_slot_empty() {
+    for (command, exit_code, signal) in [
+        ("echo A=1; exit 6", Some(6), None),
+        ("echo A=1; kill -KILL $$", None, Some(9)),
+    ] {
+        let (_, record, file) = run_into_slot(command);
+        assert_eq!((record.exit_code, record.signal), (exit_code, signal));
+        assert!(!record.output_lost && !record.not_launched);
+        assert_eq!(stored(&file), None, "{command}");
+    }
+}
+
+#[test]
+fn a_command_whose_slot_cannot_be_written_has_failed() {
+    let (host, job) = (host(), Job::new());
+    let file = ProtectedFile::create(b"", 1).unwrap();
+    let mut request = job.plain("echo A=1; touch ran");
+    request.keep_stdout(&file, 1).unwrap();
+    job.start(&host, request);
+    let record = job.wait(&host);
+    assert_eq!((record.exit_code, record.output_lost), (Some(70), true));
+    assert!(job.path("ran").exists());
+    assert!(matches!(file.read_slot(0).unwrap(), Slot::Empty));
+}
+
+#[test]
+fn a_child_left_in_the_background_does_not_hold_up_a_slot() {
+    let (_, record, file) = run_into_slot("echo A=1; sleep 5 & exit 0");
+    assert_eq!(record.exit_code, Some(0));
+    assert_eq!(stored(&file).unwrap(), b"A=1\n");
+}
+
+#[test]
+fn stdout_goes_to_a_log_or_to_a_slot_and_not_to_both() {
+    let job = Job::new();
+    let file = ProtectedFile::create(b"", 1).unwrap();
+    let error = job.captured("true").keep_stdout(&file, 0).unwrap_err();
+    assert!(matches!(error, HostError::InvalidRequest(_)), "{error}");
+}
+
+#[test]
+fn a_fake_held_command_fills_its_slot_only_when_it_ends_well() {
+    for (length, code, expected) in [
+        (3, 0, (Some(0), false, true)),
+        (3, 6, (Some(6), false, false)),
+        (65536, 0, (Some(0), false, true)),
+        (65537, 0, (Some(70), true, false)),
+    ] {
+        let (fake, job) = (FakeSpawner::new(), Job::new());
+        let file = ProtectedFile::create(b"", 2).unwrap();
+        let mut request = job.plain("setup");
+        request.keep_stdout(&file, 1).unwrap();
+        let held = fake.hold(request).unwrap();
+        let pid = held.spawned.pid;
+        held.release(None).unwrap();
+        assert!(fake.print_to_slot(pid, &"x".repeat(length)));
+        assert!(!fake.print_to_slot(pid + 1, "x"));
+        let record = ExitRecord {
+            exit_code: Some(code),
+            signal: None,
+            ended_at: "2026-12-11T00:00:00Z".parse().unwrap(),
+            max_rss_kib: 1,
+            not_launched: false,
+            output_lost: false,
+        };
+        assert!(fake.finish(pid, record));
+        let record = fake.read_exit(&job.exit_file()).unwrap().unwrap();
+        let kept = stored(&file);
+        assert_eq!(
+            (record.exit_code, record.output_lost, kept.is_some()),
+            expected
+        );
+        assert!(kept.is_none_or(|kept| kept == vec![b'x'; length]));
+    }
 }
 
 #[test]

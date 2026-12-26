@@ -7,7 +7,7 @@ use airspace_gate::{InterruptKind, ShardOutcome, ShardSpec};
 use airspace_host::{NOT_LAUNCHED, StartToken};
 use airspace_model::{JobId, JobSpec, RequestId, StartsHold, ThreadsHold};
 use airspace_proto::{Outcome, WaitRecord};
-use airspace_provision::InstanceRecord;
+use airspace_provision::{HookOutput, InstanceRecord};
 use airspace_sched::{Candidate, Holder, ResourceKey, ResourceKind};
 use airspace_store::ledger::{BootTime, JobGroup};
 use airspace_store::{LedgerRecord, RequestResult, RunManifest};
@@ -16,8 +16,8 @@ use jiff::Timestamp;
 use crate::control::STARTS;
 use crate::engine::{Time, elapsed, millis};
 use crate::exec::{
-    Finished, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, LaunchRecord, ProcessState, Running,
-    SetupRecord, StopReason, Watch, exit_path, lost,
+    Finished, HookAction, HookRecord, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, LaunchRecord,
+    ProcessState, Running, StopReason, Watch, exit_path, lost,
 };
 use crate::inputs::{LaunchInputs, refill, refused};
 use crate::requests::{Caller, Inputs, MISSING_ENV, Submission, inputs_lost, safe_component};
@@ -437,6 +437,7 @@ impl Engine {
                     .map(|name| (name.clone(), job.spec.id.clone()))
             })
             .collect();
+        let mut resumed: BTreeMap<JobId, Vec<_>> = BTreeMap::new();
         for (name, saved) in instances {
             let record = match self.inspect_instance(&name) {
                 Ok(record) => record,
@@ -450,63 +451,117 @@ impl Engine {
                 }
                 Err(error) => return Err(error),
             };
-            if let Some(job) = holders.get(&name) {
-                self.pools.adopt_busy(&record, job.clone());
-            } else {
-                let set_up = self.restore_setup(&name)?;
-                self.orphans.insert(name, record);
-                let waiting = saved
-                    .job
-                    .and_then(|job| self.jobs.get(&job))
-                    .filter(|job| job.running.is_none() && job.finished.is_none());
-                if let Some(job) = waiting.filter(|_| !set_up) {
-                    // A second setup could run beside what is left of the first.
-                    let request = self.requests.get_mut(&job.spec.request).unwrap();
-                    if request.lost_inputs().is_none() {
-                        request.inputs = Inputs::Lost(MISSING_ENV.into());
-                    }
+            let setup = HookRecord::read(&self.setup_path(&name))?;
+            if let Some(setup) = &setup {
+                self.note_recorded_setup(&name, setup);
+            }
+            if let Some(teardown) = HookRecord::read(&self.teardown_path(&name))? {
+                self.adopt_teardown(record, teardown);
+                continue;
+            }
+            let holder = holders.get(&name).cloned();
+            let waiting = saved
+                .job
+                .filter(|job| holder.is_none() && self.is_resumable(job));
+            if let Some(job) = waiting {
+                match setup {
+                    Some(setup) => resumed.entry(job).or_default().push((record, setup)),
+                    // A setup is recorded before it is released, so this one never ran.
+                    None => self.destroy_instance(&name, record.repo, record.resource)?,
+                }
+                continue;
+            }
+            let set_up = match setup {
+                Some(setup) => self.restore_setup(&name, setup)?,
+                None => false,
+            };
+            if set_up && self.adopt_ready(&record, holder.as_ref()) {
+                continue;
+            }
+            match holder {
+                Some(job) => self.pools.adopt_busy(&record, job),
+                None => {
+                    self.orphans.insert(name, record);
                 }
             }
+        }
+        for (job, setups) in resumed {
+            self.resume_setups(&job, setups);
         }
         Ok(())
     }
 
-    /// Takes back the setup hook of an instance that no running job holds. True when it is known to
-    /// have ended well.
-    fn restore_setup(&mut self, instance: &str) -> Result<bool, EngineError> {
-        let record: SetupRecord = match fs::read(self.setup_path(instance)) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
+    /// Whether a job waits and can still be launched.
+    fn is_resumable(&self, job: &JobId) -> bool {
+        self.jobs.get(job).is_some_and(|job| {
+            job.running.is_none()
+                && job.finished.is_none()
+                && matches!(self.requests[&job.spec.request].inputs, Inputs::Restored)
+        })
+    }
+
+    /// Restores an instance with its exports. False when they are not kept, or only in the file of a
+    /// request that has finished, which is released soon.
+    fn adopt_ready(&mut self, record: &InstanceRecord, job: Option<&JobId>) -> bool {
+        let owner = self.setup_owner(&record.instance).filter(|owner| {
+            self.requests.get(owner).is_some_and(|request| {
+                request.result.is_none() && matches!(request.inputs, Inputs::Restored)
+            })
+        });
+        let Some(owner) = owner else {
+            return false;
         };
-        let mut process = Running {
-            pid: record.pid,
-            token: StartToken {
-                boot_id: record.token.boot_id,
-                starttime: record.token.starttime,
-            },
-            leaf: record.leaf,
-            group: record.group,
-            advisory: record.advisory,
-            exit: record.exit,
-            started: record.started,
-            resident: 0,
-            peak: 0,
-            stop: None,
-            adopted: true,
-            oom_kills: 0,
-            limit_ooms: 0,
-            watch: Watch::default(),
+        let exports = self.stored_exports(&record.instance).and_then(|stdout| {
+            let exit_code = Some(0);
+            HookOutput { exit_code, stdout }.into_env().ok()
+        });
+        let Some(env) = exports else {
+            return false;
         };
-        self.adopt_group(&mut process);
-        let ProcessState::Finished(exit) = self.process_state(&mut process)? else {
-            self.recovered_setups.insert(instance.to_owned(), process);
-            return Ok(false);
-        };
-        if let Some(leaf) = process.leaf {
-            self.retire_leaf(leaf);
+        let gate_env = self.setup_env(&owner);
+        self.pools
+            .adopt_ready(record, job.cloned(), env, gate_env, self.time.ms);
+        true
+    }
+
+    fn adopt_teardown(&mut self, record: InstanceRecord, hook: HookRecord) {
+        match self.pools.orphans(std::slice::from_ref(&record)).pop() {
+            Some(teardown) => self.adopt_hook(HookAction::Teardown(teardown), hook),
+            None => {
+                self.orphans.insert(record.instance.clone(), record);
+            }
         }
-        Ok(exit.is_some_and(|exit| exit.exit_code == Some(0) && !exit.not_launched))
+    }
+
+    /// Goes on with the setups of a waiting shard. All but the last ended well, or the last would
+    /// not have been started; the last is looked at as any hook is.
+    fn resume_setups(&mut self, id: &JobId, mut setups: Vec<(InstanceRecord, HookRecord)>) {
+        let job = &self.jobs[id];
+        let gate_env = self.setup_env(&job.spec.request);
+        setups.sort_by_key(|(record, _)| {
+            job.uses
+                .iter()
+                .position(|resource| resource.name == record.resource)
+        });
+        let threads = setups.last().and_then(|(_, setup)| setup.threads);
+        let names = setups
+            .iter()
+            .map(|(record, _)| record.instance.clone())
+            .collect();
+        self.resume_provisioning(id, threads, names);
+        let last = setups.len() - 1;
+        for (index, (record, setup)) in setups.into_iter().enumerate() {
+            if index < last && self.adopt_ready(&record, Some(id)) {
+                continue;
+            }
+            self.pools
+                .adopt_setup(&record, id.clone(), gate_env.clone());
+            let action = HookAction::Setup {
+                job: id.clone(),
+                instance: record.instance,
+            };
+            self.adopt_hook(action, setup);
+        }
     }
 
     /// After the whole replay, so that finished jobs from the ledger open no group.

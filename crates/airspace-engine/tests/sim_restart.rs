@@ -379,22 +379,51 @@ fn the_rerun_of_a_lost_shard_survives_a_restart() {
 
 #[test]
 fn restart_waits_for_running_setup_before_tearing_down_its_instance() {
+    for stored in [false, true] {
+        a_running_setup_across_a_restart(stored);
+    }
+}
+
+/// With its inputs stored the shard goes on; without them there is only the teardown to wait for.
+fn a_running_setup_across_a_restart(stored: bool) {
     let sim = Sim::new("", None);
-    sim.declaration("version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\nthreads = 2\n[gates]\ndefault = ['unit']\n");
-    let mut engine = sim.open();
+    let store = Arc::new(Held::default());
+    let open = || {
+        if stored {
+            Engine::open_with_inputs(sim.deps(), store.clone()).unwrap()
+        } else {
+            sim.open()
+        }
+    };
+    sim.declaration(WITH_HOOKS);
+    let mut engine = open();
     let id = engine
         .submit_gate(sim.gate(airspace_proto::Guard::Off))
         .unwrap();
+    sim.spawner.set_next_stdout("RESOURCE_DSN=lease\n");
     sim.tick(&mut engine, 1);
     let setup = &sim.spawner.spawns()[0];
     let name = setup.command.strip_prefix("make ").unwrap();
     drop(engine);
 
-    let mut engine = sim.open();
+    let mut engine = open();
     let events = engine.attach(id, None).unwrap();
     sim.tick(&mut engine, 1);
     assert_eq!(sim.spawner.spawns().len(), 1);
     assert_eq!(engine.queue().len(), 0);
+    if stored {
+        sim.finish(setup.pid, 0);
+        sim.tick(&mut engine, 1);
+        let shard = &sim.spawner.spawns()[1];
+        assert_eq!(shard.command, "unit");
+        assert_eq!(shard.env["RESOURCE_DSN"], "lease");
+        assert_eq!(shard.env["AIRSPACE_THREADS"], "2");
+        sim.finish(shard.pid, 0);
+        sim.tick(&mut engine, 1);
+        assert_eq!(outcome(&events), (Outcome::Passed, 0));
+        assert_eq!(sim.spawner.spawns().len(), 2);
+        return;
+    }
     assert_eq!(outcome(&events), (Outcome::ResourceInterrupted, 71));
     sim.finish(setup.pid, 0);
     sim.tick(&mut engine, 1);

@@ -1,10 +1,11 @@
+mod hooks;
 pub(crate) mod relay;
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsFd, OwnedFd};
+use std::io::{self, Write as _};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt as _, OpenOptionsExt, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -25,19 +26,19 @@ use airspace_model::{
     JobId, JobKind, JobSpec, MemoryMode, class_key_for, fingerprint, format_size,
 };
 use airspace_proto::{EnforcementState, Outcome, ShardState};
-use airspace_provision::{Acquire, Hook, HookOutput, InstanceRecord, SetupResult, Teardown};
-use airspace_sched::{Candidate, Grant, Lease, ResourceUse};
+use airspace_provision::{Acquire, Hook};
+use airspace_sched::{Candidate, Grant, Holder, Lease, ResourceKey, ResourceKind, ResourceUse};
 use airspace_store::ledger::JobGroup;
 use airspace_store::{JobStartToken, LedgerRecord, RequestResult};
 use jiff::Timestamp;
 use rustix::event::{Timespec, poll};
-use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::rand::{GetRandomFlags, getrandom};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{elapsed, millis};
 use crate::requests::{Inputs, inputs_lost, safe_component};
 use crate::{Engine, EngineError};
+pub(crate) use hooks::{HookAction, HookProcess, HookRecord};
 use relay::{Client, InputSocket, RunOf, index_path, poll_clients, pump_clients};
 
 /// The extensions of the files that one launch of a job has to itself.
@@ -223,68 +224,6 @@ pub(crate) struct Stop {
     killed: bool,
 }
 
-pub(crate) struct HookProcess {
-    pub(crate) running: Running,
-    pub(crate) action: HookAction,
-    output: Option<SetupCapture>,
-    cwd: PathBuf,
-    command: String,
-}
-
-const MAX_SETUP_STDOUT: usize = 64 * 1024;
-
-struct SetupCapture {
-    reader: Option<File>,
-    bytes: Vec<u8>,
-    error: Option<&'static str>,
-}
-
-impl SetupCapture {
-    fn pipe() -> io::Result<(Self, OwnedFd)> {
-        let (reader, writer) = io::pipe()?;
-        fcntl_setfl(&reader, fcntl_getfl(&reader)? | OFlags::NONBLOCK)?;
-        Ok((
-            Self {
-                reader: Some(File::from(OwnedFd::from(reader))),
-                bytes: Vec::new(),
-                error: None,
-            },
-            writer.into(),
-        ))
-    }
-
-    fn drain(&mut self) {
-        let Some(reader) = &mut self.reader else {
-            return;
-        };
-        let remaining = MAX_SETUP_STDOUT + 1 - self.bytes.len();
-        match reader.take(remaining as u64).read_to_end(&mut self.bytes) {
-            Ok(_) => self.reader = None,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(_) => {
-                self.reader = None;
-                self.error = Some("unreadable setup output");
-            }
-        }
-        if self.bytes.len() > MAX_SETUP_STDOUT {
-            self.reader = None;
-            self.error = Some("setup stdout exceeds 64 KiB");
-        }
-    }
-
-    fn finish(self) -> Result<String, &'static str> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        String::from_utf8(self.bytes).map_err(|_| "unreadable setup output")
-    }
-}
-
-pub(crate) enum HookAction {
-    Setup { job: JobId, instance: String },
-    Teardown(Teardown),
-}
-
 #[derive(Serialize, Deserialize)]
 pub(crate) struct LaunchRecord {
     pub(crate) threads: u32,
@@ -346,19 +285,6 @@ impl Spawner for RecordedExits {
         }
         self.0.read_exit(exit_file)
     }
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct SetupRecord {
-    pub(crate) pid: u32,
-    pub(crate) token: JobStartToken,
-    pub(crate) leaf: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) group: Option<JobGroup>,
-    #[serde(default)]
-    pub(crate) advisory: bool,
-    pub(crate) exit: PathBuf,
-    pub(crate) started: Timestamp,
 }
 
 /// Where a command and its shim are placed.
@@ -492,10 +418,10 @@ impl Engine {
                 "waiting for an attached client".into(),
             )));
         }
-        if let Some(resource) = self.pool_wait(&self.jobs[&id]) {
+        if let Some((resource, detail)) = self.pool_wait(&self.jobs[&id]) {
             return Ok(Some((
-                airspace_model::WaitReason::Resource(resource.clone()),
-                format!("waiting for {resource} teardown"),
+                airspace_model::WaitReason::Resource(resource),
+                detail,
             )));
         }
         self.scheduler
@@ -532,34 +458,36 @@ impl Engine {
         (!holder_ready).then(|| "the job group is not ready".into())
     }
 
-    fn pool_wait(&self, job: &Job) -> Option<String> {
+    /// The pool that a job has to wait for although the scheduler gave it a place in it, and why.
+    fn pool_wait(&self, job: &Job) -> Option<(String, String)> {
         let repo = job.spec.repo.as_ref()?.to_str()?;
         for resource in &job.uses {
-            let airspace_sched::ResourceKind::Pool(limit) = resource.kind else {
+            let ResourceKind::Pool(limit) = resource.kind else {
                 continue;
             };
-            // The pool can reuse an orphan's name until the orphan is registered for teardown.
-            if self
-                .orphans
-                .values()
-                .any(|instance| instance.repo == repo && instance.resource == resource.name)
-            {
-                return Some(resource.name.clone());
-            }
-            let tearing = self.hooks.iter().filter(|process| matches!(&process.action, HookAction::Teardown(t) if t.repo == repo && t.resource == resource.name)).count();
-            if tearing == 0 {
-                continue;
-            }
-            let key = airspace_sched::ResourceKey {
+            let limit = limit as usize;
+            let name = &resource.name;
+            let tearing = self.hooks.iter().filter(|process| matches!(&process.action, HookAction::Teardown(t) if t.repo == repo && t.resource == *name)).count();
+            let key = ResourceKey {
                 repo: job.spec.repo.clone(),
-                name: resource.name.clone(),
+                name: name.clone(),
             };
             let held = self.scheduler.resources().holders(&key).len();
-            if tearing + held >= limit as usize {
-                return Some(resource.name.clone());
+            if self.is_orphaned(repo, name) || tearing > 0 && tearing + held >= limit {
+                return Some((name.clone(), format!("waiting for {name} teardown")));
+            }
+            if self.pools.in_use(repo, name) >= limit {
+                return Some((name.clone(), format!("waiting for {name}")));
             }
         }
         None
+    }
+
+    /// The pool can reuse an orphan's name until the orphan is registered for teardown.
+    fn is_orphaned(&self, repo: &str, resource: &str) -> bool {
+        self.orphans
+            .values()
+            .any(|instance| instance.repo == repo && instance.resource == resource)
     }
 
     fn provision(&mut self, id: &JobId) -> Result<(), EngineError> {
@@ -569,102 +497,118 @@ impl Engine {
                 return self.launch_job(id);
             };
             let resource = resource.name.clone();
-            let repo = job.spec.repo.as_deref().unwrap();
+            let repo = job.spec.repo.as_deref().unwrap().to_string_lossy();
             let gate = self.requests[&job.spec.request].gate.as_ref();
             let hook = gate
                 .and_then(|gate| gate.resources.get(&resource))
                 .and_then(Hook::from_decl);
-            let setup_env =
-                over_caller_env(&self.requests[&job.spec.request].caller_env, &job.spec.env);
-            let acquired = hook.as_ref().map(|hook| {
-                self.pools
-                    .acquire(&repo.to_string_lossy(), &resource, hook, id, &setup_env)
-            });
-            self.jobs.get_mut(id).unwrap().next_resource += 1;
-            let acquired = match acquired {
-                Some(Ok((acquired, teardowns))) => {
-                    for teardown in teardowns {
-                        self.start_teardown(teardown)?;
-                    }
-                    Some(Ok(acquired))
-                }
-                Some(Err(error)) => Some(Err(error)),
-                None => None,
+            let Some(hook) = hook else {
+                self.jobs.get_mut(id).unwrap().next_resource += 1;
+                continue;
             };
+            if let Some(env) = self.pools.exports_for(id, &resource) {
+                let env = env.to_vec();
+                let job = self.jobs.get_mut(id).unwrap();
+                job.hook_env.extend(env);
+                job.next_resource += 1;
+                continue;
+            }
+            if self.is_orphaned(&repo, &resource) {
+                return self.requeue_unprovisioned(id);
+            }
+            let setup_env = self.setup_env(&job.spec.request);
+            let before = self.pools.records();
+            let acquired = self.pools.acquire(&repo, &resource, &hook, id, &setup_env);
+            self.jobs.get_mut(id).unwrap().next_resource += 1;
+            let (acquired, teardowns) = match acquired {
+                Ok(acquired) => acquired,
+                Err(error) => return self.setup_failed(id, error.to_string()),
+            };
+            self.close_dropped(before)?;
+            for teardown in teardowns {
+                self.start_teardown(teardown)?;
+            }
             match acquired {
-                None => {}
-                Some(Ok(Acquire::Ready { instance, env })) => {
+                Acquire::Ready { instance, env } => {
                     let job = self.jobs.get_mut(id).unwrap();
                     job.instances.push(instance);
                     job.hook_env.extend(env);
                 }
-                Some(Ok(Acquire::NeedsSetup { instance, setup })) => {
+                Acquire::NeedsSetup { instance, setup } => {
                     let job = self.jobs.get_mut(id).unwrap();
                     job.instances.push(instance.clone());
-                    let path = job.spec.repo.clone().unwrap();
                     self.record_instance(&instance, id)?;
-                    return self.start_setup(id, &instance, &path, setup, true);
+                    return self.start_setup(id, &instance, setup, true);
                 }
-                Some(Ok(Acquire::Full)) => {
-                    return self.setup_failed(id, format!("resource {resource} pool is full"));
-                }
-                Some(Err(error)) => return self.setup_failed(id, error.to_string()),
+                Acquire::Full => return self.requeue_unprovisioned(id),
             }
         }
     }
 
-    fn record_instance(&mut self, name: &str, job: &JobId) -> Result<(), EngineError> {
-        let record = self
-            .pools
-            .records()
-            .into_iter()
-            .find(|record| record.instance == name)
-            .unwrap();
-        // A name is used again, and a record left behind would answer for the new setup.
-        remove_if_present(&self.setup_path(name))?;
-        let path = self.instance_path(name);
-        atomic_write(
-            &path,
-            &airspace_store::record_bytes(&(&record.repo, &record.resource, &record.teardown))?,
-        )?;
-        self.append(LedgerRecord::InstanceCreated {
-            ts: self.time.wall,
-            repo: record.repo.into(),
-            resource: record.resource,
-            name: name.into(),
-            job: Some(job.clone()),
-        })
-    }
-
-    pub(crate) fn instance_path(&self, name: &str) -> PathBuf {
-        self.deps
-            .state_dir
-            .join("instances")
-            .join(format!("{name}.json"))
-    }
-
-    pub(crate) fn setup_path(&self, instance: &str) -> PathBuf {
-        self.instance_path(instance).with_extension("setup.json")
-    }
-
-    fn record_setup(&self, instance: &str, process: &Running) -> Result<(), EngineError> {
-        let record = SetupRecord {
-            pid: process.pid,
-            token: JobStartToken {
-                boot_id: process.token.boot_id.clone(),
-                starttime: process.token.starttime,
-            },
-            leaf: process.leaf.clone(),
-            group: process.group.clone(),
-            advisory: process.advisory,
-            exit: process.exit.clone(),
-            started: process.started,
-        };
-        atomic_write(
-            &self.setup_path(instance),
-            &airspace_store::record_bytes(&record)?,
-        )?;
+    /// Puts a job back in the queue that was being given its resources. Those it already has stay
+    /// set up for it.
+    fn requeue_unprovisioned(&mut self, id: &JobId) -> Result<(), EngineError> {
+        let mut job = self.jobs.remove(id).unwrap();
+        let released = self.release_instances(&mut job);
+        self.jobs.insert(id.clone(), job);
+        released?;
+        self.memory.release(id);
+        self.clear_start(id);
+        self.shard_event(id, ShardState::Queued, None, None, None);
         Ok(())
+    }
+
+    /// Takes a job up again that an earlier daemon was giving its resources, with what is leased to
+    /// it, so that it goes on once its last setup has ended.
+    pub(crate) fn resume_provisioning(
+        &mut self,
+        id: &JobId,
+        threads: Option<u32>,
+        instances: Vec<String>,
+    ) {
+        let job = &self.jobs[id];
+        let threads = threads.unwrap_or(job.spec.threads.min);
+        let estimate = self.job_estimate(job);
+        self.scheduler.on_started(id, threads, self.time.ms);
+        let holder = Holder {
+            job: id.clone(),
+            request: job.spec.request.clone(),
+        };
+        let mut leases = Vec::new();
+        for resource in &job.uses {
+            let key = ResourceKey {
+                repo: job.spec.repo.clone(),
+                name: resource.name.clone(),
+            };
+            let book = self.scheduler.resources_mut();
+            // The earlier daemon has already granted all of these, so no limit applies again.
+            let lease = match (resource.kind, resource.exact_base) {
+                (ResourceKind::Ports(count), Some(base)) => {
+                    book.lease_exact(&holder, &key, count, base, &|_| true)
+                }
+                (kind @ ResourceKind::Ports(_), None) => book
+                    .lease(&holder, &key, kind, &|port| self.deps.ports.is_free(port))
+                    .or_else(|_| book.lease(&holder, &key, kind, &|_| true)),
+                (ResourceKind::Pool(_), _) => {
+                    book.lease(&holder, &key, ResourceKind::Pool(u32::MAX), &|_| true)
+                }
+                (ResourceKind::Capacity(_), _) => {
+                    book.lease(&holder, &key, ResourceKind::Capacity(u32::MAX), &|_| true)
+                }
+            };
+            leases.extend(lease.ok());
+        }
+        self.memory.charge(id, &estimate, self.time.ms);
+        let affinity = airspace_sched::affinity(&self.controls.profile, self.facts.threads);
+        let job = self.jobs.get_mut(id).unwrap();
+        job.granted_threads = Some(threads);
+        job.reservation = Some(Candidate {
+            job: id.clone(),
+            threads,
+            leases,
+            affinity,
+        });
+        job.instances = instances;
     }
 
     fn launch_job(&mut self, id: &JobId) -> Result<(), EngineError> {
@@ -1330,7 +1274,7 @@ fn shard_command(
     Ok((command, sub.port_bases))
 }
 
-fn over_caller_env(
+pub(crate) fn over_caller_env(
     caller_env: &BTreeMap<String, String>,
     env: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
@@ -1914,14 +1858,16 @@ impl Engine {
             self.jobs.get_mut(id).unwrap().running = running;
             result?;
         } else {
-            if let Some(index) = self
-                .hooks
-                .iter()
-                .position(|hook| matches!(&hook.action, HookAction::Setup { job, .. } if job == id))
-            {
-                let mut hook = self.hooks.swap_remove(index);
-                let result = self.signal_stop(&mut hook.running, reason);
-                self.hooks.push(hook);
+            let mut hooks = std::mem::take(&mut self.hooks);
+            let mut stopped = None;
+            for hook in &mut hooks {
+                if matches!(&hook.action, HookAction::Setup { job, .. } if job == id) {
+                    let result = self.signal_stop(&mut hook.running, reason);
+                    stopped = Some(stopped.unwrap_or(Ok(())).and(result));
+                }
+            }
+            self.hooks = hooks;
+            if let Some(result) = stopped {
                 return result;
             }
             let (outcome, code) = stop_outcome(reason);
@@ -2128,16 +2074,11 @@ impl Engine {
     }
 
     fn release_instances(&mut self, job: &mut Job) -> Result<(), EngineError> {
-        let instances = std::mem::take(&mut job.instances);
-        if job.running.as_ref().is_some_and(|running| running.adopted) {
-            for record in self.pools.records() {
-                if record.teardown.is_none() && instances.contains(&record.instance) {
-                    self.destroy_instance(&record.instance, record.repo, record.resource)?;
-                }
-            }
-        }
-        for instance in instances {
-            if let Some(teardown) = self.pools.release(&instance, true, self.time.ms) {
+        for instance in std::mem::take(&mut job.instances) {
+            let before = self.pools.records();
+            let teardown = self.pools.release(&instance, true, self.time.ms);
+            self.close_dropped(before)?;
+            if let Some(teardown) = teardown {
                 self.start_teardown(teardown)?;
             }
         }
@@ -2295,341 +2236,6 @@ impl Engine {
         }
         self.estimates.save()?;
         Ok(())
-    }
-
-    /// `grouped` is false for a hook that was refused by its group: it has no limit to lose, and its
-    /// job or instance waits for it.
-    fn spawn_hook(
-        &mut self,
-        action: HookAction,
-        cwd: &Path,
-        command: String,
-        grouped: bool,
-    ) -> Result<HookProcess, EngineError> {
-        let id = self.deps.ids.job_id(JobKind::Shard);
-        if !safe_component(id.as_str()) {
-            return Err(io::Error::other("invalid hook id").into());
-        }
-        let dir = self.deps.state_dir.join("hooks");
-        private_dir(&dir)?;
-        let exit = dir.join(format!("{id}.exit.json"));
-        let (stdio, output) = match action {
-            HookAction::Setup { .. } => {
-                let (capture, stdout) = SetupCapture::pipe()?;
-                let stdio = JobStdio::Handed {
-                    stdin: File::open("/dev/null")?.into(),
-                    stdout,
-                    stderr: io::stderr().as_fd().try_clone_to_owned()?,
-                };
-                (stdio, Some(capture))
-            }
-            HookAction::Teardown(_) => {
-                (JobStdio::Log(dir.join(format!("{id}.teardown.log"))), None)
-            }
-        };
-        let request = match &action {
-            HookAction::Setup { job, .. } => self.jobs[job].spec.request.to_string(),
-            // A teardown outlives every request that used the instance.
-            HookAction::Teardown(_) => id.to_string(),
-        };
-        let settings = LeafSettings {
-            threads: 1,
-            memory: None,
-        };
-        let placement = if grouped && self.ready_holder().is_some() {
-            let placement = self.place(&request, &id, &settings).ok();
-            if placement.is_none() {
-                self.refresh_holder();
-            }
-            placement
-        } else {
-            None
-        };
-        let env = match &action {
-            HookAction::Setup { job, .. } => {
-                let spec = &self.jobs[job].spec;
-                over_caller_env(&self.requests[&spec.request].caller_env, &spec.env)
-            }
-            HookAction::Teardown(teardown) => self.teardown_env(&teardown.instance),
-        };
-        let request = SpawnRequest {
-            command: command.clone(),
-            cwd: cwd.to_path_buf(),
-            env,
-            stdio,
-            exit_file: exit.clone(),
-            affinity: airspace_sched::affinity(&self.controls.profile, self.facts.threads),
-            cgroup_procs: placement
-                .as_ref()
-                .map(|placement| Arc::clone(&placement.leaf.procs)),
-            shim_procs: placement
-                .as_ref()
-                .map(|placement| Arc::clone(&placement.shims)),
-        };
-        let (leaf, group) = placement
-            .map(|placement| (placement.leaf.name, placement.group))
-            .unzip();
-        match self.deps.spawner.spawn(request) {
-            Ok(spawn) => Ok(HookProcess {
-                running: Running {
-                    pid: spawn.pid,
-                    token: spawn.start_token,
-                    leaf,
-                    group,
-                    advisory: self.enforcement.doc.state != EnforcementState::Cgroup,
-                    exit,
-                    started: self.time.wall,
-                    resident: 0,
-                    peak: 0,
-                    stop: None,
-                    adopted: false,
-                    oom_kills: 0,
-                    limit_ooms: 0,
-                    watch: Watch::default(),
-                },
-                action,
-                output,
-                cwd: cwd.to_path_buf(),
-                command,
-            }),
-            Err(error) => {
-                let refused = leaf.is_some() && error.is_group_refusal();
-                if let Some(leaf) = leaf {
-                    self.discard_leaf(leaf);
-                }
-                if refused {
-                    self.refresh_holder();
-                    return self.spawn_hook(action, cwd, command, false);
-                }
-                Err(error.into())
-            }
-        }
-    }
-
-    /// The rest of the setup environment is the gate's own, which a teardown does not get.
-    fn teardown_env(&self, instance: &str) -> BTreeMap<String, String> {
-        let setup_env = self.pools.gate_env(instance).into_iter().flatten();
-        setup_env
-            .filter(|(name, _)| matches!(name.as_str(), "HOME" | "PATH"))
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect()
-    }
-
-    fn start_setup(
-        &mut self,
-        job: &JobId,
-        instance: &str,
-        cwd: &Path,
-        command: String,
-        grouped: bool,
-    ) -> Result<(), EngineError> {
-        let action = HookAction::Setup {
-            job: job.clone(),
-            instance: instance.to_owned(),
-        };
-        match self.spawn_hook(action, cwd, command, grouped) {
-            Ok(hook) => {
-                let saved = self.record_setup(instance, &hook.running);
-                self.hooks.push(hook);
-                saved?;
-                self.shard_event(job, ShardState::Provisioning, None, None, None);
-                Ok(())
-            }
-            Err(error) => {
-                let output = HookOutput {
-                    exit_code: Some(125),
-                    stdout: String::new(),
-                };
-                self.finish_setup(job, instance, output, Some(error.to_string()))
-            }
-        }
-    }
-
-    /// While `stopped`, keeps each setup whose end would start a job or another hook.
-    pub(crate) fn poll_hooks(&mut self, stopped: bool) -> Result<(), EngineError> {
-        let instances: Vec<_> = self.recovered_setups.keys().cloned().collect();
-        for instance in instances {
-            let mut process = self.recovered_setups.remove(&instance).unwrap();
-            let state = self.poll_hook(&mut process, self.deps.config.resources.setup_timeout);
-            if matches!(state, Ok(ProcessState::Finished(_))) {
-                if let Some(leaf) = process.leaf {
-                    self.retire_leaf(leaf);
-                }
-            } else {
-                self.recovered_setups.insert(instance, process);
-            }
-            state?;
-        }
-        for mut hook in std::mem::take(&mut self.hooks) {
-            let process = &mut hook.running;
-            let timeout = match hook.action {
-                HookAction::Setup { .. } => self.deps.config.resources.setup_timeout,
-                HookAction::Teardown(_) => self.deps.config.resources.teardown_timeout,
-            };
-            let state = self.poll_hook(process, timeout)?;
-            if let Some(output) = &mut hook.output {
-                output.drain();
-            }
-            let ProcessState::Finished(exit) = state else {
-                self.hooks.push(hook);
-                continue;
-            };
-            // Decided on the one reading above: a hook can end between two.
-            if stopped
-                && matches!(hook.action, HookAction::Setup { .. })
-                && process.stop.is_none()
-                && exit
-                    .as_ref()
-                    .is_some_and(|exit| exit.not_launched || exit.exit_code == Some(0))
-            {
-                self.hooks.push(hook);
-                continue;
-            }
-            if let Some(leaf) = &process.leaf {
-                self.retire_leaf(leaf.clone());
-            }
-            if process.stop.is_none() && exit.as_ref().is_some_and(|exit| exit.not_launched) {
-                match hook.action {
-                    HookAction::Setup { job, instance } => {
-                        self.start_setup(&job, &instance, &hook.cwd, hook.command, false)?;
-                    }
-                    HookAction::Teardown(teardown) => self.run_teardown(teardown, false)?,
-                }
-                continue;
-            }
-            match hook.action {
-                HookAction::Setup { job, instance } => {
-                    let mut stop = process.stop.map(|stop| stop_detail(stop.reason).into());
-                    let stdout =
-                        hook.output
-                            .expect("setup output")
-                            .finish()
-                            .unwrap_or_else(|error| {
-                                stop.get_or_insert_with(|| error.into());
-                                String::new()
-                            });
-                    let output = HookOutput {
-                        exit_code: exit.as_ref().and_then(|exit| exit.exit_code),
-                        stdout,
-                    };
-                    self.finish_setup(&job, &instance, output, stop)?;
-                }
-                HookAction::Teardown(teardown) => {
-                    self.pools.teardown_finished(&teardown.instance);
-                    self.destroy_instance(&teardown.instance, teardown.repo, teardown.resource)?;
-                }
-            }
-        }
-        for teardown in self.pools.idle_expired(self.time.ms) {
-            self.start_teardown(teardown)?;
-        }
-        Ok(())
-    }
-
-    fn poll_hook(
-        &self,
-        process: &mut Running,
-        timeout: std::time::Duration,
-    ) -> Result<ProcessState, EngineError> {
-        let state = self.process_state(process)?;
-        if matches!(state, ProcessState::Finished(_)) {
-            return Ok(state);
-        }
-        if elapsed(process.started, self.time.wall) >= millis(timeout) {
-            self.signal_stop(process, StopReason::Timeout)?;
-        }
-        self.escalate(process)?;
-        Ok(ProcessState::Running)
-    }
-
-    fn finish_setup(
-        &mut self,
-        job: &JobId,
-        instance: &str,
-        mut output: HookOutput,
-        reason: Option<String>,
-    ) -> Result<(), EngineError> {
-        if reason.is_some() {
-            output.exit_code = None;
-        }
-        match self.pools.setup_finished(instance, output) {
-            Some(SetupResult::Ready { env }) => {
-                self.jobs.get_mut(job).unwrap().hook_env.extend(env);
-                self.provision(job)
-            }
-            Some(SetupResult::Failed { error, teardown }) => {
-                if let Some(teardown) = teardown {
-                    self.start_teardown(teardown)?;
-                } else {
-                    let spec = &self.jobs[job].spec;
-                    let repo = spec.repo.as_ref().unwrap().to_string_lossy().into_owned();
-                    let resource = self.jobs[job].uses[self.jobs[job].next_resource - 1]
-                        .name
-                        .clone();
-                    self.destroy_instance(instance, repo, resource)?;
-                }
-                self.setup_failed(job, reason.unwrap_or_else(|| error.to_string()))
-            }
-            None => Ok(()),
-        }
-    }
-
-    fn setup_failed(&mut self, id: &JobId, detail: String) -> Result<(), EngineError> {
-        self.finish_process(id, None, Some((Outcome::ResourceInterrupted, 71, detail)))
-    }
-
-    pub(crate) fn start_teardown(&mut self, teardown: Teardown) -> Result<(), EngineError> {
-        self.run_teardown(teardown, true)
-    }
-
-    fn run_teardown(&mut self, teardown: Teardown, grouped: bool) -> Result<(), EngineError> {
-        let cwd = PathBuf::from(&teardown.repo);
-        let command = teardown.command.clone();
-        let (instance, repo, resource) = (
-            teardown.instance.clone(),
-            teardown.repo.clone(),
-            teardown.resource.clone(),
-        );
-        match self.spawn_hook(HookAction::Teardown(teardown), &cwd, command, grouped) {
-            Ok(hook) => {
-                self.hooks.push(hook);
-                Ok(())
-            }
-            Err(error) => {
-                eprintln!("airspace: warning: could not tear down {instance}: {error}");
-                self.pools.teardown_finished(&instance);
-                self.destroy_instance(&instance, repo, resource)
-            }
-        }
-    }
-
-    pub(crate) fn destroy_instance(
-        &mut self,
-        name: &str,
-        repo: String,
-        resource: String,
-    ) -> Result<(), EngineError> {
-        self.append(LedgerRecord::InstanceDestroyed {
-            ts: self.time.wall,
-            repo: repo.into(),
-            resource,
-            name: name.into(),
-        })?;
-        // Removed only after the row, or a restart reads a completed setup as unfinished.
-        remove_if_present(&self.setup_path(name))?;
-        remove_if_present(&self.instance_path(name))?;
-        Ok(())
-    }
-
-    pub(crate) fn inspect_instance(&self, name: &str) -> Result<InstanceRecord, EngineError> {
-        let (repo, resource, teardown) =
-            serde_json::from_slice(&fs::read(self.instance_path(name))?)?;
-        Ok(InstanceRecord {
-            repo,
-            resource,
-            instance: name.to_owned(),
-            teardown,
-        })
     }
 
     pub(crate) fn poll_relays(&mut self) -> Result<bool, EngineError> {

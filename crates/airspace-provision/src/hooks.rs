@@ -6,13 +6,16 @@ const RESERVED_PREFIX: &str = "AIRSPACE_";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HookOutput {
     pub exit_code: Option<i32>,
-    pub stdout: String,
+    pub stdout: Vec<u8>,
 }
 
 impl HookOutput {
-    pub(crate) fn into_env(self) -> Result<Vec<(String, String)>, HookError> {
+    /// The variables of a hook that succeeded, from its pipe or from where its exports are kept.
+    pub fn into_env(self) -> Result<Vec<(String, String)>, HookError> {
         match self.exit_code {
-            Some(0) => parse_hook_output(&self.stdout),
+            Some(0) => std::str::from_utf8(&self.stdout)
+                .map_err(|_| HookError::Unreadable)
+                .and_then(parse_hook_output),
             exit_code => Err(HookError::Failed { exit_code }),
         }
     }
@@ -24,6 +27,7 @@ pub enum HookError {
     ReservedKey { line: usize, key: String },
     MissingEquals { line: usize },
     EmptyKey { line: usize },
+    Unreadable,
     Template { message: String },
 }
 
@@ -41,6 +45,7 @@ impl fmt::Display for HookError {
                 write!(f, "hook output line {line} is not KEY=VALUE")
             }
             Self::EmptyKey { line } => write!(f, "hook output line {line} has an empty key"),
+            Self::Unreadable => f.write_str("unreadable setup output"),
             Self::Template { message } => f.write_str(message),
         }
     }
