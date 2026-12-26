@@ -248,6 +248,26 @@ fn the_hook_adds_route_extra_and_lets_skip_win_over_every_list() {
             Some("cargo check && aspc run -- cargo test"),
         ),
         (skip_all, "make -j8 && mytool run", None),
+        (
+            "[route]\nskip = [\"cargo check\"]\n",
+            "cargo check --workspace && cargo test",
+            Some("cargo check --workspace && aspc run -- cargo test"),
+        ),
+        (
+            "[route]\nheavy = [\"make\"]\nextra = [\"make\"]\nskip = [\"make\"]\n",
+            "make -j8",
+            None,
+        ),
+        (
+            "[route]\nextra = [\"terraform workspace select\"]\n",
+            "terraform workspace select staging && terraform workspace list",
+            Some("aspc run -- terraform workspace select staging && terraform workspace list"),
+        ),
+        (
+            "[route]\nextra = [\"./tools/verify full\"]\n",
+            "verify full && verify quick",
+            Some("aspc run -- verify full && verify quick"),
+        ),
     ] {
         assert_eq!(
             routed_command(config, command).as_deref(),
@@ -255,6 +275,8 @@ fn the_hook_adds_route_extra_and_lets_skip_win_over_every_list() {
             "{config}{command}"
         );
     }
+    let all_skipped = with_config(skip_all, &bash(&json!({"command": "make && mytool"})));
+    assert_silent(&all_skipped);
 }
 
 #[test]

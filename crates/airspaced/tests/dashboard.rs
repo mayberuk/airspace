@@ -318,9 +318,8 @@ fn hosts_from_machine_toml_reach_the_dashboard() {
     }
 }
 
-#[test]
-fn a_hosts_entry_with_a_scheme_stops_the_daemon_from_starting() {
-    let fixture = Fixture::new("listen = '127.0.0.1:0'\nhosts = ['https://dash.example']\n");
+fn assert_refused_at_start(dashboard: &str, entry: &str) {
+    let fixture = Fixture::new(dashboard);
     let mut child = fixture
         .command(Path::new(env!("CARGO_BIN_EXE_airspaced")), &[])
         .stdout(Stdio::null())
@@ -335,12 +334,28 @@ fn a_hosts_entry_with_a_scheme_stops_the_daemon_from_starting() {
     let output = child.wait_with_output().unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert_eq!(output.status.code(), Some(65), "{stderr}");
-    assert!(
-        stderr
-            .contains("dashboard.hosts: \"https://dash.example\" must be a host name or host:port"),
-        "{stderr}"
-    );
+    let refusal = format!("dashboard.hosts: \"{entry}\" must be a host name or host:port");
+    assert!(stderr.contains(&refusal), "{stderr}");
     assert!(!fixture.dir.join("aspc.sock").exists(), "{stderr}");
+}
+
+#[test]
+fn a_hosts_entry_with_a_scheme_stops_the_daemon_from_starting() {
+    assert_refused_at_start(
+        "listen = '127.0.0.1:0'\nhosts = ['https://dash.example']\n",
+        "https://dash.example",
+    );
+}
+
+#[test]
+fn any_hosts_entry_that_is_not_a_host_stops_the_daemon_from_starting() {
+    for entry in ["dash.example/path", "*.example", "dash.example "] {
+        assert_refused_at_start(
+            &format!("listen = '127.0.0.1:0'\nhosts = ['{entry}']\n"),
+            entry,
+        );
+    }
+    assert_refused_at_start("enabled = false\nhosts = ['*']\n", "*");
 }
 
 #[test]

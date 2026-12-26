@@ -1,7 +1,7 @@
 mod hooks;
 pub(crate) mod relay;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
@@ -93,8 +93,9 @@ pub(crate) struct Job {
     /// The configured ceiling, when it is what set `cap`.
     pub(crate) ceiling: Option<u64>,
     pub(crate) retry_prior: Option<u64>,
-    /// Another job, of any request, ran at the same moment. Not recorded, so a restart forgets it.
-    overlapped: bool,
+    /// The jobs, of any request, that ran at the same moment. Named so that one whose command turns
+    /// out never to have run can be taken back. Not recorded, so a restart forgets them.
+    beside: BTreeSet<JobId>,
     relaunch: Option<Relaunch>,
     instances: Vec<String>,
     hook_env: BTreeMap<String, String>,
@@ -138,7 +139,7 @@ impl Job {
             cap: None,
             ceiling: None,
             retry_prior: None,
-            overlapped: false,
+            beside: BTreeSet::new(),
             relaunch: None,
             instances: Vec::new(),
             hook_env: BTreeMap::new(),
@@ -742,7 +743,7 @@ impl Engine {
         job.log = None;
         job.cap = None;
         job.ceiling = None;
-        job.overlapped = false;
+        job.beside.clear();
         job.instances.clear();
         job.hook_env.clear();
         job.next_resource = 0;
@@ -756,6 +757,9 @@ impl Engine {
             .filter_map(|job| job.started)
             .min();
         self.requests.get_mut(&request).unwrap().started = started;
+        for other in self.jobs.values_mut() {
+            other.beside.remove(id);
+        }
     }
 
     fn prepare_launch(&mut self, id: &JobId) -> Result<Launch, LaunchError> {
@@ -1104,14 +1108,12 @@ impl Engine {
     /// Marks the job that has just started, and all it started beside.
     fn note_overlap(&mut self, id: &JobId) {
         let running = self.jobs.values_mut().filter(|job| job.running.is_some());
-        let mut beside_others = false;
+        let mut others = BTreeSet::new();
         for other in running.filter(|job| job.spec.id != *id) {
-            other.overlapped = true;
-            beside_others = true;
+            other.beside.insert(id.clone());
+            others.insert(other.spec.id.clone());
         }
-        if beside_others {
-            self.jobs.get_mut(id).unwrap().overlapped = true;
-        }
+        self.jobs.get_mut(id).unwrap().beside.append(&mut others);
     }
 
     pub(crate) fn duration_estimate(&self, job: &Job, shard: &ShardSpec) -> u64 {
@@ -2181,7 +2183,7 @@ impl Engine {
             };
             self.shard_event(id, state, Some(duration), Some(code), reason);
             let shard_id = self.jobs[id].shard.as_ref().unwrap().id;
-            if self.jobs[id].overlapped {
+            if !self.jobs[id].beside.is_empty() {
                 let gate = self.requests.get_mut(request_id).unwrap().gate.as_mut();
                 gate.unwrap().run.mark_overlapped(shard_id);
             }

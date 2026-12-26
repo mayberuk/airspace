@@ -190,16 +190,9 @@ fn a_restart_during_the_failing_run_leaves_only_what_starts_after_it() {
     }
 }
 
-/// The launch beside the run never got to the command, so the attempt that failed ran by itself.
-#[test]
-fn a_launch_that_did_not_happen_leaves_no_overlap() {
-    let world = World::new();
-    let mut engine = world.open();
-    let run = world.sim.start_beside(&mut engine);
-    let (events, refused) = world.start(&mut engine);
-    world.sim.finish(run, 0);
+fn refuse_launch(world: &World, pid: u32) {
     assert!(world.sim.spawner.finish(
-        refused,
+        pid,
         ExitRecord {
             exit_code: Some(125),
             signal: None,
@@ -209,7 +202,42 @@ fn a_launch_that_did_not_happen_leaves_no_overlap() {
             output_lost: false,
         }
     ));
-    world.sim.host.set_start_token(refused, None);
+    world.sim.host.set_start_token(pid, None);
+}
+
+#[test]
+fn a_neighbour_whose_command_never_ran_is_no_overlap() {
+    for real_neighbour in [false, true] {
+        let world = World::new();
+        let mut engine = world.open();
+        if real_neighbour {
+            world.sim.start_beside(&mut engine);
+        }
+        let (events, shard) = world.start(&mut engine);
+        let refused = world.sim.start_beside(&mut engine);
+        refuse_launch(&world, refused);
+        world.sim.tick(&mut engine, 1);
+        world.end(&mut engine, shard, 1);
+        world.pass_alone(&mut engine, shard);
+
+        let context = format!("another job did run beside it: {real_neighbour}");
+        if real_neighbour {
+            assert_proposed(&result(&events), &context);
+        } else {
+            assert_not_proposed(&result(&events), &context);
+        }
+    }
+}
+
+/// The launch beside the run never got to the command, so the attempt that failed ran by itself.
+#[test]
+fn a_launch_that_did_not_happen_leaves_no_overlap() {
+    let world = World::new();
+    let mut engine = world.open();
+    let run = world.sim.start_beside(&mut engine);
+    let (events, refused) = world.start(&mut engine);
+    world.sim.finish(run, 0);
+    refuse_launch(&world, refused);
     world.sim.tick(&mut engine, 1);
     world.sim.tick(&mut engine, 1000);
     let shard = world.newest();

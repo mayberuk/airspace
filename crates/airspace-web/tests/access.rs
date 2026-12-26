@@ -241,6 +241,149 @@ fn a_session_signed_in_over_https_reads_pages_on_that_host() {
     assert_eq!(page.status, 200);
 }
 
+fn cookie_of(response: &support::HttpResponse) -> String {
+    let header = response.header("set-cookie");
+    header.split(';').next().unwrap().to_owned()
+}
+
+#[test]
+fn a_listed_host_refuses_a_wrong_token_and_a_signed_out_or_expired_session() {
+    let addr = run_listing(&["dash.example"], &ScriptedBackend::reading());
+    let wrong = post_as(
+        addr,
+        "/login",
+        "dash.example",
+        "Origin: https://dash.example\r\nContent-Type: application/x-www-form-urlencoded\r\n",
+        &format!("token={}", "0".repeat(64)),
+    );
+    assert_eq!(wrong.status, 401);
+    assert!(
+        !wrong
+            .text()
+            .to_ascii_lowercase()
+            .contains("airspace_session=")
+    );
+
+    let cookie = cookie_of(&sign_in(addr, "dash.example", "https://dash.example"));
+    let signed_in = format!("Cookie: {cookie}\r\n");
+    assert_eq!(get_as(addr, "dash.example", &signed_in).status, 200);
+    let headers = format!("Origin: https://dash.example\r\n{signed_in}");
+    let out = post_as(addr, "/logout", "dash.example", &headers, "");
+    assert_eq!(out.status, 303);
+    assert_eq!(get_as(addr, "dash.example", &signed_in).status, 401);
+
+    let config = WebConfig {
+        hosts: vec!["dash.example".into()],
+        session_absolute_timeout: Duration::ZERO,
+        ..support::config()
+    };
+    let addr = serve(config, ScriptedBackend::reading()).unwrap().bound[0];
+    let response = sign_in(addr, "dash.example", "https://dash.example");
+    assert_eq!(response.status, 303);
+    let expired = format!("Cookie: {}\r\n", cookie_of(&response));
+    assert_eq!(get_as(addr, "dash.example", &expired).status, 401);
+}
+
+#[test]
+fn a_session_signed_in_over_https_opens_the_event_stream_on_that_host() {
+    let addr = run_listing(&["dash.example"], &ScriptedBackend::reading());
+    let cookie = cookie_of(&sign_in(addr, "dash.example", "https://dash.example"));
+    for (headers, status) in [
+        (String::new(), " 401 "),
+        (format!("Cookie: {cookie}\r\n"), " 200 "),
+    ] {
+        let mut stream = connect(addr);
+        write!(
+            stream,
+            "GET /events?view=%2F HTTP/1.1\r\nHost: dash.example\r\n{headers}\r\n"
+        )
+        .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        assert!(line.contains(status), "{line}");
+    }
+}
+
+/// The token each dashboard write was dispatched with, and the write.
+type Written = Vec<(Option<String>, Message)>;
+
+/// Accepts the sign-in token and records each write the dashboard passes on.
+#[derive(Clone, Default)]
+struct Writes(Arc<std::sync::Mutex<Written>>);
+
+impl Backend for Writes {
+    fn dashboard_token_matches(&self, token: &str) -> bool {
+        token == support::LOGIN_TOKEN
+    }
+
+    fn dispatch(
+        &self,
+        caller: Caller,
+        request: Message,
+    ) -> Result<mpsc::Receiver<Message>, ServeError> {
+        let Caller::Remote { token } = caller else {
+            panic!("a dashboard write is a remote one");
+        };
+        self.0.lock().unwrap().push((token, request));
+        let (send, receive) = mpsc::channel();
+        send.send(Message::Response(Response::Applied {
+            op: "hold_starts".into(),
+            detail: String::new(),
+        }))
+        .unwrap();
+        Ok(receive)
+    }
+}
+
+#[test]
+fn a_live_session_writes_only_from_its_own_listed_authority() {
+    let listed = [
+        "dash.example",
+        "second.example",
+        "proxy.example:8443",
+        "proxy.example:8444",
+    ];
+    for (host, foreign) in [
+        ("dash.example", "https://second.example"),
+        ("proxy.example:8443", "https://proxy.example:8444"),
+        ("proxy.example:8443", "http://proxy.example:8444"),
+    ] {
+        let writes = Writes::default();
+        let config = WebConfig {
+            hosts: listed.map(String::from).into(),
+            ..support::config()
+        };
+        let addr = serve(config, writes.clone()).unwrap().bound[0];
+        let own = format!("https://{host}");
+        let cookie = cookie_of(&sign_in(addr, host, &own));
+        let headers = |origin: &str| {
+            format!("Origin: {origin}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\n")
+        };
+
+        for path in ["/api/hold_starts", "/logout"] {
+            let refused = post_as(addr, path, host, &headers(foreign), "{}");
+            assert_eq!(refused.status, 403, "{path} {host} {foreign}");
+        }
+        assert_eq!(*writes.0.lock().unwrap(), [], "{host} {foreign}");
+
+        let applied = post_as(addr, "/api/hold_starts", host, &headers(&own), "{}");
+        assert_eq!(
+            applied.status, 200,
+            "{host}: the session outlived the refusals"
+        );
+        let token = Some(support::LOGIN_TOKEN.to_owned());
+        let hold = Request::HoldStarts {
+            for_ms: None,
+            until: None,
+        };
+        assert_eq!(
+            *writes.0.lock().unwrap(),
+            [(token, Message::Request(hold))],
+            "{host}"
+        );
+    }
+}
+
 #[test]
 fn an_origin_naming_another_authority_is_foreign() {
     let listed = ["dash.example", "second.example"];
@@ -276,6 +419,21 @@ fn forwarded_headers_grant_neither_a_host_nor_a_scheme() {
         &format!("{forwarded}{}\r\n", support::TEST_AUTH),
     );
     assert_eq!(unlisted.status, 421);
+    for path in ["/login", "/logout", "/api/hold_starts"] {
+        let headers = format!("{forwarded}Origin: https://dash.example\r\n");
+        let post = post_as(addr, path, "other.example", &headers, "");
+        assert_eq!(post.status, 421, "{path}");
+    }
+    let plain = post_as(
+        addr,
+        "/login",
+        "dash.example",
+        "Origin: http://dash.example\r\nX-Forwarded-Proto: https\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\n",
+        &format!("token={}", support::LOGIN_TOKEN),
+    );
+    assert_eq!(plain.status, 303);
+    assert!(!plain.header("set-cookie").contains("Secure"));
     let loopback = addr.to_string();
     let response = post_as(
         addr,

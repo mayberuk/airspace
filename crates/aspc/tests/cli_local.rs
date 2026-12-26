@@ -379,15 +379,25 @@ fn guard_write_appends_parallel_only_failures_keeping_comments() {
 /// With no mode set anywhere the guard only reports, so the shard that failed stays failed.
 #[test]
 fn guard_report_is_the_default_and_lists_proposals_without_writing() {
-    for mode in [&["--guard", "report"][..], &[]] {
+    let kept = "# lane kept by hand\nversion = 1 # schema\n";
+    for (mode, existing) in [
+        (&["--guard", "report"][..], None),
+        (&[], None),
+        (&["--guard", "report"], Some(kept)),
+        (&[], Some(kept)),
+    ] {
         let env = Env::new("");
         parallel_only_repo(&env, CLASH);
+        let lane = env.repo.join("airspace.serial.toml");
+        if let Some(text) = existing {
+            fs::write(&lane, text).unwrap();
+        }
         let report = env.path("r.json");
         let gate = ["gate", "--report", report.to_str().unwrap()];
         let output = env.aspc(&[&gate[..], mode].concat());
         assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
         assert_eq!(error_codes(&output), ["gate_failed"]);
-        assert!(!env.repo.join("airspace.serial.toml").exists());
+        assert_eq!(fs::read_to_string(&lane).ok().as_deref(), existing);
         let report = env.report("r.json");
         assert_eq!(report["outcome"], "failed");
         assert_eq!(report["serial_written"], false);
@@ -474,6 +484,47 @@ fn what_the_guard_left_unchecked_is_printed_and_in_the_gate_json() {
         );
         assert_eq!(result["serial_proposals"], serde_json::json!([]));
         assert!(!env.repo.join("airspace.serial.toml").exists());
+    }
+}
+
+#[test]
+fn every_skip_of_a_step_is_printed_with_or_without_json() {
+    const SIGNAL: &str = "not re-run: the shard was stopped by signal or could not start";
+    let skips = [
+        (1, format!("{SIGNAL} (exit 126)")),
+        (2, format!("{SIGNAL} (exit 127)")),
+    ];
+    for flags in [&["--json"][..], &[]] {
+        let env = Env::new("");
+        parallel_only_repo(&env, "case $1 in *a.t) exit 126 ;; *) exit 127 ;; esac\n");
+        env.declare(&PARALLEL_ONLY.replace("shards = 1", "shards = 2"));
+        let output = env.aspc(&[flags, &["gate"]].concat());
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+
+        let printed = stderr(&output);
+        let mut lines: Vec<_> = printed
+            .lines()
+            .filter(|line| line.starts_with("guard: "))
+            .collect();
+        lines.sort_unstable();
+        let expected = skips
+            .clone()
+            .map(|(shard, reason)| format!("guard: unit shard {shard}: {reason}"));
+        assert_eq!(lines, expected, "{flags:?}: {printed}");
+
+        if !flags.is_empty() {
+            let json = stdout(&output);
+            let result: Value = serde_json::from_str(json.lines().last().unwrap()).unwrap();
+            let mut listed = result["steps"][0]["guard_skips"]
+                .as_array()
+                .unwrap()
+                .clone();
+            listed.sort_by_key(|skip| skip["shard"].as_u64());
+            let expected = skips.clone().map(
+                |(shard, reason)| serde_json::json!({"shard": shard, "units": 1, "reason": reason}),
+            );
+            assert_eq!(listed, expected);
+        }
     }
 }
 

@@ -635,6 +635,40 @@ fn a_proposal_needs_a_parallel_failure_real_overlap_and_a_pass_alone() {
     }
 }
 
+#[test]
+fn an_overlap_of_the_whole_shard_is_not_inherited_by_its_one_unit_part() {
+    for (shard_overlapped, part_overlapped) in [(true, false), (false, true)] {
+        let mut run = whole(2, Guard::Write, 32);
+        let shard = only(&mut run);
+        if shard_overlapped {
+            run.mark_overlapped(shard.id);
+        }
+        run.on_shard_finished(shard.id, ShardOutcome::Failed(1));
+        let parts = run.ready_shards();
+        if part_overlapped {
+            run.mark_overlapped(parts[0].id);
+        }
+        run.on_shard_finished(parts[0].id, ShardOutcome::Failed(1));
+        run.on_shard_finished(parts[1].id, ShardOutcome::Passed);
+        let alone = only(&mut run);
+        assert_eq!(alone.units, ["./u0"]);
+        run.on_shard_finished(alone.id, ShardOutcome::Passed);
+
+        let (named, skips, outcome): (&[&str], _, _) = if part_overlapped {
+            (&["./u0"], vec![], Outcome::Passed)
+        } else {
+            (&[], vec![skip(1, 1, NOTHING_BESIDE)], Outcome::Failed)
+        };
+        assert_eq!(
+            proposed(&run),
+            named,
+            "the part overlapped: {part_overlapped}"
+        );
+        assert_eq!(step(&run).guard_skips, skips);
+        assert_eq!(run.outcome(), Some(outcome));
+    }
+}
+
 /// A mark belongs to one attempt, so an attempt that was run again has to overlap by itself.
 #[test]
 fn an_overlap_of_an_earlier_attempt_does_not_count() {

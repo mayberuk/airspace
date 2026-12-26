@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use airspace_engine::Engine;
-use airspace_model::RequestId;
+use airspace_host::ExitRecord;
+use airspace_model::{PressureLine, RequestId};
 use airspace_proto::{
     GateResult, Guard, GuardSkip, Message, Outcome, Request, Response, ShardState,
 };
@@ -21,6 +22,9 @@ const SECOND_HALF: &str = "test 'c.case' 'd.case'";
 const C: &str = "test 'c.case'";
 const D: &str = "test 'd.case'";
 const GATE: &str = "g-0001";
+
+/// The units, outcome and exit code of each run of one step.
+type Runs = Vec<(String, Outcome, Option<i32>)>;
 
 /// What a gate decided, without the times that a restart changes.
 #[derive(Debug, PartialEq)]
@@ -65,7 +69,11 @@ struct World {
 
 impl World {
     fn new(declaration: &str, c_passes_alone: bool) -> Self {
-        let sim = Sim::new("", None);
+        Self::on_machine("", declaration, c_passes_alone)
+    }
+
+    fn on_machine(machine: &str, declaration: &str, c_passes_alone: bool) -> Self {
+        let sim = Sim::new(machine, None);
         sim.declaration(declaration);
         for unit in ["a", "b", "c", "d"] {
             fs::write(sim.repo.join(format!("{unit}.case")), "").unwrap();
@@ -129,15 +137,30 @@ impl World {
     }
 }
 
-fn decided(events: &Receiver<Message>) -> Decided {
-    let result = events
+fn finished_result(events: &Receiver<Message>) -> GateResult {
+    events
         .try_iter()
         .find_map(|message| match message {
             Message::Response(Response::GateFinished { result, .. }) => Some(*result),
             _ => None,
         })
-        .expect("the gate has finished");
-    Decided::from(&result)
+        .expect("the gate has finished")
+}
+
+fn decided(events: &Receiver<Message>) -> Decided {
+    Decided::from(&finished_result(events))
+}
+
+/// The id, outcome and runs of every step, without the times that a restart changes.
+fn every_step(result: &GateResult) -> Vec<(String, Outcome, Runs)> {
+    let steps = result.steps.iter();
+    steps
+        .map(|step| {
+            let runs = step.shards.iter();
+            let runs = runs.map(|run| (run.units.join(" "), run.outcome, run.exit_code));
+            (step.step.clone(), step.outcome, runs.collect())
+        })
+        .collect()
 }
 
 fn run(units: &str, code: i32) -> (String, Outcome, Option<i32>) {
@@ -200,48 +223,122 @@ fn a_restart_at_any_step_of_a_split_goes_on_with_the_same_parts_to_the_same_resu
     }
 }
 
-/// `c.case` and `d.case` start together as the fourth and fifth process, once the second half has
-/// ended. A daemon that did not start them cannot tell that they overlapped.
+/// Four re-runs cover both halves and both quarters, so none is left to run `c.case` alone. The
+/// machine has the default budget again when the gate is taken up.
 #[test]
-fn a_restart_costs_the_proposal_only_once_the_overlapping_run_has_started() {
-    for (restart, proposed) in [
-        (0, true),
-        (1, true),
-        (2, true),
-        (3, false),
-        (4, false),
-        (5, false),
-    ] {
-        let world = World::new(FOUR_UNITS, true);
+fn a_restart_keeps_the_budget_the_gate_was_submitted_with() {
+    let out_of_budget = || Decided {
+        runs: split(1).runs[..5].to_vec(),
+        alone: vec![],
+        skips: vec![GuardSkip {
+            shard: 1,
+            units: 1,
+            reason: "guard budget of 4 re-runs used up; 1 units not checked".into(),
+        }],
+        ..split(1)
+    };
+    for restart in 0..5 {
+        let world = World::on_machine("[gate]\nguard_max_units = 4\n", FOUR_UNITS, false);
         let (mut engine, _) = world.submit(Guard::Write);
         for _ in 0..restart {
             assert!(world.end_oldest());
             world.sim.tick(&mut engine, 1);
         }
         drop(engine);
+        fs::write(&world.sim.config, "").unwrap();
         let (mut engine, events) = world.reopen();
-        let expected = if proposed {
-            Decided {
-                outcome: Outcome::Passed,
-                exit_code: 0,
-                proposed: vec!["c.case".into()],
-                ..split(0)
-            }
-        } else {
-            Decided {
-                skips: vec![GuardSkip {
-                    shard: 1,
-                    units: 1,
-                    reason: "passed alone, but nothing else ran beside it; not proposed".into(),
-                }],
-                ..split(0)
-            }
-        };
         assert_eq!(
             world.run_out(&mut engine, &events),
-            expected,
+            out_of_budget(),
             "step {restart}"
         );
+        assert_eq!(
+            world.commands(),
+            [WHOLE, FIRST_HALF, SECOND_HALF, C, D],
+            "step {restart}"
+        );
+    }
+}
+
+#[test]
+fn a_shard_ended_by_a_signal_is_not_run_again() {
+    let world = World::new(FOUR_UNITS, false);
+    let (mut engine, events) = world.submit(Guard::Write);
+    let pid = world.sim.spawner.running()[0];
+    assert!(world.sim.spawner.finish(
+        pid,
+        ExitRecord {
+            exit_code: None,
+            signal: Some(9),
+            ended_at: sim_support::EPOCH.parse().unwrap(),
+            max_rss_kib: 128,
+            not_launched: false,
+            output_lost: false,
+        }
+    ));
+    world.sim.host.set_start_token(pid, None);
+    world.sim.tick(&mut engine, 1);
+
+    let decided = decided(&events);
+    let skip = GuardSkip {
+        shard: 1,
+        units: 4,
+        reason: "not re-run: the shard was stopped by signal or could not start (exit 137)".into(),
+    };
+    assert_eq!(decided.skips, [skip]);
+    assert_eq!(decided.outcome, Outcome::Failed);
+    assert_eq!(world.commands(), [WHOLE]);
+}
+
+/// `c.case` and `d.case` start together as the fourth and fifth process, once the second half has
+/// ended. A daemon that did not start them cannot tell that they overlapped.
+#[test]
+fn a_restart_costs_the_proposal_only_once_the_overlapping_run_has_started() {
+    for guard in [Guard::Write, Guard::Report] {
+        for (restart, proposed) in [
+            (0, true),
+            (1, true),
+            (2, true),
+            (3, false),
+            (4, false),
+            (5, false),
+        ] {
+            let world = World::new(FOUR_UNITS, true);
+            let (mut engine, _) = world.submit(guard);
+            for _ in 0..restart {
+                assert!(world.end_oldest());
+                world.sim.tick(&mut engine, 1);
+            }
+            drop(engine);
+            let (mut engine, events) = world.reopen();
+            let expected = if !proposed {
+                Decided {
+                    skips: vec![GuardSkip {
+                        shard: 1,
+                        units: 1,
+                        reason: "passed alone, but nothing else ran beside it; not proposed".into(),
+                    }],
+                    ..split(0)
+                }
+            } else if guard == Guard::Write {
+                Decided {
+                    outcome: Outcome::Passed,
+                    exit_code: 0,
+                    proposed: vec!["c.case".into()],
+                    ..split(0)
+                }
+            } else {
+                Decided {
+                    proposed: vec!["c.case".into()],
+                    ..split(0)
+                }
+            };
+            assert_eq!(
+                world.run_out(&mut engine, &events),
+                expected,
+                "{guard:?}, step {restart}"
+            );
+        }
     }
 }
 
@@ -551,12 +648,108 @@ fn a_gate_stored_by_an_older_version_replays_to_the_result_it_recorded() {
         fs::write(world.sim.state.join("ledger.jsonl"), kept).unwrap();
 
         let (_engine, events) = world.reopen();
+        let replayed = finished_result(&events);
         assert_eq!(
-            decided(&events),
+            Decided::from(&replayed),
             Decided::from(&recorded),
+            "{dropped} rows dropped"
+        );
+        assert_eq!(
+            every_step(&replayed),
+            every_step(&recorded),
             "{dropped} rows dropped"
         );
         assert_eq!(world.commands(), [""; 0], "{dropped} rows dropped");
         assert_eq!(fs::read_to_string(world.plan_path()).unwrap(), OLD_PLAN);
     }
+}
+
+/// A budget of one does not cover the two units, so the older version ran neither alone.
+#[test]
+fn a_stored_limit_that_refused_a_rerun_still_refuses_it() {
+    let world = World::new(FOUR_UNITS, false);
+    let fill = |text: &str| text.replace("REPO", &world.sim.repo.display().to_string());
+    let plan = OLD_PLAN.replace(r#""guard_max_units":16"#, r#""guard_max_units":1"#);
+    assert_ne!(plan, OLD_PLAN);
+    fs::create_dir_all(world.plan_path().parent().unwrap()).unwrap();
+    fs::write(world.plan_path(), plan).unwrap();
+    let manifest = world.plan_path().with_file_name("manifest.json");
+    fs::write(manifest, fill(OLD_MANIFEST)).unwrap();
+    // Up to the row that ends the failed shard, before anything the guard queued.
+    let rows: String = fill(OLD_LEDGER).split_inclusive('\n').take(5).collect();
+    fs::write(world.sim.state.join("ledger.jsonl"), rows).unwrap();
+
+    let (_engine, events) = world.reopen();
+
+    let expected = Decided {
+        outcome: Outcome::Failed,
+        exit_code: 1,
+        runs: vec![run("one.case two.case", 1)],
+        alone: vec![],
+        skips: vec![],
+        proposed: vec![],
+    };
+    assert_eq!(decided(&events), expected);
+    assert_eq!(world.commands(), [""; 0]);
+}
+
+fn under_pressure(world: &World, engine: &mut Engine, some_us: u64) {
+    let mut snapshot = Sim::snapshot(0, GIB);
+    snapshot.psi_memory.some = Some(PressureLine {
+        avg10: 50.0,
+        total_us: some_us,
+    });
+    snapshot.psi_memory.full = Some(PressureLine {
+        avg10: 0.0,
+        total_us: 0,
+    });
+    world.sim.host.set_snapshot(snapshot);
+    world.sim.tick(engine, 100);
+}
+
+#[test]
+fn a_part_stopped_for_memory_runs_again_after_a_restart() {
+    let machine = "[memory]\nmode = 'enforce'\n[pressure]\nwindow = '100ms'\n\
+         stop_windows = 2\nresume_windows = 1\n[stop]\ngrace = '10ms'\n";
+    let rerunnable = FOUR_UNITS.replace("shards = 1\n", "shards = 1\nrerunnable = true\n");
+    let world = World::on_machine(machine, &rerunnable, false);
+    let (mut engine, _) = world.submit(Guard::Write);
+    assert!(world.end_oldest());
+    world.sim.tick(&mut engine, 1);
+    for window in 0..10 {
+        if world.sim.spawner.signals().is_empty() {
+            under_pressure(&world, &mut engine, window * 50_000);
+        }
+    }
+    let signalled: Vec<_> = world.sim.spawner.signals();
+    let (stopped, signal) = *signalled.first().expect("pressure stops a part");
+    assert!(world.sim.spawner.finish(
+        stopped,
+        ExitRecord {
+            exit_code: None,
+            signal: Some(signal.as_raw()),
+            ended_at: sim_support::EPOCH.parse().unwrap(),
+            max_rss_kib: 128,
+            not_launched: false,
+            output_lost: false,
+        }
+    ));
+    world.sim.host.set_start_token(stopped, None);
+    world.sim.tick(&mut engine, 100);
+    let requeued = world.sim.rows("ledger.jsonl").into_iter();
+    let requeued = requeued.filter(|row| row["rec"]["type"] == "job_requeued");
+    assert_eq!(requeued.count(), 1);
+    let again = world.commands()[usize::try_from(stopped - 1000).unwrap()].clone();
+    drop(engine);
+    world.sim.host.set_snapshot(Sim::snapshot(0, 16 * GIB));
+
+    let (mut engine, events) = world.reopen();
+
+    assert_eq!(world.run_out(&mut engine, &events), split(1));
+    let commands = world.commands();
+    assert_eq!(
+        commands.iter().filter(|command| **command == again).count(),
+        2
+    );
+    assert_eq!(commands.len(), 7, "{commands:?}");
 }
