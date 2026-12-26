@@ -425,7 +425,8 @@ impl Engine {
     /// A failure leaves the ledger as it was, so it is only reported.
     fn compact_ledger(&mut self) {
         match self.try_compact() {
-            Ok(()) => self.pruning.compaction_failed = false,
+            Ok(Some(_)) => self.pruning.compaction_failed = false,
+            Ok(None) => {}
             Err(error) => {
                 if !std::mem::replace(&mut self.pruning.compaction_failed, true) {
                     eprintln!(
@@ -438,9 +439,9 @@ impl Engine {
         }
     }
 
-    fn try_compact(&mut self) -> Result<(), StoreError> {
+    fn try_compact(&mut self) -> Result<Option<PathBuf>, StoreError> {
         if self.ledger.size()? <= self.deps.config.sampler.rotate_bytes {
-            return Ok(());
+            return Ok(None);
         }
         let mut sorting = Sorting::new(self);
         self.ledger.visit(|record| sorting.add(&record))?;
@@ -450,8 +451,7 @@ impl Engine {
                 Fate::Keep => Some(Cow::Borrowed(record)),
                 Fate::Slim => Some(Cow::Owned(slim(record.clone()))),
                 Fate::Drop => None,
-            })?;
-        Ok(())
+            })
     }
 
     fn start_pass(&mut self) -> io::Result<Option<Pass>> {
@@ -600,6 +600,7 @@ struct Sorting<'a> {
     engine: &'a Engine,
     fates: Vec<Fate>,
     held_jobs: HashSet<JobId>,
+    limits: HashMap<RequestId, usize>,
     profile: Option<usize>,
     holds: HashMap<String, usize>,
     instances: HashMap<String, usize>,
@@ -613,6 +614,7 @@ impl<'a> Sorting<'a> {
             engine,
             fates: Vec::new(),
             held_jobs: HashSet::new(),
+            limits: HashMap::new(),
             profile: None,
             holds: HashMap::new(),
             instances: HashMap::new(),
@@ -681,9 +683,17 @@ impl<'a> Sorting<'a> {
             LedgerRecord::JobStarted { job, .. }
             | LedgerRecord::JobFinished { job, .. }
             | LedgerRecord::JobRequeued { job, .. } => self.of_job(job),
-            LedgerRecord::LimitSet { id, .. }
-            | LedgerRecord::Attached { id, .. }
-            | LedgerRecord::Detached { id, .. } => self.if_held(id),
+            LedgerRecord::LimitSet { id, .. } => {
+                let fate = self.if_held(id);
+                if matches!(fate, Fate::Keep) {
+                    let earlier = self.limits.insert(id.clone(), at);
+                    self.drop_earlier(earlier);
+                }
+                fate
+            }
+            LedgerRecord::Attached { id, .. } | LedgerRecord::Detached { id, .. } => {
+                self.if_held(id)
+            }
             LedgerRecord::ProfileSet { .. } => {
                 let earlier = self.profile.replace(at);
                 self.drop_earlier(earlier);
