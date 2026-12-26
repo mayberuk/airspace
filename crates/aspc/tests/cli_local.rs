@@ -1261,6 +1261,9 @@ fn a_folder_a_daemon_owns_is_refused_instead_of_opened() {
             "versions",
             "state-dir",
             "systemd-oomd",
+            "systemd",
+            "lingering",
+            "stored environments",
             "repo-declaration"
         ]
     );
