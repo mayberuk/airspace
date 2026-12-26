@@ -81,8 +81,17 @@ impl Feed {
         self.window(some_bp, full_bp, mem_available).state
     }
 
-    fn missing(&mut self, (some, full): (bool, bool), mem_available: u64) -> PressureState {
+    fn missing(&mut self, absent: (bool, bool), mem_available: u64) -> PressureState {
         self.at_ms += WINDOW_MS;
+        self.missing_at(self.at_ms, absent, mem_available)
+    }
+
+    fn missing_at(
+        &mut self,
+        at_ms: u64,
+        (some, full): (bool, bool),
+        mem_available: u64,
+    ) -> PressureState {
         let mut host = snapshot(mem_available, self.some_us, self.full_us);
         if some {
             host.psi_memory.some = None;
@@ -90,7 +99,7 @@ impl Feed {
         if full {
             host.psi_memory.full = None;
         }
-        self.gate.update(&host, self.at_ms).state
+        self.gate.update(&host, at_ms).state
     }
 
     fn paused() -> Self {
@@ -227,6 +236,28 @@ fn a_missing_reading_restarts_the_calm_count_from_a_fresh_baseline() {
             feed.state(100, 0, PLENTY),
             PressureState::Paused,
             "baseline"
+        );
+        assert_eq!(
+            feed.state(100, 0, PLENTY),
+            PressureState::Paused,
+            "one calm"
+        );
+        assert_eq!(
+            feed.state(100, 0, PLENTY),
+            PressureState::Open,
+            "{absent:?}"
+        );
+
+        let mut feed = Feed::paused();
+        assert_eq!(feed.state(100, 0, PLENTY), PressureState::Paused);
+        assert_eq!(
+            feed.missing_at(feed.at_ms + 250, absent, PLENTY),
+            PressureState::Paused
+        );
+        assert_eq!(
+            feed.state(100, 0, PLENTY),
+            PressureState::Paused,
+            "baseline after a gap inside a window, {absent:?}"
         );
         assert_eq!(
             feed.state(100, 0, PLENTY),
