@@ -120,7 +120,8 @@ If the lock is busy it reports `engine_busy` and retries the daemon before each 
 `aspc run` runs CMD directly and unmanaged with a one-line stderr note.
 `--no-local` and the run option `--no-fallback` refuse fallback with exit 69.
 `run`, `gate`, `repro` and `serial prove` first wait for a daemon that may be coming back, also with
-those two options, and say so on stderr. While a maintenance block is in force
+those two options, and say so on stderr. A connection that fails during the hello is waited for in the
+same way. While a maintenance block is in force
 (`maintenance.json` in the state directory, for at most 20 minutes), they wait up to 20 minutes and
 then exit 75 with `maintenance`. Without a block, but with a `daemon.json` from this boot there, they
 wait for `queue.client_grace`. `--rejoin-for` replaces either time, and `--fail-fast` skips only the
@@ -291,7 +292,8 @@ the current attempt. A prior attempt with the same token could still be running.
 
 ## Socket protocol (JSON lines, protocol 1)
 - The CLI allows one second total for connect and hello. Once connected it never falls
-  back locally. An unanswered hello returns 69 with empty stdout. After hello it waits
+  back locally. An unanswered hello returns 69 with empty stdout, after the wait above for the four
+  submitting commands. After hello it waits
   for the operation's reply, including acceptance and terminal events. The optional
   status segment and live board keep their short refresh budget when rendering offline.
 - Framing: UTF-8, one JSON object per line ending in `\n`, at most 1 MiB per line. Every message has
