@@ -54,8 +54,8 @@ impl IndexRecord {
     }
 }
 
-/// Appends output to a log and its index, until the first failure or the cap. Everything after that
-/// is dropped, because a gap in the middle could not be told from output the command never wrote.
+/// Appends output to a log and its optional index. It stops at the cap or first failure, because a
+/// gap in the middle could not be told from output the command never wrote.
 #[derive(Debug)]
 pub(crate) struct LogWriter {
     files: Option<Files>,
@@ -67,12 +67,20 @@ pub(crate) struct LogWriter {
 #[derive(Debug)]
 struct Files {
     log: File,
-    index: File,
+    index: Option<File>,
     end: u64,
 }
 
 impl LogWriter {
     pub(crate) fn open(log: &Path, index: &Path, max_bytes: Option<u64>) -> Self {
+        Self::open_files(log, Some(index), max_bytes)
+    }
+
+    pub(crate) fn open_merged(log: &Path, max_bytes: u64) -> Self {
+        Self::open_files(log, None, Some(max_bytes))
+    }
+
+    fn open_files(log: &Path, index: Option<&Path>, max_bytes: Option<u64>) -> Self {
         let append = |path: &Path| {
             OpenOptions::new()
                 .read(true)
@@ -82,14 +90,21 @@ impl LogWriter {
                 .open(path)
         };
         let open = || -> io::Result<Files> {
-            let (log, index) = (append(log)?, append(index)?);
-            let end = cut_to_last_record(&log, &index)?;
+            let log = append(log)?;
+            let index = index.map(append).transpose()?;
+            let end = match &index {
+                Some(index) => cut_to_last_record(&log, index)?,
+                None => log.metadata()?.len(),
+            };
             Ok(Files { log, index, end })
         };
+        let files = open().ok();
+        // A log already past the cap includes the notice from an earlier writer.
+        let cut = max_bytes.is_some_and(|max| files.as_ref().is_some_and(|files| files.end > max));
         Self {
-            files: open().ok(),
+            files,
             max_bytes,
-            cut: false,
+            cut,
         }
     }
 
@@ -99,17 +114,16 @@ impl LogWriter {
         };
         let stored = match self.max_bytes {
             None => files.append(channel, bytes),
-            Some(max) => match max.checked_sub(files.end) {
-                Some(room) if bytes.len() as u64 <= room => files.append(channel, bytes),
-                room => {
+            Some(max) => {
+                let room = max - files.end;
+                if bytes.len() as u64 <= room {
+                    files.append(channel, bytes)
+                } else {
                     self.cut = true;
-                    // A log already past the cap was cut by an earlier writer, which said so.
-                    room.map_or(Ok(()), |room| {
-                        let fits = usize::try_from(room).unwrap_or(bytes.len());
-                        files.cut(channel, &bytes[..fits], max)
-                    })
+                    let fits = usize::try_from(room).unwrap_or(bytes.len());
+                    files.cut(channel, &bytes[..fits], max)
                 }
-            },
+            }
         };
         if stored.is_err() {
             self.files = None;
@@ -176,11 +190,13 @@ impl Files {
                 Err(err) => return Err(err),
             };
             self.end += written as u64;
-            let record = IndexRecord {
-                channel,
-                end: self.end,
-            };
-            self.index.write_all(&record.encode())?;
+            if let Some(index) = &mut self.index {
+                let record = IndexRecord {
+                    channel,
+                    end: self.end,
+                };
+                index.write_all(&record.encode())?;
+            }
             bytes = &bytes[written..];
         }
         Ok(())

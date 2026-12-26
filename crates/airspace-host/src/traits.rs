@@ -306,11 +306,22 @@ pub struct CgroupUsage {
 pub enum JobStdio {
     /// stdin from `/dev/null`; stdout and stderr appended to the one log file.
     Log(PathBuf),
+    /// Like `Log`, with the held shim draining output after the file reaches its limit.
+    CappedLog { path: PathBuf, max_bytes: u64 },
     Handed {
         stdin: OwnedFd,
         stdout: OwnedFd,
         stderr: OwnedFd,
     },
+}
+
+impl JobStdio {
+    pub fn log(path: PathBuf, max_bytes: Option<u64>) -> Self {
+        match max_bytes {
+            Some(max_bytes) => Self::CappedLog { path, max_bytes },
+            None => Self::Log(path),
+        }
+    }
 }
 
 #[derive(Debug)]

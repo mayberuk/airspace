@@ -822,11 +822,12 @@ impl Engine {
             nonce: Some(nonce),
             exit: Some(exit.clone()),
         };
+        let log_cap = job.shard.as_ref().and(self.deps.config.logs.max_bytes);
         let spawn = SpawnRequest {
             command,
             cwd: job.spec.cwd.clone(),
             env,
-            stdio: JobStdio::Log(log.clone()),
+            stdio: JobStdio::log(log, log_cap),
             exit_file: dir.join(exit),
             affinity: candidate.affinity.clone(),
             cgroup_procs: None,

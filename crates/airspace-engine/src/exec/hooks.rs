@@ -309,7 +309,8 @@ impl Engine {
         log: PathBuf,
     ) -> Result<(JobStdio, Exports, Option<Arc<ProtectedFile>>), EngineError> {
         let HookAction::Setup { job, instance } = action else {
-            return Ok((JobStdio::Log(log), Exports::None, None));
+            let stdio = JobStdio::log(log, self.deps.config.logs.max_bytes);
+            return Ok((stdio, Exports::None, None));
         };
         let request = self.jobs[job].spec.request.clone();
         let (stdout, exports, file) =
@@ -735,10 +736,11 @@ impl Engine {
 mod tests {
     use std::collections::BTreeMap;
     use std::io::Write as _;
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use airspace_host::fake::{FakeSpawn, FakeSpawner};
-    use airspace_host::{CgroupSupport, Controllers, ProtectedFile};
+    use airspace_host::{CgroupSupport, Channel, Controllers, ProtectedFile, Spawner as _};
     use airspace_model::{JobId, RequestId};
     use airspace_proto::{Guard, Outcome};
     use airspace_store::ledger::RequestResult;
@@ -861,6 +863,58 @@ mod tests {
 
     fn kind(command: &str) -> &str {
         command.split(' ').next().unwrap()
+    }
+
+    const LOG_CONFIG: &str = "[logs]\nmax_bytes = '4KiB'\n";
+
+    fn assert_capped_log(world: &World, spawn: &FakeSpawn, path: &Path) {
+        let spawner = &world.sim.spawner;
+        assert!(spawn.capture.is_none());
+        assert!(spawner.push_output(spawn.pid, Channel::Stdout, b"out\n"));
+        assert!(!spawner.push_output(spawn.pid, Channel::Stderr, &[b'x'; 8192]));
+        assert!(!spawner.push_output(spawn.pid, Channel::Stdout, b"later"));
+        world.sim.finish(spawn.pid, 3);
+        let exit = spawner.read_exit(&spawn.exit_file).unwrap().unwrap();
+        assert_eq!(exit.exit_code, Some(3));
+        assert!(exit.output_lost);
+        let notice =
+            "\nairspace: log cut at 4KiB; the job keeps running and later output is dropped\n";
+        let expected = format!("out\n{}{notice}", "x".repeat(4092));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_gate_shard_log_stops_at_the_cap() {
+        let declaration = "version = 1\n[steps.unit]\nrun = 'unit'\n[gates]\ndefault = ['unit']\n";
+        let mut world = World::new(LOG_CONFIG, declaration);
+        world.submit();
+        world.pass(1);
+        let spawn = world.sim.spawner.spawns().pop().unwrap();
+        let log = world
+            .engine
+            .log_path(&world.engine.jobs[&world.job("unit")]);
+        assert_capped_log(&world, &spawn, &log);
+    }
+
+    #[test]
+    fn a_teardown_hook_log_stops_at_the_cap() {
+        let declaration = "version = 1\n[resources.db]\nsetup = 'make {name}'\n\
+             teardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n\
+             [gates]\ndefault = ['unit']\n";
+        let config = format!("{LOG_CONFIG}[resources]\nidle_teardown = '1ms'\n");
+        let mut world = World::new(&config, declaration);
+        world.submit();
+        world.pass(1);
+        world.succeed("make");
+        world.succeed("unit");
+        world.pass(2);
+        assert_eq!(world.running(), ["drop"]);
+        let spawn = world.sim.spawner.spawns().pop().unwrap();
+        let log = spawn
+            .exit_file
+            .with_extension("")
+            .with_extension("teardown.log");
+        assert_capped_log(&world, &spawn, &log);
     }
 
     const PAGE: usize = 4096;

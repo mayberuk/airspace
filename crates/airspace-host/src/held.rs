@@ -23,7 +23,7 @@ use crate::output_log::CHUNK;
 use crate::protected::ProtectedFile;
 use crate::shim::{self, EXIT_INTERNAL, inherited};
 use crate::spawn::cpu_set_for;
-use crate::traits::{Capture, HeldRequest, HostError, Spawned};
+use crate::traits::{Capture, HeldRequest, HostError, JobStdio, Spawned};
 
 pub(crate) const HELD_ARG: &str = "--held";
 pub(crate) const CONTROL_FD: RawFd = 3;
@@ -72,7 +72,7 @@ impl HeldRequest {
     /// complete before the exit record of a success is written. More than 64 KiB, or a slot that
     /// cannot be written, makes the record a failure that says `output_lost`.
     pub fn keep_stdout(&mut self, file: &ProtectedFile, slot: u32) -> Result<(), HostError> {
-        if self.capture.is_some() {
+        if self.capture.is_some() || matches!(self.spawn.stdio, JobStdio::CappedLog { .. }) {
             return Err(HostError::InvalidRequest(
                 "a launch cannot keep its stdout in both a log and a slot".into(),
             ));
@@ -97,6 +97,15 @@ pub(crate) struct LaunchRecord {
     pub(crate) group: bool,
     pub(crate) affinity: Option<CpuList>,
     pub(crate) capture: Option<Capture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) capped_log: Option<CappedLog>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CappedLog {
+    pub(crate) path: PathBuf,
+    pub(crate) max_bytes: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -241,9 +250,12 @@ pub(crate) fn held_main() -> i32 {
     let mut descriptors = descriptors.into_iter();
     let group = record.group.then(|| descriptors.next());
     let extra: Vec<OwnedFd> = descriptors.collect();
-    let sink = match &record.capture {
-        Some(capture) => Some(Sink::Log(Relay::open(capture).into())),
-        None => ExportSlot::find(&extra).map(|slot| Sink::Slot(Exports::open(slot))),
+    let sink = match (&record.capture, &record.capped_log) {
+        (Some(capture), _) => Some(Sink::Log(Relay::open(capture).into())),
+        (None, Some(log)) => Some(Sink::Log(
+            Relay::open_merged(&log.path, log.max_bytes).into(),
+        )),
+        (None, None) => ExportSlot::find(&extra).map(|slot| Sink::Slot(Exports::open(slot))),
     };
     let released = !matches!(group, Some(None)) && wait_for_release(control);
     if !released {
@@ -299,6 +311,23 @@ fn launch(record: LaunchRecord, group: Option<OwnedFd>, sink: Option<Sink>) -> i
         .env_clear()
         .envs(env);
     shim::run(shell, group, &exit_file, sink)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LaunchRecord, encode_launch};
+
+    #[test]
+    fn a_launch_without_a_log_cap_keeps_its_wire_format() {
+        let previous = concat!(
+            r#"{"command":"true","cwd":"/work","env":{},"exit_file":"/exit","#,
+            r#""group":false,"affinity":null,"capture":null}"#,
+        );
+        let record: LaunchRecord = serde_json::from_str(previous).unwrap();
+        let launch = encode_launch(&record, 0).unwrap();
+        assert_eq!(&launch[..4], &(previous.len() as u32).to_le_bytes());
+        assert_eq!(&launch[4..], previous.as_bytes());
+    }
 }
 
 fn pin(cpus: &CpuList) -> io::Result<()> {

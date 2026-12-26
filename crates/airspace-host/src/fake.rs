@@ -21,8 +21,9 @@ use crate::output_log::{Channel, LogWriter};
 use crate::shim::EXIT_INTERNAL;
 use crate::traits::{
     Capture, CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Clock, CpuTimes, ExitRecord,
-    HeldRequest, HostError, HostProbe, LeafId, LeafSettings, MemInfo, PortProbe, Pressure, PsiLine,
-    PsiReading, SessionUsage, Signal, SpawnRequest, Spawned, Spawner, StartToken,
+    HeldRequest, HostError, HostProbe, JobStdio, LeafId, LeafSettings, MemInfo, PortProbe,
+    Pressure, PsiLine, PsiReading, SessionUsage, Signal, SpawnRequest, Spawned, Spawner,
+    StartToken,
 };
 
 pub const FAKE_BOOT_ID: &str = "fake-boot";
@@ -641,15 +642,27 @@ impl FakeSpawnState {
             return Err(error);
         }
         self.exits.remove(&request.exit_file);
+        let pid = self.next_pid;
+        let output = match (&request.stdio, &capture) {
+            (_, Some(capture)) => Some(LogWriter::open(
+                &capture.log,
+                &capture.index,
+                capture.max_bytes,
+            )),
+            (JobStdio::CappedLog { path, max_bytes }, None) => {
+                Some(LogWriter::open_merged(path, *max_bytes))
+            }
+            _ => None,
+        };
+        self.outputs.extend(output.map(|output| (pid, output)));
         if let Some(output) = self.next_stdout.take()
-            && let crate::JobStdio::Handed { stdout, .. } = request.stdio
+            && let JobStdio::Handed { stdout, .. } = request.stdio
         {
             use std::io::Write as _;
             std::fs::File::from(stdout)
                 .write_all(output.as_bytes())
                 .unwrap();
         }
-        let pid = self.next_pid;
         self.next_pid += 1;
         self.spawns.push(FakeSpawn {
             pid,
@@ -794,7 +807,7 @@ impl FakeSpawner {
         locked(&self.state).next_release = release;
     }
 
-    /// Adds output of job `pid` to the files of its capture; false when it has none.
+    /// Writes to the job's log and returns whether all of its output has been kept.
     pub fn push_output(&self, pid: u32, channel: Channel, bytes: &[u8]) -> bool {
         let mut state = locked(&self.state);
         let Some(output) = state.outputs.get_mut(&pid) else {
@@ -847,7 +860,9 @@ impl FakeSpawner {
     pub fn finish(&self, pid: u32, record: ExitRecord) -> bool {
         let mut state = locked(&self.state);
         state.running.remove(&pid) && {
-            let record = state.store_exports(pid, record);
+            let mut record = state.store_exports(pid, record);
+            let output = state.outputs.remove(&pid);
+            record.output_lost |= output.is_some_and(|output| output.lost());
             state.end(pid, record)
         }
     }
@@ -874,21 +889,10 @@ impl Spawner for FakeSpawner {
             .transpose()
             .map_err(|err| HostError::io("/fake-slot", err))?;
         let exports = slot.map(|slot| (slot, state.next_stdout.take().unwrap_or_default()));
-        let spawned = state.start(request.spawn, request.capture.clone())?;
+        let spawned = state.start(request.spawn, request.capture)?;
         let pid = spawned.pid;
         state.exports.extend(exports.map(|exports| (pid, exports)));
         state.held.insert(pid);
-        if let Some(Capture {
-            log,
-            index,
-            max_bytes,
-            ..
-        }) = &request.capture
-        {
-            state
-                .outputs
-                .insert(pid, LogWriter::open(log, index, *max_bytes));
-        }
         let control = FakeControl {
             state: Arc::clone(&self.state),
             pid,

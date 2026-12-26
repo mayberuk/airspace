@@ -20,8 +20,8 @@ use rustix::thread::CpuSet;
 
 use crate::LinuxHost;
 use crate::held::{
-    CONTROL_FD, HELD_ARG, HeldShim, LaunchRecord, borrow_all, encode_launch, send_launch,
-    send_release,
+    CONTROL_FD, CappedLog, HELD_ARG, HeldShim, LaunchRecord, borrow_all, encode_launch,
+    send_launch, send_release,
 };
 use crate::shim::group_arg;
 use crate::traits::{
@@ -147,9 +147,16 @@ impl Spawner for LinuxHost {
         } = spawn;
         #[cfg(target_os = "linux")]
         affinity.as_ref().map(cpu_set_for).transpose()?;
-        if capture.is_some() && matches!(stdio, JobStdio::Handed { .. }) {
+        let capped_log = match &stdio {
+            JobStdio::CappedLog { path, max_bytes } => Some(CappedLog {
+                path: path.clone(),
+                max_bytes: *max_bytes,
+            }),
+            _ => None,
+        };
+        if capture.is_some() && !matches!(stdio, JobStdio::Log(_)) {
             return Err(HostError::InvalidRequest(
-                "a launch cannot both capture its output and be handed descriptors".into(),
+                "capturing output requires ordinary log stdio".into(),
             ));
         }
         let record = LaunchRecord {
@@ -160,10 +167,11 @@ impl Spawner for LinuxHost {
             group: cgroup_procs.is_some(),
             affinity,
             capture,
+            capped_log,
         };
         let descriptors = borrow_all(cgroup_procs.as_deref(), &extra);
         let launch = encode_launch(&record, descriptors.len())?;
-        let (stdin, stdout, stderr) = if record.capture.is_some() {
+        let (stdin, stdout, stderr) = if record.capture.is_some() || record.capped_log.is_some() {
             (Stdio::null(), Stdio::null(), Stdio::null())
         } else {
             job_stdio(stdio)?
@@ -309,6 +317,9 @@ fn job_stdio(stdio: JobStdio) -> Result<(Stdio, Stdio, Stdio), HostError> {
             let second = log.try_clone().map_err(|err| HostError::io(&path, err))?;
             Ok((Stdio::null(), Stdio::from(log), Stdio::from(second)))
         }
+        JobStdio::CappedLog { .. } => Err(HostError::InvalidRequest(
+            "a capped log requires a held launch".into(),
+        )),
         JobStdio::Handed {
             stdin,
             stdout,
