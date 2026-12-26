@@ -1349,7 +1349,7 @@ fn kill_from_outside(sim: &Sim, engine: &mut Engine) {
 }
 
 #[test]
-fn an_unfinished_setup_ends_its_request_and_a_finished_one_is_done_again() {
+fn a_setup_is_taken_over_and_only_a_failed_one_ends_its_request() {
     for setup_ended in [None, Some(0), Some(6)] {
         let sim = Sim::new(ONE_AT_A_TIME, None);
         let store = Arc::new(Held::default());
@@ -1365,42 +1365,37 @@ fn an_unfinished_setup_ends_its_request_and_a_finished_one_is_done_again() {
         engine.attach(id.clone(), None).unwrap();
         sim.tick(&mut engine, 1);
         if setup_ended.is_none() {
-            assert_eq!(sim.spawner.spawns().len(), 1, "torn down under its setup");
+            assert_eq!(sim.spawner.spawns().len(), 1, "the setup still runs");
             sim.finish(setup.pid, 0);
             sim.tick(&mut engine, 1);
         }
-        let teardown = finish_newest(&sim, &mut engine, 0);
-        assert_eq!(teardown.command, format!("drop {name}"));
-        assert_eq!(sim.spawner.spawns()[1].pid, teardown.pid);
-        sim.tick(&mut engine, 1);
-        if setup_ended == Some(0) {
-            assert_eq!(sim.spawner.spawns().len(), 3);
-            let again = finish_newest(&sim, &mut engine, 0);
-            assert!(again.command.starts_with("make "), "{}", again.command);
-            assert_eq!(again.env[VARIABLE], SECRET);
-            assert_eq!(finish_newest(&sim, &mut engine, 0).command, "unit");
-            assert_eq!(ended(&sim, &id), as_ended("passed", 0));
-        } else {
-            assert_eq!(sim.spawner.spawns().len(), 2, "{setup_ended:?}");
+        let next = finish_newest(&sim, &mut engine, 0);
+        assert_eq!(sim.spawner.spawns().len(), 2, "{setup_ended:?}");
+        if setup_ended == Some(6) {
+            assert_eq!(next.command, format!("drop {name}"));
             assert_eq!(ended(&sim, &id), as_ended("resource_interrupted", 71));
             let result = &records(&sim, "request_finished")[0]["result"];
-            assert_eq!(result["resource_interruptions"][0]["detail"], LOST);
+            let detail = &result["resource_interruptions"][0]["detail"];
+            assert_eq!(detail, "setup hook exited 6");
+        } else {
+            assert_eq!(next.command, "unit");
+            assert_eq!(next.env[VARIABLE], SECRET);
+            assert_eq!(ended(&sim, &id), as_ended("passed", 0));
         }
     }
 }
 
 #[test]
-fn a_completed_setup_stays_completed_when_the_daemon_dies_as_its_instance_goes() {
+fn a_finished_teardown_is_not_repeated_when_the_daemon_dies_as_its_instance_goes() {
     let sim = Sim::new(ONE_AT_A_TIME, None);
     let store = Arc::new(Held::default());
     let mut engine = open(&sim, &store);
     let id = submit(&sim, &mut engine, secret_gate(&sim, HOOKED));
     sim.tick(&mut engine, 1);
-    let setup = sim.spawner.spawns().pop().unwrap();
-    sim.finish(setup.pid, 0);
-
-    let mut engine = restart(&sim, &store, engine, 1);
-    sim.tick(&mut engine, 1);
+    finish_newest(&sim, &mut engine, 0);
+    finish_newest(&sim, &mut engine, 0);
+    assert_eq!(ended(&sim, &id), as_ended("passed", 0));
+    sim.tick(&mut engine, 60 * 60 * 1000);
     let teardown = sim.spawner.spawns().pop().unwrap();
     assert!(
         teardown.command.starts_with("drop "),
@@ -1412,13 +1407,9 @@ fn a_completed_setup_stays_completed_when_the_daemon_dies_as_its_instance_goes()
     assert!(engine.tick().is_err());
 
     let mut engine = restart(&sim, &store, engine, 1);
-    engine.attach(id.clone(), None).unwrap();
-    for _ in 0..4 {
-        sim.tick(&mut engine, 1);
-        for pid in sim.spawner.running() {
-            sim.finish(pid, 0);
-        }
-    }
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.spawns().len(), 3);
+    assert_eq!(records(&sim, "instance_destroyed").len(), 1);
     assert_eq!(ended(&sim, &id), as_ended("passed", 0));
 }
 
