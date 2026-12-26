@@ -2,7 +2,8 @@ use airspace_proto::{
     DailyWait, Enforcement, EnforcementState, GateResult, GuardResult, HeldWindow, HistoryDoc,
     HistoryGates, HistoryMemory, HoldsStatus, HostStatus, HourlyUse, JobKind, MemoryMode,
     MemoryStop, Need, NeedKind, Outcome, PressureState, ProfileSource, ProfileStatus, QueueEntry,
-    Response, RunningEntry, SerialSummary, ShardState, SlowUnit, StartsHold, StatusDoc, StepResult,
+    Response, RunningEntry, SerialSummary, ShardState, SlowUnit, StartsHold, StatusDoc,
+    StatusFacts, StepResult,
 };
 use airspace_term::{
     Level, LineInput, Role, paint, render_board, render_board_with_headroom, render_connecting,
@@ -162,6 +163,7 @@ fn status() -> StatusDoc {
                 proposals: vec![],
             },
         ],
+        facts: StatusFacts::default(),
     }
 }
 
@@ -684,9 +686,8 @@ fn progress_reports_final_outcomes_with_their_own_state_colour() {
     }
 }
 
-#[test]
-fn report_lists_measured_totals_and_pads_hours_across_days() {
-    let mut doc = HistoryDoc {
+fn report_doc() -> HistoryDoc {
+    HistoryDoc {
         from: "2026-12-10T00:00:00Z".into(),
         to: "2026-12-12T00:00:00Z".into(),
         days: 2,
@@ -701,18 +702,24 @@ fn report_lists_measured_totals_and_pads_hours_across_days() {
                 threads: 8,
                 busy_avg: 4.0,
                 held_avg: 0.0,
+                idle_waiting_ms: None,
+                idle_waiting_thread_ms: None,
             },
             HourlyUse {
                 hour: "2026-12-10T23:00:00Z".into(),
                 threads: 8,
                 busy_avg: 8.0,
                 held_avg: 0.0,
+                idle_waiting_ms: None,
+                idle_waiting_thread_ms: None,
             },
             HourlyUse {
                 hour: "bad date".into(),
                 threads: 8,
                 busy_avg: 8.0,
                 held_avg: 0.0,
+                idle_waiting_ms: None,
+                idle_waiting_thread_ms: None,
             },
         ],
         held_windows: vec![
@@ -747,6 +754,9 @@ fn report_lists_measured_totals_and_pads_hours_across_days() {
             days_required: 7,
             paused_starts: 1,
             waited_starts: 3,
+            shadow_paused_starts: None,
+            shadow_waited_starts: None,
+            shadow_stops: None,
             stops: vec![MemoryStop {
                 ts: "11:00".into(),
                 repo: None,
@@ -755,12 +765,18 @@ fn report_lists_measured_totals_and_pads_hours_across_days() {
                 bytes: 2 * GIB,
             }],
         },
-    };
+    }
+}
+
+#[test]
+fn report_lists_measured_totals_and_pads_hours_across_days() {
+    let mut doc = report_doc();
     assert_snapshot!(render_report(&doc, Level::None), @r"
     gates  2 · 41s with airspace · 1m12s one at a time
     hourly use (UTC)
       2026-12-10  ·······················█
       2026-12-11  ▄·······················
+    idle while waiting  no samples
     held windows  2
       build  2 thr  10:00 → 11:00
       edit  1 thr  11:30 → ongoing
@@ -781,6 +797,54 @@ fn report_lists_measured_totals_and_pads_hours_across_days() {
         render_report(&doc, Level::None).lines().nth(2),
         Some("  2026-12-10  ························")
     );
+}
+
+#[test]
+fn report_prints_idle_waiting_hours_and_shadow_decisions() {
+    let mut doc = report_doc();
+    // 18 000 ms is the least that shows as a hundredth of an hour.
+    for (hour, ms, thread_ms) in [(0, 900_000, 2_700_000), (1, 17_999, 18_000)] {
+        doc.hourly[hour].idle_waiting_ms = Some(ms);
+        doc.hourly[hour].idle_waiting_thread_ms = Some(thread_ms);
+    }
+    doc.memory.shadow_paused_starts = Some(2);
+    doc.memory.shadow_waited_starts = Some(1);
+    doc.memory.shadow_stops = Some(3);
+    let report = render_report(&doc, Level::None);
+    assert_eq!(
+        report.lines().skip(4).take(4).collect::<Vec<_>>(),
+        [
+            "idle while waiting  0.25 h · 0.76 thread-hours · data for 2 hours of 2 days",
+            "  2026-12-11T00:00:00Z  0.25 h · 0.75 thread-hours",
+            "  2026-12-10T23:00:00Z  <0.01 h · 0.01 thread-hours",
+            "held windows  2",
+        ]
+    );
+    assert!(report.ends_with(
+        "\n  11:00  r-abc  2.0G\
+         \n  would have paused starts 2 times (shadow)\
+         \n  would have made 1 job wait (shadow)\
+         \n  would have stopped 3 jobs (shadow)"
+    ));
+
+    for hour in &mut doc.hourly {
+        hour.idle_waiting_ms = Some(0);
+        hour.idle_waiting_thread_ms = Some(0);
+    }
+    doc.hourly.truncate(1);
+    doc.days = 1;
+    doc.memory.shadow_paused_starts = Some(1);
+    doc.memory.shadow_waited_starts = Some(0);
+    doc.memory.shadow_stops = Some(1);
+    let report = render_report(&doc, Level::None);
+    assert!(report.contains(
+        "\nidle while waiting  0.00 h · 0.00 thread-hours · data for 1 hour of 1 day\nheld windows"
+    ));
+    assert!(report.ends_with(
+        "\n  11:00  r-abc  2.0G\
+         \n  would have paused starts 1 time (shadow)\
+         \n  would have stopped 1 job (shadow)"
+    ));
 }
 
 #[test]

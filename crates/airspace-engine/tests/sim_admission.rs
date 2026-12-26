@@ -261,129 +261,77 @@ fn malformed_run_ranges_commands_and_ids_are_refused() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the descriptor handoff and both clients are checked together"
-)]
 fn reattach_replays_the_log_then_relays_live_output_and_new_stdin() {
     use std::fs::{self, File};
     use std::io::{Read as _, Write as _};
-    use std::sync::{Arc, Mutex};
+    use std::os::unix::net::UnixListener;
 
-    use airspace_engine::Stdio;
-    use airspace_host::fake::FakeSpawner;
-    use airspace_host::{ExitRecord, HostError, JobStdio, Signal, SpawnRequest, Spawned, Spawner};
-    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-
-    struct Capture {
-        inner: Arc<FakeSpawner>,
-        cwd: std::path::PathBuf,
-        descriptors: Mutex<Option<Stdio>>,
-    }
-
-    impl Spawner for Capture {
-        fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError> {
-            assert_eq!(request.command, "exec 'printf' '%s' 'two words' ''");
-            assert_eq!(request.cwd, self.cwd);
-            assert_eq!(
-                request.env,
-                std::collections::BTreeMap::from([("AIRSPACE_JOB_ID".into(), "j-0002".into())])
-            );
-            assert!(request.affinity.is_none());
-            assert!(request.cgroup_procs.is_none());
-            let JobStdio::Handed {
-                stdin,
-                stdout,
-                stderr,
-            } = &request.stdio
-            else {
-                panic!("run must have job pipes");
-            };
-            self.descriptors.lock().unwrap().replace([
-                stdin.try_clone().unwrap(),
-                stdout.try_clone().unwrap(),
-                stderr.try_clone().unwrap(),
-            ]);
-            self.inner.spawn(request)
-        }
-
-        fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
-            panic!("unexpected signal {signal:?} for {sid}")
-        }
-
-        fn read_exit(&self, exit_file: &std::path::Path) -> Result<Option<ExitRecord>, HostError> {
-            self.inner.read_exit(exit_file)
-        }
-    }
+    use airspace_host::Channel;
 
     let sim = Sim::new(CPU, None);
-    let spawner = Arc::new(Capture {
-        inner: sim.spawner.clone(),
-        cwd: sim.repo.clone(),
-        descriptors: Mutex::new(None),
-    });
-    let mut engine = sim.open_with_spawner(spawner.clone()).unwrap();
+    let mut engine = sim.open();
     let (first_input, _first_writer) = rustix::pipe::pipe().unwrap();
-    let first_out = sim.dir.path().join("first-out");
-    let first_err = sim.dir.path().join("first-err");
+    let [first_out, first_err, second_out, second_err] =
+        ["first-out", "first-err", "second-out", "second-err"]
+            .map(|name| sim.dir.path().join(name));
+    let create = |path: &std::path::Path| File::create(path).unwrap().into();
     let id = engine
         .submit_run(
             sim.run(1, 1, false, true),
-            [
-                first_input,
-                File::create(&first_out).unwrap().into(),
-                File::create(&first_err).unwrap().into(),
-            ],
+            [first_input, create(&first_out), create(&first_err)],
         )
         .unwrap();
     engine.attach(id.clone(), None).unwrap();
     sim.tick(&mut engine, 1);
 
-    let [read, write_out, write_err] = spawner.descriptors.lock().unwrap().take().unwrap();
-    let (mut job_in, mut job_out, mut job_err) = (
-        File::from(read),
-        File::from(write_out),
-        File::from(write_err),
+    let spawn = sim.spawner.spawns().remove(0);
+    assert_eq!(spawn.command, "exec 'printf' '%s' 'two words' ''");
+    assert_eq!(spawn.cwd, sim.repo);
+    assert_eq!(
+        spawn.env,
+        std::collections::BTreeMap::from([
+            ("AIRSPACE_JOB_ID".into(), "j-0002".into()),
+            ("AIRSPACE_THREADS".into(), "1".into()),
+        ])
     );
-    job_out.write_all(b"before\n").unwrap();
+    assert_eq!((spawn.affinity, spawn.cgroup_procs), (None, None));
+    let (_folder, input) = sim_support::socket_path(&spawn.capture.unwrap().input);
+    let listener = UnixListener::bind(input).unwrap();
+    let write = |channel, bytes: &[u8]| assert!(sim.spawner.push_output(1000, channel, bytes));
+
+    write(Channel::Stdout, b"before\n");
     sim.tick(&mut engine, 1);
     assert_eq!(fs::read(&first_out).unwrap(), b"before\n");
     engine.detach(id.clone()).unwrap();
-    job_err.write_all(b"detached\n").unwrap();
+    write(Channel::Stderr, b"detached\n");
     sim.tick(&mut engine, 1);
     assert_eq!(fs::read(first_err).unwrap(), [] as [u8; 0]);
+    // The connection of the client that left holds nothing and ends without ending the input.
+    let (mut left, _) = listener.accept().unwrap();
+    assert_eq!(left.read(&mut [0]).unwrap(), 0);
 
-    let second_out = sim.dir.path().join("second-out");
-    let second_err = sim.dir.path().join("second-err");
     let (second_input, second_writer) = rustix::pipe::pipe().unwrap();
     File::from(second_writer).write_all(b"new stdin\n").unwrap();
     let events = engine
         .attach(
             id,
-            Some([
-                second_input,
-                File::create(&second_out).unwrap().into(),
-                File::create(&second_err).unwrap().into(),
-            ]),
+            Some([second_input, create(&second_out), create(&second_err)]),
         )
         .unwrap();
     sim.tick(&mut engine, 1);
-    let mut input = [0; 10];
-    fcntl_setfl(&job_in, fcntl_getfl(&job_in).unwrap() | OFlags::NONBLOCK).unwrap();
-    job_in.read_exact(&mut input).unwrap();
-    assert_eq!(&input, b"new stdin\n");
-    assert_eq!(fs::read(&second_out).unwrap(), b"before\ndetached\n");
+    let (mut input, _) = listener.accept().unwrap();
+    let mut frames = [0; 18];
+    input.read_exact(&mut frames).unwrap();
+    assert_eq!(&frames, b"\x0a\0\0\0new stdin\n\0\0\0\0");
+    assert_eq!(fs::read(&second_out).unwrap(), b"before\n");
+    assert_eq!(fs::read(&second_err).unwrap(), b"detached\n");
 
-    job_out.write_all(b"live output\n").unwrap();
-    job_err.write_all(b"live error\n").unwrap();
-    drop((job_out, job_err));
+    write(Channel::Stdout, b"live output\n");
+    write(Channel::Stderr, b"live error\n");
     sim.finish(1000, 0);
     sim.tick(&mut engine, 1);
-    assert_eq!(
-        fs::read(second_out).unwrap(),
-        b"before\ndetached\nlive output\n"
-    );
-    assert_eq!(fs::read(second_err).unwrap(), b"live error\n");
+    assert_eq!(fs::read(second_out).unwrap(), b"before\nlive output\n");
+    assert_eq!(fs::read(second_err).unwrap(), b"detached\nlive error\n");
     assert_eq!(fs::read(first_out).unwrap(), b"before\n");
     assert_eq!(outcome(&events), (Outcome::Passed, 0));
 }

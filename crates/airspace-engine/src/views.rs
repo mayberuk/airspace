@@ -1,22 +1,28 @@
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 
 use airspace_gate::{Program, ShardKind};
-use airspace_model::{JobId, RequestId, WaitReason};
+use airspace_host::{ExitRecord, NOT_LAUNCHED};
+use airspace_model::{JobId, Priority, ProfileSource, RequestId, WaitReason};
 use airspace_proto::{
-    DoctorCheck, DoctorDoc, GateDetail, GateResult, GateState, GateSummary, GuardResult,
-    HoldsStatus, HostStatus, JobKind, LogChunk, MemoryMode, Need, NeedKind, Outcome, PressureState,
-    ProfileStatus, QueueEntry, ResourceInterruption, Response, RunningEntry, SerialProposal,
-    SerialSummary, ShardResult, ShardState, ShardSummary, ShardTimeline, ShardWait, StartsHold,
-    StatusDoc, StepDetail, StepResult, StepState, StepSummary, ThreadsHold, WaitEvent, WaitRecord,
+    DoctorCheck, DoctorDoc, Finish, GateDetail, GateResult, GateState, GateSummary, GuardResult,
+    HeldBy, HoldsStatus, HostStatus, JobKind, LogChunk, MemoryMode, Need, NeedKind, Outcome,
+    PressureState, ProfileStatus, QueueEntry, ResourceInterruption, Response, RunningEntry,
+    SerialProposal, SerialSummary, ShardResult, ShardState, ShardSummary, ShardTimeline, ShardWait,
+    StartsHold, StatusDoc, StatusFacts, StatusSection, StatusTotals, StepDetail, StepResult,
+    StepState, StepSummary, ThreadsHold, WaitEvent, WaitRecord,
 };
-use airspace_store::RequestResult;
+use airspace_store::{LedgerRecord, RequestResult};
+use jiff::Timestamp;
 
-use crate::control::profile_source;
+use crate::control::{STARTS_TARGET, profile_source};
 use crate::engine::{count, elapsed};
-use crate::exec::Job;
-use crate::requests::{Gate, RequestState, proto_outcome};
+use crate::exec::{HookAction, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, TIMEOUT};
+use crate::maintenance::UPGRADING;
+use crate::requests::{Gate, RequestState, bad, proto_outcome};
 use crate::{Engine, EngineError};
 
 impl Engine {
@@ -111,7 +117,353 @@ impl Engine {
             },
             gates,
             serial,
+            facts: StatusFacts {
+                notes: self.notes(),
+                totals: None,
+                held: self.holders(),
+                queued_survives_restart: Some(self.restart_survival()),
+            },
         }
+    }
+
+    /// How a finished request ended, from the ledger and its run folder, so it survives a restart.
+    pub(crate) fn finish_of(&self, id: &RequestId) -> Result<Option<Box<Finish>>, EngineError> {
+        let Some(result) = self
+            .requests
+            .get(id)
+            .and_then(|request| request.result.as_ref())
+        else {
+            return Ok(None);
+        };
+        let (trails, ended) = self.trails_of(id)?;
+
+        let run_dir = self.run_dir(id);
+        let cancelled_by = self.canceller(id);
+        let run_dir_gone = !run_dir.is_dir();
+        let part = |job: JobTrail<'_>, outcome, exit_code, log| {
+            // A removed folder took its exit records with it.
+            let exit = job.filter(|_| !run_dir_gone).and_then(|((_, job), _)| {
+                let file = run_dir.join(format!("{job}.exit.json"));
+                self.deps.spawner.read_exit(&file).ok().flatten()
+            });
+            let trail = job.map(|(_, trail)| trail);
+            let reason = trail.and_then(|trail| trail.reason.as_deref());
+            Finish {
+                step: None,
+                shard: None,
+                outcome,
+                cause: cause(&Ending {
+                    outcome,
+                    reason,
+                    started: trail.is_some_and(|trail| trail.started.is_some()),
+                    exit_code,
+                    exit: exit.as_ref(),
+                    run_dir_gone,
+                    cancelled_by: cancelled_by.as_deref(),
+                    unlaunched: trail.is_some_and(Trail::unlaunched),
+                }),
+                exit_code,
+                signal: exit.as_ref().and_then(|exit| exit.signal),
+                log,
+                run_dir: run_dir.display().to_string(),
+                run_dir_gone,
+                started_at: trail
+                    .and_then(|trail| trail.started)
+                    .map(|ts| ts.to_string()),
+                ended_at: trail.and_then(|trail| trail.ended).map(|ts| ts.to_string()),
+                shards: Vec::new(),
+                more_shards: 0,
+            }
+        };
+        let finish = match result {
+            RequestResult::Run(run) => {
+                let job = trails.last_key_value();
+                let log = job
+                    .map(|((_, job), _)| run_dir.join(format!("{job}.log")).display().to_string());
+                let mut finish = part(job, run.outcome, Some(run.exit_code), log);
+                finish.ended_at = ended.map(|ts| ts.to_string()).or(finish.ended_at);
+                finish
+            }
+            RequestResult::Gate(gate) => {
+                let mut finish = gate_finish(gate, &trails, cancelled_by.as_deref(), part);
+                finish.ended_at = ended.map(|ts| ts.to_string());
+                finish
+            }
+        };
+        Ok(Some(Box::new(finish)))
+    }
+
+    /// The request's jobs in submission order, and when the request ended.
+    fn trails_of(&self, id: &RequestId) -> Result<(Trails, Option<Timestamp>), EngineError> {
+        let mut trails = Trails::new();
+        let mut ended = None;
+        for record in self.ledger.request_records(id)? {
+            match record {
+                LedgerRecord::JobQueued { job, .. } => {
+                    trails.insert(
+                        id_order(&job.id),
+                        Trail {
+                            step: job.step,
+                            shard: job.shard,
+                            ..Trail::default()
+                        },
+                    );
+                }
+                LedgerRecord::JobStarted { ts, job, .. } => {
+                    if let Some(trail) = trails.get_mut(&id_order(&job)) {
+                        trail.started = Some(ts);
+                    }
+                }
+                LedgerRecord::JobRequeued { job, reason, .. } if reason == NOT_LAUNCHED => {
+                    if let Some(trail) = trails.get_mut(&id_order(&job)) {
+                        trail.started = None;
+                    }
+                }
+                LedgerRecord::JobFinished {
+                    ts,
+                    job,
+                    reason,
+                    outcome,
+                    exit_code,
+                    ..
+                } => {
+                    if let Some(trail) = trails.get_mut(&id_order(&job)) {
+                        trail.ended = Some(ts);
+                        trail.reason = reason;
+                        trail.finished = Some((outcome, exit_code));
+                    }
+                }
+                LedgerRecord::RequestFinished { ts, .. } => ended = Some(ts),
+                _ => {}
+            }
+        }
+        Ok((trails, ended))
+    }
+
+    fn canceller(&self, id: &RequestId) -> Option<String> {
+        let LedgerRecord::Control {
+            caller,
+            client,
+            pid,
+            reason,
+            ..
+        } = self.ledger.last_applied("cancel", id.as_str())?
+        else {
+            return None;
+        };
+        let client = client.as_deref().unwrap_or(caller);
+        Some(who(client, *pid, reason.as_deref()))
+    }
+
+    pub(crate) fn status_page(
+        &self,
+        section: Option<StatusSection>,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Response, EngineError> {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut doc = self.status();
+        doc.running
+            .sort_by_cached_key(|row| self.jobs.get(&JobId(row.job.clone())).map(running_key));
+        let Some(section) = section else {
+            doc.facts.totals = Some(StatusTotals {
+                running: count(doc.running.len()),
+                queued: count(doc.queued.len()),
+                gates: count(doc.gates.len()),
+                serial: count(doc.serial.len()),
+            });
+            doc.running.truncate(limit);
+            doc.queued.truncate(limit);
+            doc.gates.truncate(limit);
+            doc.serial.truncate(limit);
+            doc.running
+                .iter_mut()
+                .for_each(|row| cut_argv(&mut row.argv));
+            return Ok(Response::Status(Box::new(doc)));
+        };
+        let cursor_job = |after: &str| {
+            self.jobs
+                .get(&JobId(after.to_owned()))
+                .ok_or_else(|| bad(format!("after: no job {after}")))
+        };
+        let (rows, next) = match section {
+            StatusSection::Running => {
+                if let Some(after) = after {
+                    let last = cursor_job(after)?;
+                    if last.started.or(last.requeued_start).is_none() {
+                        return Err(bad(format!("after: job {after} never ran")));
+                    }
+                    let last = running_key(last);
+                    doc.running.retain(|row| {
+                        self.jobs
+                            .get(&JobId(row.job.clone()))
+                            .is_some_and(|job| running_key(job) > last)
+                    });
+                }
+                page(&doc.running, limit, |row| &row.job)?
+            }
+            StatusSection::Queued => {
+                let ages = self.request_ages();
+                let key = |job: &Job| self.queue_key(job, &ages);
+                doc.queued
+                    .sort_by_cached_key(|row| self.jobs.get(&JobId(row.job.clone())).map(key));
+                if let Some(after) = after {
+                    let last = key(cursor_job(after)?);
+                    doc.queued.retain(|row| {
+                        self.jobs
+                            .get(&JobId(row.job.clone()))
+                            .is_some_and(|job| key(job) > last)
+                    });
+                }
+                page(&doc.queued, limit, |row| &row.job)?
+            }
+            StatusSection::Gates => {
+                doc.gates
+                    .retain(|row| after.is_none_or(|after| row.id.as_str() > after));
+                page(&doc.gates, limit, |row| &row.id)?
+            }
+            StatusSection::Serial => {
+                doc.serial
+                    .retain(|row| after.is_none_or(|after| row.repo.as_str() > after));
+                page(&doc.serial, limit, |row| &row.repo)?
+            }
+        };
+        Ok(Response::StatusPage {
+            section,
+            rows,
+            next,
+        })
+    }
+
+    fn request_ages(&self) -> RequestAges<'_> {
+        let mut ages = RequestAges::new();
+        for job in self.jobs.values() {
+            ages.entry(&job.spec.request).or_default().push(age(job));
+        }
+        for ages in ages.values_mut() {
+            ages.sort();
+        }
+        ages
+    }
+
+    /// The order queued pages follow: priority, then each request's k-th job before any request's
+    /// k+1-th, then age. It counts started and finished jobs too, so no row moves between pages.
+    fn queue_key(&self, job: &Job, ages: &RequestAges<'_>) -> QueueKey {
+        let own = age(job);
+        let rank = ages
+            .get(&job.spec.request)
+            .map_or(0, |ages| ages.partition_point(|other| *other < own));
+        let priority = airspace_sched::priority_of(&self.controls.profile, &job.spec);
+        (
+            Reverse(priority),
+            rank,
+            job.enqueued_ms,
+            id_order(&job.spec.id),
+        )
+    }
+
+    /// `held by aspc (pid 4121) 12 min ago: testing`, from the last applied `op` on `target`.
+    fn held_by(&self, op: &str, target: &str) -> Option<String> {
+        let LedgerRecord::Control {
+            ts,
+            caller,
+            client,
+            pid,
+            reason,
+            ..
+        } = self.ledger.last_applied(op, target)?
+        else {
+            return None;
+        };
+        let who = who(client.as_deref().unwrap_or(caller), *pid, None);
+        let ago = ago(elapsed(*ts, self.time.wall));
+        let reason = reason
+            .as_ref()
+            .map_or_else(String::new, |reason| format!(": {reason}"));
+        Some(format!("held by {who} {ago}{reason}"))
+    }
+
+    fn holders(&self) -> Vec<HeldBy> {
+        let holds = &self.controls.holds;
+        let starts = holds
+            .starts
+            .and_then(|_| self.held_by("hold_starts", STARTS_TARGET))
+            .map(|by| HeldBy { purpose: None, by });
+        let threads = holds.threads.keys().filter_map(|purpose| {
+            Some(HeldBy {
+                purpose: Some(purpose.clone()),
+                by: self.held_by("hold_threads", purpose)?,
+            })
+        });
+        starts.into_iter().chain(threads).collect()
+    }
+
+    /// Who set the control that keeps this entry waiting.
+    fn wait_holder(&self, entry: &QueueEntry) -> Option<String> {
+        let holds = &self.controls.holds;
+        match entry.reason.as_str() {
+            "hold" if holds.starts.is_some() && entry.detail != UPGRADING => {
+                self.held_by("hold_starts", STARTS_TARGET)
+            }
+            "held" => {
+                let by: Vec<_> = holds
+                    .threads
+                    .keys()
+                    .filter_map(|purpose| self.held_by("hold_threads", purpose))
+                    .collect();
+                (!by.is_empty()).then(|| by.join("; "))
+            }
+            "gate_limit"
+                if self
+                    .controls
+                    .gate_limits
+                    .contains_key(&RequestId(entry.id.clone())) =>
+            {
+                self.held_by("limit", &entry.id)
+            }
+            "profile" if self.controls.active.source == ProfileSource::Set => {
+                self.held_by("profile_use", &self.controls.active.name)
+            }
+            _ => None,
+        }
+    }
+
+    fn notes(&self) -> Vec<String> {
+        let jobs = self.jobs.values().filter_map(|job| {
+            let running = job.running.as_ref()?;
+            Some((job.spec.id.to_string(), running))
+        });
+        let hooks = self.hooks.iter().map(|hook| {
+            let name = match &hook.action {
+                HookAction::Setup { instance, .. } => format!("setup of {instance}"),
+                HookAction::Teardown(teardown) => format!("teardown of {}", teardown.instance),
+            };
+            (name, &hook.running)
+        });
+        let recovered = self
+            .recovered_setups
+            .iter()
+            .map(|(instance, running)| (format!("setup of {instance}"), running));
+        let followed = jobs.chain(hooks).chain(recovered);
+        let lost = followed.filter_map(|(name, running)| {
+            if running.watch.shim_lost {
+                Some(format!(
+                    "{name}: shim lost; it counts as running until its command ends, and its exit \
+                     code will be unknown"
+                ))
+            } else if running.watch.stale {
+                Some(format!(
+                    "{name}: its memory cannot be read; the last figure is shown"
+                ))
+            } else {
+                None
+            }
+        });
+        self.maintenance_note()
+            .into_iter()
+            .chain(self.holder_note())
+            .chain(lost)
+            .collect()
     }
 
     pub fn queue(&self) -> Vec<QueueEntry> {
@@ -124,6 +476,9 @@ impl Engine {
         entries.sort_by(|a, b| (a.position, &a.since, &a.job).cmp(&(b.position, &b.since, &b.job)));
         for (index, entry) in entries.iter_mut().enumerate() {
             entry.position = count(index + 1);
+            if let Some(by) = self.wait_holder(entry) {
+                entry.detail = format!("{}; {by}", entry.detail);
+            }
         }
         entries
     }
@@ -132,7 +487,18 @@ impl Engine {
         if !self.used_ids.contains(&id) {
             return Err(EngineError::UnknownId(id));
         }
-        Ok(self.waits.get(&id).cloned().unwrap_or_default())
+        let mut waits = self.waits.get(&id).cloned().unwrap_or_default();
+        for job in self.jobs.values().filter(|job| job.spec.request == id) {
+            let Some(entry) = &job.wait else {
+                continue;
+            };
+            if let Some(by) = self.wait_holder(entry)
+                && let Some(last) = waits.iter_mut().rev().find(|wait| wait.job == entry.job)
+            {
+                last.detail = format!("{}; {by}", last.detail);
+            }
+        }
+        Ok(waits)
     }
 
     pub fn doctor_facts(&self) -> DoctorDoc {
@@ -145,6 +511,11 @@ impl Engine {
             ok,
             detail: detail.into(),
         };
+        let survival = self.restart_survival();
+        // Never a failure: the daemon works without a store, and only loses work when restarted.
+        let survival = survival
+            .reason
+            .map_or_else(|| "yes".into(), |reason| format!("no: {reason}"));
         let mut checks = vec![
             check("versions", true, env!("CARGO_PKG_VERSION")),
             check(
@@ -184,7 +555,28 @@ impl Engine {
                 true,
                 &self.deps.config_path.display().to_string(),
             ),
+            check("queued_survives_restart", true, &survival),
         ];
+        checks.extend(
+            self.holder_note()
+                .map(|note| check("job-group", false, &note)),
+        );
+        if self.pruning.unexplained > 0 {
+            checks.push(check(
+                "run-folders",
+                true,
+                &format!(
+                    "{} folders in {} are kept, because the ledger does not name their run",
+                    self.pruning.unexplained,
+                    self.deps.state_dir.join("runs").display()
+                ),
+            ));
+        }
+        checks.extend(
+            self.unit_limit_notes()
+                .iter()
+                .map(|note| check("unit-limits", false, note)),
+        );
         checks.extend(self.enforcement.conflicts.iter().map(|conflict| {
             check(
                 "conflicts",
@@ -922,5 +1314,393 @@ fn make_need(
         total: None,
         holder: None,
         eta_ms: None,
+    }
+}
+
+type QueueKey = (Reverse<Priority>, usize, u64, (usize, String));
+type Age = (u64, Option<u32>, (usize, String));
+type RequestAges<'a> = BTreeMap<&'a RequestId, Vec<Age>>;
+
+fn age(job: &Job) -> Age {
+    let shard = job.spec.shard;
+    (job.enqueued_ms, shard, id_order(&job.spec.id))
+}
+
+/// Ids count upwards and only grow longer past their padding, so this is their order of creation.
+fn id_order(id: &JobId) -> (usize, String) {
+    (id.as_str().len(), id.to_string())
+}
+
+/// Newest first.
+fn running_key(job: &Job) -> (Reverse<Option<Timestamp>>, (usize, String)) {
+    let started = job
+        .running
+        .as_ref()
+        .map(|running| running.started)
+        .or(job.started)
+        .or(job.requeued_start);
+    (Reverse(started), id_order(&job.spec.id))
+}
+
+fn cut_argv(argv: &mut Vec<String>) {
+    const ARGS: usize = 12;
+    const BYTES: usize = 200;
+    argv.truncate(ARGS);
+    for arg in argv.iter_mut().filter(|arg| arg.len() > BYTES) {
+        let mut end = BYTES - '…'.len_utf8();
+        while !arg.is_char_boundary(end) {
+            end -= 1;
+        }
+        arg.truncate(end);
+        arg.push('…');
+    }
+}
+
+type Page = (Vec<serde_json::Value>, Option<String>);
+
+/// Ends a page early rather than let it outgrow a frame.
+fn page<T: serde::Serialize>(
+    all: &[T],
+    limit: usize,
+    cursor: impl Fn(&T) -> &String,
+) -> Result<Page, EngineError> {
+    const PAGE_BYTES: usize = 768 * 1024;
+    let mut rows = Vec::new();
+    let mut bytes = 0;
+    for row in all.iter().take(limit) {
+        let value = serde_json::to_value(row)?;
+        bytes += serde_json::to_vec(&value)?.len();
+        if bytes > PAGE_BYTES && !rows.is_empty() {
+            break;
+        }
+        rows.push(value);
+    }
+    let next = (rows.len() < all.len()).then(|| cursor(&all[rows.len() - 1]).clone());
+    Ok((rows, next))
+}
+
+fn who(client: &str, pid: Option<u32>, reason: Option<&str>) -> String {
+    let pid = pid.map_or_else(String::new, |pid| format!(" (pid {pid})"));
+    let reason = reason.map_or_else(String::new, |reason| format!(": {reason}"));
+    format!("{client}{pid}{reason}")
+}
+
+fn ago(ms: u64) -> String {
+    match ms / 1000 {
+        secs @ ..60 => format!("{secs} s ago"),
+        secs @ ..3600 => format!("{} min ago", secs / 60),
+        secs @ ..86_400 => format!("{} h ago", secs / 3600),
+        secs => format!("{} d ago", secs / 86_400),
+    }
+}
+
+const FINISH_SHARDS: usize = 20;
+/// Opens the finish reason of a run that ended unseen while the daemon was down.
+const LOST_MARK: &str = "lost:";
+const NO_EXIT_RECORD: &str = "ended without an exit record";
+const DEADLINE: &str = "past its deadline";
+const TIME_LIMIT: &str = "stopped by airspace at its time limit";
+const STOPPED_FOR_MEMORY: &str = "stopped by airspace for memory";
+/// The status a step stopped at its timeout is recorded with.
+const TIMED_OUT: i32 = 124;
+/// The status of a job whose launch failed.
+const NOT_LAUNCHABLE: i32 = 125;
+/// What gates recorded by older programs say of a memory kill at an estimate's limit.
+const UNSTATED_LIMIT: &str = "shard hit its memory cap";
+
+/// What the ledger holds about one job.
+#[derive(Default)]
+struct Trail {
+    step: Option<String>,
+    shard: Option<u32>,
+    started: Option<Timestamp>,
+    ended: Option<Timestamp>,
+    reason: Option<String>,
+    finished: Option<(Outcome, i32)>,
+}
+
+impl Trail {
+    fn unlaunched(&self) -> bool {
+        self.started.is_none() && self.finished == Some((Outcome::Error, NOT_LAUNCHABLE))
+    }
+}
+
+type Trails = BTreeMap<(usize, String), Trail>;
+type JobTrail<'a> = Option<(&'a (usize, String), &'a Trail)>;
+
+/// `part` describes one job, or with no job the gate itself.
+fn gate_finish(
+    gate: &GateResult,
+    trails: &Trails,
+    cancelled_by: Option<&str>,
+    part: impl Fn(JobTrail<'_>, Outcome, Option<i32>, Option<String>) -> Finish,
+) -> Finish {
+    let failed: Vec<_> = gate
+        .steps
+        .iter()
+        .flat_map(|step| (0..step.shards.len()).map(move |index| (step, index)))
+        .filter(|&(step, index)| {
+            matches!(
+                step.shards[index].outcome,
+                Outcome::Failed
+                    | Outcome::Error
+                    | Outcome::ResourceInterrupted
+                    | Outcome::Preempted
+            )
+        })
+        .collect();
+    let total: usize = gate.steps.iter().map(|step| step.shards.len()).sum();
+    // A serial prove's result lists only its last run, so earlier ones show in the jobs alone.
+    let failed_jobs = trails
+        .values()
+        .filter(|trail| {
+            trail
+                .finished
+                .is_some_and(|(outcome, _)| outcome != Outcome::Passed)
+        })
+        .count();
+    let mut finish = part(None, gate.outcome, Some(gate.exit_code), None);
+    finish.cause = match gate.outcome {
+        Outcome::Cancelled => cancelled_cause(cancelled_by),
+        Outcome::Deadline => DEADLINE.into(),
+        _ if !failed.is_empty() => format!("{} of {total} shards failed", failed.len()),
+        Outcome::Passed => "every shard passed".into(),
+        Outcome::Failed if gate.steps.is_empty() && !gate.lint.is_empty() => {
+            "lint failed, so no step ran; the gate result lists the findings".into()
+        }
+        Outcome::Failed if failed_jobs > 0 => {
+            format!("earlier shard runs that failed: {failed_jobs}")
+        }
+        _ => "the record does not say why".into(),
+    };
+    finish.started_at = trails
+        .values()
+        .filter_map(|trail| trail.started)
+        .min()
+        .map(|ts| ts.to_string());
+    finish.more_shards = count(failed.len().saturating_sub(FINISH_SHARDS));
+    finish.shards = failed
+        .iter()
+        .take(FINISH_SHARDS)
+        .map(|&(step, index)| {
+            let shard = &step.shards[index];
+            let same = |other: &&ShardResult| other.shard == shard.shard;
+            // Guard re-runs carry the shard's step and number and are queued after all of its own
+            // attempts, so the shard's own job is found by counting back over theirs.
+            let later: u32 = step.shards[index + 1..]
+                .iter()
+                .filter(same)
+                .map(|other| other.attempts)
+                .sum();
+            let job = trails
+                .iter()
+                .rev()
+                .filter(|(_, trail)| {
+                    trail.step.as_ref() == Some(&step.step) && trail.shard == Some(shard.shard)
+                })
+                .nth(usize::try_from(later).unwrap_or(usize::MAX))
+                .filter(|_| shard.attempts > 0);
+            let mut finish = part(job, shard.outcome, shard.exit_code, Some(shard.log.clone()));
+            finish.step = Some(step.step.clone());
+            finish.shard = Some(shard.shard);
+            // A shard's memory kill or failed setup is told only in the gate result.
+            if shard.outcome == Outcome::ResourceInterrupted {
+                let earlier = step.shards[..index]
+                    .iter()
+                    .filter(same)
+                    .filter(|other| other.outcome == Outcome::ResourceInterrupted)
+                    .count();
+                let interruption = gate
+                    .resource_interruptions
+                    .iter()
+                    .filter(|i| i.step == step.step && i.shard == shard.shard)
+                    .nth(earlier);
+                if let Some(interruption) = interruption {
+                    finish.cause =
+                        interrupted_cause(interruption, finish.started_at.is_some(), finish.cause);
+                }
+            }
+            finish
+        })
+        .collect();
+    finish
+}
+
+struct Ending<'a> {
+    outcome: Outcome,
+    reason: Option<&'a str>,
+    started: bool,
+    exit_code: Option<i32>,
+    exit: Option<&'a ExitRecord>,
+    run_dir_gone: bool,
+    cancelled_by: Option<&'a str>,
+    unlaunched: bool,
+}
+
+/// One sentence from what is recorded; nothing is inferred from what is not.
+fn cause(end: &Ending<'_>) -> String {
+    let reason = end.reason.filter(|r| *r != LOST && *r != LOST_UNPROVEN);
+    if let Some(limit) = reason.and_then(|r| r.strip_prefix(LIMIT_REASON)) {
+        return memory_cause(limit);
+    }
+    if let Some(lost) = reason.and_then(|r| r.strip_prefix(LOST_MARK)) {
+        return format!("lost in a restart: {}", lost.trim());
+    }
+    match end.outcome {
+        Outcome::Cancelled => return cancelled_cause(end.cancelled_by),
+        Outcome::Deadline => return DEADLINE.into(),
+        Outcome::Preempted => return STOPPED_FOR_MEMORY.into(),
+        Outcome::Failed if reason == Some(TIMEOUT) => return TIME_LIMIT.into(),
+        _ => {}
+    }
+    if let Some(reason) = reason.filter(|_| !end.started) {
+        return format!("refused before it started: {reason}");
+    }
+    if end.unlaunched {
+        return "refused before it started: it could not be launched, and the record does not \
+                hold the error"
+            .into();
+    }
+    // A command's own status is recorded as it is, so `TIMED_OUT` beside another is airspace's.
+    let status = |exit: &ExitRecord| exit.exit_code.or(exit.signal.map(|signal| 128 + signal));
+    if end.outcome == Outcome::Failed
+        && end.exit_code == Some(TIMED_OUT)
+        && end
+            .exit
+            .and_then(status)
+            .is_some_and(|own| own != TIMED_OUT)
+    {
+        return TIME_LIMIT.into();
+    }
+    if let Some(signal) = end.exit.and_then(|exit| exit.signal) {
+        return format!("killed by {}", signal_name(signal));
+    }
+    if let Some(code) = end.exit.and_then(|exit| exit.exit_code) {
+        return format!("the command exited with code {code}");
+    }
+    let ran = matches!(end.outcome, Outcome::Passed | Outcome::Failed) && end.started;
+    let lost = reason != end.reason || end.outcome == Outcome::Error;
+    match end.exit_code {
+        // Only the exit record tells a signal or a time limit from the command's own status.
+        Some(code) if ran && (code == TIMED_OUT || code > 128) => format!(
+            "ended with code {code}; its exit record is gone, so what stopped it is unknown"
+        ),
+        Some(code) if ran => format!("the command exited with code {code}"),
+        _ if end.run_dir_gone && !lost => {
+            "its exit record is gone, so what stopped it is unknown".into()
+        }
+        _ => NO_EXIT_RECORD.into(),
+    }
+}
+
+fn cancelled_cause(by: Option<&str>) -> String {
+    by.map_or_else(
+        || "cancelled; the record does not say by whom".into(),
+        |by| format!("cancelled by {by}"),
+    )
+}
+
+fn memory_cause(detail: &str) -> String {
+    let detail = detail.trim();
+    let over = detail == UNSTATED_LIMIT
+        || ["its limit was ", "its ceiling was "]
+            .iter()
+            .any(|limit| detail.contains(limit));
+    if over {
+        format!("over its memory limit: {detail}")
+    } else {
+        format!("killed for memory: {detail}")
+    }
+}
+
+fn interrupted_cause(
+    interruption: &ResourceInterruption,
+    started: bool,
+    otherwise: String,
+) -> String {
+    let detail = &interruption.detail;
+    // A kill for memory that is not retried can be recorded as kind `setup`.
+    if let Some(limit) = detail.strip_prefix(LIMIT_REASON) {
+        return memory_cause(limit);
+    }
+    match interruption.kind.as_str() {
+        "memory_cap" | "memory_ceiling" => memory_cause(detail),
+        "setup" if detail == UNSTATED_LIMIT => memory_cause(detail),
+        "setup" | "environment" if !started => format!("refused before it started: {detail}"),
+        "pressure" => STOPPED_FOR_MEMORY.into(),
+        _ => otherwise,
+    }
+}
+
+fn signal_name(signal: i32) -> String {
+    let name = match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        _ => return format!("signal {signal}"),
+    };
+    name.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gate_failed_by_lint_says_so() {
+        let gate = GateResult {
+            proto: airspace_proto::PROTOCOL,
+            id: "g-0001".into(),
+            repo: "/repo".into(),
+            gate: "default".into(),
+            outcome: Outcome::Failed,
+            exit_code: 1,
+            submitted_at: String::new(),
+            finished_at: String::new(),
+            wall_ms: 0,
+            waited_ms: 0,
+            steps: Vec::new(),
+            serial_proposals: Vec::new(),
+            serial_written: false,
+            lint: vec![airspace_proto::LintFinding {
+                path: "a_test.go".into(),
+                line: 1,
+                col: 1,
+                rule: "fixed-port".into(),
+                severity: airspace_proto::Severity::Error,
+                message: "fixed port".into(),
+            }],
+            resource_interruptions: Vec::new(),
+        };
+        let finish = gate_finish(&gate, &Trails::new(), None, |_, outcome, exit_code, log| {
+            Finish {
+                step: None,
+                shard: None,
+                outcome,
+                cause: NO_EXIT_RECORD.into(),
+                exit_code,
+                signal: None,
+                log,
+                run_dir: String::new(),
+                run_dir_gone: false,
+                started_at: None,
+                ended_at: None,
+                shards: Vec::new(),
+                more_shards: 0,
+            }
+        });
+        assert_eq!(
+            finish.cause,
+            "lint failed, so no step ran; the gate result lists the findings"
+        );
     }
 }

@@ -2,24 +2,28 @@ use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
+use airspace_engine::CallerInfo;
 use airspace_proto::{
-    GateFinishedSummary, LedgerRecordRef, MAX_LINE_BYTES, Message, Outcome, Request, Response,
-    Severity, TruncatedGateResult, read_line, server_hello, write_line,
+    GateFinishedSummary, LedgerRecordRef, MAX_LINE_BYTES, Message, Outcome, Request, RequestFrame,
+    Response, ServerFacts, Severity, TruncatedGateResult, read_frame, server_hello_with,
+    write_line,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::Errno;
-use rustix::net::{SendFlags, send, sockopt::socket_peercred};
+use rustix::net::sockopt::socket_peercred;
 
-use crate::dispatch::{Caller, EngineHandle, error_message};
-use crate::fds::recv_with_fds;
+use crate::dispatch::{Caller, Dispatched, EngineHandle, error_message};
+use crate::fds::{recv_with_fds, send_descriptors};
 
 // Bounds how long a silent peer can hold a connection thread before its request arrives.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const HANGUP_CHECK: Duration = Duration::from_millis(50);
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+// A client sends an option only when `hello` lists it, so a name belongs here once the daemon
+// acts on that option.
+pub(crate) const SUPPORTED_OPTIONS: &[&str] = &["caller_env", "reason", "follow", "rejoin_ms"];
 
 struct Conn {
     stream: UnixStream,
@@ -27,40 +31,58 @@ struct Conn {
     fds: Option<[OwnedFd; 3]>,
 }
 
-pub(crate) fn serve(stream: UnixStream, handle: &EngineHandle, peer_uid: u32, ledger: &Path) {
+pub(crate) fn serve(
+    stream: UnixStream,
+    handle: &EngineHandle,
+    peer_uid: u32,
+    ledger: &Path,
+    facts: &ServerFacts,
+) {
     let mut conn = Conn {
         stream,
         pending: Vec::new(),
         fds: None,
     };
-    if !socket_peercred(&conn.stream).is_ok_and(|cred| cred.uid.as_raw() == peer_uid) {
+    let cred = socket_peercred(&conn.stream).ok();
+    let Some(cred) = cred.filter(|cred| cred.uid.as_raw() == peer_uid) else {
         let _ = conn.send(&error_message(
             "forbidden",
             "peer uid differs from the daemon's",
         ));
         return;
-    }
+    };
     if conn.stream.set_read_timeout(Some(REQUEST_TIMEOUT)).is_err() {
         return;
     }
     let Some(hello) = conn.read_or_refuse() else {
         return;
     };
-    let Message::Request(Request::Hello { proto, .. }) = hello else {
+    let Message::Request(Request::Hello { proto, .. }) = hello.message else {
         let _ = conn.send(&error_message("bad_request", "expected hello"));
         return;
     };
-    let reply = server_hello(proto, SERVER_VERSION, std::process::id());
+    let reply = server_hello_with(proto, SERVER_VERSION, std::process::id(), facts.clone());
     let skew = matches!(reply, Message::Response(Response::Error { .. }));
     if conn.send(&reply).is_err() || skew {
         return;
     }
-    let Some(request) = conn.read_or_refuse() else {
+    let Some(RequestFrame {
+        message: request,
+        options,
+    }) = conn.read_or_refuse()
+    else {
         return;
     };
     let submission =
         matches!(&request, Message::Request(request) if request.submission_token().is_some());
-    let dispatched = match handle.dispatch_with(Caller::Local, request, conn.fds.take()) {
+    let info = CallerInfo {
+        uid: Some(cred.uid.as_raw()),
+        pid: u32::try_from(cred.pid.as_raw_nonzero().get()).ok(),
+        client: Some("aspc".into()),
+        reason: options.reason.clone(),
+    };
+    let fds = conn.fds.take();
+    let dispatched = match handle.dispatch_with(Caller::Local, info, request, options, fds) {
         Ok(dispatched) => dispatched,
         Err(error) => {
             let _ = conn.send(&error_message(
@@ -74,7 +96,7 @@ pub(crate) fn serve(stream: UnixStream, handle: &EngineHandle, peer_uid: u32, le
             return;
         }
     };
-    let finished = conn.stream_events(&dispatched.events, ledger);
+    let finished = conn.stream_events(&dispatched, ledger);
     if let Some(attachment) = dispatched.attachment {
         if finished {
             handle.done(attachment);
@@ -85,9 +107,24 @@ pub(crate) fn serve(stream: UnixStream, handle: &EngineHandle, peer_uid: u32, le
 }
 
 impl Conn {
-    fn read_or_refuse(&mut self) -> Option<Message> {
+    fn read_or_refuse(&mut self) -> Option<RequestFrame> {
         match self.read_message() {
-            Ok(message) => message,
+            Ok(frame) => {
+                let frame = frame?;
+                let mut unsupported = frame.options.set_names();
+                unsupported.retain(|name| !SUPPORTED_OPTIONS.contains(&name.as_str()));
+                if unsupported.is_empty() {
+                    return Some(frame);
+                }
+                let _ = self.send(&error_message(
+                    "bad_request",
+                    format!(
+                        "the daemon does not support the option {}",
+                        unsupported.join(", ")
+                    ),
+                ));
+                None
+            }
             Err(error) if error.kind() == ErrorKind::InvalidData => {
                 let _ = self.send(&error_message("bad_request", error.to_string()));
                 None
@@ -96,11 +133,11 @@ impl Conn {
         }
     }
 
-    fn read_message(&mut self) -> io::Result<Option<Message>> {
+    fn read_message(&mut self) -> io::Result<Option<RequestFrame>> {
         loop {
             if let Some(end) = self.pending.iter().position(|&byte| byte == b'\n') {
                 let line: Vec<u8> = self.pending.drain(..=end).collect();
-                return read_line(&mut line.as_slice());
+                return read_frame(&mut line.as_slice());
             }
             if self.pending.len() >= MAX_LINE_BYTES {
                 return Err(io::Error::new(
@@ -134,25 +171,28 @@ impl Conn {
     }
 
     // True when the stream ended with its terminal or single reply, false when the client left.
-    fn stream_events(&mut self, events: &Receiver<Message>, ledger: &Path) -> bool {
+    fn stream_events(&mut self, dispatched: &Dispatched, ledger: &Path) -> bool {
         loop {
-            match events.recv_timeout(HANGUP_CHECK) {
+            match dispatched.events.recv_timeout(HANGUP_CHECK) {
                 Ok(message) => {
                     let terminal =
                         matches!(&message, Message::Response(reply) if reply.ends_follow());
                     let mut line = Vec::new();
                     if write_line(&mut line, &message).is_err() {
+                        let detail = if matches!(&message, Message::Response(Response::Status(_))) {
+                            "daemon reply exceeds the 1 MiB frame limit; read it in parts with \
+                             `aspc status --json --section running|queued|gates|serial`"
+                        } else {
+                            "daemon reply exceeds the 1 MiB frame limit"
+                        };
                         let Some(summary) = summarize(message, ledger) else {
-                            let _ = self.send(&error_message(
-                                "result_truncated",
-                                "daemon reply exceeds the 1 MiB frame limit",
-                            ));
+                            let _ = self.send(&error_message("result_truncated", detail));
                             return false;
                         };
                         if self.send(&summary).is_err() {
                             return false;
                         }
-                    } else if self.send_line(&line).is_err() {
+                    } else if self.send_event(&message, &line, dispatched).is_err() {
                         return false;
                     }
                     if terminal {
@@ -180,22 +220,27 @@ impl Conn {
             && fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR)
     }
 
-    fn send(&mut self, message: &Message) -> io::Result<()> {
-        let mut line = Vec::new();
-        write_line(&mut line, message)?;
-        self.send_line(&line)
+    fn send_event(
+        &self,
+        message: &Message,
+        line: &[u8],
+        dispatched: &Dispatched,
+    ) -> io::Result<()> {
+        if !matches!(message, Message::Response(Response::Output { .. })) {
+            return send_descriptors(&self.stream, line, &[]);
+        }
+        let files = dispatched.files.as_ref();
+        let files = files.and_then(|files| files.try_recv().ok());
+        let files = files.ok_or_else(|| io::Error::other("an output event without its files"))?;
+        let fds = [Some(&files.log), Some(&files.index), files.input.as_ref()];
+        let fds: Vec<_> = fds.into_iter().flatten().map(AsFd::as_fd).collect();
+        send_descriptors(&self.stream, line, &fds)
     }
 
-    fn send_line(&mut self, mut rest: &[u8]) -> io::Result<()> {
-        while !rest.is_empty() {
-            match send(&self.stream, rest, SendFlags::NOSIGNAL) {
-                Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(sent) => rest = &rest[sent..],
-                Err(Errno::INTR) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
+    fn send(&self, message: &Message) -> io::Result<()> {
+        let mut line = Vec::new();
+        write_line(&mut line, message)?;
+        send_descriptors(&self.stream, &line, &[])
     }
 }
 

@@ -133,31 +133,102 @@ fn lease_under(
 }
 
 #[test]
-fn an_idle_instance_set_up_under_another_gate_environment_is_replaced() {
+fn gates_with_different_environments_keep_their_instances_while_the_pool_has_room() {
+    let mut pools = pools();
+    let hook = hook(2);
+    let environments = [gate_env(&[("PATH", "/a")]), gate_env(&[("PATH", "/b")])];
+    let instances: Vec<_> = environments
+        .iter()
+        .map(|env| {
+            let instance = lease_under(&mut pools, &hook, env, "DSN=one\n");
+            pools.release(&instance, true, 1_000);
+            instance
+        })
+        .collect();
+
+    for _ in 0..2 {
+        for (env, instance) in environments.iter().zip(&instances) {
+            let (acquired, teardowns) = pools
+                .acquire(REPO, "mysql", &hook, &job("j-2"), env)
+                .unwrap();
+            assert!(
+                matches!(&acquired, Acquire::Ready { instance: got, .. } if got == instance),
+                "{acquired:?}"
+            );
+            assert_eq!(teardowns, Vec::new());
+            pools.release(instance, true, 2_000);
+        }
+    }
+}
+
+#[test]
+fn only_the_longest_idle_instances_of_other_environments_make_room_for_a_new_one() {
     let mut pools = pools();
     let hook = hook(4);
-    let first = lease_under(&mut pools, &hook, &gate_env(&[("TOKEN", "a")]), "DSN=one\n");
-    pools.release(&first, true, 1_000);
+    let leased: Vec<_> = ["a", "b", "c", "d"]
+        .map(|token| lease_under(&mut pools, &hook, &gate_env(&[("TOKEN", token)]), ""))
+        .into();
+    // The first one stays leased.
+    for (instance, since) in leased[1..].iter().zip([3_000, 1_000, 2_000]) {
+        pools.release(instance, true, since);
+    }
+
+    for (token, oldest) in [("e", &leased[2]), ("f", &leased[3]), ("g", &leased[1])] {
+        let (acquired, teardowns) = pools
+            .acquire(
+                REPO,
+                "mysql",
+                &hook,
+                &job("j-2"),
+                &gate_env(&[("TOKEN", token)]),
+            )
+            .unwrap();
+        needs_setup(acquired);
+        assert_eq!(
+            teardowns,
+            [teardown(oldest, &format!("drop.sh {oldest}"))],
+            "{token}"
+        );
+    }
+    let (full, teardowns) = pools
+        .acquire(
+            REPO,
+            "mysql",
+            &hook,
+            &job("j-3"),
+            &gate_env(&[("TOKEN", "h")]),
+        )
+        .unwrap();
+    assert_eq!((full, teardowns), (Acquire::Full, Vec::new()));
+
+    assert_eq!(pools.records().len(), 7);
+    for instance in &leased[1..] {
+        pools.teardown_finished(instance);
+    }
+    assert_eq!(pools.records().len(), 4);
+}
+
+#[test]
+fn a_pool_that_was_made_smaller_gives_up_as_many_idle_instances_as_it_takes() {
+    let mut pools = pools();
+    let leased = ["a", "b", "c"]
+        .map(|token| lease_under(&mut pools, &hook(3), &gate_env(&[("TOKEN", token)]), ""));
+    for (instance, since) in leased.iter().zip([1_000, 2_000, 3_000]) {
+        pools.release(instance, true, since);
+    }
 
     let (acquired, teardowns) = pools
         .acquire(
             REPO,
             "mysql",
-            &hook,
+            &hook(2),
             &job("j-2"),
-            &gate_env(&[("TOKEN", "b")]),
+            &gate_env(&[("TOKEN", "d")]),
         )
         .unwrap();
-    let (second, _) = needs_setup(acquired);
-    assert_ne!(second, first);
-    assert_eq!(
-        teardowns,
-        vec![teardown(&first, &format!("drop.sh {first}"))]
-    );
-    assert_eq!(pools.records().len(), 2);
-
-    pools.teardown_finished(&first);
-    assert_eq!(pools.records().len(), 1);
+    needs_setup(acquired);
+    let expected = [&leased[0], &leased[1]].map(|old| teardown(old, &format!("drop.sh {old}")));
+    assert_eq!(teardowns, expected);
 }
 
 #[test]
@@ -487,7 +558,7 @@ fn a_failed_setup_without_a_teardown_hook_frees_its_slot_at_once() {
         needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-1")).unwrap());
     let failed = HookOutput {
         exit_code: Some(1),
-        stdout: String::new(),
+        stdout: Vec::new(),
     };
     assert_eq!(
         pools.setup_finished(&instance, failed),
@@ -510,7 +581,7 @@ fn setup_finished_is_ignored_unless_the_instance_is_waiting_for_setup() {
     let instance = lease(&mut pools, REPO, "mysql", &hook, "A=1\n");
     let late_failure = HookOutput {
         exit_code: Some(1),
-        stdout: String::new(),
+        stdout: Vec::new(),
     };
     assert_eq!(pools.setup_finished(&instance, late_failure), None);
     pools.release(&instance, true, 0);
@@ -915,4 +986,112 @@ fn pooled_instance_names_are_valid_and_stable_across_a_restart() {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'),
         "{before}"
     );
+}
+
+fn record(instance: &str, teardown: Option<&str>) -> InstanceRecord {
+    InstanceRecord {
+        repo: REPO.into(),
+        resource: "mysql".into(),
+        instance: instance.into(),
+        teardown: teardown.map(str::to_owned),
+    }
+}
+
+#[test]
+fn an_instance_restored_as_ready_is_reused_with_its_exports_like_any_other() {
+    let exports = env(&[("DB_URL", "mysql://h/db")]);
+    let caller = gate_env(&[("HOME", "/homes/one")]);
+    let hook = hook(1);
+    let name = instance_name(&repo_slug(REPO), "mysql", 0);
+    let ready = Acquire::Ready {
+        instance: name.clone(),
+        env: exports.clone(),
+    };
+    for holder in [None, Some(job("j-1"))] {
+        let mut pools = pools();
+        pools.adopt_ready(
+            &record(&name, Some("drop")),
+            holder.clone(),
+            exports.clone(),
+            caller.clone(),
+            5_000,
+        );
+        if let Some(holder) = holder {
+            assert_eq!(
+                pools.exports_for(&holder, "mysql"),
+                Some(exports.as_slice())
+            );
+            assert_eq!(pools.exports_for(&holder, "redis"), None);
+            assert_eq!(pools.exports_for(&job("j-2"), "mysql"), None);
+            let refused = pools.acquire(REPO, "mysql", &hook, &job("j-2"), &caller);
+            assert_eq!(refused.unwrap().0, Acquire::Full);
+            assert_eq!(pools.release(&name, true, 5_000), None);
+        }
+        assert_eq!(pools.idle_expired(5_000 + IDLE_MS - 1), []);
+        let next = pools.acquire(REPO, "mysql", &hook, &job("j-2"), &caller);
+        assert_eq!(next.unwrap(), (ready.clone(), vec![]));
+        pools.release(&name, true, 9_000);
+        let expired = pools.idle_expired(9_000 + IDLE_MS);
+        assert_eq!(expired, [teardown(&name, "drop")]);
+    }
+}
+
+#[test]
+fn a_restored_instance_is_not_given_to_another_environment() {
+    let mut pools = pools();
+    let name = instance_name(&repo_slug(REPO), "mysql", 0);
+    let first = gate_env(&[("HOME", "/homes/one")]);
+    pools.adopt_ready(&record(&name, Some("drop")), None, env(&[]), first, 0);
+    let other = gate_env(&[("HOME", "/homes/two")]);
+    let (acquired, teardowns) = pools
+        .acquire(REPO, "mysql", &hook(1), &job("j-2"), &other)
+        .unwrap();
+    assert!(matches!(acquired, Acquire::NeedsSetup { .. }));
+    assert_eq!(teardowns, [teardown(&name, "drop")]);
+}
+
+#[test]
+fn a_setup_taken_over_ends_like_one_of_its_own_and_holds_its_place_until_then() {
+    let name = instance_name(&repo_slug(REPO), "mysql", 0);
+    let caller = gate_env(&[("HOME", "/homes/one")]);
+    for (output, ready) in [(ok("A=1\n"), true), (ok("no equals"), false)] {
+        let mut pools = pools();
+        pools.adopt_setup(&record(&name, Some("drop")), job("j-1"), caller.clone());
+        assert!(pools.is_live(&name));
+        assert_eq!(pools.in_use(REPO, "mysql"), 1);
+        assert_eq!(pools.exports_for(&job("j-1"), "mysql"), None);
+        assert_eq!(pools.gate_env(&name), Some(&caller));
+        let result = pools.setup_finished(&name, output).unwrap();
+        if ready {
+            let env = env(&[("A", "1")]);
+            assert_eq!(result, SetupResult::Ready { env: env.clone() });
+            assert_eq!(
+                pools.exports_for(&job("j-1"), "mysql"),
+                Some(env.as_slice())
+            );
+        } else {
+            assert_eq!(
+                result,
+                SetupResult::Failed {
+                    error: HookError::MissingEquals { line: 1 },
+                    teardown: Some(teardown(&name, "drop")),
+                }
+            );
+            assert!(!pools.is_live(&name));
+            assert_eq!(pools.in_use(REPO, "mysql"), 1, "until it is torn down");
+        }
+    }
+}
+
+#[test]
+fn only_an_instance_whose_setup_did_not_run_can_be_forgotten() {
+    let mut pools = pools();
+    let name = instance_name(&repo_slug(REPO), "mysql", 0);
+    pools.adopt_setup(&record(&name, Some("drop")), job("j-1"), BTreeMap::new());
+    pools.never_set_up(&name);
+    assert!(!pools.contains(&name));
+
+    let used = lease(&mut pools, REPO, "mysql", &hook(1), "A=1\n");
+    pools.never_set_up(&used);
+    assert!(pools.contains(&used));
 }

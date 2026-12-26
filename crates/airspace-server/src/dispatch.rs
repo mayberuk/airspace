@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -6,9 +5,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-use airspace_engine::{CallerKind, Engine, EngineError, GateLint, HistorySource, Stdio};
+use airspace_engine::{
+    CallerInfo, CallerKind, Engine, EngineError, FollowFiles, Follower, GateLint, HistorySource,
+    Stdio,
+};
 use airspace_model::RequestId;
-use airspace_proto::{Message, Request, Response, is_write, remote_allowed};
+use airspace_proto::{Message, Request, RequestOptions, Response, is_write, remote_allowed};
 use airspace_store::{read_or_mint_token, token_matches};
 
 use crate::ServeError;
@@ -32,26 +34,41 @@ pub struct EngineHandle {
     history_workers: Arc<Mutex<HistoryWorkers>>,
 }
 
-// Identifies one streaming attachment, so a stale disconnect cannot detach a newer client.
+// Names one client of a request, so that its disconnect leaves the others attached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Attachment {
     id: RequestId,
-    generation: u64,
+    client: u64,
 }
 
 pub(crate) struct Dispatched {
     pub(crate) events: Receiver<Message>,
+    /// Holds one for each `output` event.
+    pub(crate) files: Option<Receiver<FollowFiles>>,
     pub(crate) attachment: Option<Attachment>,
 }
 
+impl Dispatched {
+    fn unattached(events: Receiver<Message>) -> Self {
+        Self {
+            events,
+            files: None,
+            attachment: None,
+        }
+    }
+}
+
 enum Command {
-    HasSubmission {
-        token: String,
+    /// Whether a submission would be accepted as a new one.
+    TakesNew {
+        token: Option<String>,
         reply: Sender<bool>,
     },
     Serve {
         caller: CallerKind,
+        info: Box<CallerInfo>,
         request: Box<Request>,
+        options: RequestOptions,
         lint: Option<Result<GateLint, EngineError>>,
         stdio: Option<Stdio>,
         reply: Sender<Dispatched>,
@@ -86,8 +103,6 @@ pub(crate) fn spawn_engine(
 }
 
 fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool) -> ServeError {
-    let mut attachments = BTreeMap::new();
-    let mut generation = 0;
     loop {
         if let Err(error) = engine.run_loop(stop) {
             return ServeError::Engine(error);
@@ -96,12 +111,16 @@ fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool
         stop.store(false, Ordering::SeqCst);
         loop {
             match inbox.try_recv() {
-                Ok(Command::HasSubmission { token, reply }) => {
-                    let _ = reply.send(engine.submission_id(&token, None).is_ok());
+                Ok(Command::TakesNew { token, reply }) => {
+                    let known =
+                        token.is_some_and(|token| engine.submission_id(&token, None).is_ok());
+                    let _ = reply.send(!known && engine.refuse_during_maintenance().is_ok());
                 }
                 Ok(Command::Serve {
                     caller,
+                    info,
                     request,
+                    options,
                     lint,
                     stdio,
                     reply,
@@ -112,46 +131,31 @@ fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool
                         } => Some(submission_token.clone()),
                         request => request.submission_token().map(str::to_owned),
                     };
-                    let dispatched = match serve(engine, caller, *request, stdio, lint) {
-                        Ok((events, Some(id))) => {
-                            generation += 1;
-                            attachments.insert(id.clone(), generation);
-                            Dispatched {
-                                events,
-                                attachment: Some(Attachment { id, generation }),
+                    let dispatched =
+                        match serve(engine, caller, *info, *request, &options, stdio, lint) {
+                            Ok(dispatched) => dispatched,
+                            Err(error) => {
+                                let code = if matches!(error, EngineError::Internal(_))
+                                    && token.is_some_and(|token| {
+                                        engine.submission_id(&token, None).is_ok()
+                                    }) {
+                                    "outcome_unknown"
+                                } else {
+                                    error.code()
+                                };
+                                Dispatched::unattached(single(error_message(
+                                    code,
+                                    error.to_string(),
+                                )))
                             }
-                        }
-                        Ok((events, None)) => Dispatched {
-                            events,
-                            attachment: None,
-                        },
-                        Err(error) => {
-                            let code = if matches!(error, EngineError::Internal(_))
-                                && token
-                                    .is_some_and(|token| engine.submission_id(&token, None).is_ok())
-                            {
-                                "outcome_unknown"
-                            } else {
-                                error.code()
-                            };
-                            Dispatched {
-                                events: single(error_message(code, error.to_string())),
-                                attachment: None,
-                            }
-                        }
-                    };
+                        };
                     let _ = reply.send(dispatched);
                 }
                 Ok(Command::Detach(attachment)) => {
-                    if attachments.get(&attachment.id) == Some(&attachment.generation) {
-                        attachments.remove(&attachment.id);
-                        let _ = engine.detach(attachment.id);
-                    }
+                    let _ = engine.leave(&attachment.id, attachment.client);
                 }
                 Ok(Command::Done(attachment)) => {
-                    if attachments.get(&attachment.id) == Some(&attachment.generation) {
-                        attachments.remove(&attachment.id);
-                    }
+                    engine.stop_counting(&attachment.id, attachment.client);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return ServeError::EngineStopped,
@@ -163,24 +167,37 @@ fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool
 fn serve(
     engine: &mut Engine,
     caller: CallerKind,
+    info: CallerInfo,
     request: Request,
+    options: &RequestOptions,
     stdio: Option<Stdio>,
     lint: Option<Result<GateLint, EngineError>>,
-) -> Result<(Receiver<Message>, Option<RequestId>), EngineError> {
-    if matches!(request, Request::SubmitRun { .. }) && stdio.is_none() {
+) -> Result<Dispatched, EngineError> {
+    if matches!(request, Request::SubmitRun { .. }) && stdio.is_some() == options.follow {
         return Err(EngineError::BadRequest(
-            "submit_run requires three descriptors".into(),
+            "submit_run requires three descriptors, or none with `follow`".into(),
         ));
     }
-    let (id, stdio) = if let Some(id) = engine.existing_submission(&request)? {
+    let (id, stdio) = if let Some(id) = engine.existing_submission_with(&request, options)? {
         if let Some(events) = engine.queued_retry(&id) {
-            return Ok((events, None));
+            return Ok(Dispatched::unattached(events));
         }
         (id, stdio)
     } else {
+        if matches!(
+            request,
+            Request::SubmitRun { .. }
+                | Request::SubmitGate { .. }
+                | Request::SubmitRepro { .. }
+                | Request::SerialProve { .. }
+        ) {
+            engine.refuse_during_maintenance()?;
+            engine.refuse_pruned_repro(&request)?;
+        }
         match request {
             Request::Cancel { .. } | Request::CancelSubmission { .. } => {
-                return Ok((engine.cancel_and_wait(request, caller)?, None));
+                let events = engine.cancel_and_wait_as(request, caller, info)?;
+                return Ok(Dispatched::unattached(events));
             }
             Request::AttachSubmission {
                 submission_token,
@@ -190,34 +207,44 @@ fn serve(
                 if fingerprint.is_some()
                     && let Some(events) = engine.queued_retry(&id)
                 {
-                    return Ok((events, None));
+                    return Ok(Dispatched::unattached(events));
                 }
                 let stdio = stdio.filter(|_| engine.is_run(&id));
                 (id, stdio)
             }
-            Request::SubmitRun { .. } => (engine.submit_run(request, stdio.unwrap())?, None),
+            Request::SubmitRun { .. } => (engine.submit_run_with(request, options, stdio)?, None),
             Request::SubmitGate { .. } => {
                 let id = match lint {
-                    Some(lint) => engine.submit_linted_gate(request, lint?)?,
-                    None => engine.submit_gate(request)?,
+                    Some(lint) => engine.submit_linted_gate_with(request, options, lint?)?,
+                    None => engine.submit_gate_with(request, options)?,
                 };
                 (id, None)
             }
-            Request::SerialProve { .. } => (engine.submit_prove_as(request, caller)?, None),
-            Request::SubmitRepro { .. } => (engine.submit_repro(request)?, None),
+            Request::SerialProve { .. } => {
+                (engine.submit_prove_as_with(request, options, caller)?, None)
+            }
+            Request::SubmitRepro { .. } => (engine.submit_repro_with(request, options)?, None),
             Request::Attach { id } => {
                 let id = RequestId(id);
                 let stdio = stdio.filter(|_| engine.is_run(&id));
                 (id, stdio)
             }
             request => {
-                let reply = engine.control(Message::Request(request), caller)?;
-                return Ok((single(reply), None));
+                let reply = engine.control_as(Message::Request(request), caller, info)?;
+                return Ok(Dispatched::unattached(single(reply)));
             }
         }
     };
-    let events = engine.attach(id.clone(), stdio)?;
-    Ok((events, Some(id)))
+    let Follower {
+        client,
+        events,
+        files,
+    } = engine.attach_with(id.clone(), options, stdio)?;
+    Ok(Dispatched {
+        events,
+        files: Some(files),
+        attachment: Some(Attachment { id, client }),
+    })
 }
 
 const HISTORY_WORKERS: usize = 2;
@@ -261,7 +288,14 @@ impl EngineHandle {
         request: Message,
         deadline: Instant,
     ) -> Result<Receiver<Message>, ServeError> {
-        let dispatched = self.dispatch_request(caller, request, None, Some(deadline))?;
+        let options = RequestOptions::default();
+        // Only the dashboard reaches the engine as a remote caller.
+        let info = CallerInfo {
+            client: matches!(caller, Caller::Remote { .. }).then(|| "dashboard".into()),
+            ..CallerInfo::default()
+        };
+        let dispatched =
+            self.dispatch_request(caller, info, request, options, None, Some(deadline))?;
         if let Some(attachment) = dispatched.attachment {
             self.done(attachment);
         }
@@ -271,24 +305,25 @@ impl EngineHandle {
     pub(crate) fn dispatch_with(
         &self,
         caller: Caller,
+        info: CallerInfo,
         request: Message,
+        options: RequestOptions,
         stdio: Option<Stdio>,
     ) -> Result<Dispatched, ServeError> {
-        self.dispatch_request(caller, request, stdio, None)
+        self.dispatch_request(caller, info, request, options, stdio, None)
     }
 
     fn dispatch_request(
         &self,
         caller: Caller,
+        info: CallerInfo,
         request: Message,
+        options: RequestOptions,
         stdio: Option<Stdio>,
         deadline: Option<Instant>,
     ) -> Result<Dispatched, ServeError> {
         let refused = |code: &str, message: &str| {
-            Ok(Dispatched {
-                events: single(error_message(code, message)),
-                attachment: None,
-            })
+            Ok(Dispatched::unattached(single(error_message(code, message))))
         };
         let caller = match caller {
             Caller::Local => CallerKind::Local,
@@ -323,10 +358,8 @@ impl EngineHandle {
             }
             Request::History { days } => {
                 let deadline = deadline.unwrap_or_else(|| Instant::now() + HISTORY_TIMEOUT);
-                return Ok(Dispatched {
-                    events: single(self.history_reply(*days, deadline)),
-                    attachment: None,
-                });
+                let reply = self.history_reply(*days, deadline);
+                return Ok(Dispatched::unattached(single(reply)));
             }
             Request::DashboardToken { rotate } => {
                 let reply = match read_or_mint_token(&self.token_file, *rotate) {
@@ -336,10 +369,7 @@ impl EngineHandle {
                         format!("dashboard token {}: {error}", self.token_file.display()),
                     ),
                 };
-                return Ok(Dispatched {
-                    events: single(reply),
-                    attachment: None,
-                });
+                return Ok(Dispatched::unattached(single(reply)));
             }
             _ => {}
         }
@@ -350,7 +380,7 @@ impl EngineHandle {
                 base: Some(base),
                 submission_token,
                 ..
-            } if !self.has_submission(submission_token.as_deref())? => {
+            } if self.takes_new_gate(submission_token.as_deref())? => {
                 Some(GateLint::scan(Path::new(repo), base))
             }
             _ => None,
@@ -358,7 +388,9 @@ impl EngineHandle {
         let (reply, dispatched) = mpsc::channel();
         self.send(Command::Serve {
             caller,
+            info: Box::new(info),
             request: Box::new(request),
+            options,
             lint,
             stdio,
             reply,
@@ -417,16 +449,13 @@ impl EngineHandle {
         reply
     }
 
-    fn has_submission(&self, token: Option<&str>) -> Result<bool, ServeError> {
-        let Some(token) = token else {
-            return Ok(false);
-        };
-        let (reply, known) = mpsc::channel();
-        self.send(Command::HasSubmission {
-            token: token.to_owned(),
+    fn takes_new_gate(&self, token: Option<&str>) -> Result<bool, ServeError> {
+        let (reply, answer) = mpsc::channel();
+        self.send(Command::TakesNew {
+            token: token.map(str::to_owned),
             reply,
         })?;
-        known.recv().map_err(|_| ServeError::EngineStopped)
+        answer.recv().map_err(|_| ServeError::EngineStopped)
     }
 
     pub fn dashboard_token_matches(&self, token: &str) -> bool {

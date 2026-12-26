@@ -1,8 +1,8 @@
-use std::path::Path;
-
 #[test]
 fn cli_cases() {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("aspc-cli-cmd");
+    // Not under the target folder: a deep checkout puts a socket there past the path limit.
+    let short = tempfile::tempdir().unwrap();
+    let root = short.path().join("aspc-cli-cmd");
     let path = |name: &str| root.join(name).to_string_lossy().into_owned();
     trycmd::TestCases::new()
         .register_bin("aspc", trycmd::cargo::cargo_bin!("aspc"))
@@ -93,6 +93,22 @@ mod fake_daemon {
                 reply["repro_env_guard"] = json!(flag);
             }
             self.send(&reply);
+        }
+
+        pub fn hello_listing_caller_env(&mut self) {
+            self.line();
+            self.send(&json!({"type": "hello", "proto": 1, "min_proto": 1,
+                "submission_tokens": true, "submission_fingerprints": true,
+                "server_version": env!("CARGO_PKG_VERSION"), "pid": 4242,
+                "server": {"options": ["caller_env"]}}));
+        }
+
+        pub fn hello_listing_follow(&mut self) {
+            self.line();
+            self.send(&json!({"type": "hello", "proto": 1, "min_proto": 1,
+                "submission_tokens": true, "submission_fingerprints": true,
+                "server_version": env!("CARGO_PKG_VERSION"), "pid": 4242,
+                "server": {"options": ["follow", "rejoin_ms"]}}));
         }
 
         /// Completes the hello exchange and returns the single request that follows it.
@@ -251,19 +267,51 @@ fn hello_range_excluding_the_client_exits_78() {
     assert_eq!(stdout(&output), "");
 }
 
+fn own_commit() -> String {
+    let commit = airspace_build::COMMIT;
+    match commit.split_once('-') {
+        Some((hash, dirty)) => format!("{}-{dirty}", &hash[..8]),
+        None => commit
+            .get(..8)
+            .filter(|_| commit != "unknown")
+            .map_or_else(|| "commit unknown".into(), str::to_owned),
+    }
+}
+
+/// Answers `hello` as a daemon built from `commit` does; `None` is one that predates `server`.
+fn hello_from_build(
+    version: &'static str,
+    repro_env_guard: Option<bool>,
+    commit: Option<&'static str>,
+) -> Script {
+    script(move |peer| {
+        peer.line();
+        let mut reply = json!({"type": "hello", "proto": 1, "min_proto": 1,
+            "submission_tokens": true, "submission_fingerprints": true,
+            "server_version": version, "pid": 4242});
+        if let Some(flag) = repro_env_guard {
+            reply["repro_env_guard"] = json!(flag);
+        }
+        if let Some(commit) = commit {
+            reply["server"] = json!({"commit": commit});
+        }
+        peer.send(&reply);
+    })
+}
+
+const OTHER_COMMIT: &str = "1111111122222222222222222222222222222222-dirty";
+
 #[test]
 fn version_json_reports_the_daemons_repro_env_guard() {
     let same = env!("CARGO_PKG_VERSION");
     // A daemon built before the flag can report the client's own version.
-    for (version, hello_flag, expected) in [
-        ("0.0.9", Some(true), true),
-        ("0.0.9", None, false),
-        (same, Some(true), true),
-        (same, None, false),
+    for (version, hello_flag, commit, expected) in [
+        ("0.0.9", Some(true), None, true),
+        ("0.0.9", None, None, false),
+        (same, Some(true), Some(OTHER_COMMIT), true),
+        (same, None, None, false),
     ] {
-        let daemon = Daemon::start(vec![script(move |peer| {
-            peer.hello_with_repro_env_guard(version, hello_flag);
-        })]);
+        let daemon = Daemon::start(vec![hello_from_build(version, hello_flag, commit)]);
         let output = daemon.aspc(&["version", "--json", "--no-local"]);
         assert_eq!(
             output.status.code(),
@@ -275,7 +323,8 @@ fn version_json_reports_the_daemons_repro_env_guard() {
         assert_eq!(
             printed,
             json!({"type": "version", "client_version": env!("CARGO_PKG_VERSION"), "proto": 1,
-                "server_version": version, "server_pid": 4242, "repro_env_guard": expected}),
+                "commit": airspace_build::COMMIT, "server_version": version,
+                "server_commit": commit, "server_pid": 4242, "repro_env_guard": expected}),
             "daemon {version}, hello flag: {hello_flag:?}"
         );
     }
@@ -283,10 +332,51 @@ fn version_json_reports_the_daemons_repro_env_guard() {
 
 #[test]
 fn version_human_reports_the_daemons_repro_env_guard() {
-    for (hello_flag, expected) in [(Some(true), "yes"), (None, "not advertised")] {
-        let daemon = Daemon::start(vec![script(move |peer| {
-            peer.hello_with_repro_env_guard("0.0.9", hello_flag);
-        })]);
+    let same = env!("CARGO_PKG_VERSION");
+    let differs = "note: the daemon is a different build from this client\n";
+    for (version, hello_flag, commit, shown, note, expected) in [
+        (
+            "0.0.9",
+            Some(true),
+            None,
+            "commit unknown".to_owned(),
+            differs,
+            "yes",
+        ),
+        (
+            "0.0.9",
+            None,
+            None,
+            "commit unknown".to_owned(),
+            differs,
+            "not advertised",
+        ),
+        (
+            same,
+            None,
+            None,
+            "commit unknown".to_owned(),
+            "",
+            "not advertised",
+        ),
+        (
+            same,
+            None,
+            Some(airspace_build::COMMIT),
+            own_commit(),
+            "",
+            "not advertised",
+        ),
+        (
+            same,
+            None,
+            Some(OTHER_COMMIT),
+            "11111111-dirty".to_owned(),
+            differs,
+            "not advertised",
+        ),
+    ] {
+        let daemon = Daemon::start(vec![hello_from_build(version, hello_flag, commit)]);
         let output = daemon.aspc(&["version", "--no-local"]);
         assert_eq!(
             output.status.code(),
@@ -297,10 +387,10 @@ fn version_human_reports_the_daemons_repro_env_guard() {
         assert_eq!(
             stdout(&output),
             format!(
-                "aspc {} · protocol 1\ndaemon 0.0.9 · pid 4242\nrepro refuses a missing environment: {expected}\n",
-                env!("CARGO_PKG_VERSION")
+                "aspc {same} ({}) · protocol 1\ndaemon {version} ({shown}) · pid 4242\n{note}repro refuses a missing environment: {expected}\n",
+                own_commit()
             ),
-            "hello flag: {hello_flag:?}"
+            "daemon {version} {commit:?}"
         );
     }
 }
@@ -313,7 +403,7 @@ fn status_json_prints_each_running_argv_as_the_daemon_sent_it() {
         assert_eq!(request, json!({"type": "status"}));
         peer.send(&status_doc("0.0.9"));
     })]);
-    let output = daemon.aspc(&["--json", "status"]);
+    let output = daemon.aspc(&["--json", "status", "--full"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("daemon version 0.0.9 differs"),
@@ -352,8 +442,15 @@ fn gate_through_the_daemon_streams_events_and_writes_proposals() {
     let (tx, rx) = std::sync::mpsc::channel::<std::path::PathBuf>();
     let daemon = Daemon::start(vec![script(move |peer| {
         let repo = rx.recv().unwrap();
-        let (mut request, fds) = peer.request();
+        peer.hello_listing_caller_env();
+        let (mut frame, fds) = peer.line();
         assert_eq!(fds.len(), 0);
+        let mut request = frame["request"].take();
+        assert_eq!(
+            frame,
+            json!({"type": "with_options", "request": null, "options": {"caller_env":
+                {"HOME": "/caller/home", "PATH": "/caller/bin:/usr/bin:/bin"}}})
+        );
         assert!(
             request
                 .as_object_mut()
@@ -407,6 +504,8 @@ fn gate_through_the_daemon_streams_events_and_writes_proposals() {
                 report.to_str().unwrap(),
             ],
         )
+        .env("HOME", "/caller/home")
+        .env("PATH", "/caller/bin:/usr/bin:/bin")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
@@ -466,17 +565,25 @@ fn gate_reattaches_when_the_daemon_drops_mid_request() {
     let (tx, rx) = std::sync::mpsc::channel();
     let daemon = Daemon::start(vec![
         script(move |peer| {
-            let (request, _) = peer.request();
-            let submitted: airspace_proto::Request = serde_json::from_value(request).unwrap();
-            tx.send(json!({
-                "type": "attach_submission", "submission_token": submitted.submission_token(),
-                "fingerprint": submitted.submission_fingerprint()
-            }))
+            peer.hello_listing_follow();
+            let (request, fds) = peer.line();
+            // A gate has no output of its own to follow, and the rejoin time goes with it.
+            assert_eq!(request["options"], json!({"rejoin_ms": 1_200_000}));
+            assert!(fds.is_empty());
+            let submitted: airspace_proto::Request =
+                serde_json::from_value(request["request"].clone()).unwrap();
+            tx.send(
+                json!({"type": "with_options", "options": {"rejoin_ms": 1_200_000},
+                "request": {"type": "attach_submission",
+                    "submission_token": submitted.submission_token(),
+                    "fingerprint": submitted.submission_fingerprint()}}),
+            )
             .unwrap();
             peer.send(&json!({"type": "accepted", "id": "g-9", "state": "queued"}));
         }),
         script(move |peer| {
-            let (request, _) = peer.request();
+            peer.hello_listing_follow();
+            let (request, _) = peer.line();
             assert_eq!(request, rx.recv().unwrap());
             peer.send(&json!({"type": "accepted", "id": "g-9", "state": "running"}));
             peer.send(&json!({"type": "gate_finished", "id": "g-9",
@@ -484,10 +591,14 @@ fn gate_reattaches_when_the_daemon_drops_mid_request() {
         }),
     ]);
     let repo = repo_with(&daemon, DECLARATION);
-    let output = daemon.command(&repo, &["gate"]).output().unwrap();
+    let output = daemon
+        .command(&repo, &["gate", "--rejoin-for", "20m"])
+        .output()
+        .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(
-        stderr(&output).contains("g-9 lost the daemon; reattaching"),
+        stderr(&output).contains("g-9 lost the daemon; reattaching")
+            && stderr(&output).contains("g-9 reattached"),
         "{}",
         stderr(&output)
     );
@@ -722,6 +833,26 @@ fn attach_to_a_run_hands_over_stdio() {
     let output = daemon.aspc(&["attach", "r-5"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), "replayed\n");
+}
+
+#[test]
+fn attach_to_a_daemon_that_can_be_followed_sends_the_rejoin_time_and_no_descriptors() {
+    let daemon = Daemon::start(vec![script(|peer| {
+        peer.hello_listing_follow();
+        let (request, fds) = peer.line();
+        assert_eq!(
+            request,
+            json!({"type": "with_options", "options": {"follow": true, "rejoin_ms": 90_000},
+                "request": {"type": "attach", "id": "r-5"}})
+        );
+        assert!(fds.is_empty());
+        peer.send(
+            &json!({"type": "run_finished", "id": "r-5", "outcome": "passed",
+            "exit_code": 0, "waited_ms": 0, "wall_ms": 0, "peak_bytes": 0}),
+        );
+    })]);
+    let output = daemon.aspc(&["attach", "--rejoin-for", "90s", "r-5"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
 }
 
 #[test]

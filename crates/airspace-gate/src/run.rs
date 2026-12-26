@@ -20,8 +20,10 @@ pub enum InterruptKind {
     MemoryCeiling,
     /// A resource setup hook failed or timed out.
     Setup,
-    /// The shard's process was lost, as across a daemon crash; re-run when rerunnable.
+    /// The shard's process was lost and nothing of it is left; re-run when rerunnable.
     Lost,
+    /// The shard's process was lost and its command may still run, so a re-run could do it twice.
+    LostUnproven,
 }
 
 impl InterruptKind {
@@ -30,7 +32,7 @@ impl InterruptKind {
             Self::MemoryCap | Self::MemoryCeiling => "memory_cap",
             Self::Setup => "setup",
             Self::Environment => "environment",
-            Self::Lost => "lost",
+            Self::Lost | Self::LostUnproven => "lost",
         }
     }
 }

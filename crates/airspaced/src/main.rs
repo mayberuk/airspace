@@ -1,19 +1,24 @@
 #![deny(unsafe_code)]
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 #[cfg(target_os = "linux")]
-use std::{fs, io::ErrorKind, path::Path, sync::Arc};
+use std::{fs, io::ErrorKind, sync::Arc};
 
 #[cfg(target_os = "linux")]
-use airspace_decl::GoList;
+use airspace_decl::PreparedGoList;
 #[cfg(target_os = "linux")]
-use airspace_engine::{Engine, EngineDeps, EngineError};
+use airspace_engine::{Engine, EngineDeps, EngineError, ServiceStore};
 #[cfg(target_os = "linux")]
-use airspace_host::{CgroupFs, Cgroups, HostProbe as _, LinuxHost, SystemClock};
+use airspace_host::{
+    Cgroups, ExitRecord, FdStore, HeldRequest, HeldShim, HolderGroups, HostError, HostProbe as _,
+    LinuxHost, Signal, SpawnRequest, Spawned, Spawner, SystemClock, Systemctl, own_service,
+};
 #[cfg(target_os = "linux")]
-use airspace_model::{MachineConfig, WallIds};
+use airspace_model::{MachineConfig, WallIds, resolve_state_dir};
 #[cfg(target_os = "linux")]
 use airspace_server::{ServerConfig, socket_path, start};
 #[cfg(target_os = "linux")]
@@ -27,6 +32,10 @@ const EXIT_USAGE: u8 = 64;
 #[cfg(target_os = "linux")]
 const EXIT_CONFIG: u8 = 65;
 const EXIT_INTERNAL: u8 = 70;
+/// One descriptor per stored request: above the 2,048 the service's file store holds, with room
+/// for clients and jobs.
+#[cfg(target_os = "linux")]
+const FILE_LIMIT: u64 = 8192;
 
 #[derive(Default)]
 struct Flags {
@@ -67,7 +76,17 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
-    match run(flags) {
+    #[cfg(target_os = "linux")]
+    let result = {
+        let passed = take_passed_descriptors();
+        if let Err(error) = airspace_host::raise_file_limit(FILE_LIMIT) {
+            eprintln!("airspaced: cannot raise the open file limit: {error}");
+        }
+        run(flags, passed)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let result = run(flags);
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             eprintln!("airspaced: {}", failure.message);
@@ -116,7 +135,7 @@ fn run(_: Flags) -> Result<(), Failure> {
 }
 
 #[cfg(target_os = "linux")]
-fn run(flags: Flags) -> Result<(), Failure> {
+fn run(flags: Flags, passed: Vec<(String, OwnedFd)>) -> Result<(), Failure> {
     let config_path = flags.config.unwrap_or_else(|| {
         env_path("AIRSPACE_CONFIG").unwrap_or_else(|| {
             env_path("XDG_CONFIG_HOME")
@@ -124,13 +143,8 @@ fn run(flags: Flags) -> Result<(), Failure> {
                 .join("airspace/machine.toml")
         })
     });
-    let state_dir = flags.state_dir.unwrap_or_else(|| {
-        env_path("AIRSPACE_STATE_DIR").unwrap_or_else(|| {
-            env_path("XDG_STATE_HOME")
-                .unwrap_or_else(|| home().join(".local/state"))
-                .join("airspace")
-        })
-    });
+    let state_dir = resolve_state_dir(flags.state_dir, |name| std::env::var_os(name))
+        .map_err(|error| Failure::new(EXIT_CONFIG, error.to_string()))?;
     let internal = |error: &dyn std::fmt::Display| Failure::new(EXIT_INTERNAL, error.to_string());
     let host = Arc::new(LinuxHost::new().map_err(|error| internal(&error))?);
     let facts = host.facts().map_err(|error| internal(&error))?;
@@ -165,25 +179,26 @@ fn run(flags: Flags) -> Result<(), Failure> {
         config_path: config_path.clone(),
         zone: TimeZone::system(),
     };
-    let engine = Engine::open(EngineDeps {
+    let deps = EngineDeps {
         state_dir,
         config_path,
         config,
         clock: Arc::new(SystemClock::new()),
         host: host.clone(),
-        cgroups: own_cgroup().map(|root| Arc::new(CgroupFs::new(root)) as Arc<dyn Cgroups>),
+        cgroups: job_groups(),
         spawner: host.clone(),
         ports: host,
         ids: Arc::new(WallIds),
-        go: Arc::new(GoList),
+        go: Arc::new(PreparedGoList(airspace_host::prepare_helper)),
         in_process: false,
         zone: TimeZone::system(),
-    })
-    .map_err(|error| match error {
+    };
+    let engine = open_engine(deps, passed).map_err(|error| match error {
         EngineError::DeclInvalid(message) => Failure::new(EXIT_CONFIG, message),
         error => internal(&error),
     })?;
     let running = start(server, engine).map_err(|error| internal(&error))?;
+    notify_ready();
     if dashboard.enabled {
         match airspace_web::serve(web, running.handle.clone()) {
             Ok(web) => {
@@ -205,6 +220,98 @@ fn run(flags: Flags) -> Result<(), Failure> {
     Err(internal(&running.wait()))
 }
 
+/// Takes what the service manager passed, then removes the variables so that nothing this process
+/// starts believes they are its own. Only for the start of `main`.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn take_passed_descriptors() -> Vec<(String, OwnedFd)> {
+    let passed = airspace_host::take_listen_fds(std::process::id(), |name| std::env::var_os(name));
+    for name in ["LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"] {
+        // SAFETY: called from `main` before any thread exists, so nothing reads the environment
+        // while it changes.
+        unsafe { std::env::remove_var(name) };
+    }
+    passed
+}
+
+/// Queued work is kept safe only with a file store, a way to confirm what it holds, and secret
+/// memory; without any of them the engine works as it does in-process and says why.
+#[cfg(target_os = "linux")]
+fn open_engine(
+    mut deps: EngineDeps,
+    passed: Vec<(String, OwnedFd)>,
+) -> Result<Engine, EngineError> {
+    let fds = FdStore::from_env(|name| std::env::var_os(name))
+        .ok_or_else(|| "the service has no file descriptor store".to_owned())
+        .and_then(|fds| match fds.missing_tool() {
+            Some(tool) => Err(format!("{tool} is not on PATH")),
+            None => Ok(fds),
+        })
+        .and_then(|fds| match airspace_host::protected_memory() {
+            Ok(()) => Ok(fds),
+            Err(error) => Err(format!("secret memory is unavailable: {error}")),
+        });
+    match fds {
+        Ok(fds) => {
+            deps.spawner = Arc::new(HeldLaunches(deps.spawner));
+            Engine::open_with_inputs(deps, Arc::new(ServiceStore::new(fds, passed)))
+        }
+        Err(reason) => {
+            // With no store to read them, what the manager passed is not this process's to close.
+            std::mem::forget(passed);
+            let mut engine = Engine::open(deps)?;
+            engine.queued_work_is_not_kept(reason);
+            Ok(engine)
+        }
+    }
+}
+
+/// Launches everything through a held shim, which gets its environment over a socket. A plain
+/// launch, as used for hooks, would leave it readable as the shim's own.
+#[cfg(target_os = "linux")]
+struct HeldLaunches(Arc<dyn Spawner>);
+
+#[cfg(target_os = "linux")]
+impl Spawner for HeldLaunches {
+    fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError> {
+        let held = self.0.hold(HeldRequest {
+            spawn: request,
+            capture: None,
+            extra: Vec::new(),
+        })?;
+        let spawned = held.spawned.clone();
+        held.release(None)?;
+        Ok(spawned)
+    }
+
+    fn hold(&self, request: HeldRequest) -> Result<HeldShim, HostError> {
+        self.0.hold(request)
+    }
+
+    fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
+        self.0.signal_session(sid, signal)
+    }
+
+    fn read_exit(&self, exit_file: &Path) -> Result<Option<ExitRecord>, HostError> {
+        self.0.read_exit(exit_file)
+    }
+}
+
+/// A `Type=notify` unit needs this whether or not it has a file store, and `FdStore` is the only
+/// sender, so it is told there is one.
+#[cfg(target_os = "linux")]
+fn notify_ready() {
+    let manager = FdStore::from_env(|name| match name {
+        "FDSTORE" => Some("1".into()),
+        _ => std::env::var_os(name),
+    });
+    if let Some(manager) = manager
+        && let Err(error) = manager.notify_ready()
+    {
+        eprintln!("airspaced: cannot tell the service manager it is ready: {error}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
@@ -217,9 +324,17 @@ fn home() -> PathBuf {
     env_path("HOME").unwrap_or_default()
 }
 
+/// The groups for jobs in the holder unit beside this service, never in the service's own group:
+/// systemd cannot start a unit again while its own group has controllers enabled for children.
 #[cfg(target_os = "linux")]
-fn own_cgroup() -> Option<PathBuf> {
-    let text = fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = text.lines().find_map(|line| line.strip_prefix("0::"))?;
-    Some(Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')))
+fn job_groups() -> Option<Arc<dyn Cgroups>> {
+    let unit = own_service(&fs::read_to_string("/proc/self/cgroup").ok()?)?;
+    let runtime = env_path("XDG_RUNTIME_DIR")
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", airspace_host::user_id())));
+    Some(Arc::new(HolderGroups::for_service(
+        &unit,
+        std::process::id(),
+        &runtime,
+        Arc::new(Systemctl::default()),
+    )))
 }

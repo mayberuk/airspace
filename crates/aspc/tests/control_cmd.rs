@@ -1,6 +1,6 @@
 use std::ffi::OsStr;
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufRead as _, BufReader};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -422,30 +422,92 @@ fn controls_send_exact_wire_requests_and_use_the_applied_detail() {
             &["limit", "g-7", "--threads", "none"][..],
             json!({"type":"limit","id":"g-7","threads":null}),
         ),
+        (
+            &["hold", "starts", "--for", "0s", "--reason", "testing"][..],
+            beside(json!({"type":"hold_starts","for_ms":0,"until":null})),
+        ),
+        (
+            &[
+                "hold",
+                "threads",
+                "2",
+                "--purpose",
+                "tests",
+                "--until",
+                until,
+                "--reason",
+                "testing",
+            ][..],
+            beside(
+                json!({"type":"hold_threads","threads":2,"purpose":"tests","for_ms":null,"until":"2099-01-02T03:04:05Z"}),
+            ),
+        ),
+        (
+            &["release", "starts", "--reason", "testing"][..],
+            beside(json!({"type":"release_starts"})),
+        ),
+        (
+            &["release", "threads", "tests", "--reason", "testing"][..],
+            beside(json!({"type":"release_threads","purpose":"tests"})),
+        ),
+        (
+            &["limit", "g-7", "--threads", "3", "--reason", "testing"][..],
+            beside(json!({"type":"limit","id":"g-7","threads":3})),
+        ),
+        (
+            &["profile", "use", "gaming", "--reason", "testing"][..],
+            beside(json!({"type":"profile_use","name":"gaming","for_ms":null,"until":null})),
+        ),
+        (
+            &["cancel", "g-7", "--reason", "testing"][..],
+            beside(json!({"type":"cancel","id":"g-7"})),
+        ),
     ];
     let fixture = Fixture::new();
     let listener = UnixListener::bind(fixture.path("aspc.sock")).unwrap();
     for (args, request) in cases {
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let timeout = Timespec { tv_sec: 2, tv_nsec: 0 };
-                assert_eq!(poll(&mut [PollFd::new(&listener, PollFlags::IN)], Some(&timeout)).unwrap(), 1,
-                    "aspc did not connect to the control socket");
-                let (mut stream, _) = listener.accept().unwrap();
-                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let hello = read_line(&mut reader).unwrap().unwrap();
-                assert_eq!(serde_json::to_value(hello).unwrap(),
-                    json!({"type":"hello","proto":1,"client":"aspc","client_version":env!("CARGO_PKG_VERSION")}));
-                send(&mut stream, json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"submission_fingerprints":true,"pid":1,
-                    "server_version":env!("CARGO_PKG_VERSION")}));
-                let received = read_line(&mut reader).unwrap().unwrap();
-                assert_eq!(serde_json::to_value(received).unwrap(), request);
-                send(&mut stream, json!({"type":"applied","op":request["type"],"detail":"wire detail"}));
-            });
-            applied(&fixture.aspc(args), "wire detail");
-        });
+        answers_one_control(&fixture, &listener, args, &request);
     }
+}
+
+/// Runs `aspc` against a daemon that offers `reason` and expects exactly `request`.
+fn answers_one_control(fixture: &Fixture, listener: &UnixListener, args: &[&str], request: &Value) {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let timeout = Timespec { tv_sec: 2, tv_nsec: 0 };
+            assert_eq!(poll(&mut [PollFd::new(listener, PollFlags::IN)], Some(&timeout)).unwrap(), 1,
+                "aspc did not connect to the control socket");
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let hello = read_line(&mut reader).unwrap().unwrap();
+            assert_eq!(serde_json::to_value(hello).unwrap(),
+                json!({"type":"hello","proto":1,"client":"aspc","client_version":env!("CARGO_PKG_VERSION")}));
+            send(&mut stream, json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"submission_fingerprints":true,"pid":1,
+                "server_version":env!("CARGO_PKG_VERSION"),"server":{"options":["reason"]}}));
+            let mut received = String::new();
+            reader.read_line(&mut received).unwrap();
+            assert_eq!(&serde_json::from_str::<Value>(&received).unwrap(), request);
+            let op = request.get("request").unwrap_or(request)["type"].clone();
+            send(&mut stream, json!({"type":"applied","op":op,"detail":"wire detail"}));
+        });
+        let output = fixture.aspc(args);
+        if matches!(args[0], "cancel" | "profile") {
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert_eq!(
+                (output.stdout.as_slice(), output.stderr.as_slice()),
+                (&b"wire detail\n"[..], &b""[..])
+            );
+        } else {
+            applied(&output, "wire detail");
+        }
+    });
+}
+
+fn beside(request: Value) -> Value {
+    let mut frame = json!({"type":"with_options","options":{"reason":"testing"}});
+    frame["request"] = request;
+    frame
 }
 
 fn send(stream: &mut UnixStream, value: Value) {
@@ -591,9 +653,12 @@ fn submission_token_attach_leaves_run_stdout_to_the_command() {
     ]);
     assert_eq!(run.status.code(), Some(75), "{run:?}");
     applied(&fixture.aspc(&["release", "starts"]), "starts released");
-    let output = fixture.aspc(&["attach", "--json", "--submission-token", "output"]);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), "payload");
+    // The second attach starts after the job has ended and still reads its log from the start.
+    for _ in 0..2 {
+        let output = fixture.aspc(&["attach", "--json", "--submission-token", "output"]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "payload");
+    }
 }
 
 #[test]
@@ -773,4 +838,140 @@ fn attach_refuses_a_pass_without_a_recorded_untracked_lint_verdict() {
         "lint_unknown",
     );
     error(&fixture.aspc(&["attach", id]), 70, "lint_unknown");
+}
+
+const CONTROLS: &[&[&str]] = &[
+    &["hold", "starts"],
+    &["hold", "threads", "1", "--purpose", "tests", "--for", "1h"],
+    &["release", "starts"],
+    &["release", "threads", "tests"],
+    &["limit", "g-7", "--threads", "1"],
+    &["profile", "use", "gaming"],
+    &["cancel", "g-7"],
+];
+
+#[test]
+fn a_reason_outside_its_bounds_exits_64_and_sends_nothing() {
+    let fixture = Fixture::new();
+    let listener = UnixListener::bind(fixture.path("aspc.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let long = "é".repeat(201);
+    for control in CONTROLS {
+        for reason in ["", long.as_str(), "two\nlines"] {
+            let mut args = control.to_vec();
+            args.extend(["--reason", reason]);
+            let stderr = error(&fixture.aspc(&args), 64, "usage");
+            assert!(stderr.contains("--reason"), "{stderr}");
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "{args:?} connected"
+            );
+        }
+    }
+    assert!(!fixture.path("state").exists());
+}
+
+#[test]
+fn a_daemon_that_cannot_record_a_reason_is_warned_about_once_and_not_sent_it() {
+    let fixture = Fixture::new();
+    let listener = UnixListener::bind(fixture.path("aspc.sock")).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            read_line(&mut reader).unwrap().unwrap();
+            send(
+                &mut stream,
+                json!({"type":"hello","proto":1,"min_proto":1,"pid":1,"submission_tokens":true,
+                    "submission_fingerprints":true,"server_version":env!("CARGO_PKG_VERSION")}),
+            );
+            let mut received = String::new();
+            reader.read_line(&mut received).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&received).unwrap(),
+                json!({"type":"release_starts"})
+            );
+            send(
+                &mut stream,
+                json!({"type":"applied","op":"release_starts","detail":"wire detail"}),
+            );
+        });
+        let output = fixture.aspc(&["release", "starts", "--reason", "testing"]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "aspc: this daemon cannot record a reason; it was not sent\naspc: wire detail\n"
+        );
+    });
+}
+
+#[test]
+fn a_real_daemon_records_the_reason_and_status_names_the_holder() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("machine.toml"), CONFIG).unwrap();
+    let _daemon = fixture.daemon();
+    let output = fixture.aspc(&["hold", "starts", "--reason", "testing"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let ledger = fs::read_to_string(fixture.path("state/ledger.jsonl")).unwrap();
+    let row = ledger
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["rec"].take())
+        .find(|record| record["type"] == "control")
+        .unwrap();
+    let uid = fs::metadata(fixture.path("state")).unwrap().uid();
+    assert_eq!(
+        (&row["op"], &row["uid"], &row["client"], &row["reason"]),
+        (
+            &json!("hold_starts"),
+            &json!(uid),
+            &json!("aspc"),
+            &json!("testing")
+        )
+    );
+    let pid = row["pid"].as_u64().unwrap();
+    let status = fixture.aspc(&["status"]);
+    let shown = String::from_utf8(status.stdout).unwrap();
+    assert!(
+        shown.contains(&format!("held by aspc (pid {pid}) ")),
+        "{shown}"
+    );
+    assert!(shown.contains(" ago: testing"), "{shown}");
+}
+
+#[test]
+fn without_a_daemon_profile_use_records_the_callers_reason() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("machine.toml"), CONFIG).unwrap();
+    let output = fixture.aspc(&["profile", "use", "gaming", "--reason", "testing"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let ledger = fs::read_to_string(fixture.path("state/ledger.jsonl")).unwrap();
+    let row = ledger
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["rec"].take())
+        .find(|record| record["type"] == "control")
+        .unwrap();
+    let uid = fs::metadata(fixture.path("state")).unwrap().uid();
+    assert_eq!(
+        (&row["op"], &row["uid"], &row["client"], &row["reason"]),
+        (
+            &json!("profile_use"),
+            &json!(uid),
+            &json!("aspc"),
+            &json!("testing")
+        )
+    );
+    assert!(row["pid"].as_u64().is_some_and(|pid| pid > 0), "{row}");
+}
+
+#[test]
+fn status_json_without_a_daemon_counts_every_list() {
+    let status = Fixture::new().status();
+    assert_eq!(
+        status["facts"]["totals"],
+        json!({"running": 0, "queued": 0, "gates": 0, "serial": 0})
+    );
 }

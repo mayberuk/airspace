@@ -65,6 +65,38 @@ fn reopen_preserves_order_and_duplicates() {
 }
 
 #[test]
+fn a_submission_keeps_the_name_of_its_stored_inputs_only_when_it_has_one() {
+    let root = tempdir().unwrap();
+    let state = root.path().join("state");
+    let row = |inputs: &str| {
+        format!(
+            r#"{{"v":1,"rec":{{"type":"request_submitted","ts":"1970-01-01T00:00:00Z","id":"r-1","request":{{"type":"status"}}{inputs}}}}}"#
+        )
+    };
+    let with_name = row(r#","inputs":"aq-0123456789abcdefghij""#);
+    let bare = row("");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join(LEDGER), format!("{with_name}\n{bare}\n")).unwrap();
+    let (mut ledger, records) = Ledger::open(&state).unwrap();
+    let names: Vec<Option<&str>> = records
+        .iter()
+        .map(|record| match record {
+            LedgerRecord::RequestSubmitted { inputs, .. } => inputs.as_deref(),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(names, [Some("aq-0123456789abcdefghij"), None]);
+
+    for record in &records {
+        ledger.append(record).unwrap();
+    }
+    let written = fs::read_to_string(state.join(LEDGER)).unwrap();
+    let parsed = |line: &str| serde_json::from_str::<serde_json::Value>(line).unwrap();
+    let appended: Vec<_> = written.lines().skip(2).map(parsed).collect();
+    assert_eq!(appended, [parsed(&with_name), parsed(&bare)]);
+}
+
+#[test]
 fn unterminated_records_are_removed_even_when_the_json_is_complete() {
     for tail in [
         &b"{\"v\":"[..],
@@ -213,4 +245,99 @@ fn blocking_lock_waits_for_release() {
                 .unwrap(),
         );
     });
+}
+
+fn control(op: &str, target: &str, client: &str) -> LedgerRecord {
+    LedgerRecord::Control {
+        ts: Timestamp::UNIX_EPOCH,
+        op: op.into(),
+        caller: "local".into(),
+        target: Some(target.into()),
+        uid: None,
+        pid: None,
+        client: Some(client.into()),
+        reason: None,
+        result: Some("applied".into()),
+    }
+}
+
+#[test]
+fn the_first_cancel_and_the_latest_of_any_other_control_are_kept() {
+    let root = tempdir().unwrap();
+    let state = root.path().join("state");
+    let (mut ledger, _) = Ledger::open(&state).unwrap();
+    for op in ["cancel", "limit"] {
+        ledger.append(control(op, "r-1", "aspc")).unwrap();
+        ledger.append(control(op, "r-1", "dashboard")).unwrap();
+    }
+    for reopened in [false, true] {
+        if reopened {
+            drop(ledger);
+            (ledger, _) = Ledger::open(&state).unwrap();
+        }
+        assert_eq!(
+            ledger.last_applied("cancel", "r-1"),
+            Some(&control("cancel", "r-1", "aspc"))
+        );
+        assert_eq!(
+            ledger.last_applied("limit", "r-1"),
+            Some(&control("limit", "r-1", "dashboard"))
+        );
+    }
+}
+
+#[test]
+fn a_requests_job_records_are_read_alone_after_reopen_and_rotation() {
+    let queued = |job: &str, request: &str| -> LedgerRecord {
+        serde_json::from_value(serde_json::json!({
+            "type": "job_queued", "ts": "1970-01-01T00:00:00Z",
+            "job": {"id": job, "request": request, "kind": "run", "argv": [], "cwd": "/",
+                "env": {}, "threads": {"min": 1, "max": 1}, "mem_bytes": null,
+                "preemptible": false, "rerunnable": false, "label": null, "client": null,
+                "repo": null, "repo_name": null, "gate": null, "step": null, "shard": null,
+                "seed": 0}
+        }))
+        .unwrap()
+    };
+    let finished = |job: &str| -> LedgerRecord {
+        serde_json::from_value(serde_json::json!({
+            "type": "job_finished", "ts": "1970-01-01T00:00:00Z", "job": job,
+            "outcome": "passed", "exit_code": 0, "duration_ms": 1, "peak_bytes": 1
+        }))
+        .unwrap()
+    };
+    let records = [
+        queued("j-1", "r-1"),
+        started(7),
+        queued("j-2", "r-2"),
+        finished("j-2"),
+        finished("j-1"),
+    ];
+    let expected = [records[0].clone(), records[4].clone()];
+    let root = tempdir().unwrap();
+    let state = root.path().join("state");
+    let (mut ledger, _) = Ledger::open(&state).unwrap();
+    for record in &records {
+        ledger.append(record).unwrap();
+    }
+    let id = "r-1".to_owned();
+    let read = |ledger: &Ledger| {
+        ledger
+            .request_records(&serde_json::from_value(id.clone().into()).unwrap())
+            .unwrap()
+    };
+    assert_eq!(read(&ledger), expected);
+    drop(ledger);
+    let (mut ledger, _) = Ledger::open(&state).unwrap();
+    assert_eq!(read(&ledger), expected);
+    ledger.rotate_if_over(0, &records[2..]).unwrap().unwrap();
+    assert_eq!(
+        read(&ledger),
+        [] as [LedgerRecord; 0],
+        "j-1's queue row left"
+    );
+    for record in &expected {
+        ledger.append(record).unwrap();
+    }
+    assert_eq!(read(&ledger), expected);
 }

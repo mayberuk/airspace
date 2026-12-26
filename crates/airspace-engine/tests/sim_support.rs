@@ -19,6 +19,11 @@ use jiff::{Timestamp, tz::TimeZone};
 pub const GIB: u64 = 1 << 30;
 pub const EPOCH: &str = "2026-12-11T00:00:00Z";
 
+#[path = "../../airspace-host/tests/support/mod.rs"]
+mod host_support;
+#[allow(unused_imports)]
+pub use host_support::socket_path;
+
 struct NoGo;
 
 impl GoLister for NoGo {
@@ -161,6 +166,8 @@ impl Sim {
                 signal: None,
                 ended_at: Timestamp::try_from(self.clock.wall()).unwrap(),
                 max_rss_kib,
+                not_launched: false,
+                output_lost: false,
             }
         ));
         self.host.set_start_token(pid, None);

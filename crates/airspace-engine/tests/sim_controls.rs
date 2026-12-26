@@ -1,7 +1,10 @@
 mod sim_support;
 
 use std::fs;
+use std::path::PathBuf;
 
+use airspace_engine::{CallerInfo, CallerKind, Engine};
+use airspace_model::RequestId;
 use airspace_proto::{GateState, Guard, Outcome, ProfileSource, Request, Response, ShardState};
 use sim_support::{Sim, control, outcome};
 
@@ -159,7 +162,7 @@ fn atomic_config_update_keeps_comments_and_applies_on_next_tick() {
     );
     sim.tick(&mut engine, 1);
     assert_eq!(engine.status().running[0].id, id.as_str());
-    assert!(sim.rows("ledger.jsonl").iter().any(|row| row["rec"] == serde_json::json!({"type":"control","ts":"2026-12-11T00:00:00.001Z","op":"config_set","caller":"local"})));
+    assert!(sim.rows("ledger.jsonl").iter().any(|row| row["rec"] == serde_json::json!({"type":"control","ts":"2026-12-11T00:00:00.001Z","op":"config_set","caller":"local","target":"cpu.headroom_threads","result":"applied"})));
 }
 
 #[test]
@@ -263,7 +266,13 @@ fn limit_lowering_keeps_running_and_finished_controls_are_too_late() {
         .unwrap_err();
     assert_eq!(error.code(), "too_late");
     assert!(error.to_string().contains("passed"));
-    assert_eq!(fs::read(sim.state.join("ledger.jsonl")).unwrap(), ledger);
+    let after = fs::read(sim.state.join("ledger.jsonl")).unwrap();
+    let added: serde_json::Value = serde_json::from_slice(&after[ledger.len()..]).unwrap();
+    assert_eq!(after[..ledger.len()], ledger);
+    assert_eq!(
+        (&added["rec"]["op"], &added["rec"]["result"]),
+        (&"limit".into(), &error.to_string().into())
+    );
 }
 
 #[test]
@@ -525,4 +534,343 @@ fn cancellation_preserves_an_exit_recorded_before_the_next_tick() {
         sim.spawner.signals(),
         [] as [(u32, airspace_host::Signal); 0]
     );
+}
+
+/// The records a control writes, copied from b2f00cc: a daemon of that build must still read them.
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[allow(dead_code)]
+enum B2f00ccRecord {
+    JobFinished {
+        ts: jiff::Timestamp,
+        #[serde(default)]
+        reason: Option<String>,
+        job: String,
+        outcome: Outcome,
+        exit_code: i32,
+        duration_ms: u64,
+        peak_bytes: u64,
+    },
+    RequestFinished {
+        ts: jiff::Timestamp,
+        result: serde_json::Value,
+    },
+    ProfileSet {
+        ts: jiff::Timestamp,
+        name: String,
+        source: ProfileSource,
+        until: Option<jiff::Timestamp>,
+    },
+    HoldSet {
+        ts: jiff::Timestamp,
+        purpose: String,
+        threads: u32,
+        until: Option<jiff::Timestamp>,
+    },
+    HoldReleased {
+        ts: jiff::Timestamp,
+        purpose: String,
+    },
+    LimitSet {
+        ts: jiff::Timestamp,
+        id: String,
+        threads: Option<u32>,
+    },
+    ConfigSet {
+        ts: jiff::Timestamp,
+        key: String,
+        value: String,
+    },
+    ProposalResolved {
+        ts: jiff::Timestamp,
+        repo: PathBuf,
+        step: String,
+        unit: String,
+    },
+    Control {
+        ts: jiff::Timestamp,
+        op: String,
+        caller: String,
+    },
+}
+
+fn caller(reason: &str) -> CallerInfo {
+    CallerInfo {
+        uid: Some(1000),
+        pid: Some(4121),
+        client: Some("aspc".into()),
+        reason: Some(reason.into()),
+    }
+}
+
+fn ask(
+    engine: &mut Engine,
+    request: Request,
+    info: CallerInfo,
+) -> Result<airspace_proto::Message, airspace_engine::EngineError> {
+    engine.control_as(
+        airspace_proto::Message::Request(request),
+        CallerKind::Local,
+        info,
+    )
+}
+
+fn control_rows(sim: &Sim) -> Vec<serde_json::Value> {
+    sim.rows("ledger.jsonl")
+        .into_iter()
+        .map(|mut row| row["rec"].take())
+        .filter(|record| record["type"] == "control")
+        .collect()
+}
+
+#[test]
+fn a_control_row_records_the_caller_the_reason_and_the_result() {
+    let sim = Sim::new(
+        "[profiles.desk]\nmax_threads = 1\n[profiles.work]\nmax_threads = 1\n",
+        None,
+    );
+    sim.declaration("version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n");
+    let mut engine = sim.open();
+    sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    let gate = engine
+        .submit_gate(sim.gate(Guard::Off))
+        .unwrap()
+        .to_string();
+    let (queued, _) = sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    let queued = queued.to_string();
+    let before = sim.rows("ledger.jsonl").len();
+
+    for (request, op, target) in [
+        (
+            Request::ProfileUse {
+                name: "work".into(),
+                for_ms: None,
+                until: None,
+            },
+            "profile_use",
+            "work",
+        ),
+        (
+            Request::HoldThreads {
+                purpose: "bench".into(),
+                threads: 1,
+                for_ms: Some(3_600_000),
+                until: None,
+            },
+            "hold_threads",
+            "bench",
+        ),
+        (
+            Request::ReleaseThreads {
+                purpose: "bench".into(),
+            },
+            "release_threads",
+            "bench",
+        ),
+        (
+            Request::HoldStarts {
+                for_ms: None,
+                until: None,
+            },
+            "hold_starts",
+            "starts",
+        ),
+        (Request::ReleaseStarts {}, "release_starts", "starts"),
+        (
+            Request::Limit {
+                id: gate.clone(),
+                threads: Some(1),
+            },
+            "limit",
+            gate.as_str(),
+        ),
+        (
+            Request::ConfigSet {
+                key: "cpu.headroom_threads".into(),
+                value: "1".into(),
+            },
+            "config_set",
+            "cpu.headroom_threads",
+        ),
+        (
+            Request::Cancel { id: queued.clone() },
+            "cancel",
+            queued.as_str(),
+        ),
+    ] {
+        ask(&mut engine, request, caller("testing")).unwrap();
+        let mut row = control_rows(&sim).pop().unwrap();
+        row.as_object_mut().unwrap().remove("ts");
+        assert_eq!(
+            row,
+            serde_json::json!({"type":"control","op":op,"caller":"local","target":target,
+                "uid":1000,"pid":4121,"client":"aspc","reason":"testing","result":"applied"})
+        );
+    }
+    for row in sim.rows("ledger.jsonl").split_off(before) {
+        serde_json::from_value::<B2f00ccRecord>(row["rec"].clone())
+            .unwrap_or_else(|error| panic!("{error}: {row}"));
+    }
+}
+
+#[test]
+fn a_refused_control_is_recorded_with_its_error_and_applies_nothing() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let unknown = Request::Limit {
+        id: "r-9999".into(),
+        threads: Some(1),
+    };
+    let error = ask(&mut engine, unknown, caller("testing")).unwrap_err();
+    let row = control_rows(&sim).pop().unwrap();
+    assert_eq!(
+        (&row["op"], &row["target"], &row["reason"], &row["result"]),
+        (
+            &"limit".into(),
+            &"r-9999".into(),
+            &"testing".into(),
+            &error.to_string().into()
+        )
+    );
+    assert_ne!(error.to_string(), "applied");
+
+    for (reason, refusal) in [
+        (String::new(), "a reason is 1 to 200 characters"),
+        ("é".repeat(201), "a reason is 1 to 200 characters"),
+        (
+            "two\nlines".into(),
+            "a reason cannot hold control characters",
+        ),
+    ] {
+        let hold = Request::HoldStarts {
+            for_ms: None,
+            until: None,
+        };
+        let error = ask(&mut engine, hold, caller(&reason)).unwrap_err();
+        assert_eq!(error.code(), "bad_request");
+        assert!(error.to_string().contains(refusal), "{error}");
+        assert_eq!(engine.status().holds.starts, None);
+        let row = control_rows(&sim).pop().unwrap();
+        assert_eq!(
+            (&row["op"], &row["result"], row.get("reason")),
+            (&"hold_starts".into(), &error.to_string().into(), None)
+        );
+    }
+    let longest = Request::ReleaseStarts {};
+    ask(&mut engine, longest, caller(&"é".repeat(200))).unwrap();
+}
+
+#[test]
+fn status_queue_and_why_say_who_holds_a_waiting_job() {
+    const BY: &str = "held by aspc (pid 4121) 12 min ago: testing";
+    for (request, purpose) in [
+        (
+            Request::HoldStarts {
+                for_ms: None,
+                until: None,
+            },
+            None,
+        ),
+        (
+            Request::HoldThreads {
+                purpose: "bench".into(),
+                threads: 8,
+                for_ms: Some(3_600_000),
+                until: None,
+            },
+            Some("bench".to_owned()),
+        ),
+    ] {
+        let sim = Sim::new("", None);
+        let mut engine = sim.open();
+        ask(&mut engine, request, caller("testing")).unwrap();
+        let (id, _events) = sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, 12 * 60 * 1000);
+
+        let assert_held = |engine: &mut Engine, id: &RequestId| {
+            let queued = engine.status().queued;
+            assert!(queued[0].detail.ends_with(BY), "{}", queued[0].detail);
+            assert_eq!(engine.queue()[0].detail, queued[0].detail);
+            let waits = engine.why(RequestId(id.to_string())).unwrap();
+            let last = &waits.last().unwrap().detail;
+            assert!(last.ends_with(BY), "{last}");
+            assert_eq!(
+                engine.status().facts.held,
+                [airspace_proto::HeldBy {
+                    purpose: purpose.clone(),
+                    by: BY.into()
+                }]
+            );
+        };
+        assert_held(&mut engine, &id);
+        drop(engine);
+        let mut engine = sim.open();
+        let (id, _events) = sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, 0);
+        assert_held(&mut engine, &id);
+
+        // Rows from before these fields name nobody.
+        drop(engine);
+        let path = sim.state.join("ledger.jsonl");
+        let old = sim
+            .rows("ledger.jsonl")
+            .into_iter()
+            .map(|mut row| {
+                if row["rec"]["type"] == "control" {
+                    let record = row["rec"].as_object_mut().unwrap();
+                    record.retain(|key, _| ["type", "ts", "op", "caller"].contains(&key.as_str()));
+                }
+                row.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(path, old + "\n").unwrap();
+        let mut engine = sim.open();
+        let (_, _events) = sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, 0);
+        assert_eq!(engine.status().facts.held, []);
+        assert_eq!(engine.queue().len(), 1);
+        assert!(
+            engine
+                .queue()
+                .iter()
+                .all(|entry| !entry.detail.contains("held by"))
+        );
+    }
+}
+
+#[test]
+fn a_refused_cancel_by_submission_is_recorded() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let mut request = sim.run(1, 1, false, true);
+    let Request::SubmitRun {
+        submission_token, ..
+    } = &mut request
+    else {
+        unreachable!()
+    };
+    *submission_token = Some("done".into());
+    let fingerprint = request.submission_fingerprint().unwrap();
+    let id = engine.submit_run(request, sim.stdio()).unwrap();
+    sim.tick(&mut engine, 1);
+    sim.finish(sim.spawner.spawns()[0].pid, 0);
+    sim.tick(&mut engine, 1);
+
+    for (reason, result) in [("two\nlines", "control characters"), ("testing", "passed")] {
+        let cancel = Request::CancelSubmission {
+            submission_token: "done".into(),
+            fingerprint: fingerprint.clone(),
+        };
+        let reply = engine.cancel_and_wait_as(cancel, CallerKind::Local, caller(reason));
+        assert_eq!(reply.is_err(), reason != "testing");
+        let row = control_rows(&sim).pop().unwrap();
+        assert_eq!(row["op"], "cancel");
+        assert!(row["result"].as_str().unwrap().contains(result), "{row}");
+        if reason == "testing" {
+            assert_eq!(row["target"], id.to_string());
+        }
+    }
 }

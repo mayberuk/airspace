@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read as _;
@@ -16,34 +16,67 @@ use airspace_gate::{
 };
 use airspace_model::{JobId, JobKind, JobSpec, RequestId, RequestKind, ThreadRange, fingerprint};
 use airspace_proto::{
-    AcceptedState, GateResult, Guard, LintFinding, Message, Outcome, Request, Response, RunResult,
-    ShardState, write_line,
+    AcceptedState, GateResult, Guard, LintFinding, Message, Outcome, Request, RequestOptions,
+    ResourceInterruption, Response, RunResult, ShardState, write_line,
 };
 use airspace_sched::{ResourceKind, ResourceUse};
-use airspace_store::{LedgerRecord, RequestResult, RunManifest};
+use airspace_store::ledger::BootTime;
+use airspace_store::{Ledger, LedgerRecord, RequestResult, RunManifest};
 use jiff::Timestamp;
 use rustix::fs::{Mode, OFlags};
 
-use crate::engine::{add_ms, elapsed, millis};
-use crate::exec::{Job, Relay, StopReason, atomic_write};
-use crate::{CallerKind, Engine, EngineError, Stdio};
+use crate::engine::{Time, add_ms, elapsed, millis};
+use crate::exec::relay::{Client, Follow, Output, OutputFiles, RunOf};
+use crate::exec::{Job, StopReason, atomic_write};
+use crate::{CallerKind, Engine, EngineError, FollowFiles, Stdio};
 
 const MAX_PROVE_RUNS: u32 = 100;
+const MAX_REJOIN_MS: u64 = 30 * 60 * 1000;
 
 pub(crate) const MISSING_ENV: &str = "launch environment lost on restart, resubmit the request";
+/// Opens the reason of a request whose stored launch inputs are not its own.
+pub(crate) const REFUSED_INPUTS: &str = "stored launch environment refused";
+
+/// Whether a job that ended for this reason had no launch environment.
+pub(crate) fn inputs_lost(reason: &str) -> bool {
+    reason == MISSING_ENV || reason.starts_with(REFUSED_INPUTS)
+}
+
+/// Whether a request still has the environment to launch its jobs with.
+pub(crate) enum Inputs {
+    Submitted,
+    /// Taken over from an earlier daemon. The request needs no client to start.
+    Restored,
+    /// Nothing more can be launched, for this reason.
+    Lost(String),
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Origin {
-    Submission,
-    Ledger,
+pub(crate) enum Caller {
+    /// Gone from the moment in `RequestState::detached`, if any.
+    Known,
+    /// Told with exit 75 that the request is queued, so nobody is expected back.
+    ToldQueued,
+    /// Not back since the restart. The request may have started without a client, so starting does
+    /// not keep it from being cancelled as abandoned.
+    Unseen,
 }
 
 pub(crate) struct RequestState {
-    origin: Origin,
-    fingerprint: Option<String>,
+    pub(crate) inputs: Inputs,
+    pub(crate) caller: Caller,
+    /// The gate environment that a resumed repro took from its original.
+    pub(crate) repro_env: Option<BTreeMap<String, String>>,
+    pub(crate) fingerprint: Option<String>,
+    /// The fingerprints sent by clients that joined although no `caller_env` was recorded.
+    joined_as: BTreeSet<String>,
     queued_reply: Option<Response>,
     pub(crate) request: Request,
+    /// The submitting client's HOME and PATH. Held in memory only, never stored.
+    pub(crate) caller_env: BTreeMap<String, String>,
     pub(crate) submitted: Timestamp,
+    /// The submission on the engine's clock.
+    pub(crate) enqueued_ms: u64,
     pub(crate) started: Option<Timestamp>,
     pub(crate) finished: Option<Timestamp>,
     pub(crate) detached: Option<Timestamp>,
@@ -51,14 +84,33 @@ pub(crate) struct RequestState {
     pub(crate) wait_ms: u64,
     pub(crate) fail_fast: bool,
     pub(crate) fail_fast_pending: bool,
-    pub(crate) client: Option<Sender<Message>>,
-    pub(crate) stdio: Option<Stdio>,
+    pub(crate) clients: Vec<Client>,
+    /// Replaces the configured `client_grace`.
+    pub(crate) rejoin_ms: Option<u64>,
     pub(crate) result: Option<RequestResult>,
     pub(crate) gate: Option<Box<Gate>>,
     pub(crate) cancellation: Option<StopReason>,
     cancel_waiters: Vec<(Sender<Message>, Option<Response>)>,
     pub(crate) expired: bool,
     proposals: ProposalState,
+}
+
+/// What the ledger keeps of a submission beside the request itself.
+pub(crate) struct Submission {
+    pub(crate) fingerprint: Option<String>,
+    pub(crate) rejoin_ms: Option<u64>,
+    pub(crate) submitted: Timestamp,
+    pub(crate) boot: Option<BootTime>,
+    pub(crate) inputs: Option<String>,
+}
+
+/// What an attached client reads, and the number by which it leaves.
+#[derive(Debug)]
+pub struct Follower {
+    pub client: u64,
+    pub events: Receiver<Message>,
+    /// Holds one for each `output` event of a client that asked to follow.
+    pub files: Receiver<FollowFiles>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -96,6 +148,13 @@ struct GateLocation<'a> {
 }
 
 impl RequestState {
+    pub(crate) fn lost_inputs(&self) -> Option<&str> {
+        match &self.inputs {
+            Inputs::Lost(why) => Some(why),
+            Inputs::Submitted | Inputs::Restored => None,
+        }
+    }
+
     fn writes_serial(&self) -> bool {
         matches!(
             self.request,
@@ -207,21 +266,45 @@ impl Engine {
             .submissions
             .get(token)
             .ok_or_else(|| EngineError::UnknownId(RequestId(token.to_owned())))?;
-        if fingerprint.is_some() && self.requests[id].fingerprint.as_deref() != fingerprint {
+        let state = &self.requests[id];
+        if let Some(fingerprint) = fingerprint
+            && state.fingerprint.as_deref() != Some(fingerprint)
+            && !state.joined_as.contains(fingerprint)
+        {
             return Err(EngineError::SubmissionConflict);
         }
         Ok(id.clone())
     }
 
-    pub fn existing_submission(&self, request: &Request) -> Result<Option<RequestId>, EngineError> {
-        let Some(token) = request
+    pub fn existing_submission(
+        &mut self,
+        request: &Request,
+    ) -> Result<Option<RequestId>, EngineError> {
+        self.existing_submission_with(request, &RequestOptions::default())
+    }
+
+    /// Also finds a submission recorded without a `caller_env`, as a daemon that did not know the
+    /// option records it, for a client that now sends one.
+    pub fn existing_submission_with(
+        &mut self,
+        request: &Request,
+        options: &RequestOptions,
+    ) -> Result<Option<RequestId>, EngineError> {
+        let Some(id) = request
             .submission_token()
-            .filter(|token| self.submissions.contains_key(*token))
+            .and_then(|token| self.submissions.get(token))
         else {
             return Ok(None);
         };
-        self.submission_id(token, request.submission_fingerprint().as_deref())
-            .map(Some)
+        let state = self.requests.get_mut(id).unwrap();
+        let sent = request.fingerprint_with(options);
+        if state.fingerprint != sent {
+            if state.fingerprint != request.submission_fingerprint() {
+                return Err(EngineError::SubmissionConflict);
+            }
+            state.joined_as.extend(sent);
+        }
+        Ok(Some(id.clone()))
     }
 
     pub fn queued_retry(&self, id: &RequestId) -> Option<Receiver<Message>> {
@@ -247,12 +330,22 @@ impl Engine {
     }
 
     pub fn submit_run(&mut self, request: Request, stdio: Stdio) -> Result<RequestId, EngineError> {
+        self.submit_run_with(request, &RequestOptions::default(), Some(stdio))
+    }
+
+    pub fn submit_run_with(
+        &mut self,
+        request: Request,
+        options: &RequestOptions,
+        stdio: Option<Stdio>,
+    ) -> Result<RequestId, EngineError> {
         self.refresh_time();
         request.validate().map_err(bad)?;
+        let rejoin_ms = rejoin_ms(options)?;
         let Request::SubmitRun { id, argv, cwd, .. } = &request else {
             return Err(bad("expected submit_run"));
         };
-        if let Some(id) = self.existing_submission(&request)? {
+        if let Some(id) = self.existing_submission_with(&request, options)? {
             return Ok(id);
         }
         if argv.first().is_none_or(String::is_empty)
@@ -268,15 +361,28 @@ impl Engine {
             if !safe_component(id.as_str()) {
                 return Err(bad("invalid request id"));
             }
-            if let Some(existing) = self.requests.get_mut(id) {
-                if existing.origin == Origin::Ledger
+            if let Some(existing) = self.requests.get(id) {
+                if existing.lost_inputs().is_some()
                     || existing.request != request
                     || existing.expired
                 {
                     return Err(bad("request id already used"));
                 }
-                if existing.result.is_none() {
-                    existing.stdio = Some(stdio);
+                if existing.result.is_none()
+                    && let Some(stdio) = stdio
+                {
+                    let id = id.clone();
+                    let files = self.output_files(&id)?;
+                    // `add_client` ends a ready hold, so an `attach` after it has none to record.
+                    if self.run_job(&id).is_some_and(|job| job.ready_at.is_some()) {
+                        self.append(LedgerRecord::Attached {
+                            ts: self.time.wall,
+                            id: id.clone(),
+                            output: true,
+                            rejoin_ms: None,
+                        })?;
+                    }
+                    self.add_client(&id, None, Output::Waiting(stdio), files)?;
                 }
                 return Ok(id.clone());
             }
@@ -285,30 +391,105 @@ impl Engine {
             }
         }
         let id = explicit.unwrap_or_else(|| self.request_id(RequestKind::Run));
-        self.insert_request(
-            id.clone(),
-            request.submission_fingerprint(),
-            request,
-            None,
-            Some(stdio),
-            self.time.wall,
-        )?;
+        let inputs = self.keep_inputs(&request, options, None, &options.caller_env)?;
+        let submission = Submission {
+            fingerprint: request.fingerprint_with(options),
+            rejoin_ms,
+            submitted: self.time.wall,
+            boot: self.boot_time(self.time.ms),
+            inputs: inputs.clone(),
+        };
+        self.insert_request(id.clone(), request, None, submission)
+            .inspect_err(|_| self.discard_inputs(inputs.as_deref()))?;
+        if let Some(stdio) = stdio {
+            self.add_client(&id, None, Output::Waiting(stdio), None)?;
+        }
         let spec = self.run_spec(&id);
-        self.enqueue(Job::new(
+        let queued = self.enqueue(Job::new(
             spec,
             None,
             Vec::new(),
             self.time.wall,
             self.time.ms,
-        ))?;
-        Ok(id)
+        ));
+        self.or_abandon(id, queued)
+    }
+
+    /// The ledger, for tests that inject write failures.
+    #[doc(hidden)]
+    pub fn ledger_mut(&mut self) -> &mut Ledger {
+        &mut self.ledger
+    }
+
+    fn or_abandon(
+        &mut self,
+        id: RequestId,
+        submitted: Result<(), EngineError>,
+    ) -> Result<RequestId, EngineError> {
+        let Err(error) = submitted else {
+            return Ok(id);
+        };
+        let reason = format!("the submission could not be recorded: {error}");
+        self.abandon_request(&id, reason);
+        self.discard_inputs_of(&id);
+        Err(EngineError::Internal(error.to_string()))
+    }
+
+    pub(crate) fn drop_unstarted_jobs(&mut self, id: &RequestId) {
+        let jobs: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                job.spec.request == *id && job.running.is_none() && job.finished.is_none()
+            })
+            .map(|job| job.spec.id.clone())
+            .collect();
+        for job in jobs {
+            self.scheduler.remove(&job);
+            self.jobs.remove(&job);
+        }
+    }
+
+    /// Ends a request that was accepted but not queued in full, so that no `attach` waits for it.
+    /// None of its jobs may have started.
+    pub(crate) fn abandon_request(&mut self, id: &RequestId, reason: String) {
+        self.drop_unstarted_jobs(id);
+        let result = if self.requests[id].gate.is_some() {
+            let mut result = self.gate_result(id, Outcome::Error, 70);
+            result.resource_interruptions.push(ResourceInterruption {
+                step: String::new(),
+                shard: 0,
+                kind: "submission".into(),
+                detail: reason,
+            });
+            RequestResult::Gate(result)
+        } else {
+            let mut result = self.run_result(id, Outcome::Error, 70, 0, 0);
+            result.reason = Some(reason);
+            RequestResult::Run(result)
+        };
+        if self.finish_request(id, result.clone()).is_err() {
+            // Unrecorded, so the next start finds no finish and closes it again.
+            self.mark_finished(id, result);
+            if let Err(error) = self.deliver_result(id) {
+                eprintln!("airspace: warning: {id}: {error}");
+            }
+        }
     }
 
     pub fn submit_gate(&mut self, request: Request) -> Result<RequestId, EngineError> {
+        self.submit_gate_with(request, &RequestOptions::default())
+    }
+
+    pub fn submit_gate_with(
+        &mut self,
+        request: Request,
+        options: &RequestOptions,
+    ) -> Result<RequestId, EngineError> {
         if !matches!(request, Request::SubmitGate { .. }) {
             return Err(bad("expected submit_gate"));
         }
-        self.submit_planned(request, None)
+        self.submit_planned(request, options, None)
     }
 
     pub fn submit_linted_gate(
@@ -316,12 +497,21 @@ impl Engine {
         request: Request,
         lint: GateLint,
     ) -> Result<RequestId, EngineError> {
+        self.submit_linted_gate_with(request, &RequestOptions::default(), lint)
+    }
+
+    pub fn submit_linted_gate_with(
+        &mut self,
+        request: Request,
+        options: &RequestOptions,
+        lint: GateLint,
+    ) -> Result<RequestId, EngineError> {
         if !matches!(&request, Request::SubmitGate { repo, base: Some(base), .. }
             if Path::new(repo) == lint.repo && base == &lint.base)
         {
             return Err(bad("lint does not match gate repository and base"));
         }
-        self.submit_planned(request, Some(lint))
+        self.submit_planned(request, options, Some(lint))
     }
 
     pub fn submit_prove(&mut self, request: Request) -> Result<RequestId, EngineError> {
@@ -333,35 +523,54 @@ impl Engine {
         request: Request,
         caller: CallerKind,
     ) -> Result<RequestId, EngineError> {
+        self.submit_prove_as_with(request, &RequestOptions::default(), caller)
+    }
+
+    pub fn submit_prove_as_with(
+        &mut self,
+        request: Request,
+        options: &RequestOptions,
+        caller: CallerKind,
+    ) -> Result<RequestId, EngineError> {
         let Request::SerialProve { runs, .. } = request else {
             return Err(bad("expected serial_prove"));
         };
         if runs > MAX_PROVE_RUNS {
             return Err(bad(format!("prove allows at most {MAX_PROVE_RUNS} runs")));
         }
-        if let Some(id) = self.existing_submission(&request)? {
+        if let Some(id) = self.existing_submission_with(&request, options)? {
             return Ok(id);
         }
-        let id = self.submit_planned(request, None)?;
-        self.audit("serial_prove", caller)?;
+        let id = self.submit_planned(request, options, None)?;
+        self.audit("serial_prove", &id, caller)?;
         Ok(id)
     }
 
     pub fn submit_repro(&mut self, request: Request) -> Result<RequestId, EngineError> {
+        self.submit_repro_with(request, &RequestOptions::default())
+    }
+
+    pub fn submit_repro_with(
+        &mut self,
+        request: Request,
+        options: &RequestOptions,
+    ) -> Result<RequestId, EngineError> {
         if !matches!(request, Request::SubmitRepro { .. }) {
             return Err(bad("expected submit_repro"));
         }
-        self.submit_planned(request, None)
+        self.submit_planned(request, options, None)
     }
 
     fn submit_planned(
         &mut self,
         request: Request,
+        options: &RequestOptions,
         lint: Option<GateLint>,
     ) -> Result<RequestId, EngineError> {
         self.refresh_time();
         request.validate().map_err(bad)?;
-        if let Some(id) = self.existing_submission(&request)? {
+        let rejoin_ms = rejoin_ms(options)?;
+        if let Some(id) = self.existing_submission_with(&request, options)? {
             return Ok(id);
         }
         let id = if let Request::SubmitGate { id: Some(id), .. } = &request {
@@ -378,18 +587,33 @@ impl Engine {
         };
         let seed = SplitMix64::new(fingerprint(id.as_str(), &[])).next_u64();
         let gate = self.build_gate(&id, &request, seed, self.time.wall, lint)?;
-        gate.manifest.write(&self.deps.state_dir)?;
-        self.save_gate_plan(&id, &gate)?;
-        self.insert_request(
-            id.clone(),
-            request.submission_fingerprint(),
-            request,
-            Some(gate),
-            None,
-            self.time.wall,
-        )?;
-        self.dispatch_shards(&id)?;
-        Ok(id)
+        let original = match &request {
+            Request::SubmitRepro { id, .. } => self
+                .root_request(&RequestId(id.clone()))
+                .map(|root| &root.caller_env)
+                .filter(|env| !env.is_empty()),
+            _ => None,
+        };
+        let caller_env = original.unwrap_or(&options.caller_env).clone();
+        let inputs = self.keep_inputs(&request, options, Some(&gate), &caller_env)?;
+        let submission = Submission {
+            fingerprint: request.fingerprint_with(options),
+            rejoin_ms,
+            submitted: self.time.wall,
+            boot: self.boot_time(self.time.ms),
+            inputs: inputs.clone(),
+        };
+        gate.manifest
+            .write(&self.deps.state_dir)
+            .map_err(EngineError::from)
+            .and_then(|()| self.save_gate_plan(&id, &gate))
+            .and_then(|()| self.insert_request(id.clone(), request, Some(gate), submission))
+            .inspect_err(|_| self.discard_inputs(inputs.as_deref()))?;
+        if let Some(state) = self.requests.get_mut(&id) {
+            state.caller_env = caller_env;
+        }
+        let dispatched = self.dispatch_shards(&id);
+        self.or_abandon(id, dispatched)
     }
 
     pub(crate) fn refresh_time(&mut self) {
@@ -417,12 +641,22 @@ impl Engine {
     pub(crate) fn insert_request(
         &mut self,
         id: RequestId,
-        fingerprint: Option<String>,
         request: Request,
         gate: Option<Gate>,
-        stdio: Option<Stdio>,
-        submitted: Timestamp,
+        submission: Submission,
     ) -> Result<(), EngineError> {
+        let Submission {
+            fingerprint,
+            rejoin_ms,
+            submitted,
+            boot,
+            inputs,
+        } = submission;
+        let enqueued_ms = self.engine_ms(boot.as_ref());
+        // The wall clock may have been set since the submission.
+        let from = enqueued_ms
+            .and_then(|ms| self.wall_at(ms))
+            .unwrap_or(submitted);
         let (fail_fast, deadline) = match &request {
             Request::SubmitRun { fail_fast, .. } => (*fail_fast, None),
             Request::SubmitGate {
@@ -431,7 +665,7 @@ impl Engine {
                 ..
             } => {
                 let deadline = deadline_ms
-                    .map(|ms| add_ms(submitted, ms).ok_or_else(|| bad("deadline is out of range")))
+                    .map(|ms| add_ms(from, ms).ok_or_else(|| bad("deadline is out of range")))
                     .transpose()?;
                 (*fail_fast, deadline)
             }
@@ -442,7 +676,13 @@ impl Engine {
             id: id.clone(),
             request: Box::new(request.clone()),
             fingerprint: fingerprint.clone(),
+            rejoin_ms,
+            inputs: inputs.clone(),
+            boot,
         })?;
+        if let Some(name) = inputs {
+            self.keeping.record(id.clone(), name);
+        }
         if let Some(gate) = &gate {
             self.recent_repos
                 .insert(gate.repo.to_string_lossy().into_owned(), submitted);
@@ -455,14 +695,15 @@ impl Engine {
             id,
             RequestState {
                 fingerprint,
+                joined_as: BTreeSet::new(),
+                caller_env: BTreeMap::new(),
                 queued_reply: None,
-                origin: if self.replaying {
-                    Origin::Ledger
-                } else {
-                    Origin::Submission
-                },
+                inputs: Inputs::Submitted,
+                caller: Caller::Known,
+                repro_env: None,
                 request,
                 submitted,
+                enqueued_ms: enqueued_ms.unwrap_or(self.time.ms),
                 started: None,
                 finished: None,
                 detached: None,
@@ -470,8 +711,8 @@ impl Engine {
                 wait_ms: 0,
                 fail_fast,
                 fail_fast_pending: fail_fast,
-                client: None,
-                stdio,
+                clients: Vec::new(),
+                rejoin_ms,
                 result: None,
                 gate: gate.map(Box::new),
                 cancellation: None,
@@ -554,7 +795,7 @@ impl Engine {
             } if !self.replaying => {
                 let mut findings = match lint {
                     Some(lint) => lint.findings,
-                    None => lint_changed(&repo, base)?,
+                    None => lint_changed(&repo, base, !self.deps.in_process)?,
                 };
                 if let Some(decl) = &declaration {
                     findings.retain(|finding| !decl.lint.allow.contains(&finding.rule));
@@ -635,7 +876,7 @@ impl Engine {
         })
     }
 
-    fn root_request(&self, id: &RequestId) -> Option<&RequestState> {
+    pub(crate) fn root_request(&self, id: &RequestId) -> Option<&RequestState> {
         let mut state = self.requests.get(id)?;
         while let Request::SubmitRepro { id, .. } = &state.request {
             state = self.requests.get(&RequestId(id.clone()))?;
@@ -745,11 +986,10 @@ impl Engine {
                 if matching.next().is_some() {
                     return Err(unknown());
                 }
-                // A request reloaded from the ledger has lost its environment.
                 let inputs_held = !shard.env.is_empty()
                     && self
                         .root_request(&RequestId(id.clone()))
-                        .is_some_and(|root| root.origin == Origin::Submission);
+                        .is_some_and(|root| root.lost_inputs().is_none());
                 if !inputs_held && !shard.generated_env_only {
                     return Err(bad(
                         "original shard environment unavailable, resubmit the gate",
@@ -801,13 +1041,14 @@ impl Engine {
         for shard in shards {
             self.enqueue_shard(id, shard)?;
         }
-        if self.requests[id].origin == Origin::Ledger {
-            self.fail_pending_jobs(id)?;
-        }
-        Ok(())
+        self.fail_unlaunchable_jobs(id)
     }
 
-    pub(crate) fn fail_pending_jobs(&mut self, id: &RequestId) -> Result<(), EngineError> {
+    /// Ends the waiting jobs of a request that has lost the environment to launch them with.
+    pub(crate) fn fail_unlaunchable_jobs(&mut self, id: &RequestId) -> Result<(), EngineError> {
+        let Some(why) = self.requests[id].lost_inputs().map(str::to_owned) else {
+            return Ok(());
+        };
         let jobs: Vec<_> = self
             .jobs
             .values()
@@ -825,7 +1066,7 @@ impl Engine {
             } else {
                 (Outcome::Error, 70)
             };
-            self.finish_process(&job, None, Some((outcome, code, MISSING_ENV.into())))?;
+            self.finish_process(&job, None, Some((outcome, code, why.clone())))?;
         }
         Ok(())
     }
@@ -835,7 +1076,50 @@ impl Engine {
         id: &RequestId,
         shard: ShardSpec,
     ) -> Result<(), EngineError> {
+        let since = if self.recovering {
+            self.ready_since(id, &shard)
+        } else {
+            self.time
+        };
+        self.enqueue_shard_at(id, shard, since)
+    }
+
+    /// When the last job ended that the shard had to wait for: one of a step it needs, its own
+    /// earlier attempt, or any job when one of the two has to run alone.
+    fn ready_since(&self, id: &RequestId, shard: &ShardSpec) -> Time {
+        let gate = self.requests[id].gate.as_ref().unwrap();
+        let step = gate.plan.steps.iter().find(|step| step.id == shard.step);
+        let needs = step.map_or(&[][..], |step| step.needs.as_slice());
+        let waited_for = |other: &ShardSpec| {
+            shard.exclusive()
+                || other.exclusive()
+                || other.id == shard.id
+                || needs.contains(&other.step)
+        };
+        self.jobs
+            .values()
+            .filter(|job| job.spec.request == *id && job.shard.as_ref().is_some_and(waited_for))
+            .filter_map(|job| Some((job, job.finished.as_ref()?.at)))
+            .max_by_key(|(_, at)| *at)
+            .map_or(self.time, |(job, at)| {
+                // Counted on from the job's own queueing, as the wall clock may have been set since.
+                let ran = elapsed(job.queued, at);
+                Time {
+                    ms: job.enqueued_ms.saturating_add(ran).min(self.time.ms),
+                    wall: at,
+                }
+            })
+    }
+
+    /// `since` is when it began to wait, for a shard whose queueing an earlier daemon did not record.
+    pub(crate) fn enqueue_shard_at(
+        &mut self,
+        id: &RequestId,
+        shard: ShardSpec,
+        since: Time,
+    ) -> Result<(), EngineError> {
         let (spec, uses) = self.shard_job(id, &shard);
+        let retry_prior = self.raised_prior(id, shard.id);
         self.requests
             .get_mut(id)
             .unwrap()
@@ -845,15 +1129,17 @@ impl Engine {
             .attempts
             .insert(shard.id, spec.id.clone());
         let job_id = spec.id.clone();
-        self.enqueue(Job::new(
-            spec,
-            Some(shard),
-            uses,
-            self.time.wall,
-            self.time.ms,
-        ))?;
+        let mut job = Job::new(spec, Some(shard), uses, since.wall, since.ms);
+        job.retry_prior = retry_prior;
+        self.enqueue(job)?;
         self.shard_event(&job_id, ShardState::Queued, None, None, None);
         Ok(())
+    }
+
+    /// The raised memory prior that the last attempt of a shard hands to the next one.
+    pub(crate) fn raised_prior(&self, id: &RequestId, shard: ShardId) -> Option<u64> {
+        let last = self.requests[id].gate.as_ref()?.attempts.get(&shard)?;
+        self.jobs.get(last)?.retry_prior
     }
 
     pub(crate) fn shard_resources(&self, id: &RequestId, shard: &ShardSpec) -> Vec<ResourceUse> {
@@ -881,25 +1167,34 @@ impl Engine {
             .collect()
     }
 
+    /// The environment that the jobs of a request are queued with. A setup hook sees only this, not
+    /// the recorded one of a repro's shard.
+    pub(crate) fn job_env(&self, id: &RequestId) -> BTreeMap<String, String> {
+        let state = &self.requests[id];
+        match &state.request {
+            Request::SubmitRun { env, .. } | Request::SubmitGate { env, .. } => env.clone(),
+            Request::SubmitRepro { id, .. } => {
+                state.repro_env.clone().unwrap_or_else(|| {
+                    match self
+                        .root_request(&RequestId(id.clone()))
+                        .map(|root| &root.request)
+                    {
+                        Some(Request::SubmitGate { env, .. }) => env.clone(),
+                        _ => BTreeMap::new(),
+                    }
+                })
+            }
+            _ => BTreeMap::new(),
+        }
+    }
+
     fn shard_job(&self, id: &RequestId, shard: &ShardSpec) -> (JobSpec, Vec<ResourceUse>) {
         let request = &self.requests[id];
         let gate = request.gate.as_ref().unwrap();
-        let (label, client, env) = match &request.request {
-            Request::SubmitGate {
-                label, client, env, ..
-            } => (label.clone(), client.clone(), env.clone()),
-            Request::SerialProve { label, client, .. } => {
-                (label.clone(), client.clone(), BTreeMap::new())
-            }
-            // A setup hook sees only the job's environment, not the shard's recorded one.
-            Request::SubmitRepro { id, label, .. } => {
-                let root = self.root_request(&RequestId(id.clone()));
-                let env = match root.map(|root| &root.request) {
-                    Some(Request::SubmitGate { env, .. }) => env.clone(),
-                    _ => BTreeMap::new(),
-                };
-                (label.clone(), None, env)
-            }
+        let (label, client) = match &request.request {
+            Request::SubmitGate { label, client, .. }
+            | Request::SerialProve { label, client, .. } => (label.clone(), client.clone()),
+            Request::SubmitRepro { label, .. } => (label.clone(), None),
             _ => unreachable!(),
         };
         let uses = self.shard_resources(id, shard);
@@ -914,7 +1209,7 @@ impl Engine {
                 kind: JobKind::Shard,
                 argv,
                 cwd: gate.repo.join(&shard.dir),
-                env,
+                env: self.job_env(id),
                 threads: shard.threads,
                 mem_bytes: shard.mem_prior,
                 preemptible: shard.rerunnable,
@@ -939,6 +1234,7 @@ impl Engine {
         self.append(LedgerRecord::JobQueued {
             ts: job.queued,
             job: Box::new(job.spec.clone()),
+            boot: self.boot_time(job.enqueued_ms),
         })?;
         self.scheduler
             .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
@@ -954,7 +1250,20 @@ impl Engine {
         id: RequestId,
         stdio: Option<Stdio>,
     ) -> Result<Receiver<Message>, EngineError> {
+        self.attach_with(id, &RequestOptions::default(), stdio)
+            .map(|follower| follower.events)
+    }
+
+    /// Adds a client beside those already attached. Without `stdio` or `follow` it takes over the
+    /// output of a submission that nobody attached to yet, or else gets events only.
+    pub fn attach_with(
+        &mut self,
+        id: RequestId,
+        options: &RequestOptions,
+        stdio: Option<Stdio>,
+    ) -> Result<Follower, EngineError> {
         self.refresh_time();
+        let rejoin_ms = rejoin_ms(options)?;
         let request = self
             .requests
             .get(&id)
@@ -976,108 +1285,199 @@ impl Engine {
         if request.gate.is_some() && stdio.is_some() {
             return Err(bad("gate attach takes no stdio"));
         }
-        let job_id = self
-            .jobs
-            .values()
-            .find(|job| job.spec.request == id && job.spec.kind == JobKind::Run)
-            .map(|job| job.spec.id.clone());
-        let ready = job_id
-            .as_ref()
-            .is_some_and(|id| self.jobs[id].ready_at.is_some());
-        let (send, receive) = mpsc::channel();
-        let _ = send.send(Message::Response(Response::Accepted {
+        if options.follow && stdio.is_some() {
+            return Err(bad(
+                "a client that follows its output passes no descriptors",
+            ));
+        }
+        let ready = self.run_job(&id).is_some_and(|job| job.ready_at.is_some());
+        let accepted = Response::Accepted {
             id: id.to_string(),
             state: request.accepted(ready),
             run: self.is_run(&id),
-        }));
-        if let Some(result) = &request.result {
-            if let (Some(stdio), Some(job_id)) = (stdio, job_id.as_ref())
-                && let Some(job) = self.jobs.get_mut(job_id)
-                && let Some(path) = &job.log
-            {
-                match &mut job.relay {
-                    Some(relay) => relay.attach(stdio),
-                    None => job.relay = Some(Relay::replay(path, stdio)?),
-                }
-                self.requests.get_mut(&id).unwrap().client = Some(send);
-            } else {
-                let event = self.terminal_reply(&id, result);
-                if request.unclaimed_proposals().is_some()
-                    && matches!(event, Message::Response(Response::GateFinished { .. }))
-                {
-                    self.mark_proposals_handled(&id)?;
-                }
-                let _ = send.send(event);
-            }
-            return Ok(receive);
+        };
+        let finished = request.result.is_some();
+        let (to_files, files) = mpsc::channel();
+        let output = match stdio {
+            Some(stdio) => Output::Waiting(stdio),
+            None if options.follow && self.is_run(&id) => Output::Followed(Follow::new(to_files)),
+            None => Output::None,
+        };
+        let output_files = if matches!(output, Output::None) {
+            None
+        } else {
+            self.output_files(&id)?
+        };
+        if !finished {
+            let ends_hold = self.run_job(&id).is_some_and(|job| job.ready_at.is_some())
+                && (!matches!(output, Output::None)
+                    || self.requests[&id].clients.iter().any(Client::takes_output));
+            self.append(LedgerRecord::Attached {
+                ts: self.time.wall,
+                id: id.clone(),
+                output: ends_hold,
+                rejoin_ms,
+            })?;
         }
-        let request_id = id.clone();
-        self.append(LedgerRecord::Attached {
-            ts: self.time.wall,
-            id,
-        })?;
-        let request = self.requests.get_mut(&request_id).unwrap();
-        request.detached = None;
-        request.client = Some(send);
-        if let Some(stdio) = stdio {
-            if let Some(job_id) = job_id {
-                let job = self.jobs.get_mut(&job_id).unwrap();
-                if let Some(relay) = &mut job.relay {
-                    relay.attach(stdio);
-                } else if job.running.is_some() {
-                    if let Some(path) = &job.log {
-                        job.relay = Some(Relay::replay(path, stdio)?);
-                    }
-                } else {
-                    request.stdio = Some(stdio);
-                    if job.ready_at.take().is_some() {
-                        self.scheduler
-                            .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
-                    }
-                }
-            } else {
-                request.stdio = Some(stdio);
+        let request = self.requests.get_mut(&id).unwrap();
+        request.rejoin_ms = rejoin_ms.or(request.rejoin_ms);
+        if !finished {
+            request.detached = None;
+            if request.caller == Caller::Unseen {
+                request.caller = Caller::Known;
             }
         }
-        Ok(receive)
+        let (send, events) = mpsc::channel();
+        let _ = send.send(Message::Response(accepted));
+        let client = self.add_client(&id, Some(send), output, output_files)?;
+        if finished {
+            self.deliver_result(&id)?;
+        }
+        Ok(Follower {
+            client,
+            events,
+            files,
+        })
     }
 
+    fn run_job(&self, id: &RequestId) -> Option<&Job> {
+        self.jobs
+            .values()
+            .find(|job| job.spec.request == *id && job.spec.kind == JobKind::Run)
+    }
+
+    /// `None` until the run has started.
+    fn output_files(&self, id: &RequestId) -> Result<Option<OutputFiles>, EngineError> {
+        let log = self.run_job(id).and_then(|job| job.log.as_deref());
+        Ok(log.map(OutputFiles::open).transpose()?)
+    }
+
+    fn add_client(
+        &mut self,
+        id: &RequestId,
+        events: Option<Sender<Message>>,
+        output: Output,
+        files: Option<OutputFiles>,
+    ) -> Result<u64, EngineError> {
+        let request = self.requests.get_mut(id).unwrap();
+        if matches!(output, Output::None)
+            && let Some(client) = request.clients.iter_mut().find(|c| c.events.is_none())
+        {
+            client.events = events;
+            return Ok(client.id);
+        }
+        self.last_client += 1;
+        let mut client = Client {
+            id: self.last_client,
+            events,
+            counted: true,
+            output,
+        };
+        if let Some(files) = files
+            && let Some(job) = self.run_job(id)
+        {
+            let run = RunOf {
+                id,
+                job: job.spec.id.as_str(),
+            };
+            client.start(run, files)?;
+            if job.finished.is_some() {
+                client.finish();
+            }
+        }
+        let takes_output = client.takes_output();
+        self.requests.get_mut(id).unwrap().clients.push(client);
+        if takes_output
+            && let Some(job) = self.jobs.values_mut().find(|job| job.spec.request == *id)
+            && job.running.is_none()
+            && job.ready_at.take().is_some()
+        {
+            self.scheduler
+                .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
+        }
+        Ok(self.last_client)
+    }
+
+    /// Gives the output of a run that has just started to the clients that waited for it.
+    pub(crate) fn start_clients(&mut self, id: &RequestId) {
+        let Some(job) = self.run_job(id) else {
+            return;
+        };
+        let (job, Some(log)) = (job.spec.id.clone(), job.log.clone()) else {
+            return;
+        };
+        let request = self.requests.get_mut(id).unwrap();
+        for client in request.clients.iter_mut().filter(|c| c.needs_files()) {
+            let run = RunOf {
+                id,
+                job: job.as_str(),
+            };
+            let started = OutputFiles::open(&log).and_then(|files| client.start(run, files));
+            if let Err(error) = started {
+                eprintln!("airspace: warning: a client of {id} gets no output: {error}");
+                client.output = Output::None;
+            }
+        }
+    }
+
+    /// Detaches every client of a request.
     pub fn detach(&mut self, id: RequestId) -> Result<(), EngineError> {
         self.refresh_time();
-        let request = self
-            .requests
-            .get(&id)
-            .filter(|r| !r.expired)
-            .ok_or_else(|| EngineError::UnknownId(id.clone()))?;
-        if request.client.is_none()
+        let request = self.attached_mut(&id)?;
+        if request.clients.is_empty()
             && (request.result.is_some() || (request.fail_fast && !request.fail_fast_pending))
         {
             return Ok(());
         }
-        let finished = request.result.is_some();
-        let request_id = id.clone();
-        if !finished {
-            self.append(LedgerRecord::Detached {
-                ts: self.time.wall,
-                id,
-            })?;
+        request.clients.clear();
+        self.record_detached(id)
+    }
+
+    /// Takes one client away. The request is detached once the last one that counts has left.
+    pub fn leave(&mut self, id: &RequestId, client: u64) -> Result<(), EngineError> {
+        self.refresh_time();
+        let request = self.attached_mut(id)?;
+        let Some(index) = request.clients.iter().position(|c| c.id == client) else {
+            return Ok(());
+        };
+        let left = request.clients.remove(index);
+        if !left.counted || request.clients.iter().any(|client| client.counted) {
+            return Ok(());
         }
-        let request = self.requests.get_mut(&request_id).unwrap();
-        if !finished {
-            request.detached = Some(self.time.wall);
+        self.record_detached(id.clone())
+    }
+
+    /// Keeps sending events to a client whose leaving nobody will report, so that it cannot keep
+    /// the request attached.
+    pub fn stop_counting(&mut self, id: &RequestId, client: u64) {
+        let clients = self
+            .requests
+            .get_mut(id)
+            .map(|request| &mut request.clients);
+        for found in clients.into_iter().flatten().filter(|c| c.id == client) {
+            found.counted = false;
         }
-        request.client = None;
-        request.stdio = None;
-        for job in self
-            .jobs
-            .values_mut()
-            .filter(|job| job.spec.request == request_id)
-        {
-            if let Some(relay) = &mut job.relay {
-                relay.detach();
-            }
+    }
+
+    fn attached_mut(&mut self, id: &RequestId) -> Result<&mut RequestState, EngineError> {
+        self.requests
+            .get_mut(id)
+            .filter(|request| !request.expired)
+            .ok_or_else(|| EngineError::UnknownId(id.clone()))
+    }
+
+    fn record_detached(&mut self, id: RequestId) -> Result<(), EngineError> {
+        if self.requests[&id].result.is_some() {
+            return Ok(());
         }
-        Ok(())
+        let ts = self.time.wall;
+        self.requests.get_mut(&id).unwrap().detached = Some(ts);
+        self.append(LedgerRecord::Detached {
+            ts,
+            id,
+            told_queued: false,
+            ready: None,
+        })
     }
 
     pub fn cancel_and_wait(
@@ -1136,10 +1536,10 @@ impl Engine {
     ) -> Result<(), EngineError> {
         self.refresh_time();
         self.check_active(id)?;
-        self.audit("cancel", caller)?;
         self.poll_completed_jobs(id)?;
         self.check_active(id)?;
-        self.cancel_request(id, StopReason::Cancelled)
+        self.cancel_request(id, StopReason::Cancelled)?;
+        self.audit("cancel", id, caller)
     }
 
     pub(crate) fn check_active(&self, id: &RequestId) -> Result<&RequestState, EngineError> {
@@ -1206,7 +1606,7 @@ impl Engine {
         let mut unclaimed = Vec::new();
         for (id, request) in &mut self.requests {
             if let Some(finished) = request.finished {
-                if request.client.is_none() && elapsed(finished, now) >= retention {
+                if request.clients.is_empty() && elapsed(finished, now) >= retention {
                     if let Some(result) = request.unclaimed_proposals() {
                         unclaimed.push((id.clone(), finished, result.clone()));
                     } else {
@@ -1215,10 +1615,10 @@ impl Engine {
                 }
             } else if request.deadline.is_some_and(|deadline| deadline <= now) {
                 cancel.push((id.clone(), StopReason::Deadline));
-            } else if request.started.is_none()
-                && request
-                    .detached
-                    .is_some_and(|since| elapsed(since, now) >= client_grace)
+            } else if (request.started.is_none() || request.caller == Caller::Unseen)
+                && request.detached.is_some_and(|since| {
+                    elapsed(since, now) >= request.rejoin_ms.unwrap_or(client_grace)
+                })
             {
                 cancel.push((id.clone(), StopReason::Cancelled));
             }
@@ -1258,8 +1658,9 @@ impl Engine {
     }
 
     pub(crate) fn emit(&self, id: &RequestId, event: Response) {
-        if let Some(sender) = self.requests[id].client.as_ref() {
-            let _ = sender.send(Message::Response(event));
+        let message = Message::Response(event);
+        for client in &self.requests[id].clients {
+            client.send(message.clone());
         }
     }
 
@@ -1271,6 +1672,10 @@ impl Engine {
             .map(|(id, _)| id.clone())
             .collect();
         for id in queued {
+            // Nobody is there yet to be told.
+            if self.requests[&id].caller == Caller::Unseen {
+                continue;
+            }
             if self.requests[&id].started.is_some()
                 || self
                     .jobs
@@ -1287,18 +1692,52 @@ impl Engine {
             {
                 continue;
             }
-            let result = if self.requests[&id].gate.is_some() {
-                RequestResult::Gate(self.gate_result(&id, Outcome::Queued, 75))
-            } else {
-                RequestResult::Run(self.run_result(&id, Outcome::Queued, 75, 0, 0))
-            };
-            let reply = terminal(&result);
+            // Recorded first, so that no restart takes the caller for one that may come back.
+            let told = self.append(LedgerRecord::Detached {
+                ts: self.time.wall,
+                id: id.clone(),
+                told_queued: true,
+                ready: None,
+            });
+            if let Err(error) = told {
+                eprintln!("airspace: warning: {id} is not told yet that it is queued: {error}");
+                continue;
+            }
+            let reply = self.queued_reply(&id);
             self.emit(&id, reply.clone());
             let request = self.requests.get_mut(&id).unwrap();
+            request.caller = Caller::ToldQueued;
             request.queued_reply = Some(reply);
             request.fail_fast_pending = false;
-            request.client = None;
-            request.stdio = None;
+            request.clients.clear();
+        }
+    }
+
+    fn queued_reply(&self, id: &RequestId) -> Response {
+        terminal(&if self.requests[id].gate.is_some() {
+            RequestResult::Gate(self.gate_result(id, Outcome::Queued, 75))
+        } else {
+            RequestResult::Run(self.run_result(id, Outcome::Queued, 75, 0, 0))
+        })
+    }
+
+    /// For a request that an earlier daemon left unfinished: who may still come back for it.
+    pub(crate) fn await_client(&mut self, id: &RequestId) {
+        let told = self.requests[id].caller == Caller::ToldQueued;
+        let reply = told.then(|| self.queued_reply(id));
+        let request = self.requests.get_mut(id).unwrap();
+        if request.lost_inputs().is_some() || request.started.is_some() {
+            request.fail_fast_pending = false;
+        }
+        if reply.is_some() {
+            request.queued_reply = reply;
+            return;
+        }
+        request.detached = Some(self.time.wall);
+        // A run that had started is not resumed: it goes on by itself, as after any client's leaving.
+        let runs_already = request.gate.is_none() && request.started.is_some();
+        if matches!(request.inputs, Inputs::Restored) && !runs_already {
+            request.caller = Caller::Unseen;
         }
     }
 
@@ -1325,7 +1764,7 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let request = self.requests.get_mut(id).unwrap();
         let gate = request.gate.as_mut().unwrap();
-        if request.origin == Origin::Ledger
+        if matches!(request.inputs, Inputs::Lost(_))
             && gate.prove.is_some()
             && gate
                 .run
@@ -1407,6 +1846,11 @@ impl Engine {
             ts: self.time.wall,
             result: result.clone(),
         })?;
+        self.mark_finished(id, result);
+        self.deliver_result(id)
+    }
+
+    fn mark_finished(&mut self, id: &RequestId, result: RequestResult) {
         let waiters = std::mem::take(&mut self.requests.get_mut(id).unwrap().cancel_waiters);
         let terminal = waiters
             .iter()
@@ -1419,33 +1863,51 @@ impl Engine {
         request.queued_reply = None;
         request.result = Some(result);
         request.finished = Some(self.time.wall);
-        request.stdio = None;
         self.controls.gate_limits.remove(id);
-        if !self
-            .jobs
-            .values()
-            .any(|job| job.spec.request == *id && job.relay.is_some())
-        {
-            self.deliver_result(id)?;
+    }
+
+    /// Answers every client that has all the output of a finished request.
+    pub(crate) fn deliver_result(&mut self, id: &RequestId) -> Result<(), EngineError> {
+        let request = self.requests.get_mut(id).unwrap();
+        let Some(result) = request.result.clone() else {
+            return Ok(());
+        };
+        let (served, unserved): (Vec<_>, Vec<_>) = std::mem::take(&mut request.clients)
+            .into_iter()
+            .partition(Client::drained);
+        request.clients = unserved;
+        if served.is_empty() {
+            return Ok(());
+        }
+        let claim = request.unclaimed_proposals().is_some();
+        let event = self.terminal_reply(id, &result);
+        let claim = claim && matches!(event, Message::Response(Response::GateFinished { .. }));
+        let lost = served
+            .iter()
+            .any(Client::follows)
+            .then(|| self.lost_output(id));
+        let mut claimed = false;
+        for client in served {
+            if let Some(lost) = lost.clone().flatten().filter(|_| client.follows()) {
+                client.send(Message::Response(lost));
+            }
+            claimed |= client.send(event.clone());
+        }
+        if claim && claimed {
+            self.mark_proposals_handled(id)?;
         }
         Ok(())
     }
 
-    pub(crate) fn deliver_result(&mut self, id: &RequestId) -> Result<(), EngineError> {
-        let request = self.requests.get_mut(id).unwrap();
-        let sender = request.result.as_ref().and_then(|_| request.client.take());
-        let request = &self.requests[id];
-        if let Some(result) = &request.result
-            && let Some(sender) = sender
-        {
-            let event = self.terminal_reply(id, result);
-            let claim = request.unclaimed_proposals().is_some()
-                && matches!(event, Message::Response(Response::GateFinished { .. }));
-            if sender.send(event).is_ok() && claim {
-                self.mark_proposals_handled(id)?;
-            }
-        }
-        Ok(())
+    /// The reply for a finished run whose exit record says that some output was not stored.
+    fn lost_output(&self, id: &RequestId) -> Option<Response> {
+        let job = self.run_job(id)?.spec.id.to_string();
+        let exit = self.run_dir(id).join(format!("{job}.exit.json"));
+        let exit = self.deps.spawner.read_exit(&exit).ok()??;
+        exit.output_lost.then(|| Response::OutputLost {
+            id: id.to_string(),
+            job,
+        })
     }
 
     fn proposals_handled_path(&self, id: &RequestId) -> PathBuf {
@@ -1483,6 +1945,13 @@ impl Engine {
     }
 }
 
+fn rejoin_ms(options: &RequestOptions) -> Result<Option<u64>, EngineError> {
+    if options.rejoin_ms.is_some_and(|ms| ms > MAX_REJOIN_MS) {
+        return Err(bad(format!("rejoin_ms is at most {MAX_REJOIN_MS}")));
+    }
+    Ok(options.rejoin_ms)
+}
+
 pub(crate) fn bad(detail: impl Into<String>) -> EngineError {
     EngineError::BadRequest(detail.into())
 }
@@ -1508,12 +1977,12 @@ impl GateLint {
         Ok(Self {
             repo: repo.to_owned(),
             base: base.to_owned(),
-            findings: lint_changed(repo, base)?,
+            findings: lint_changed(repo, base, true)?,
         })
     }
 }
 
-fn lint_changed(repo: &Path, base: &str) -> Result<Vec<LintFinding>, EngineError> {
+fn lint_changed(repo: &Path, base: &str, in_daemon: bool) -> Result<Vec<LintFinding>, EngineError> {
     let mut paths = Vec::new();
     for args in [
         &[
@@ -1527,7 +1996,12 @@ fn lint_changed(repo: &Path, base: &str) -> Result<Vec<LintFinding>, EngineError
         ][..],
         &["ls-files", "--others", "--exclude-standard", "-z"],
     ] {
-        let output = Command::new("git").args(args).current_dir(repo).output()?;
+        let mut command = Command::new("git");
+        command.args(args).current_dir(repo);
+        if in_daemon {
+            airspace_host::prepare_helper(&mut command);
+        }
+        let output = command.output()?;
         if !output.status.success() {
             return Err(bad(String::from_utf8_lossy(&output.stderr).trim()));
         }
@@ -1567,3 +2041,7 @@ fn read_lint_input(path: &Path) -> std::io::Result<String> {
     file.read_to_string(&mut text)?;
     Ok(text)
 }
+
+#[cfg(test)]
+#[path = "../tests/sim_support.rs"]
+pub(crate) mod sim_support;

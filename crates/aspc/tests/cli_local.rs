@@ -3,7 +3,7 @@ use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -102,6 +102,23 @@ const TWO_STEPS: &str = "version = 1\n\
 [steps.first]\nrun = \"printf first\"\n\
 [steps.second]\nrun = \"printf second\"\nneeds = [\"first\"]\n\
 [gates]\ndefault = [\"second\"]\n";
+
+#[test]
+fn in_process_repro_of_a_pruned_gate_says_its_files_are_gone() {
+    let env = Env::new("");
+    env.declare(TWO_STEPS);
+    let report = env.path("report.json");
+    let gate = env.aspc(&["gate", "--report", report.to_str().unwrap()]);
+    assert!(gate.status.success(), "{}", stderr(&gate));
+    let id = env.report("report.json")["id"].as_str().unwrap().to_owned();
+    fs::remove_dir_all(env.path("state/runs").join(&id)).unwrap();
+
+    let repro = env.aspc(&["repro", &id, "--shard", "1"]);
+
+    assert_eq!(repro.status.code(), Some(64), "{}", stderr(&repro));
+    let gone = format!("the files of {id} are gone, so it cannot be run again");
+    assert!(stderr(&repro).contains(&gone), "{}", stderr(&repro));
+}
 
 #[test]
 fn in_process_gate_passes_and_writes_its_report() {
@@ -757,6 +774,17 @@ fn doctor_without_a_daemon_fails_the_socket_check() {
     );
 }
 
+fn own_commit() -> String {
+    let commit = airspace_build::COMMIT;
+    match commit.split_once('-') {
+        Some((hash, dirty)) => format!("{}-{dirty}", &hash[..8]),
+        None => commit
+            .get(..8)
+            .filter(|_| commit != "unknown")
+            .map_or_else(|| "commit unknown".into(), str::to_owned),
+    }
+}
+
 #[test]
 fn version_without_a_daemon_reports_the_client_and_protocol() {
     let env = Env::new("");
@@ -766,7 +794,8 @@ fn version_without_a_daemon_reports_the_client_and_protocol() {
     assert_eq!(
         doc,
         serde_json::json!({"type": "version", "client_version": env!("CARGO_PKG_VERSION"), "proto": 1,
-            "server_version": null, "server_pid": null, "repro_env_guard": null})
+            "commit": airspace_build::COMMIT, "server_version": null, "server_commit": null,
+            "server_pid": null, "repro_env_guard": null})
     );
 
     let output = env.aspc(&["version"]);
@@ -774,8 +803,9 @@ fn version_without_a_daemon_reports_the_client_and_protocol() {
     assert_eq!(
         stdout(&output),
         format!(
-            "aspc {} · protocol 1\ndaemon unreachable at {}\n",
+            "aspc {} ({}) · protocol 1\ndaemon unreachable at {}\n",
             env!("CARGO_PKG_VERSION"),
+            own_commit(),
             env.path("missing.sock").display()
         )
     );
@@ -973,4 +1003,128 @@ fn oversized_setup_stdout_fails_without_launching_the_shard() {
     assert!(!env.repo.join("ran").exists());
     assert!(stdout(&output).contains("setup stdout exceeds"));
     assert!(!stdout(&output).contains("private-732"));
+}
+
+fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| (path.clone(), fs::read(path).unwrap()))
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn a_repro_without_a_daemon_says_when_the_files_of_the_run_are_gone() {
+    let env = Env::new("[queue]\nresult_retention = '0s'\n");
+    env.declare(TWO_STEPS);
+    let output = env.aspc(&["gate", "--report", env.path("r.json").to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let id = env.report("r.json")["id"].as_str().unwrap().to_owned();
+    fs::remove_dir_all(env.path("state/runs").join(&id)).unwrap();
+    let repro = env.aspc(&["repro", &id, "--shard", "1"]);
+    assert_eq!(repro.status.code(), Some(64), "{}", stderr(&repro));
+    assert!(
+        stderr(&repro).contains(&format!("the files of {id} are gone")),
+        "{}",
+        stderr(&repro)
+    );
+}
+
+#[test]
+fn a_run_on_a_folder_claimed_in_this_boot_waits_before_it_runs_directly() {
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let claimed = format!(
+        r#"{{"pid":1,"boot_id":"{}","starttime":2,"version":"0","unit":"airspace.service"}}"#,
+        boot_id.trim()
+    );
+    for owner in [claimed.as_str(), "{torn"] {
+        let env = Env::new("[queue]\nclient_grace = '1s'\n");
+        fs::create_dir(env.path("state")).unwrap();
+        fs::write(env.path("state/daemon.json"), owner).unwrap();
+        let started = Instant::now();
+        let run = env.aspc(&["run", "--", "printf", "direct"]);
+        assert!(started.elapsed() >= Duration::from_secs(1), "{owner}");
+        assert_eq!(run.status.code(), Some(0), "{}", stderr(&run));
+        assert_eq!(stdout(&run), "direct");
+        assert_eq!(stderr(&run).matches("waiting up to 1 s").count(), 1);
+
+        let refused = env.aspc(&["run", "--no-fallback", "--", "touch", "unwanted"]);
+        assert_eq!(refused.status.code(), Some(69), "{}", stderr(&refused));
+        assert!(!env.repo.join("unwanted").exists());
+    }
+}
+
+#[test]
+fn a_folder_a_daemon_owns_is_refused_instead_of_opened() {
+    let env = Env::new("");
+    env.declare(TWO_STEPS);
+    let state = env.path("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(
+        state.join("daemon.json"),
+        r#"{"pid":1,"boot_id":"b","starttime":2,"version":"0","unit":"airspace.service"}"#,
+    )
+    .unwrap();
+    fs::write(state.join("ledger.jsonl"), "{torn").unwrap();
+    let before = files(&state);
+    let message = format!(
+        "the airspace daemon owns {} and is not answering; start it with: systemctl --user start airspace.service",
+        state.display()
+    );
+
+    for args in [
+        &["status"][..],
+        &["queue"],
+        &["why", "g-20990101T000000-0001"],
+        &["gate"],
+        &["repro", "g-20990101T000000-0001", "--shard", "1"],
+        &["serial", "prove", "--step", "first", "--unit", "x"],
+    ] {
+        let output = env.aspc(args);
+        assert_eq!(
+            output.status.code(),
+            Some(69),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert_eq!(stdout(&output), "", "{args:?}");
+        assert_eq!(
+            stderr(&output),
+            format!("aspc: {message}\nERROR_CODE=daemon_owned\n"),
+            "{args:?}"
+        );
+        assert_eq!(files(&state), before, "{args:?}");
+    }
+
+    let run = env.aspc(&["run", "--", "sh", "-c", "printf direct; exit 7"]);
+    assert_eq!(run.status.code(), Some(7), "{}", stderr(&run));
+    assert_eq!(stdout(&run), "direct");
+    assert_eq!(files(&state), before);
+
+    let doctor = env.aspc(&["--json", "doctor"]);
+    assert_eq!(doctor.status.code(), Some(1), "{}", stderr(&doctor));
+    assert_eq!(error_codes(&doctor), ["doctor_failed"]);
+    let doc: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let checks = doc["checks"].as_array().unwrap();
+    let names: Vec<_> = checks.iter().map(|check| &check["name"]).collect();
+    assert_eq!(
+        names,
+        [
+            "socket",
+            "versions",
+            "state-dir",
+            "systemd-oomd",
+            "repo-declaration"
+        ]
+    );
+    let failed: Vec<_> = checks
+        .iter()
+        .filter(|check| check["ok"] == false)
+        .map(|check| &check["name"])
+        .collect();
+    assert_eq!(failed, ["socket", "state-dir"]);
+    assert_eq!(checks[2]["detail"], message.as_str());
+    assert_eq!(files(&state), before);
 }

@@ -95,14 +95,14 @@ fn write_history_logs(dir: &Path) {
         dir.join("decisions.jsonl.1"),
         concat!(
             "{\"ts\":\"2026-12-10T03:00:00Z\",\"would\":\"pause\",\"enforced\":false}\n",
-            "{\"ts\":\"2026-12-10T02:00:00Z\",\"would\":\"wait\",\"enforced\":false}\n",
+            "{\"ts\":\"2026-12-10T02:00:00Z\",\"would\":\"wait\",\"job\":\"j-w1\",\"enforced\":false}\n",
             "{\"ts\":\"2026-12-09T04:00:00Z\",\"would\":\"admit\",\"enforced\":false}\n",
         ),
     )
     .unwrap();
     fs::write(dir.join("decisions.jsonl"), concat!(
         "{\"ts\":\"2026-12-11T02:00:00Z\",\"would\":\"stop\",\"enforced\":true,\"job\":\"j-1\",\"repo\":\"/repo\",\"step\":\"test\",\"bytes\":123}\n",
-        "{\"ts\":\"2026-12-11T01:00:00Z\",\"would\":\"wait\",\"enforced\":false}\n",
+        "{\"ts\":\"2026-12-11T01:00:00Z\",\"would\":\"wait\",\"job\":\"j-w2\",\"enforced\":false}\n",
         "{\"ts\":\"2026-12-11T12:00:00Z\",\"would\":\"pause\",\"enforced\":false}\n",
     )).unwrap();
 }
@@ -193,19 +193,25 @@ fn seven_days_roll_up_utc_thread_use_and_hold_windows() {
                 hour: "2026-12-04T12:00:00Z".into(),
                 threads: 16,
                 busy_avg: 1.0,
-                held_avg: 0.0
+                held_avg: 0.0,
+                idle_waiting_ms: None,
+                idle_waiting_thread_ms: None,
             },
             HourlyUse {
                 hour: "2026-12-10T10:00:00Z".into(),
                 threads: 16,
                 busy_avg: 4.0,
-                held_avg: 4.5
+                held_avg: 4.5,
+                idle_waiting_ms: None,
+                idle_waiting_thread_ms: None,
             },
             HourlyUse {
                 hour: "2026-12-10T11:00:00Z".into(),
                 threads: 16,
                 busy_avg: 7.0,
-                held_avg: 1.5
+                held_avg: 1.5,
+                idle_waiting_ms: None,
+                idle_waiting_thread_ms: None,
             },
         ]
     );
@@ -293,8 +299,11 @@ fn seven_days_roll_up_waits_gate_results_and_memory_decisions() {
             mode: MemoryMode::Enforce,
             days_recorded: 3,
             days_required: 7,
-            paused_starts: 1,
-            waited_starts: 2,
+            paused_starts: 0,
+            waited_starts: 0,
+            shadow_paused_starts: Some(1),
+            shadow_waited_starts: Some(2),
+            shadow_stops: Some(0),
             stops: vec![MemoryStop {
                 ts: "2026-12-11T02:00:00Z".into(),
                 repo: Some("/repo".into()),
@@ -303,6 +312,87 @@ fn seven_days_roll_up_waits_gate_results_and_memory_decisions() {
                 bytes: 123,
             }],
         }
+    );
+}
+
+#[test]
+fn an_hour_sums_idle_waiting_and_leaves_older_rows_unknown() {
+    let state = tempdir().unwrap();
+    let dir = state.path();
+    let row = |time: &str, counters: &str| {
+        format!("{{\"ts\":\"2026-12-10T{time}:00Z\",\"threads\":8,\"busy_avg\":1{counters}}}\n")
+    };
+    let counters = |ms: u64, thread_ms: u64| {
+        format!(",\"idle_waiting_ms\":{ms},\"idle_waiting_thread_ms\":{thread_ms}")
+    };
+    let rows = [
+        row("10:10", ""),
+        row("10:20", &counters(1_000, 3_000)),
+        row("10:30", &counters(500, 500)),
+        row("11:10", ""),
+        row("12:10", &counters(0, 0)),
+    ];
+    fs::write(dir.join("utilisation.jsonl"), rows.concat()).unwrap();
+
+    let report = summarise(dir, 7, ts("2026-12-11T12:00:00Z")).unwrap();
+    assert_eq!(
+        report
+            .hourly
+            .iter()
+            .map(|hour| (hour.idle_waiting_ms, hour.idle_waiting_thread_ms))
+            .collect::<Vec<_>>(),
+        [(Some(1_500), Some(3_500)), (None, None), (Some(0), Some(0))]
+    );
+}
+
+#[test]
+fn decisions_count_apart_by_whether_they_were_carried_out() {
+    let state = tempdir().unwrap();
+    let dir = state.path();
+    // A shadow stop or wait leaves the job as it was, so later samples decide it again.
+    let rows: String = [
+        ("pause", false, None),
+        ("pause", false, None),
+        ("pause", true, None),
+        ("wait", false, Some("a")),
+        ("wait", false, Some("a")),
+        ("wait", false, Some("b")),
+        ("wait", true, Some("c")),
+        ("wait", true, Some("c")),
+        ("stop", false, Some("a")),
+        ("stop", false, Some("a")),
+        ("stop", false, Some("a")),
+        ("stop", false, Some("b")),
+        ("stop", true, Some("c")),
+    ]
+    .map(|(would, enforced, job)| {
+        let row = serde_json::json!({
+            "ts": "2026-12-10T10:00:00Z", "would": would, "enforced": enforced, "job": job,
+        });
+        format!("{row}\n")
+    })
+    .concat();
+    fs::write(dir.join("decisions.jsonl"), rows).unwrap();
+
+    let memory = summarise(dir, 7, ts("2026-12-11T12:00:00Z"))
+        .unwrap()
+        .memory;
+    assert_eq!(
+        (memory.paused_starts, memory.shadow_paused_starts),
+        (1, Some(2))
+    );
+    assert_eq!(
+        (memory.waited_starts, memory.shadow_waited_starts),
+        (2, Some(2))
+    );
+    assert_eq!(memory.shadow_stops, Some(2));
+    assert_eq!(
+        memory
+            .stops
+            .iter()
+            .map(|stop| &stop.job)
+            .collect::<Vec<_>>(),
+        ["c"]
     );
 }
 
@@ -365,6 +455,9 @@ fn missing_active_files_do_not_hide_rotated_data() {
             days_required: 7,
             paused_starts: 0,
             waited_starts: 0,
+            shadow_paused_starts: Some(0),
+            shadow_waited_starts: Some(0),
+            shadow_stops: Some(0),
             stops: vec![],
         }
     );
@@ -381,7 +474,7 @@ fn missing_active_files_do_not_hide_rotated_data() {
     .unwrap();
     fs::write(
         dir.join("decisions.jsonl.1"),
-        b"{\"ts\":\"2026-12-10T02:00:00Z\",\"would\":\"wait\",\"enforced\":false}\n",
+        b"{\"ts\":\"2026-12-10T02:00:00Z\",\"would\":\"wait\",\"enforced\":false,\"job\":\"j-9\"}\n",
     )
     .unwrap();
     let (mut ledger, _) = Ledger::open(dir).unwrap();
@@ -398,6 +491,8 @@ fn missing_active_files_do_not_hide_rotated_data() {
             threads: 8,
             busy_avg: 3.0,
             held_avg: 0.0,
+            idle_waiting_ms: None,
+            idle_waiting_thread_ms: None,
         }]
     );
     assert_eq!(
@@ -415,7 +510,10 @@ fn missing_active_files_do_not_hide_rotated_data() {
             days_recorded: 1,
             days_required: 7,
             paused_starts: 0,
-            waited_starts: 1,
+            waited_starts: 0,
+            shadow_paused_starts: Some(0),
+            shadow_waited_starts: Some(1),
+            shadow_stops: Some(0),
             stops: vec![],
         }
     );
@@ -427,7 +525,10 @@ fn missing_active_files_do_not_hide_rotated_data() {
             one_at_a_time_ms: 0
         }
     );
-    assert_eq!(summarise(dir, 0, now).unwrap().memory.waited_starts, 0);
+    assert_eq!(
+        summarise(dir, 0, now).unwrap().memory.shadow_waited_starts,
+        Some(0)
+    );
 }
 
 fn unsupported_ledger_frame() -> String {

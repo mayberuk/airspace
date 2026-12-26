@@ -1,4 +1,6 @@
+use std::fs;
 use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Command, Output, Stdio};
 
 use proptest::prelude::*;
@@ -72,6 +74,57 @@ fn keeps_pipes_and_routes_only_the_heavy_side() {
         rewritten(&output)["hookSpecificOutput"]["updatedInput"]["command"],
         "aspc run -- go test ./... 2>&1 | grep -v ok | head"
     );
+}
+
+/// `make` stands for a client that reads all of its input, and writes down what it got.
+fn run_rewritten(shell: &str, command: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        ("aspc", "shift 2; exec \"$@\""),
+        ("make", "echo \"$1:$(cat)\" >>ran"),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(dir.path().join("tests.txt"), "a\nb\nc\n").unwrap();
+    let output = hook(&bash(&json!({"command": command})));
+    let rewritten = rewritten(&output);
+    let command = rewritten["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .unwrap();
+    let status = Command::new(shell)
+        .args(["-c", command])
+        .current_dir(dir.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{shell}: {command}");
+    fs::read_to_string(dir.path().join("ran")).unwrap()
+}
+
+#[test]
+fn a_rewritten_loop_runs_for_every_line_and_keeps_the_input_given_in_its_body() {
+    for shell in ["sh", "bash"] {
+        for (command, ran) in [
+            (
+                "while read -r t; do make \"$t\"; done < tests.txt",
+                "a:\nb:\nc:\n",
+            ),
+            (
+                "cat tests.txt | while read -r t\ndo\n  if true; then make \"$t\" # each\n  fi\ndone",
+                "a:\nb:\nc:\n",
+            ),
+            (
+                "while read -r t; do echo \"$t\" | make 1; { make 2; } <tests.txt; done < tests.txt",
+                "1:a\n2:a\nb\nc\n1:b\n2:a\nb\nc\n1:c\n2:a\nb\nc\n",
+            ),
+            ("cat tests.txt | make 3", "3:a\nb\nc\n"),
+        ] {
+            assert_eq!(run_rewritten(shell, command), ran, "{shell}: {command}");
+        }
+    }
 }
 
 #[test]

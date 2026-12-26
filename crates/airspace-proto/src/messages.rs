@@ -35,7 +35,7 @@ impl<'de> Deserialize<'de> for Message {
     }
 }
 
-fn deserialize_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn deserialize_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -201,9 +201,126 @@ pub enum Request {
     History {
         days: u32,
     },
+    /// Without a section, the status reply with each list cut to `limit` rows; with one, the
+    /// rows of that list that follow `after`.
+    StatusPage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section: Option<StatusSection>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+        limit: u32,
+    },
+    /// Stops new work for an upgrade. Only a local caller may send it.
+    Maintenance {
+        action: MaintenanceAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<BlockLevel>,
+        owner: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_ms: Option<u64>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintenanceAction {
+    Block,
+    Open,
+    Show,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockLevel {
+    /// Accepts no submission, and lets everything already accepted go on.
+    Drain,
+    /// Starts nothing new either.
+    Stop,
+}
+
+/// The longest a maintenance block lasts, so that an upgrade that died cannot keep airspace closed.
+pub const MAX_BLOCK_MS: u64 = 20 * 60 * 1_000;
+pub const MAX_STATUS_PAGE: u32 = 200;
+pub const MAX_REASON_CHARS: usize = 200;
+
+/// Both sides of the socket check a control's reason with this.
+pub fn check_reason(reason: &str) -> Result<(), &'static str> {
+    let length = reason.chars().count();
+    if length == 0 || length > MAX_REASON_CHARS {
+        return Err("a reason is 1 to 200 characters");
+    }
+    if reason.chars().any(char::is_control) {
+        return Err("a reason cannot hold control characters");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusSection {
+    Running,
+    Queued,
+    Gates,
+    Serial,
 }
 
 pub const MAX_LOG_BYTES: u32 = 524_288;
+
+/// What travels beside a [`Request`]. `Request` itself is frozen: the ledger stores it whole,
+/// and an installed daemon cannot replay a row with a field it does not know.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestOptions {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caller_env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejoin_ms: Option<u64>,
+}
+
+impl RequestOptions {
+    /// The wire names of the options that are set.
+    pub fn set_names(&self) -> Vec<String> {
+        match serde_json::to_value(self) {
+            Ok(serde_json::Value::Object(fields)) => {
+                fields.into_iter().map(|(name, _)| name).collect()
+            }
+            _ => unreachable!("options serialize to a JSON object"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RequestFrame {
+    pub message: Message,
+    pub options: RequestOptions,
+}
+
+/// The daemon's `server` object in `hello`; a daemon that sends none has every field unset.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub status_pages: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maintenance: bool,
+}
+
+impl ServerFacts {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 impl Request {
     pub fn submission_token(&self) -> Option<&str> {
@@ -225,8 +342,21 @@ impl Request {
     }
 
     pub fn submission_fingerprint(&self) -> Option<String> {
+        self.fingerprint_with(&RequestOptions::default())
+    }
+
+    /// Only options that change what runs enter the hash, so that a client may rejoin with a
+    /// different `follow`, `rejoin_ms` or `reason`.
+    pub fn fingerprint_with(&self, options: &RequestOptions) -> Option<String> {
         self.submission_token()?;
-        let bytes = serde_json::to_vec(self).expect("submission fields serialize to JSON");
+        let mut bytes = serde_json::to_vec(self).expect("submission fields serialize to JSON");
+        if !options.caller_env.is_empty() {
+            let what_runs = RequestOptions {
+                caller_env: options.caller_env.clone(),
+                ..RequestOptions::default()
+            };
+            serde_json::to_writer(&mut bytes, &what_runs).expect("options serialize to JSON");
+        }
         Some(blake3::hash(&bytes).to_hex().to_string())
     }
 
@@ -264,6 +394,26 @@ impl Request {
             Self::Log { max_bytes, .. } if *max_bytes > MAX_LOG_BYTES => {
                 Err("max_bytes exceeds the log read limit")
             }
+            Self::StatusPage { limit, .. } if !(1..=MAX_STATUS_PAGE).contains(limit) => {
+                Err("status_page takes a limit of 1 to 200")
+            }
+            Self::Maintenance {
+                action: MaintenanceAction::Block | MaintenanceAction::Open,
+                owner,
+                ..
+            } if check_reason(owner).is_err() => {
+                Err("a maintenance owner is 1 to 200 characters without control characters")
+            }
+            Self::Maintenance {
+                for_ms: Some(for_ms),
+                ..
+            } if !(1..=MAX_BLOCK_MS).contains(for_ms) => {
+                Err("a maintenance block lasts 1 ms to 20 minutes")
+            }
+            Self::Maintenance {
+                reason: Some(reason),
+                ..
+            } => check_reason(reason),
             _ => Ok(()),
         }
     }
@@ -297,6 +447,10 @@ pub fn is_write(message: &Message) -> bool {
                 | Request::SubmitRepro { .. }
                 | Request::ConfigSet { .. }
                 | Request::DashboardToken { .. }
+                | Request::Maintenance {
+                    action: MaintenanceAction::Block | MaintenanceAction::Open,
+                    ..
+                }
         )
     )
 }
@@ -317,7 +471,8 @@ pub fn remote_allowed(message: &Message) -> bool {
         | Request::AttachSubmission { .. }
         | Request::CancelSubmission { .. }
         | Request::Attach { .. }
-        | Request::DashboardToken { .. } => false,
+        | Request::DashboardToken { .. }
+        | Request::Maintenance { .. } => false,
         Request::ConfigSet { key, .. } => {
             let table = key.split('.').next().unwrap_or_default().trim();
             // Restrict the first component to an unambiguous bare TOML key before authorizing edits.
@@ -346,7 +501,8 @@ pub fn remote_allowed(message: &Message) -> bool {
         | Request::SerialProve { .. }
         | Request::GateDetail { .. }
         | Request::Log { .. }
-        | Request::History { .. } => true,
+        | Request::History { .. }
+        | Request::StatusPage { .. } => true,
     }
 }
 
@@ -364,6 +520,8 @@ pub enum Response {
         repro_env_guard: bool,
         server_version: String,
         pid: u32,
+        #[serde(default, skip_serializing_if = "ServerFacts::is_empty")]
+        server: ServerFacts,
     },
     Accepted {
         id: String,
@@ -378,6 +536,15 @@ pub enum Response {
     Why {
         id: String,
         waits: Vec<WaitRecord>,
+        /// Set once the run or gate has finished.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish: Option<Box<Finish>>,
+    },
+    StatusPage {
+        section: StatusSection,
+        rows: Vec<serde_json::Value>,
+        /// The `after` of the next page; none on the last.
+        next: Option<String>,
     },
     Doctor(DoctorDoc),
     Profiles(ProfilesDoc),
@@ -407,6 +574,18 @@ pub enum Response {
         id: String,
         job: String,
         pid: u32,
+    },
+    /// Comes with read-only descriptors for the run's log and index, and with a connection to its
+    /// input when `input` is true. The input can come later, in another one of these.
+    Output {
+        id: String,
+        job: String,
+        input: bool,
+    },
+    /// Some of the run's output could not be stored and is in neither its log nor its index.
+    OutputLost {
+        id: String,
+        job: String,
     },
     Shard {
         id: String,
@@ -770,6 +949,87 @@ pub struct StatusDoc {
     pub holds: HoldsStatus,
     pub gates: Vec<GateSummary>,
     pub serial: Vec<SerialSummary>,
+    /// Everything newer than the fields above goes here, so that builders of this document
+    /// do not change with it.
+    #[serde(default, skip_serializing_if = "StatusFacts::is_empty")]
+    pub facts: StatusFacts,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StatusFacts {
+    /// Plain sentences that `status` prints under its first line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// How long each list is in full, on a status cut short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totals: Option<StatusTotals>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<HeldBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_survives_restart: Option<QueuedSurvivesRestart>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QueuedSurvivesRestart {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StatusTotals {
+    pub running: u32,
+    pub queued: u32,
+    pub gates: u32,
+    pub serial: u32,
+}
+
+/// Who holds the starts, or the threads of one purpose.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HeldBy {
+    /// None for the hold on starts.
+    pub purpose: Option<String>,
+    pub by: String,
+}
+
+impl StatusFacts {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// How a run, gate or shard ended, as the ledger and the run folder record it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Finish {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard: Option<u32>,
+    pub outcome: Outcome,
+    /// One plain sentence.
+    pub cause: String,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    /// None for a gate, whose shards each have one.
+    pub log: Option<String>,
+    pub run_dir: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub run_dir_gone: bool,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    /// A gate's failed shards, at most 20.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shards: Vec<Finish>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more_shards: u32,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -993,6 +1253,13 @@ pub struct HourlyUse {
     pub threads: u32,
     pub busy_avg: f64,
     pub held_avg: f64,
+    /// Time a thread was idle and allowed while a request waited only for a thread. Absent when
+    /// no row in the hour recorded it, which is not the same as zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_waiting_ms: Option<u64>,
+    /// The same time summed over each idle thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_waiting_thread_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1024,9 +1291,19 @@ pub struct HistoryMemory {
     pub mode: MemoryMode,
     pub days_recorded: u32,
     pub days_required: u32,
+    /// Carried out, as are `waited_starts` and `stops`.
     pub paused_starts: u64,
     pub waited_starts: u64,
     pub stops: Vec<MemoryStop>,
+    /// Pauses that shadow mode recorded and did not carry out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_paused_starts: Option<u64>,
+    /// Jobs that shadow mode would have made wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_waited_starts: Option<u64>,
+    /// Jobs that shadow mode would have stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_stops: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

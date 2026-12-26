@@ -1,6 +1,6 @@
 mod sim_support;
 
-use airspace_host::{SessionUsage, Signal, StartToken};
+use airspace_host::{ExitRecord, SessionUsage, Signal, StartToken};
 use airspace_model::PressureLine;
 use airspace_proto::{Outcome, PressureState};
 use sim_support::{GIB, Sim, outcome};
@@ -164,6 +164,41 @@ fn reused_session_is_never_signalled() {
 }
 
 #[test]
+fn a_job_whose_group_is_missing_is_still_sampled_and_stopped_under_pressure() {
+    use airspace_host::{CgroupSupport, CgroupUsage, Controllers};
+
+    let sim = Sim::new(
+        &format!("{}\n[enforcement]\nconflicts = []\n", machine("enforce")),
+        Some(CgroupSupport {
+            controllers: Controllers {
+                cpu: true,
+                memory: true,
+                pids: true,
+            },
+            can_create_child: true,
+        }),
+    );
+    let mut engine = sim.open();
+    sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    let groups = sim.groups.as_ref().unwrap();
+    let leaf = groups.leaves().into_keys().next().unwrap();
+    let reading = CgroupUsage {
+        memory_current: 32_768,
+        anon: 32_768,
+        ..Default::default()
+    };
+    groups.script_usage(&leaf, [reading]);
+    pressure(&sim, &mut engine, 0, 100);
+    groups.lose_leaf(&leaf);
+    pressure(&sim, &mut engine, 50_000, 100);
+    assert_eq!(engine.status().running[0].mem_current, 32_768);
+    pressure(&sim, &mut engine, 100_000, 100);
+    assert_eq!(groups.kills(), [] as [String; 0]);
+    assert_eq!(sim.spawner.signals(), [(1000, Signal::TERM)]);
+}
+
+#[test]
 fn cgroup_pressure_kills_one_rerunnable_shard_and_requeues_it() {
     use airspace_host::{CgroupSupport, CgroupUsage, Controllers};
     use airspace_proto::Guard;
@@ -204,7 +239,19 @@ fn cgroup_pressure_kills_one_rerunnable_shard_and_requeues_it() {
         sim.spawner.signals(),
         [] as [(u32, airspace_host::Signal); 0]
     );
-    sim.finish(1000, 137);
+    // The shim outlives its command's group and records the signal that ended the command.
+    assert!(sim.spawner.finish(
+        1000,
+        ExitRecord {
+            exit_code: None,
+            signal: Some(Signal::KILL.as_raw()),
+            ended_at: sim_support::EPOCH.parse().unwrap(),
+            max_rss_kib: 128,
+            not_launched: false,
+            output_lost: false,
+        }
+    ));
+    sim.host.set_start_token(1000, None);
     sim.host.set_snapshot(Sim::snapshot(0, 16 * GIB));
     sim.tick(&mut engine, 100);
     sim.tick(&mut engine, 100);

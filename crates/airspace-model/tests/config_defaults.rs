@@ -168,7 +168,7 @@ priority = {}
 
 [dashboard]
 enabled = true
-listen = "127.0.0.1:7461"
+listen = "127.0.0.1:7461" # // airspace-lint: allow fixed-port parsed, never bound
 lan = ""
 token_file = "auto"
 
@@ -334,7 +334,7 @@ priority = { "team.tools" = "high" }
 
 [dashboard]
 enabled = false
-listen = "[::1]:8541"
+listen = "[::1]:8541" # // airspace-lint: allow fixed-port parsed, never bound
 lan = "192.168.1.20:8541"
 token_file = "/state/custom token"
 
@@ -530,7 +530,7 @@ headroom_threads = 3
 desktop_cushion = "3GiB"
 [dashboard]
 enabled = false
-listen = "[::1]:80"
+listen = "[::1]:80" # // airspace-lint: allow fixed-port parsed, never bound
 lan = "192.168.1.20:7461"
 token_file = "/state/token"
 [enforcement]
@@ -621,6 +621,7 @@ mod workspace {
     use toml::{Table, Value};
 
     const PACKAGES: &[(&str, &str, &str)] = &[
+        ("airspace-build", "", "tempfile"),
         (
             "airspace-decl",
             "airspace-model globset serde toml toml_edit",
@@ -640,7 +641,7 @@ mod workspace {
         ),
         (
             "airspace-host",
-            "airspace-model jiff rustix serde serde_json",
+            "airspace-model blake3 jiff libc rustix serde serde_json",
             "tempfile",
         ),
         ("airspace-lint", "airspace-proto globset", "tempfile"),
@@ -655,7 +656,7 @@ mod workspace {
         ("airspace-sched", "airspace-model", "proptest"),
         (
             "airspace-server",
-            "airspace-engine airspace-host airspace-model airspace-proto airspace-store rustix",
+            "airspace-build airspace-engine airspace-host airspace-model airspace-proto airspace-store rustix",
             "airspace-decl jiff serde_json tempfile",
         ),
         (
@@ -673,12 +674,12 @@ mod workspace {
             "airspaced",
             "airspace-decl airspace-engine airspace-host airspace-model airspace-server \
              airspace-web jiff",
-            "",
+            "rustix serde_json tempfile",
         ),
         (
             "aspc",
-            "airspace-decl airspace-engine airspace-gate airspace-host airspace-lint airspace-model \
-             airspace-proto airspace-store airspace-term clap jiff libc rustix serde serde_json",
+            "airspace-build airspace-decl airspace-engine airspace-gate airspace-host airspace-lint \
+             airspace-model airspace-proto airspace-store airspace-term clap jiff libc rustix serde serde_json",
             "insta proptest tempfile trycmd",
         ),
     ];
@@ -843,12 +844,14 @@ use_try_shorthand = true
                 assert_eq!(options["path"].as_str(), Some(path.as_str()));
             } else {
                 let options_expected = match (package, name.as_str()) {
-                    ("airspace-engine", "rustix") => "workspace = true\nfeatures = ['event', 'fs']",
+                    ("airspace-engine", "rustix") => {
+                        "workspace = true\nfeatures = ['event', 'fs', 'pipe']"
+                    }
                     ("airspace-host", "rustix") => {
                         r#"workspace = true
-features = ["event", "fs", "net", "pipe", "process", "rand", "thread"]"#
+features = ["event", "fs", "mm", "net", "param", "pipe", "process", "rand", "thread", "time"]"#
                     }
-                    ("airspace-server", "rustix") => {
+                    ("airspace-server" | "airspaced", "rustix") => {
                         "workspace = true\nfeatures = ['event', 'net', 'process']"
                     }
                     ("airspace-store", "rustix") => "workspace = true\nfeatures = ['fs', 'rand']",

@@ -445,24 +445,31 @@ fn a_setup_failure_interrupts_without_a_retry() {
 }
 
 #[test]
-fn a_lost_shard_is_requeued_only_when_rerunnable() {
-    let lost = || ShardOutcome::Interrupted {
-        kind: InterruptKind::Lost,
+fn a_lost_shard_is_requeued_only_when_rerunnable_and_nothing_of_it_is_left() {
+    let lost = |kind| ShardOutcome::Interrupted {
+        kind,
         detail: "daemon restarted".into(),
     };
     let mut run = GateRun::new(plan(ONE_STEP, "unit", 0, "version = 1\n"), context(3));
     let mut out = BTreeMap::new();
     ready(&mut run, &mut out);
-    assert!(finish(&mut run, &out, "unit#1", lost()).retry.is_some());
+    let followups = finish(&mut run, &out, "unit#1", lost(InterruptKind::Lost));
+    assert!(followups.retry.is_some());
 
     let once = ONE_STEP.replace("rerunnable = true\n", "");
-    let mut run = GateRun::new(plan(&once, "unit", 0, "version = 1\n"), context(3));
-    let mut out = BTreeMap::new();
-    ready(&mut run, &mut out);
-    let followups = finish(&mut run, &out, "unit#1", lost());
-    assert_eq!(followups.retry, None);
-    assert_eq!(followups.finished, Some(Outcome::ResourceInterrupted));
-    assert_eq!(run.result().resource_interruptions[0].kind, "lost");
+    for (declaration, kind) in [
+        (once.as_str(), InterruptKind::Lost),
+        (once.as_str(), InterruptKind::LostUnproven),
+        (ONE_STEP, InterruptKind::LostUnproven),
+    ] {
+        let mut run = GateRun::new(plan(declaration, "unit", 0, "version = 1\n"), context(3));
+        let mut out = BTreeMap::new();
+        ready(&mut run, &mut out);
+        let followups = finish(&mut run, &out, "unit#1", lost(kind));
+        assert_eq!(followups.retry, None, "{kind:?}");
+        assert_eq!(followups.finished, Some(Outcome::ResourceInterrupted));
+        assert_eq!(run.result().resource_interruptions[0].kind, "lost");
+    }
 }
 
 #[test]

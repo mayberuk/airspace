@@ -4,6 +4,19 @@ The machine config is `${AIRSPACE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/airs
 Every key is optional. A missing file means every default below. `aspc config set KEY VALUE` edits one
 key and keeps the file's comments.
 
+A size is a byte count (`1048576`), or a number with a unit: `K`, `M`, `G`, `T`, `KiB`, `MiB`, `GiB`
+or `TiB`, all powers of 1024. A decimal fraction such as `1.5GiB` needs a unit. `KB`, `MB`, `GB` and
+`TB` are refused.
+
+## The state folder pointer
+The daemon's state folder is not a key of this file. Beside the default `machine.toml`,
+`${XDG_CONFIG_HOME:-$HOME/.config}/airspace/state-dir` may hold one line with the folder's absolute
+path. `aspc import` writes it when the running daemon keeps its state outside the default folder.
+`airspaced --state-dir` and `AIRSPACE_STATE_DIR` come before it. See
+[contract.md](contract.md#names-paths-and-environment).
+
+## Defaults
+
 The table below is what `airspaced --print-config` prints for the example host: 32 hardware threads
 and about 60 GiB of memory. Values that are `auto` in the file resolve to the numbers shown here.
 Sizes use the largest of `GiB`, `MiB`, or `KiB` that gives a value of at least one and represents

@@ -20,24 +20,40 @@ pub struct GoList;
 
 impl GoLister for GoList {
     fn list(&self, dir: &Path, pattern: &str) -> io::Result<Vec<PathBuf>> {
-        let output = Command::new("go")
-            .args(["list", "-f", "{{.Dir}}", pattern])
-            .current_dir(dir)
-            .stdin(Stdio::null())
-            .output()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(io::Error::other(format!(
-                "go list {pattern} failed: {}",
-                stderr.trim()
-            )));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(PathBuf::from)
-            .collect())
+        go_list(dir, pattern, |_| {})
     }
+}
+
+/// [`GoList`] for a caller that has to change the command before it starts.
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedGoList(pub fn(&mut Command));
+
+impl GoLister for PreparedGoList {
+    fn list(&self, dir: &Path, pattern: &str) -> io::Result<Vec<PathBuf>> {
+        go_list(dir, pattern, self.0)
+    }
+}
+
+fn go_list(dir: &Path, pattern: &str, prepare: fn(&mut Command)) -> io::Result<Vec<PathBuf>> {
+    let mut command = Command::new("go");
+    command
+        .args(["list", "-f", "{{.Dir}}", pattern])
+        .current_dir(dir)
+        .stdin(Stdio::null());
+    prepare(&mut command);
+    let output = command.output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(io::Error::other(format!(
+            "go list {pattern} failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect())
 }
 
 /// The step's units: files matched by its globs, relative to the step dir, and Go packages as

@@ -1,9 +1,9 @@
 ---
 name: airspace-status
-description: Explains what the airspace scheduler is doing and why work is waiting — reads aspc status, queue and why output, explains each wait reason, and names the active profile, holds and gate limits. Use when asked why a build or test is queued or slow, what airspace is running, or how busy the machine is.
+description: Explains what the airspace scheduler is doing, why work is waiting and why a job failed — reads aspc status, queue and why output, explains each wait reason, and names the active profile, holds and gate limits. Use when asked why a build or test is queued or slow, what airspace is running, or how busy the machine is.
 ---
 
-# Read airspace status and explain waits
+# Read airspace status and explain waits and failures
 
 airspace runs agent builds and tests on the host's measured idle capacity and records every wait
 with its reason. This skill is for reading and explaining. It does not steer the scheduler.
@@ -13,9 +13,11 @@ with its reason. This skill is for reading and explaining. It does not steer the
 | Command | Shows |
 |---|---|
 | `aspc status` | Host use, active profile, holds, enforcement, running jobs, queue summary, the serial lane of the repo at cwd, versions |
-| `aspc status --json` | The same as one object, for exact values |
+| `aspc status --json` | The short status as one object: each list cut to 20 rows, `facts.totals` has the full lengths |
+| `aspc status --section queued` | Every row of one list: `running`, `queued`, `gates` or `serial` |
+| `aspc status --json --full` | The whole status object. It can be large; prefer `--section` |
 | `aspc queue` | Ordered queue: position, id, kind, repo, step, shard, waiting since, reason |
-| `aspc why ID` | Every wait record of one request, with reason, queue depth and utilisation |
+| `aspc why ID` | How a finished request ended, then every wait record, with reason, queue depth and utilisation |
 | `aspc status --line` | One short line, safe to call anywhere; `airspace off` means no daemon |
 | `aspc top` | Live board; `aspc top --once` prints one frame |
 | `aspc report` | The last week: gates, hourly use, held windows, waiting added per day, slowest units |
@@ -70,6 +72,17 @@ Say who set it when you know it, and when it ends.
 2. Name the cause using the table and, for `cpu`, `resource` and `memory`, the `need` figures.
 3. Say when it should clear: `eta_ms`, a hold's or profile's `until`, or the holder finishing.
 4. Offer the commands that would change it, and stop there.
+
+## A failed or lost job
+
+Run `aspc why ID` before reading logs. For a finished request it starts with the cause in one
+sentence, then the exit code, the run folder, a gate's failed shards and the log path. `--json` puts
+this in `finish`.
+
+Exit 72 (`outcome_unknown`) means the caller lost contact and the outcome is not known. It does not
+mean the job failed. Attach again with the same token,
+`aspc attach --submission-token TOKEN`, or with the id, `aspc attach ID`. Do not start the work
+again.
 
 ## Do not steer unless asked
 

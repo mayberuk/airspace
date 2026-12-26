@@ -1,6 +1,10 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
+use airspace_model::parse_duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+
+const REASON_HELP: &str = "Why, shown to whoever finds the change (1 to 200 characters)";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -31,12 +35,22 @@ pub enum Command {
     /// Re-attach to a queued, running or finished request.
     Attach(AttachArgs),
     /// Cancel a request; running jobs are stopped.
-    Cancel { id: String },
+    Cancel {
+        id: String,
+        #[arg(long, value_name = "TEXT", help = REASON_HELP)]
+        reason: Option<String>,
+    },
     /// Host use, active profile, holds, running jobs and the queue.
     Status {
         /// Print the one-line status segment.
         #[arg(long)]
         line: bool,
+        /// With --json, print every row and every argument rather than the short form.
+        #[arg(long, conflicts_with_all = ["line", "section"])]
+        full: bool,
+        /// Print every row of one list as one JSON document.
+        #[arg(long, value_name = "NAME", conflicts_with = "line")]
+        section: Option<Section>,
     },
     /// The ordered queue.
     Queue,
@@ -62,6 +76,8 @@ pub enum Command {
         id: String,
         #[arg(long, value_name = "N|none")]
         threads: String,
+        #[arg(long, value_name = "TEXT", help = REASON_HELP)]
+        reason: Option<String>,
     },
     /// Edit machine configuration.
     #[command(subcommand)]
@@ -88,6 +104,23 @@ pub enum Command {
     Repro(ReproArgs),
     /// Check the host, the daemon and the configuration.
     Doctor,
+    /// Verify a bundle and copy it into the versioned install; nothing active changes.
+    Import {
+        /// A folder made by packaging/bundle.sh.
+        dir: PathBuf,
+    },
+    /// Switch to an imported version, and back if it is not healthy.
+    Upgrade {
+        /// Wait up to 15 minutes until no work can be lost; exit 75 if that never happens.
+        #[arg(long, required = true)]
+        when_safe: bool,
+        /// The version to switch to (default: the newest import).
+        #[arg(long, value_name = "COMMIT")]
+        to: Option<String>,
+        /// Skip the CI fence programs in the airspace/upgrade.d config folder.
+        #[arg(long)]
+        no_ci_fence: bool,
+    },
     /// Claude Code hook bodies.
     #[command(subcommand)]
     Hook(HookCommand),
@@ -105,6 +138,22 @@ pub enum StateCommand {
 }
 
 #[derive(Debug, Args)]
+pub struct RejoinArgs {
+    /// How long to look for a daemon that went away, from 1s to 30m
+    #[arg(long, value_name = "DURATION", value_parser = rejoin_duration)]
+    pub rejoin_for: Option<Duration>,
+}
+
+fn rejoin_duration(text: &str) -> Result<Duration, String> {
+    let duration = parse_duration(text).map_err(|error| error.to_string())?;
+    let allowed = Duration::from_secs(1)..=Duration::from_secs(30 * 60);
+    if !allowed.contains(&duration) {
+        return Err("the rejoin time is from 1s to 30m".into());
+    }
+    Ok(duration)
+}
+
+#[derive(Debug, Args)]
 pub struct SubmissionArgs {
     #[arg(
         long = "submission-token",
@@ -116,6 +165,8 @@ pub struct SubmissionArgs {
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
+    #[command(flatten)]
+    pub rejoin: RejoinArgs,
     #[command(flatten)]
     pub submission: SubmissionArgs,
     /// Threads as N or A..B.
@@ -161,6 +212,8 @@ pub enum PrintLogs {
 #[derive(Debug, Args)]
 pub struct GateArgs {
     #[command(flatten)]
+    pub rejoin: RejoinArgs,
+    #[command(flatten)]
     pub submission: SubmissionArgs,
     pub name: Option<String>,
     #[arg(long, value_name = "DIR")]
@@ -194,6 +247,8 @@ pub struct GateArgs {
 
 #[derive(Debug, Args)]
 pub struct AttachArgs {
+    #[command(flatten)]
+    pub rejoin: RejoinArgs,
     #[arg(
         required_unless_present = "submission_token",
         conflicts_with = "submission_token"
@@ -292,6 +347,8 @@ pub enum ProfileCommand {
         for_: Option<String>,
         #[arg(long, value_name = "TIME")]
         until: Option<String>,
+        #[arg(long, value_name = "TEXT", help = REASON_HELP)]
+        reason: Option<String>,
     },
 }
 
@@ -302,6 +359,8 @@ pub enum HoldCommand {
         for_: Option<String>,
         #[arg(long, value_name = "TIME")]
         until: Option<String>,
+        #[arg(long, value_name = "TEXT", help = REASON_HELP)]
+        reason: Option<String>,
     },
     Threads {
         #[arg(value_parser = clap::value_parser!(u32).range(1..))]
@@ -317,13 +376,30 @@ pub enum HoldCommand {
         for_: Option<String>,
         #[arg(long, value_name = "TIME")]
         until: Option<String>,
+        #[arg(long, value_name = "TEXT", help = REASON_HELP)]
+        reason: Option<String>,
     },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ReleaseCommand {
-    Starts,
-    Threads { purpose: String },
+    Starts {
+        #[arg(long, value_name = "TEXT", help = REASON_HELP)]
+        reason: Option<String>,
+    },
+    Threads {
+        purpose: String,
+        #[arg(long, value_name = "TEXT", help = REASON_HELP)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum Section {
+    Running,
+    Queued,
+    Gates,
+    Serial,
 }
 
 #[derive(Debug, Subcommand)]
@@ -345,6 +421,8 @@ pub enum DashboardCommand {
 
 #[derive(Debug, Args)]
 pub struct ReproArgs {
+    #[command(flatten)]
+    pub rejoin: RejoinArgs,
     #[command(flatten)]
     pub submission: SubmissionArgs,
     pub id: String,

@@ -1,14 +1,19 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use airspace_model::{CpuList, HostFacts, PressureLine, PressureSample};
 use jiff::Timestamp;
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
+
+use crate::held::HeldShim;
+use crate::holder::{HolderId, HolderState};
 
 pub use rustix::process::Signal;
 
@@ -31,20 +36,54 @@ pub trait HostProbe: Send + Sync {
     fn session_usage(&self, sid: u32) -> Result<SessionUsage, HostError>;
 }
 
-/// Every operation is confined to the implementation's own subtree; a leaf name that is not
-/// one plain path component, or that resolves outside the subtree, is refused.
+/// Every operation is confined to the verified holder's own `jobs/` group. A leaf is named by
+/// [`CgroupLeaf::name`]; any other name, or one that resolves outside `jobs/`, is refused.
 pub trait Cgroups: Send + Sync {
     fn support(&self) -> Result<CgroupSupport, HostError>;
     fn prepare(&self) -> Result<(), HostError>;
-    fn create_leaf(&self, name: &str, settings: &LeafSettings) -> Result<CgroupLeaf, HostError>;
+    /// Fails unless the holder is [`HolderState::Ready`].
+    fn create_leaf(&self, leaf: &LeafId, settings: &LeafSettings) -> Result<CgroupLeaf, HostError>;
     fn usage(&self, name: &str) -> Result<CgroupUsage, HostError>;
+    /// Kills one leaf's processes; no group above a leaf can be named.
     fn kill(&self, name: &str) -> Result<(), HostError>;
-    /// Removing a leaf that does not exist succeeds.
+    /// Removing a leaf that does not exist succeeds. Its request's group goes with the last leaf.
     fn remove(&self, name: &str) -> Result<(), HostError>;
+    /// The last answer; never blocks.
+    fn holder(&self) -> HolderState;
+    /// Asks for a new answer in the background.
+    fn refresh(&self);
+    /// Asks systemd to start the holder in the background. It cannot start while a process is left
+    /// in it.
+    fn start_holder(&self);
+    /// Whether any process is left under `jobs/`. `None` only when that cannot be known, which is
+    /// never the same as empty.
+    fn populated(&self) -> Option<bool>;
+    /// Whether one leaf holds a process. `None` when that cannot be read, which is never the same as
+    /// empty; a leaf that does not exist is empty.
+    fn leaf_populated(&self, name: &str) -> Option<bool>;
+    /// Ties a leaf from an earlier daemon to the holder it was made under, and returns false when
+    /// that group is gone.
+    fn adopt(&self, name: &str, group: &HolderId) -> bool;
+    /// Removes the empty leaves that are not in `keep`, and never kills.
+    fn sweep(&self, keep: &BTreeSet<String>) -> Result<Vec<String>, HostError>;
+    /// The `cgroup.procs` of the group for shims, for [`SpawnRequest::shim_procs`].
+    fn shim_procs(&self) -> Option<Arc<OwnedFd>>;
+    /// Process ids and command names under `jobs/`.
+    fn leftovers(&self) -> Vec<(u32, String)>;
+    /// A unit's name and each memory, CPU or task limit set on it, for the daemon's unit and the
+    /// holder.
+    fn unit_limits(&self) -> Vec<(String, String)>;
 }
 
 pub trait Spawner: Send + Sync {
     fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError>;
+    /// Starts a shim that runs nothing until [`HeldShim::release`], so that the caller can first
+    /// record which process it is.
+    fn hold(&self, _request: HeldRequest) -> Result<HeldShim, HostError> {
+        Err(HostError::InvalidRequest(
+            "this spawner cannot hold a launch".into(),
+        ))
+    }
     /// Signals every process group of session `sid` except the leader's own, so the shim that
     /// leads the session survives to record how its command ended. Returns the groups signalled.
     fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError>;
@@ -99,7 +138,17 @@ pub struct ExitRecord {
     pub signal: Option<i32>,
     pub ended_at: Timestamp,
     pub max_rss_kib: u64,
+    /// The command could not enter its group or was never released, so nothing of it ran and it can
+    /// be started again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_launched: bool,
+    /// The log could not be written, so it lacks some of the command's output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_lost: bool,
 }
+
+/// The ledger's reason for queueing a job again whose command never ran.
+pub const NOT_LAUNCHED: &str = "not_launched";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CpuTimes {
@@ -225,11 +274,19 @@ pub struct MemoryLimits {
     pub swap_max_bytes: u64,
 }
 
+/// The request and the job or hook that a leaf belongs to.
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeafId {
+    pub request: String,
+    pub job: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct CgroupLeaf {
+    /// The leaf's path below `jobs/`: `req-<request>/<job>`.
     pub name: String,
     /// The leaf's `cgroup.procs`, for [`SpawnRequest::cgroup_procs`].
-    pub procs: PathBuf,
+    pub procs: Arc<OwnedFd>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -267,7 +324,32 @@ pub struct SpawnRequest {
     pub exit_file: PathBuf,
     /// CPUs the job may run on; `None` leaves affinity unchanged.
     pub affinity: Option<CpuList>,
-    pub cgroup_procs: Option<PathBuf>,
+    /// The group the shim places the command in.
+    pub cgroup_procs: Option<Arc<OwnedFd>>,
+    /// The group the shim itself runs in. Unused without `cgroup_procs`: the command would stay
+    /// among the shims, and one out-of-memory kill there takes them all.
+    pub shim_procs: Option<Arc<OwnedFd>>,
+}
+
+#[derive(Debug)]
+pub struct HeldRequest {
+    /// With a `capture`, `stdio` must be [`JobStdio::Log`] and its path is not used.
+    pub spawn: SpawnRequest,
+    /// Lets the shim carry the command's output and input. `None` leaves both to `spawn.stdio`.
+    pub capture: Option<Capture>,
+    /// Kept open by the shim until the command has ended. The command does not get them.
+    pub extra: Vec<OwnedFd>,
+}
+
+/// Where a shim keeps a command's output and takes its input.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capture {
+    pub log: PathBuf,
+    /// One [`crate::IndexRecord`] for each part of the log.
+    pub index: PathBuf,
+    /// The socket for [`crate::connect_input`].
+    pub input: PathBuf,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -295,14 +377,38 @@ impl ShimProgram {
 
 #[derive(Debug)]
 pub enum HostError {
-    Io { path: PathBuf, source: io::Error },
-    Parse { path: PathBuf, detail: String },
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Parse {
+        path: PathBuf,
+        detail: String,
+    },
     InvalidName(String),
     OutsideRoot(PathBuf),
     InvalidRequest(String),
+    /// Why there is no holder to work in.
+    NoHolder(String),
+    /// Releasing the shim `pid` failed at a point where it could have read the release already.
+    MayHaveLaunched {
+        pid: u32,
+        source: io::Error,
+    },
 }
 
 impl HostError {
+    /// Whether a spawn failed because the kernel refused to move the shim into its group. The
+    /// numbers are those that writing to `cgroup.procs` gives and starting a program does not.
+    pub fn is_group_refusal(&self) -> bool {
+        matches!(self, Self::Io { source, .. }
+        if source.raw_os_error().is_some_and(|code| {
+            [Errno::NODEV, Errno::BUSY, Errno::OPNOTSUPP, Errno::NOSPC]
+                .iter()
+                .any(|refusal| refusal.raw_os_error() == code)
+        }))
+    }
+
     pub(crate) fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
         Self::Io {
             path: path.into(),
@@ -331,7 +437,10 @@ impl fmt::Display for HostError {
                     path.display()
                 )
             }
-            Self::InvalidRequest(detail) => f.write_str(detail),
+            Self::InvalidRequest(detail) | Self::NoHolder(detail) => f.write_str(detail),
+            Self::MayHaveLaunched { pid, source } => {
+                write!(f, "shim {pid} may have launched its command: {source}")
+            }
         }
     }
 }
@@ -339,7 +448,7 @@ impl fmt::Display for HostError {
 impl std::error::Error for HostError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
+            Self::Io { source, .. } | Self::MayHaveLaunched { source, .. } => Some(source),
             _ => None,
         }
     }

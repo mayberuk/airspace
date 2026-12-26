@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use airspace_proto::{HistoryDoc, HourlyUse, MemoryMode};
+use airspace_proto::{HistoryDoc, HistoryMemory, HourlyUse, MemoryMode};
 
 use crate::{Date, Level, Line, Role, duration, paint, repo_name, short_size, timestamp_ms};
 
@@ -18,6 +18,7 @@ pub fn render_report(history: &HistoryDoc, level: Level) -> String {
     )];
     rows.push(paint("hourly use (UTC)", Role::Label, level));
     rows.extend(hourly_rows(history, level));
+    rows.extend(idle_waiting_rows(history, level));
     rows.push(labelled(
         level,
         "held windows",
@@ -91,7 +92,83 @@ pub fn render_report(history: &HistoryDoc, level: Level) -> String {
         line.styled(&short_size(stop.bytes), Role::Preempted);
         rows.push(line.finish());
     }
+    rows.extend(shadow_decisions(memory).map(|line| text_row(level, &format!("  {line}"))));
     rows.join("\n")
+}
+
+fn shadow_decisions(memory: &HistoryMemory) -> impl Iterator<Item = String> {
+    let some = |count: Option<u64>| count.filter(|&count| count > 0);
+    [
+        some(memory.shadow_paused_starts)
+            .map(|n| format!("would have paused starts {} (shadow)", counted(n, "time"))),
+        some(memory.shadow_waited_starts)
+            .map(|n| format!("would have made {} wait (shadow)", counted(n, "job"))),
+        some(memory.shadow_stops)
+            .map(|n| format!("would have stopped {} (shadow)", counted(n, "job"))),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn counted(count: u64, noun: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{plural}")
+}
+
+fn idle_waiting_rows(history: &HistoryDoc, level: Level) -> Vec<String> {
+    let sampled: Vec<(&str, u64, u64)> = history
+        .hourly
+        .iter()
+        .filter_map(|hour| {
+            Some((
+                hour.hour.as_str(),
+                hour.idle_waiting_ms?,
+                hour.idle_waiting_thread_ms?,
+            ))
+        })
+        .collect();
+    if sampled.is_empty() {
+        return vec![labelled(level, "idle while waiting", "no samples")];
+    }
+    let (ms, thread_ms) = sampled.iter().fold((0_u64, 0_u64), |total, hour| {
+        (
+            total.0.saturating_add(hour.1),
+            total.1.saturating_add(hour.2),
+        )
+    });
+    let mut rows = vec![labelled(
+        level,
+        "idle while waiting",
+        &format!(
+            "{} · data for {} of {}",
+            idle_amounts(ms, thread_ms),
+            counted(sampled.len() as u64, "hour"),
+            counted(history.days.into(), "day"),
+        ),
+    )];
+    rows.extend(
+        sampled
+            .iter()
+            .filter(|(_, ms, _)| *ms > 0)
+            .map(|&(hour, ms, thread_ms)| {
+                text_row(level, &format!("  {hour}  {}", idle_amounts(ms, thread_ms)))
+            }),
+    );
+    rows
+}
+
+fn idle_amounts(ms: u64, thread_ms: u64) -> String {
+    format!("{} h · {} thread-hours", hours(ms), hours(thread_ms))
+}
+
+/// Hours to two places, without showing a measured nonzero time as zero.
+fn hours(ms: u64) -> String {
+    const MS_PER_HUNDREDTH: u64 = 36_000;
+    let hundredths = ms.saturating_add(MS_PER_HUNDREDTH / 2) / MS_PER_HUNDREDTH;
+    if hundredths == 0 && ms > 0 {
+        return "<0.01".into();
+    }
+    format!("{}.{:02}", hundredths / 100, hundredths % 100)
 }
 
 fn labelled(level: Level, label: &str, value: &str) -> String {

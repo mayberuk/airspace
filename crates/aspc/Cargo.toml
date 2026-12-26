@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+airspace-build = { path = "../airspace-build" }
 airspace-decl = { path = "../airspace-decl" }
 airspace-engine = { path = "../airspace-engine" }
 airspace-gate = { path = "../airspace-gate" }

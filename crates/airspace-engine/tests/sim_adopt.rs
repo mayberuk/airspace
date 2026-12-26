@@ -1,9 +1,17 @@
 mod sim_support;
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use airspace_host::{CgroupSupport, Controllers};
+use airspace_engine::{Engine, InputError, InputStore};
+use airspace_host::{
+    CgroupSupport, Controllers, ExitRecord, HostError, ProtectedFile, Signal, SpawnRequest,
+    Spawned, Spawner,
+};
 use airspace_proto::{EnforcementState, Guard, Outcome};
+use serde_json::{Value, json};
 use sim_support::{Sim, outcome};
 
 #[test]
@@ -94,8 +102,71 @@ default = ["unit"]
     assert_eq!(sim.spawner.spawns().len(), 8);
 }
 
+#[derive(Default)]
+struct Held(Mutex<BTreeMap<String, Arc<ProtectedFile>>>);
+
+impl InputStore for Held {
+    fn put(&self, name: &str, file: ProtectedFile) -> Result<(), InputError> {
+        self.0.lock().unwrap().insert(name.into(), Arc::new(file));
+        Ok(())
+    }
+
+    fn get(&self, name: &str) -> Option<Arc<ProtectedFile>> {
+        self.0.lock().unwrap().get(name).cloned()
+    }
+
+    fn release(&self, name: &str) {
+        assert!(self.0.lock().unwrap().remove(name).is_some(), "{name}");
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.0.lock().unwrap().keys().cloned().collect()
+    }
+}
+
 #[test]
-fn enforcement_upgrade_waits_for_readopted_advisory_setup() {
+fn the_instance_of_a_readopted_job_keeps_its_exports_for_the_next_step() {
+    let sim = Sim::new("", None);
+    sim.declaration(
+        "version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n\
+         [steps.first]\nrun = 'first {name}'\nuses = ['db']\n\
+         [steps.second]\nrun = 'second {name}'\nuses = ['db']\nneeds = ['first']\n\
+         [gates]\ndefault = ['second']\n",
+    );
+    let store = Arc::new(Held::default());
+    let open = || Engine::open_with_inputs(sim.deps(), store.clone()).unwrap();
+    let commands = || -> Vec<String> {
+        let spawns = sim.spawner.spawns().into_iter();
+        spawns.map(|spawn| spawn.command).collect()
+    };
+    let mut engine = open();
+    let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.spawner.set_next_stdout("RESOURCE_DSN=lease\n");
+    sim.tick(&mut engine, 1);
+    sim.finish(1000, 0);
+    sim.tick(&mut engine, 1);
+    let name = commands()[0].strip_prefix("make ").unwrap().to_owned();
+    let mut expected = vec![format!("make {name}"), format!("first {name}")];
+    assert_eq!(commands(), expected);
+    drop(engine);
+
+    let mut engine = open();
+    let events = engine.attach(id, None).unwrap();
+    sim.tick(&mut engine, 30_000);
+    assert_eq!(commands(), expected, "the running step still has it");
+    sim.finish(1001, 0);
+    sim.tick(&mut engine, 1);
+    expected.push(format!("second {name}"));
+    assert_eq!(commands(), expected);
+    assert_eq!(sim.spawner.spawns()[2].env["RESOURCE_DSN"], "lease");
+    sim.finish(1002, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Passed, 0));
+    assert_eq!(commands(), expected);
+}
+
+#[test]
+fn a_readopted_advisory_setup_does_not_delay_enforcement() {
     let sim = Sim::new(
         "[enforcement]\nmode = 'advisory'\nconflicts = []\n",
         Some(CgroupSupport {
@@ -129,22 +200,73 @@ default = ["unit"]
 
     fs::write(&sim.config, "[enforcement]\nconflicts = []\n").unwrap();
     let mut engine = sim.open();
-    let enforcement = engine.status().enforcement;
-    assert_eq!(
-        (enforcement.state, enforcement.reason.as_str()),
-        (
-            EnforcementState::Advisory,
-            "waiting for running advisory jobs to finish"
-        )
-    );
-    let groups = sim.groups.as_ref().unwrap();
-    assert!(!groups.prepared());
-    sim.tick(&mut engine, 1);
-    assert_eq!(sim.spawner.spawns().len(), 1);
-    assert!(!groups.prepared());
-
-    sim.finish(setup.pid, 0);
-    sim.tick(&mut engine, 1);
     assert_eq!(engine.status().enforcement.state, EnforcementState::Cgroup);
-    assert!(groups.prepared());
+    assert!(sim.groups.as_ref().unwrap().prepared());
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.running(), [setup.pid]);
+    assert_eq!(sim.spawner.signals(), []);
+}
+
+/// Has one exit record and starts nothing.
+struct OneExit(PathBuf);
+
+impl Spawner for OneExit {
+    fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError> {
+        panic!("nothing may start: {request:?}")
+    }
+
+    fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
+        panic!("unexpected signal {signal:?} for {sid}")
+    }
+
+    fn read_exit(&self, exit_file: &Path) -> Result<Option<ExitRecord>, HostError> {
+        Ok((exit_file == self.0).then(|| ExitRecord {
+            exit_code: Some(17),
+            signal: None,
+            ended_at: sim_support::EPOCH.parse().unwrap(),
+            max_rss_kib: 1,
+            not_launched: false,
+            output_lost: false,
+        }))
+    }
+}
+
+#[test]
+fn an_adopted_job_ends_by_the_exit_file_its_launch_record_names() {
+    let failed = (Outcome::Failed, 17);
+    let lost = (Outcome::Error, 70);
+    for (recorded, written, expected) in [
+        (Some("{job}.0a1b.exit"), "{job}.0a1b.exit", failed),
+        (Some("{job}.0a1b.exit"), "{job}.ffff.exit", lost),
+        (Some("{job}.0a1b.exit"), "{job}.exit.json", lost),
+        // A daemon that recorded no name used the fixed one.
+        (None, "{job}.exit.json", failed),
+        // A name never leads out of the run's folder.
+        (Some("../{job}.exit"), "../{job}.exit", lost),
+    ] {
+        let sim = Sim::new("", None);
+        let mut engine = sim.open();
+        let (id, _) = sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, 1);
+        drop(engine);
+        let job = sim.spawner.spawns()[0].env["AIRSPACE_JOB_ID"].clone();
+        let dir = sim.state.join("runs").join(id.as_str());
+        let path = dir.join(format!("{job}.launch.json"));
+        let mut launch: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let fields = launch.as_object_mut().unwrap();
+        assert!(fields.remove("nonce").is_some());
+        assert!(fields.remove("exit").is_some());
+        if let Some(name) = recorded {
+            fields.insert("nonce".into(), json!("0a1b"));
+            fields.insert("exit".into(), json!(name.replace("{job}", &job)));
+        }
+        fs::write(&path, launch.to_string()).unwrap();
+
+        let exit = dir.join(written.replace("{job}", &job));
+        let mut engine = sim.open_with_spawner(Arc::new(OneExit(exit))).unwrap();
+        sim.host.set_start_token(1000, None);
+        let events = engine.attach(id, None).unwrap();
+        sim.tick(&mut engine, 1);
+        assert_eq!(outcome(&events), expected, "{recorded:?} {written}");
+    }
 }

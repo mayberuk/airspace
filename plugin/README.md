@@ -5,7 +5,7 @@ and adds two skills.
 
 ## Install
 
-Install `aspc` and `airspaced` first (`packaging/install.sh`). The plugin does nothing harmful
+Install `aspc` and `airspaced` first (see the repository's [README](../README.md)). The plugin does nothing harmful
 without them: when `aspc` is not on `PATH` the hook exits silently and commands run as written.
 
 ```sh
@@ -32,7 +32,7 @@ heredoc or command substitution, asks for `--help`, or when `AIRSPACE_NO_ROUTE=1
 | Skill | Use |
 |---|---|
 | `airspace-convert` | Make a repository parallel-safe: audit, write `airspace.toml`, prove the gate, fill the serial lane |
-| `airspace-status` | Read `aspc status`, `queue` and `why`, and explain why work is waiting |
+| `airspace-status` | Read `aspc status`, `queue` and `why`, and explain why work is waiting or a job failed |
 
 ## Tests
 

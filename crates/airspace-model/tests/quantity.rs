@@ -21,14 +21,27 @@ fn size_parsing_uses_binary_units_and_checks_overflow() {
         ("4.2GiB", 4_509_715_660),
         (" 4 GiB ", 4_294_967_296),
         ("18446744073709551615", u64::MAX),
+        ("8G", 8_589_934_592),
+        ("8GiB", 8_589_934_592),
+        ("2K", 2_048),
+        ("3M", 3_145_728),
+        ("1.5G", 1_610_612_736),
+        (" 4 G ", 4_294_967_296),
+        ("2T", 2_199_023_255_552),
+        ("2TiB", 2_199_023_255_552),
+        ("16777215T", 18_446_742_974_197_923_840),
     ] {
         assert_eq!(parse_size(text).unwrap(), expected, "{text}");
     }
     for text in [
         "",
         "-1",
-        "1GB",
         "KiB",
+        "G",
+        "8g",
+        "8k",
+        "8gib",
+        "8Gi",
         "1.2",
         "1.2.3KiB",
         "1e3KiB",
@@ -37,6 +50,18 @@ fn size_parsing_uses_binary_units_and_checks_overflow() {
     ] {
         assert!(parse_size(text).is_err(), "{text}");
     }
+    for text in ["1GB", "1 MB", "1.5KB", "1TB"] {
+        let error = parse_size(text).unwrap_err().to_string();
+        assert!(error.contains("use GiB or G"), "{text}: {error}");
+    }
+    for text in ["16777216T", "17179869184G", "18446744073709551615K"] {
+        assert_eq!(
+            parse_size(text).unwrap_err().to_string(),
+            "size exceeds the maximum byte count",
+            "{text}"
+        );
+    }
+    assert_eq!(format_size(1 << 40), "1024GiB");
     assert_eq!(format_size(0), "0");
     assert_eq!(format_size(1024), "1KiB");
     assert_eq!(format_size(1_610_612_736), "1.5GiB");

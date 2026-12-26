@@ -4,18 +4,23 @@ use std::io::{self, BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 
 use airspace_gate::{InterruptKind, ShardOutcome, ShardSpec};
-use airspace_host::StartToken;
+use airspace_host::{NOT_LAUNCHED, StartToken};
 use airspace_model::{JobId, JobSpec, RequestId, StartsHold, ThreadsHold};
 use airspace_proto::{Outcome, WaitRecord};
-use airspace_provision::InstanceRecord;
+use airspace_provision::{HookOutput, InstanceRecord};
 use airspace_sched::{Candidate, Holder, ResourceKey, ResourceKind};
+use airspace_store::ledger::{BootTime, JobGroup};
 use airspace_store::{LedgerRecord, RequestResult, RunManifest};
 use jiff::Timestamp;
 
 use crate::control::STARTS;
-use crate::engine::{elapsed, millis};
-use crate::exec::{Finished, Job, LIMIT_REASON, LaunchRecord, Running, SetupRecord};
-use crate::requests::{MISSING_ENV, safe_component};
+use crate::engine::{Time, elapsed, millis};
+use crate::exec::{
+    Finished, HookAction, HookRecord, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, LaunchRecord,
+    ProcessState, Running, Stop, StopReason, Watch, exit_path, lost, recorded_stop,
+};
+use crate::inputs::{LaunchInputs, refill, refused};
+use crate::requests::{Caller, Inputs, MISSING_ENV, Submission, inputs_lost, safe_component};
 use crate::{Engine, EngineError};
 
 pub(crate) const WAIT_LOG: &str = "waits.jsonl";
@@ -58,7 +63,26 @@ struct Replay {
     ready: HashMap<RequestId, Vec<ShardSpec>>,
     completed: HashMap<RequestId, Timestamp>,
     finishes: HashMap<JobId, String>,
-    instances: BTreeMap<String, (PathBuf, String)>,
+    instances: BTreeMap<String, SavedInstance>,
+    instances_created: usize,
+    inputs: HashMap<RequestId, Result<LaunchInputs, String>>,
+}
+
+struct SavedInstance {
+    repo: PathBuf,
+    resource: String,
+    /// The job it was set up for.
+    job: Option<JobId>,
+    /// Its place among all instances ever created.
+    created: usize,
+}
+
+/// What a waiting shard had been given when the earlier daemon stopped.
+#[derive(Default)]
+struct Provisioned {
+    /// The instances set up for it, with the place of each among all created.
+    setups: Vec<(usize, InstanceRecord, HookRecord)>,
+    reused: Vec<String>,
 }
 
 pub(crate) fn load_waits(
@@ -96,32 +120,56 @@ impl Engine {
         records: Vec<LedgerRecord>,
         unreadable_runs: &BTreeSet<RequestId>,
     ) -> Result<(), EngineError> {
+        self.use_boot_clock();
         let mut replay = Replay::default();
+        let mut unrequeued = BTreeMap::new();
         for record in &records {
             match record {
                 LedgerRecord::RequestFinished { ts, result } => {
                     replay.completed.insert(result_id(result), *ts);
                 }
-                LedgerRecord::JobRequeued { job, reason, .. } => {
+                LedgerRecord::JobRequeued { job, reason, .. } if reason != NOT_LAUNCHED => {
                     replay.finishes.insert(job.clone(), reason.clone());
+                    unrequeued.remove(job);
+                }
+                LedgerRecord::JobFinished {
+                    ts,
+                    job,
+                    requeue: Some(reason),
+                    ..
+                } => {
+                    unrequeued.insert(job.clone(), (*ts, reason.clone()));
                 }
                 _ => {}
             }
         }
+        for (job, (_, reason)) in &unrequeued {
+            replay.finishes.insert(job.clone(), reason.clone());
+        }
+        replay.inputs = self.stored_inputs(&records, &replay.completed);
         self.replaying = true;
         for record in records {
             self.replay_record(record, &mut replay, unreadable_runs)?;
         }
         self.replaying = false;
+        for (job, (ts, reason)) in unrequeued {
+            self.append(LedgerRecord::JobRequeued { ts, job, reason })?;
+        }
+        self.adopt_running_groups();
         self.restore_live_leases()?;
         self.restore_instances(replay.instances)?;
         self.restore_pending(replay.ready)?;
+        self.recovering = true;
         self.restore_running()?;
         self.reconciling_until = self.time.ms.saturating_add(30_000);
         self.dispose_orphans()?;
         self.settle_requests()?;
-        self.expire_requests()?;
-        Ok(())
+        self.recovering = false;
+        // Last, because a job that turns out not to have run takes back its request's start.
+        for id in self.active_requests() {
+            self.await_client(&id);
+        }
+        self.expire_requests()
     }
 
     #[expect(
@@ -140,27 +188,21 @@ impl Engine {
                 id,
                 request,
                 fingerprint,
+                rejoin_ms,
+                inputs,
+                boot,
             } => {
-                let retained = replay.completed.get(&id).is_none_or(|finished| {
-                    elapsed(*finished, self.time.wall)
-                        < millis(self.deps.config.queue.result_retention)
-                });
-                let finished = replay.completed.contains_key(&id);
-                let gate = if matches!(*request, airspace_proto::Request::SubmitRun { .. })
-                    || !retained
-                    || (finished && unreadable_runs.contains(&id))
-                {
-                    None
-                } else {
-                    self.restore_gate(&id, &request, ts, finished)?
+                let submission = Submission {
+                    fingerprint,
+                    rejoin_ms,
+                    submitted: ts,
+                    boot,
+                    inputs,
                 };
-                self.insert_request(id.clone(), fingerprint, *request, gate, None, ts)?;
-                if !retained {
-                    self.requests.get_mut(&id).unwrap().expired = true;
-                }
+                self.restore_request(&id, *request, submission, replay, unreadable_runs)?;
             }
-            LedgerRecord::JobQueued { ts, job } => {
-                self.restore_queue(*job, ts, &mut replay.ready)?;
+            LedgerRecord::JobQueued { ts, job, boot } => {
+                self.restore_queue(*job, ts, boot.as_ref(), &mut replay.ready)?;
             }
             LedgerRecord::JobStarted {
                 ts,
@@ -168,6 +210,7 @@ impl Engine {
                 pid,
                 start_token,
                 leaf,
+                group,
             } => {
                 if self.jobs.contains_key(&job) {
                     self.restore_start(
@@ -178,7 +221,7 @@ impl Engine {
                             boot_id: start_token.boot_id,
                             starttime: start_token.starttime,
                         },
-                        leaf,
+                        leaf.zip(group),
                     )?;
                 }
             }
@@ -190,6 +233,7 @@ impl Engine {
                 exit_code,
                 duration_ms,
                 peak_bytes,
+                ..
             } => {
                 if self.jobs.contains_key(&job) {
                     let finish = Finished {
@@ -207,6 +251,11 @@ impl Engine {
                     )?;
                 }
             }
+            LedgerRecord::JobRequeued { job, reason, .. } if reason == NOT_LAUNCHED => {
+                if self.jobs.get(&job).is_some_and(|job| job.running.is_some()) {
+                    self.clear_start(&job);
+                }
+            }
             LedgerRecord::RequestFinished { ts, result } => {
                 let id = result_id(&result);
                 if let Some(request) = self.requests.get_mut(&id) {
@@ -216,6 +265,8 @@ impl Engine {
                     request.result = Some(result);
                     request.finished = Some(ts);
                     self.controls.gate_limits.remove(&id);
+                    // A submission that failed part way leaves queued records that nothing closes.
+                    self.drop_unstarted_jobs(&id);
                 }
             }
             LedgerRecord::ProfileSet {
@@ -245,14 +296,37 @@ impl Engine {
             }
             LedgerRecord::HoldReleased { purpose, .. } => self.release(&purpose)?,
             LedgerRecord::LimitSet { id, threads, .. } => self.apply_limit(id, threads),
-            LedgerRecord::Attached { id, .. } => {
+            LedgerRecord::Attached {
+                id,
+                output,
+                rejoin_ms,
+                ..
+            } => {
                 if let Some(request) = self.requests.get_mut(&id) {
                     request.detached = None;
+                    request.rejoin_ms = rejoin_ms.or(request.rejoin_ms);
+                }
+                if output {
+                    self.end_ready_hold(&id);
                 }
             }
-            LedgerRecord::Detached { ts, id } => {
+            LedgerRecord::Detached {
+                ts,
+                id,
+                told_queued,
+                ready,
+            } => {
                 if let Some(request) = self.requests.get_mut(&id) {
-                    request.detached = Some(ts);
+                    request.caller = if told_queued {
+                        Caller::ToldQueued
+                    } else {
+                        Caller::Known
+                    };
+                    request.fail_fast_pending &= !told_queued;
+                    request.detached = (!told_queued).then_some(ts);
+                }
+                if let Some(ready) = ready {
+                    self.restore_ready_hold(&id, &ready, ts);
                 }
             }
             LedgerRecord::ProposalPending { repo, proposal, .. } => {
@@ -271,10 +345,18 @@ impl Engine {
                 name,
                 repo,
                 resource,
+                job,
                 ..
             } => {
                 if safe_component(&name) {
-                    replay.instances.insert(name, (repo, resource));
+                    let saved = SavedInstance {
+                        repo,
+                        resource,
+                        job,
+                        created: replay.instances_created,
+                    };
+                    replay.instances_created += 1;
+                    replay.instances.insert(name, saved);
                 }
             }
             LedgerRecord::InstanceDestroyed { name, .. } => {
@@ -285,9 +367,84 @@ impl Engine {
         Ok(())
     }
 
+    fn restore_request(
+        &mut self,
+        id: &RequestId,
+        request: airspace_proto::Request,
+        submission: Submission,
+        replay: &mut Replay,
+        unreadable_runs: &BTreeSet<RequestId>,
+    ) -> Result<(), EngineError> {
+        let ts = submission.submitted;
+        let retained = replay.completed.get(id).is_none_or(|finished| {
+            elapsed(*finished, self.time.wall) < millis(self.deps.config.queue.result_retention)
+        });
+        let finished = replay.completed.contains_key(id);
+        let mut gate = if matches!(request, airspace_proto::Request::SubmitRun { .. })
+            || !retained
+            || (finished && (unreadable_runs.contains(id) || !self.run_dir(id).exists()))
+        {
+            None
+        } else {
+            self.restore_gate(id, &request, ts, finished)?
+        };
+        let mut inputs = replay
+            .inputs
+            .remove(id)
+            .unwrap_or_else(|| Err(MISSING_ENV.into()));
+        if let (Ok(stored), Some(gate)) = (&inputs, &mut gate) {
+            if refill(gate, stored) {
+                gate.run = self.gate_run(&gate.plan, id, ts, gate.max_requeues);
+            } else {
+                inputs = Err(refused("plan"));
+            }
+        }
+        match inputs {
+            Ok(stored) => {
+                self.insert_request(id.clone(), stored.request, gate, submission)?;
+                let state = self.requests.get_mut(id).unwrap();
+                state.inputs = Inputs::Restored;
+                state.caller_env = stored.options.caller_env;
+                state.repro_env = stored.repro_env.map(|repro| repro.gate);
+            }
+            Err(why) => {
+                self.insert_request(id.clone(), request, gate, submission)?;
+                if why != MISSING_ENV {
+                    self.discard_inputs_of(id);
+                }
+                self.requests.get_mut(id).unwrap().inputs = Inputs::Lost(why);
+            }
+        }
+        if !retained {
+            self.requests.get_mut(id).unwrap().expired = true;
+        }
+        Ok(())
+    }
+
+    /// Takes a run that waits only for a client off the queue, as it was when it was recorded.
+    fn restore_ready_hold(&mut self, id: &RequestId, since: &BootTime, recorded: Timestamp) {
+        let since = self
+            .engine_ms(Some(since))
+            .and_then(|ms| self.wall_at(ms))
+            .unwrap_or(recorded);
+        for job in self.jobs.values_mut().filter(|job| job.spec.request == *id) {
+            job.ready_at = Some(since);
+            self.scheduler.remove(&job.spec.id);
+        }
+    }
+
+    fn end_ready_hold(&mut self, id: &RequestId) {
+        for job in self.jobs.values_mut().filter(|job| job.spec.request == *id) {
+            if job.ready_at.take().is_some() {
+                self.scheduler
+                    .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
+            }
+        }
+    }
+
     fn restore_instances(
         &mut self,
-        instances: BTreeMap<String, (PathBuf, String)>,
+        instances: BTreeMap<String, SavedInstance>,
     ) -> Result<(), EngineError> {
         let holders: BTreeMap<_, _> = self
             .jobs
@@ -299,57 +456,169 @@ impl Engine {
                     .map(|name| (name.clone(), job.spec.id.clone()))
             })
             .collect();
-        for (name, (repo, resource)) in instances {
+        let mut setups = BTreeMap::new();
+        let mut reusers = BTreeMap::new();
+        for (name, saved) in &instances {
+            let Some(setup) = HookRecord::read(&self.setup_path(name))? else {
+                continue;
+            };
+            if let Some(job) = &saved.job
+                && !setup.requeued
+                && self.is_resumable(job)
+            {
+                let held = setup.holds.iter().cloned();
+                reusers.extend(held.map(|held| (held, job.clone())));
+            }
+            setups.insert(name.clone(), setup);
+        }
+        let mut resumed: BTreeMap<JobId, Provisioned> = BTreeMap::new();
+        let mut reused = Vec::new();
+        for (name, saved) in instances {
             let record = match self.inspect_instance(&name) {
                 Ok(record) => record,
                 Err(EngineError::Internal(_)) if !self.instance_path(&name).exists() => {
                     InstanceRecord {
-                        repo: repo.display().to_string(),
-                        resource,
+                        repo: saved.repo.display().to_string(),
+                        resource: saved.resource,
                         instance: name.clone(),
                         teardown: None,
                     }
                 }
                 Err(error) => return Err(error),
             };
-            if let Some(job) = holders.get(&name) {
-                self.pools.adopt_busy(&record, job.clone());
-            } else {
-                self.restore_setup(&name)?;
-                self.orphans.insert(name, record);
+            let setup = setups.remove(&name);
+            if let Some(setup) = &setup {
+                self.note_recorded_setup(&name, setup);
             }
+            if let Some(teardown) = HookRecord::read(&self.teardown_path(&name))? {
+                self.adopt_teardown(record, teardown);
+                continue;
+            }
+            let holder = holders.get(&name).cloned();
+            let requeued = setup.as_ref().is_some_and(|setup| setup.requeued);
+            let waiting = saved
+                .job
+                .filter(|job| holder.is_none() && !requeued && self.is_resumable(job));
+            if let Some(job) = waiting {
+                match setup {
+                    Some(setup) => {
+                        let provisioned = resumed.entry(job).or_default();
+                        provisioned.setups.push((saved.created, record, setup));
+                    }
+                    // A setup is recorded before it is released, so this one never ran.
+                    None => self.destroy_instance(&name, record.repo, record.resource)?,
+                }
+                continue;
+            }
+            let set_up = match setup {
+                Some(setup) => self.restore_setup(&name, setup)?,
+                None => false,
+            };
+            if set_up
+                && holder.is_none()
+                && let Some(job) = reusers.remove(&name)
+            {
+                reused.push((job, record));
+                continue;
+            }
+            if set_up && self.adopt_ready(&record, holder.as_ref()) {
+                continue;
+            }
+            match holder {
+                Some(job) => self.pools.adopt_busy(&record, job),
+                None => {
+                    self.orphans.insert(name, record);
+                }
+            }
+        }
+        for (job, record) in reused {
+            let provisioned = resumed.get_mut(&job);
+            if !self.adopt_ready(&record, provisioned.is_some().then_some(&job)) {
+                self.orphans.insert(record.instance.clone(), record);
+            } else if let Some(provisioned) = provisioned {
+                provisioned.reused.push(record.instance);
+            }
+        }
+        for (job, provisioned) in resumed {
+            self.resume_setups(&job, provisioned);
         }
         Ok(())
     }
 
-    fn restore_setup(&mut self, instance: &str) -> Result<(), EngineError> {
-        let record: SetupRecord = match fs::read(self.setup_path(instance)) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
+    /// Whether a job waits and can still be launched.
+    fn is_resumable(&self, job: &JobId) -> bool {
+        self.jobs.get(job).is_some_and(|job| {
+            job.running.is_none()
+                && job.finished.is_none()
+                && matches!(self.requests[&job.spec.request].inputs, Inputs::Restored)
+        })
+    }
+
+    /// Restores an instance with its exports. False when they are not kept, or only in the file of a
+    /// request that has finished, which is released soon.
+    fn adopt_ready(&mut self, record: &InstanceRecord, job: Option<&JobId>) -> bool {
+        let owner = self.setup_owner(&record.instance).filter(|owner| {
+            self.requests.get(owner).is_some_and(|request| {
+                request.result.is_none() && matches!(request.inputs, Inputs::Restored)
+            })
+        });
+        let Some(owner) = owner else {
+            return false;
         };
-        let process = Running {
-            pid: record.pid,
-            token: StartToken {
-                boot_id: record.token.boot_id,
-                starttime: record.token.starttime,
-            },
-            leaf: record.leaf.filter(|name| safe_component(name)),
-            exit: record.exit,
-            started: record.started,
-            resident: 0,
-            peak: 0,
-            stop: None,
-            adopted: true,
-            oom_kills: 0,
-            limit_ooms: 0,
+        let exports = self.stored_exports(&record.instance).and_then(|stdout| {
+            let exit_code = Some(0);
+            HookOutput { exit_code, stdout }.into_env().ok()
+        });
+        let Some(env) = exports else {
+            return false;
         };
-        if self.deps.spawner.read_exit(&process.exit)?.is_none() && self.same_process(&process)? {
-            self.recovered_setups.insert(instance.to_owned(), process);
-        } else if let Some(leaf) = process.leaf {
-            self.retire_leaf(leaf);
+        let gate_env = self.setup_env(&owner);
+        self.pools
+            .adopt_ready(record, job.cloned(), env, gate_env, self.time.ms);
+        true
+    }
+
+    fn adopt_teardown(&mut self, record: InstanceRecord, hook: HookRecord) {
+        match self.pools.orphans(std::slice::from_ref(&record)).pop() {
+            Some(teardown) => self.adopt_hook(HookAction::Teardown(teardown), hook),
+            None => {
+                self.orphans.insert(record.instance.clone(), record);
+            }
         }
-        Ok(())
+    }
+
+    /// Goes on with the setups of a waiting shard. All but the last ended well, or the last would
+    /// not have been started; the last is looked at as any hook is.
+    fn resume_setups(&mut self, id: &JobId, provisioned: Provisioned) {
+        let Provisioned { mut setups, reused } = provisioned;
+        let gate_env = self.setup_env(&self.jobs[id].spec.request);
+        setups.sort_by_key(|(created, ..)| *created);
+        let threads = setups.last().and_then(|(.., setup)| setup.threads);
+        let set_up = setups.iter().map(|(_, record, _)| record.instance.clone());
+        let names = reused.into_iter().chain(set_up).collect();
+        self.resume_provisioning(id, threads, names);
+        let last = setups.len() - 1;
+        for (index, (_, record, setup)) in setups.into_iter().enumerate() {
+            if index < last && self.adopt_ready(&record, Some(id)) {
+                continue;
+            }
+            self.pools
+                .adopt_setup(&record, id.clone(), gate_env.clone());
+            let action = HookAction::Setup {
+                job: id.clone(),
+                instance: record.instance,
+            };
+            self.adopt_hook(action, setup);
+        }
+    }
+
+    /// After the whole replay, so that finished jobs from the ledger open no group.
+    fn adopt_running_groups(&mut self) {
+        let mut jobs = std::mem::take(&mut self.jobs);
+        for process in jobs.values_mut().filter_map(|job| job.running.as_mut()) {
+            self.adopt_group(process);
+        }
+        self.jobs = jobs;
     }
 
     fn restore_pending(
@@ -357,23 +626,18 @@ impl Engine {
         mut ready: HashMap<RequestId, Vec<ShardSpec>>,
     ) -> Result<(), EngineError> {
         for id in self.active_requests() {
-            self.requests.get_mut(&id).unwrap().fail_fast_pending = false;
-            if let Some(shards) = ready.remove(&id) {
-                for shard in shards {
-                    self.enqueue_shard(&id, shard)?;
-                }
-            }
-            if self.requests[&id].gate.is_none()
+            self.finish_queueing(&id, ready.remove(&id).unwrap_or_default())?;
+            let request = &self.requests[&id];
+            if let Some(why) = request.lost_inputs()
                 && !self.jobs.values().any(|job| job.spec.request == id)
             {
-                let spec = self.run_spec(&id);
-                self.enqueue(Job::new(
-                    spec,
-                    None,
-                    Vec::new(),
-                    self.time.wall,
-                    self.time.ms,
-                ))?;
+                let why = if why == MISSING_ENV {
+                    "the daemon stopped before this request's job was recorded".into()
+                } else {
+                    why.to_owned()
+                };
+                self.abandon_request(&id, why);
+                continue;
             }
             let cancel = match fs::read(self.run_dir(&id).join("cancel.json")) {
                 Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
@@ -383,8 +647,48 @@ impl Engine {
             if let Some(reason) = cancel {
                 self.cancel_request(&id, reason)?;
             } else {
-                self.fail_pending_jobs(&id)?;
+                self.fail_unlaunchable_jobs(&id)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Queues what the earlier daemon would have queued next: the rest of a set of shards, or all of
+    /// a request it had only just accepted. They have waited as long as the request's last job, or
+    /// the request.
+    fn finish_queueing(
+        &mut self,
+        id: &RequestId,
+        mut shards: Vec<ShardSpec>,
+    ) -> Result<(), EngineError> {
+        let state = &self.requests[id];
+        let last = self
+            .jobs
+            .values()
+            .filter(|job| job.spec.request == *id)
+            .max_by_key(|job| job.enqueued_ms);
+        let since = last.map_or(
+            Time {
+                ms: state.enqueued_ms,
+                wall: state.submitted,
+            },
+            |job| Time {
+                ms: job.enqueued_ms,
+                wall: job.queued,
+            },
+        );
+        if last.is_none() && matches!(state.inputs, Inputs::Restored) {
+            if state.gate.is_none() {
+                let spec = self.run_spec(id);
+                return self.enqueue(Job::new(spec, None, Vec::new(), since.wall, since.ms));
+            }
+            let gate = self.requests.get_mut(id).unwrap().gate.as_mut().unwrap();
+            if !gate.lint_failed {
+                shards = gate.run.ready_shards();
+            }
+        }
+        for shard in shards {
+            self.enqueue_shard_at(id, shard, since)?;
         }
         Ok(())
     }
@@ -397,21 +701,30 @@ impl Engine {
             .map(|(id, _)| id.clone())
             .collect();
         for id in running {
-            let process = self.jobs[&id].running.as_ref().unwrap();
-            let exit = self.deps.spawner.read_exit(&process.exit)?;
-            if exit.is_none() && self.same_process(process)? {
-                let estimate = self.job_estimate(&self.jobs[&id]);
-                self.memory.charge(&id, &estimate, self.time.ms);
-            } else {
-                let exit = match exit {
-                    Some(exit) => Some(exit),
-                    None => self.deps.spawner.read_exit(&process.exit)?,
-                };
-                let failure = match exit {
-                    Some(_) => None,
-                    None => self.read_unwatched_group(&id),
-                };
-                self.finish_process(&id, exit.as_ref(), failure)?;
+            let job = self.jobs.get_mut(&id).unwrap();
+            let mut process = job.running.take().unwrap();
+            let state = self.process_state(&mut process);
+            self.jobs.get_mut(&id).unwrap().running = Some(process);
+            match state? {
+                ProcessState::Running => {
+                    let estimate = self.job_estimate(&self.jobs[&id]);
+                    self.memory.charge(&id, &estimate, self.time.ms);
+                }
+                ProcessState::Finished(Some(exit)) if self.never_ran(&id, &exit) => {
+                    self.requeue_unplaced(&id)?;
+                }
+                ProcessState::Finished(exit) => {
+                    let request = self.jobs[&id].spec.request.clone();
+                    let deadline = self.requests[&request].deadline;
+                    if let (Some(exit), Some(deadline)) = (&exit, deadline)
+                        && exit.ended_at >= deadline
+                    {
+                        self.cancel_request(&request, StopReason::Deadline)?;
+                    }
+                    let unreadable = self.read_unwatched_group(&id);
+                    let failure = unreadable.filter(|_| exit.is_none());
+                    self.finish_process(&id, exit.as_ref(), failure)?;
+                }
             }
         }
         Ok(())
@@ -477,8 +790,9 @@ impl Engine {
 
     fn restore_queue(
         &mut self,
-        spec: JobSpec,
+        mut spec: JobSpec,
         ts: Timestamp,
+        boot: Option<&BootTime>,
         ready: &mut HashMap<RequestId, Vec<ShardSpec>>,
     ) -> Result<(), EngineError> {
         self.used_jobs.insert(spec.id.clone());
@@ -487,7 +801,11 @@ impl Engine {
         }
         let mut shard = None;
         let mut uses = Vec::new();
+        let mut retry_prior = None;
         let request_id = spec.request.clone();
+        if matches!(self.requests[&request_id].inputs, Inputs::Restored) {
+            spec.env = self.job_env(&request_id);
+        }
         if let Some(gate) = self.requests.get_mut(&request_id).unwrap().gate.as_mut() {
             let pending = ready.entry(request_id.clone()).or_default();
             if pending.is_empty() {
@@ -499,8 +817,10 @@ impl Engine {
                     && shard.seed == spec.seed
             }) {
                 let found = pending.remove(index);
-                gate.attempts.insert(found.id, spec.id.clone());
                 uses = self.shard_resources(&request_id, &found);
+                retry_prior = self.raised_prior(&request_id, found.id);
+                let gate = self.requests.get_mut(&request_id).unwrap().gate.as_mut();
+                gate.unwrap().attempts.insert(found.id, spec.id.clone());
                 shard = Some(found);
             } else {
                 return Err(EngineError::Internal(format!(
@@ -511,8 +831,11 @@ impl Engine {
         } else if spec.kind == airspace_model::JobKind::Shard {
             return Ok(());
         }
-        let enqueued = self.time.ms.saturating_sub(elapsed(ts, self.time.wall));
+        let enqueued = self
+            .engine_ms(boot)
+            .unwrap_or_else(|| self.time.ms.saturating_sub(elapsed(ts, self.time.wall)));
         let mut job = Job::new(spec, shard, uses, ts, enqueued);
+        job.retry_prior = retry_prior;
         if let Some(rows) = self.waits.get(&request_id) {
             let id = job.spec.id.clone();
             for row in rows.iter().filter(|row| row.job == id.as_str()) {
@@ -524,24 +847,7 @@ impl Engine {
                     .saturating_add(job.waits.iter().map(|wait| wait.ms).sum::<u64>());
             }
         }
-        let ready_at = if job.spec.kind == airspace_model::JobKind::Run
-            && self.requests[&request_id].fail_fast
-            && job
-                .wait
-                .as_ref()
-                .is_some_and(|wait| wait.reason == "not_attached")
-        {
-            job.wait_since
-        } else {
-            None
-        };
-        job.ready_at = ready_at;
-        let job_id = job.spec.id.clone();
-        self.enqueue(job)?;
-        if ready_at.is_some() {
-            self.scheduler.remove(&job_id);
-        }
-        Ok(())
+        self.enqueue(job)
     }
 
     fn restore_start(
@@ -550,7 +856,7 @@ impl Engine {
         ts: Timestamp,
         pid: u32,
         token: StartToken,
-        leaf: Option<PathBuf>,
+        placed: Option<(PathBuf, JobGroup)>,
     ) -> Result<(), EngineError> {
         let job = &self.jobs[id];
         let dir = self.run_dir(&job.spec.request);
@@ -562,6 +868,9 @@ impl Engine {
             .as_ref()
             .map_or(job.spec.threads.min, |record| record.threads);
         let request = job.spec.request.clone();
+        let exit = exit_path(&dir, id.as_str(), record.as_ref());
+        let stop = recorded_stop(&exit)?;
+        let now_ms = self.time.ms;
         let job = self.jobs.get_mut(id).unwrap();
         job.started = Some(ts);
         job.log = Some(log);
@@ -569,24 +878,24 @@ impl Engine {
         job.estimate_ms = record.as_ref().and_then(|record| record.estimate_ms);
         job.cap = record.as_ref().and_then(|record| record.cap);
         job.ceiling = record.as_ref().and_then(|record| record.ceiling);
+        let advisory = record.as_ref().is_some_and(|record| record.advisory);
+        let (leaf, group) = placed.unzip();
         job.restore_instances(record.map_or_else(Vec::new, |record| record.instances));
         job.running = Some(Running {
             pid,
             token,
-            leaf: leaf.and_then(|path| {
-                path.file_name()?
-                    .to_str()
-                    .filter(|name| safe_component(name))
-                    .map(str::to_owned)
-            }),
-            exit: dir.join(format!("{id}.exit.json")),
+            leaf: leaf.and_then(|path| path.into_os_string().into_string().ok()),
+            group,
+            advisory,
+            exit,
             started: ts,
             resident: 0,
             peak: 0,
-            stop: None,
+            stop: stop.map(|reason| Stop::resumed(reason, now_ms)),
             adopted: true,
             oom_kills: 0,
             limit_ooms: 0,
+            watch: Watch::default(),
         });
         job.reservation = Some(Candidate {
             job: id.clone(),
@@ -614,12 +923,13 @@ impl Engine {
         let request = job.spec.request.clone();
         let code = finish.code;
         let outcome = finish.outcome;
-        let missing = finish.reason.as_deref() == Some(MISSING_ENV);
-        // Only a step under a ceiling is told why. Told and not queued again, it is not run again.
-        let told = finish
-            .reason
-            .clone()
-            .filter(|told| told.starts_with(LIMIT_REASON));
+        let missing = finish.reason.as_deref().is_some_and(inputs_lost);
+        let told = finish.reason.clone();
+        let for_memory = told
+            .as_ref()
+            .is_some_and(|told| told.starts_with(LIMIT_REASON));
+        let unproven = finish.reason.as_deref() == Some(LOST_UNPROVEN);
+        let was_lost = unproven || [finish.reason.as_deref(), reason].contains(&Some(LOST));
         job.finished = Some(finish);
         job.running = None;
         job.reservation = None;
@@ -644,26 +954,27 @@ impl Engine {
                     });
                     ShardOutcome::Cancelled
                 }
-                (Outcome::Error, Some("lost")) => ShardOutcome::Interrupted {
-                    kind: InterruptKind::Lost,
-                    detail: "shim disappeared without an exit record".into(),
-                },
+                (Outcome::Error, _) if unproven => lost(InterruptKind::LostUnproven),
+                (Outcome::Error, _) if was_lost => lost(InterruptKind::Lost),
                 (Outcome::ResourceInterrupted, _) if missing => ShardOutcome::Interrupted {
                     kind: InterruptKind::Environment,
-                    detail: MISSING_ENV.into(),
+                    detail: told.unwrap_or_default(),
                 },
                 (Outcome::ResourceInterrupted, _) => ShardOutcome::Interrupted {
                     kind: match reason {
                         Some("memory_cap") => InterruptKind::MemoryCap,
-                        None if told.is_some() => InterruptKind::MemoryCeiling,
+                        None if for_memory => InterruptKind::MemoryCeiling,
                         _ => InterruptKind::Setup,
                     },
                     detail: told
                         .or_else(|| reason.map(str::to_owned))
-                        .unwrap_or_else(|| "resource setup failed".into()),
+                        .unwrap_or_else(|| "the record does not say why".into()),
                 },
                 _ => ShardOutcome::Failed(code),
             };
+            let mut job = self.jobs.remove(id).unwrap();
+            self.raise_prior(&mut job, &result);
+            self.jobs.insert(id.clone(), job);
             self.on_shard_result(&request, shard, result)?;
         }
         Ok(())

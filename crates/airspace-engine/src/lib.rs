@@ -1,10 +1,16 @@
 #![deny(unsafe_code)]
 
+#[cfg(test)]
+extern crate self as airspace_engine;
+
 mod control;
 mod enforce;
 mod engine;
 mod exec;
+mod inputs;
 mod legacy;
+mod maintenance;
+mod prune;
 mod reconcile;
 mod requests;
 mod sampler;
@@ -19,11 +25,18 @@ use airspace_decl::GoLister;
 use airspace_host::{Cgroups, Clock, HostProbe, PortProbe, Spawner};
 use airspace_model::{IdSource, MachineConfig, RequestId};
 use airspace_proto::Outcome;
-use jiff::tz::TimeZone;
+use jiff::{Timestamp, tz::TimeZone};
 
+pub use airspace_store::ledger::CallerInfo;
 pub use control::HistorySource;
 pub use engine::Engine;
-pub use requests::GateLint;
+pub use exec::relay::FollowFiles;
+pub use inputs::{
+    HookCommands, InputError, InputStore, LaunchInputs, ProvePlan, ReproEnv, ServiceStore,
+    ShardTemplate, slots_needed,
+};
+pub use maintenance::{Block, BlockState, MaintenanceMark, block_state, read_mark, write_mark};
+pub use requests::{Follower, GateLint};
 
 pub type Stdio = [OwnedFd; 3];
 
@@ -66,8 +79,24 @@ pub enum EngineError {
     TooLate(Outcome),
     UnknownProfile(String),
     BadRequest(String),
+    /// The file store has no room for another request's launch inputs.
+    InputsFull,
     DeclInvalid(String),
     Forbidden,
+    /// Nothing was accepted; the maintenance block ends then at the latest.
+    Maintenance {
+        until: Timestamp,
+    },
+    /// Another owner holds the maintenance block; without a name, its file cannot be read.
+    BlockedBy {
+        owner: Option<String>,
+        until: Timestamp,
+    },
+    /// A local engine met a state folder that a daemon has claimed.
+    DaemonOwned {
+        state_dir: PathBuf,
+        unit: Option<String>,
+    },
     Internal(String),
 }
 
@@ -81,8 +110,11 @@ impl EngineError {
             Self::TooLate(_) => "too_late",
             Self::UnknownProfile(_) => "unknown_profile",
             Self::BadRequest(_) => "bad_request",
+            Self::InputsFull => "inputs_full",
             Self::DeclInvalid(_) => "decl_invalid",
-            Self::Forbidden => "forbidden",
+            Self::Forbidden | Self::BlockedBy { .. } => "forbidden",
+            Self::Maintenance { .. } => "maintenance",
+            Self::DaemonOwned { .. } => "daemon_owned",
             Self::Internal(_) => "internal",
         }
     }
@@ -107,6 +139,33 @@ impl fmt::Display for EngineError {
             }
             Self::UnknownProfile(name) => write!(f, "unknown profile {name:?}"),
             Self::Forbidden => f.write_str("request is forbidden for remote callers"),
+            Self::Maintenance { until } => write!(
+                f,
+                "airspace is being upgraded and accepts no new work until {until:.0} at the latest"
+            ),
+            Self::BlockedBy { owner, until } => {
+                match owner {
+                    Some(owner) => write!(f, "the maintenance block belongs to {owner}")?,
+                    None => f.write_str(
+                        "maintenance.json cannot be read, so the owner of the block is unknown",
+                    )?,
+                }
+                write!(f, "; it ends at {until:.0}")
+            }
+            Self::InputsFull => f.write_str(
+                "airspace cannot keep more queued work safe; try again when some has finished",
+            ),
+            Self::DaemonOwned { state_dir, unit } => {
+                write!(
+                    f,
+                    "the airspace daemon owns {} and is not answering; ",
+                    state_dir.display()
+                )?;
+                match unit {
+                    Some(unit) => write!(f, "start it with: systemctl --user start {unit}"),
+                    None => f.write_str("start airspaced"),
+                }
+            }
             Self::BadRequest(message) | Self::DeclInvalid(message) | Self::Internal(message) => {
                 f.write_str(message)
             }

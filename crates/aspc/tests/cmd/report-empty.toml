@@ -2,6 +2,7 @@ bin.name = "aspc"
 args = ["report"]
 status.code = 0
 stdout = """
+state  [..]/aspc-cli-cmd/state
 gates  0 · 0s with airspace · 0s one at a time
 hourly use (UTC)
 ...

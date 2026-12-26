@@ -1,0 +1,12 @@
+[Unit]
+Description=airspace job group (stopping this does not stop jobs)
+RefuseManualStop=yes
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/sleep infinity
+Delegate=yes
+DelegateSubgroup=holder
+KillMode=process
+OOMPolicy=continue
+Restart=no

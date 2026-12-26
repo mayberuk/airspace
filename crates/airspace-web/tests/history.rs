@@ -676,29 +676,73 @@ fn an_enforcing_reading_renders_no_enforce_control() {
     assert!(text(&html).starts_with("Memory limits enforcing · 7/7 days"));
     assert!(!html.contains("<button"));
     assert!(!html.contains("data-op"));
-    assert!(text(&html).contains("did"));
+    assert!(!text(&html).contains("would have"));
+}
+
+fn memory_rows(html: &str) -> Vec<String> {
+    html.split("<li>")
+        .skip(1)
+        .map(|item| text(item.split_once("</li>").unwrap().0))
+        .collect()
 }
 
 #[test]
 fn memory_lists_paused_and_waited_starts_and_each_stop_in_the_zone() {
     let html = region(&render(doc()), "memory");
-    let items: Vec<_> = html
-        .split("<li>")
-        .skip(1)
-        .map(|item| text(item.split_once("</li>").unwrap().0))
-        .collect();
     assert_eq!(
-        items,
+        memory_rows(&html),
         [
             "3 paused starts",
             "5 waited starts",
             "1 stopped rucode e2e · 6.1 GiB · Tue 14:02"
         ]
     );
-    assert!(text(&html).contains("would have"));
+    assert!(!text(&html).contains("would have"));
 
     let shifted = region(&render_in(doc(), TimeZone::fixed(tz::offset(14))), "memory");
     assert!(text(&shifted).contains("stopped rucode e2e · 6.1 GiB · Wed 04:02"));
+}
+
+#[test]
+fn shadow_decisions_read_as_what_would_have_happened() {
+    for (paused, waited, stopped, rows) in [
+        (
+            2,
+            3,
+            3,
+            &[
+                "would have paused starts 2 times (shadow)",
+                "would have made 3 jobs wait (shadow)",
+                "would have stopped 3 jobs (shadow)",
+            ][..],
+        ),
+        (
+            1,
+            1,
+            1,
+            &[
+                "would have paused starts 1 time (shadow)",
+                "would have made 1 job wait (shadow)",
+                "would have stopped 1 job (shadow)",
+            ],
+        ),
+        (0, 0, 0, &[]),
+    ] {
+        let html = region(
+            &render(edited(|doc| {
+                doc.memory.paused_starts = 0;
+                doc.memory.waited_starts = 0;
+                doc.memory.stops.clear();
+                doc.memory.shadow_paused_starts = Some(paused);
+                doc.memory.shadow_waited_starts = Some(waited);
+                doc.memory.shadow_stops = Some(stopped);
+            })),
+            "memory",
+        );
+        let mut expected = vec!["0 paused starts", "0 waited starts"];
+        expected.extend_from_slice(rows);
+        assert_eq!(memory_rows(&html), expected);
+    }
 }
 
 #[test]

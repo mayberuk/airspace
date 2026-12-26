@@ -473,7 +473,6 @@ fn memory(memory: &HistoryMemory, ctx: &Ctx) -> Region {
         };
         let _ = write!(cells, "<i{on}></i>");
     }
-    let would = if enforcing { "did" } else { "would have" };
     let mut list = format!(
         "<li><b>{}</b>paused starts</li><li><b>{}</b>waited starts</li>",
         memory.paused_starts, memory.waited_starts,
@@ -481,13 +480,33 @@ fn memory(memory: &HistoryMemory, ctx: &Ctx) -> Region {
     for stop in &memory.stops {
         let _ = write!(list, "<li><b>1</b>{}</li>", stop_line(stop, ctx));
     }
+    for line in shadow_decisions(memory) {
+        let _ = write!(list, "<li>{line}</li>");
+    }
     region(
         "memory",
         format!(
-            r#"<section class="mem" data-region="memory"><div class="mem-head"><h2>Memory limits <span class="n">{mode} · {ratio} days</span></h2><span class="enf">{control}</span></div><div class="days" role="img" aria-label="{} of {} days recorded">{cells}</div><p class="fine">{would}</p><ul class="mlist">{list}</ul></section>"#,
+            r#"<section class="mem" data-region="memory"><div class="mem-head"><h2>Memory limits <span class="n">{mode} · {ratio} days</span></h2><span class="enf">{control}</span></div><div class="days" role="img" aria-label="{} of {} days recorded">{cells}</div><ul class="mlist">{list}</ul></section>"#,
             memory.days_recorded, memory.days_required,
         ),
     )
+}
+
+fn shadow_decisions(memory: &HistoryMemory) -> impl Iterator<Item = String> {
+    let line = |count: Option<u64>, what: &str, noun: &str, tail: &str| {
+        let count = count.filter(|&count| count > 0)?;
+        let plural = if count == 1 { "" } else { "s" };
+        Some(format!(
+            "would have {what} {count} {noun}{plural}{tail} (shadow)"
+        ))
+    };
+    [
+        line(memory.shadow_paused_starts, "paused starts", "time", ""),
+        line(memory.shadow_waited_starts, "made", "job", " wait"),
+        line(memory.shadow_stops, "stopped", "job", ""),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 fn stop_line(stop: &MemoryStop, ctx: &Ctx) -> Html {

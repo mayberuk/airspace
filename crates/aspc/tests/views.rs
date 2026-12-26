@@ -88,6 +88,15 @@ impl Peer {
         write_line(&mut self.stream, &message).unwrap();
     }
 
+    fn hello(&mut self, server: Option<Value>) {
+        let mut hello = json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,
+            "submission_fingerprints":true,"server_version":env!("CARGO_PKG_VERSION"),"pid":1});
+        if let Some(server) = server {
+            hello["server"] = server;
+        }
+        self.send(hello);
+    }
+
     fn request(&mut self) {
         self.send(
             json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"submission_fingerprints":true,
@@ -568,7 +577,7 @@ fn history_fixture(fixture: &Fixture) -> (Timestamp, Timestamp, PathBuf) {
     write_rows(
         &fixture.path("state/utilisation.jsonl"),
         &[
-            json!({"ts":ts,"threads":4,"busy_avg":2.0}),
+            json!({"ts":ts,"threads":4,"busy_avg":2.0,"idle_waiting_ms":1_800_000,"idle_waiting_thread_ms":5_400_000}),
             json!({"ts":old,"threads":4,"busy_avg":4.0}),
         ],
     );
@@ -579,6 +588,8 @@ fn history_fixture(fixture: &Fixture) -> (Timestamp, Timestamp, PathBuf) {
     write_rows(
         &fixture.path("state/decisions.jsonl"),
         &[
+            json!({"ts":ts,"would":"stop","enforced":false,"job":"j-8"}),
+            json!({"ts":ts,"would":"stop","enforced":false,"job":"j-8"}),
             json!({"ts":ts,"would":"pause","enforced":true}),
             json!({"ts":ts,"would":"wait","enforced":true}),
             json!({"ts":ts,"would":"stop","enforced":true,"job":"j-7","repo":repo,"step":"test","bytes":2_147_483_648_u64}),
@@ -597,22 +608,29 @@ fn report_uses_the_requested_window_and_all_history_sections_without_a_daemon() 
     let wants = format!(
         concat!(
             "gates  1 · 2s with airspace · 1s one at a time\n",
-            "hourly use (UTC)\nheld windows  1\n  build  2 thr  {} → {}\n",
+            "hourly use (UTC)\n",
+            "idle while waiting  0.50 h · 1.50 thread-hours · data for 1 hour of 7 days\n",
+            "  {}  0.50 h · 1.50 thread-hours\n",
+            "held windows  1\n  build  2 thr  {} → {}\n",
             "waiting per day (UTC)\n  {}  5s · hold 5s\n",
             "slowest units\n  project  test  alpha  1s median · 1 runs\n",
             "memory model  enforce · 1/7 days recorded · 1 paused · 1 waited · 1 stopped\n",
-            "  {}  j-7  project  test  2.0G\n"
+            "  {}  j-7  project  test  2.0G\n",
+            "  would have stopped 1 job (shadow)\n"
         ),
-        ts, finish, day, ts
+        hour, ts, finish, day, ts
     );
+    let state = format!("state  {}", fixture.path("state").display());
     let listener = fixture.listen();
-    listener.set_nonblocking(true).unwrap();
     for online in [true, false] {
+        // A daemon that predates the `server` object leaves the client to its own rule.
+        let daemon = online.then(|| answer_hello(&listener, None));
         let output = fixture.output(&["report", "--days", "7"]);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert_eq!(output.stderr, b"");
         let text = String::from_utf8(output.stdout).unwrap();
         let mut lines = text.lines();
+        assert_eq!(lines.next(), Some(state.as_str()));
         let without_days = lines.by_ref().take(2).collect::<Vec<_>>().join("\n");
         let (calendar, rest): (Vec<_>, Vec<_>) = lines.partition(|line| {
             line.chars()
@@ -626,11 +644,8 @@ fn report_uses_the_requested_window_and_all_history_sections_without_a_daemon() 
             calendar.contains(&format!("  {day}  {}", cells.iter().collect::<String>()).as_str())
         );
         assert_eq!(format!("{without_days}\n{}\n", rest.join("\n")), wants);
-        if online {
-            assert_eq!(
-                listener.accept().unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock
-            );
+        if let Some(daemon) = daemon {
+            daemon.join().unwrap();
             fs::remove_file(fixture.path("aspc.sock")).unwrap();
         }
     }
@@ -660,11 +675,13 @@ fn report_uses_the_requested_window_and_all_history_sections_without_a_daemon() 
     assert_eq!(
         doc,
         json!({"type":"history","days":7,"gates":{"count":1,"wall_ms":2000,"one_at_a_time_ms":1000},
-        "hourly":[{"hour":hour,"threads":4,"busy_avg":2.0,"held_avg":2.0 / 60.0}],
+        "hourly":[{"hour":hour,"threads":4,"busy_avg":2.0,"held_avg":2.0 / 60.0,
+            "idle_waiting_ms":1_800_000,"idle_waiting_thread_ms":5_400_000}],
         "held_windows":[{"purpose":"build","threads":2,"from":ts,"to":finish}],
         "waiting_per_day":[{"day":day,"waited_ms":5000,"by_reason":{"hold":5000}}],
         "slowest_units":[{"repo":repo,"step":"test","unit":"alpha","median_ms":1000,"runs":1}],
         "memory":{"mode":"enforce","days_recorded":1,"days_required":7,"paused_starts":1,"waited_starts":1,
+            "shadow_paused_starts":0,"shadow_waited_starts":0,"shadow_stops":1,
             "stops":[{"ts":ts,"repo":repo,"step":"test","job":"j-7","bytes":2_147_483_648_u64}]}})
     );
     let output = fixture.output(&["report", "--days", "0", "--json"]);
@@ -675,8 +692,97 @@ fn report_uses_the_requested_window_and_all_history_sections_without_a_daemon() 
         json!({"type":"history","from":doc["to"],"to":doc["to"],"days":0,
         "gates":{"count":0,"wall_ms":0,"one_at_a_time_ms":0},
         "hourly":[],"held_windows":[],"waiting_per_day":[],"slowest_units":[],
-        "memory":{"mode":"shadow","days_recorded":0,"days_required":7,"paused_starts":0,"waited_starts":0,"stops":[]}})
+        "memory":{"mode":"shadow","days_recorded":0,"days_required":7,"paused_starts":0,"waited_starts":0,"stops":[],
+            "shadow_paused_starts":0,"shadow_waited_starts":0,"shadow_stops":0}})
     );
+    let output = fixture.output(&["report", "--days", "0"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("\nidle while waiting  no samples\nheld windows  0\n"),
+        "{text}"
+    );
+}
+
+/// Serves one connection that ends after `hello`.
+fn answer_hello(listener: &UnixListener, server: Option<Value>) -> std::thread::JoinHandle<()> {
+    let listener = listener.try_clone().unwrap();
+    std::thread::spawn(move || Peer::accept(&listener).hello(server))
+}
+
+#[test]
+fn report_reads_the_folder_the_daemon_names() {
+    let fixture = Fixture::new();
+    history_fixture(&fixture);
+    let theirs = fixture.path("daemon-state");
+    fs::rename(fixture.path("state"), &theirs).unwrap();
+    let listener = fixture.listen();
+
+    let daemon = answer_hello(&listener, Some(json!({"state_dir": theirs})));
+    let output = fixture.output(&["report"]);
+    daemon.join().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stderr, b"");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        text.lines().take(2).collect::<Vec<_>>(),
+        [
+            format!("state  {}", theirs.display()).as_str(),
+            "gates  1 · 2s with airspace · 1s one at a time"
+        ]
+    );
+
+    let daemon = answer_hello(&listener, Some(json!({"state_dir": theirs})));
+    let output = fixture.output(&["report", "--json"]);
+    daemon.join().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["gates"]["count"], 1);
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!("aspc: reporting on {}\n", theirs.display())
+    );
+}
+
+#[test]
+fn report_refuses_a_daemons_folder_it_cannot_read() {
+    let fixture = Fixture::new();
+    let listener = fixture.listen();
+    fs::write(fixture.path("a-file"), "").unwrap();
+    for name in ["missing", "a-file"] {
+        let theirs = fixture.path(name);
+        let daemon = answer_hello(&listener, Some(json!({"state_dir": theirs})));
+        let output = fixture.output(&["report"]);
+        daemon.join().unwrap();
+        assert_eq!(output.status.code(), Some(70), "{output:?}");
+        assert_eq!(output.stdout, b"");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("history {}: ", theirs.display())),
+            "{stderr}"
+        );
+        assert!(stderr.ends_with("ERROR_CODE=internal\n"), "{stderr}");
+    }
+}
+
+#[test]
+fn report_uses_its_own_rule_when_the_daemon_speaks_another_protocol() {
+    let fixture = Fixture::new();
+    let listener = fixture.listen();
+    let daemon = std::thread::spawn(move || {
+        Peer::accept(&listener)
+            .send(json!({"type":"error","code":"version_skew","message":"too new"}));
+    });
+    let output = fixture.output(&["report"]);
+    daemon.join().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        text.lines().next(),
+        Some(format!("state  {}", fixture.path("state").display()).as_str())
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("too new"), "{stderr}");
 }
 
 #[test]
@@ -708,7 +814,8 @@ fn report_json_accepts_the_largest_day_count() {
         json!({"type":"history","from":Timestamp::MIN,"to":doc["to"],"days":4_294_967_295_u32,
         "gates":{"count":0,"wall_ms":0,"one_at_a_time_ms":0},
         "hourly":[],"held_windows":[],"waiting_per_day":[],"slowest_units":[],
-        "memory":{"mode":"shadow","days_recorded":0,"days_required":7,"paused_starts":0,"waited_starts":0,"stops":[]}})
+        "memory":{"mode":"shadow","days_recorded":0,"days_required":7,"paused_starts":0,"waited_starts":0,"stops":[],
+            "shadow_paused_starts":0,"shadow_waited_starts":0,"shadow_stops":0}})
     );
 }
 
@@ -813,4 +920,213 @@ fn busy_local_engine_rechecks_the_daemon_socket() {
     let doc: Value = serde_json::from_reader(child.0.stdout.take().unwrap()).unwrap();
     assert_eq!(doc, status());
     assert!(child.0.wait().unwrap().success());
+
+    let fixture = Fixture::new();
+    let state = fixture.path("state");
+    let _lock = airspace_store::lock_state_dir(&state).unwrap();
+    let mut child = Process(
+        fixture
+            .command(&["status", "--json"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut errors = BufReader::new(child.0.stderr.take().unwrap());
+    let mut wait = String::new();
+    std::io::BufRead::read_line(&mut errors, &mut wait).unwrap();
+    assert!(wait.contains("engine_busy"));
+    fs::write(
+        state.join("daemon.json"),
+        r#"{"pid":1,"boot_id":"b","starttime":2,"version":"0","unit":null}"#,
+    )
+    .unwrap();
+    let started = Instant::now();
+    let exit = loop {
+        if let Some(exit) = child.0.try_wait().unwrap() {
+            break exit;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "still waiting");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut refusal = String::new();
+    errors.read_to_string(&mut refusal).unwrap();
+    assert_eq!(exit.code(), Some(69), "{refusal}");
+    assert_eq!(
+        refusal,
+        format!(
+            "aspc: the airspace daemon owns {} and is not answering; start airspaced\nERROR_CODE=daemon_owned\n",
+            state.display()
+        )
+    );
+}
+
+fn printed_json(output: &Output) -> Value {
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn why_prints_the_cause_first_and_the_log_path_last() {
+    let why = json!({"type":"why","id":"g-1","waits":[],"finish":{
+        "outcome":"failed","cause":"1 of 3 shards failed","exit_code":1,"signal":null,"log":null,
+        "run_dir":"/runs/g-1","run_dir_gone":true,"started_at":null,"ended_at":null,
+        "shards":[{"step":"unit","shard":2,"outcome":"failed","cause":"killed by SIGKILL",
+            "exit_code":null,"signal":9,"log":"/logs/2","run_dir":"/runs/g-1",
+            "started_at":null,"ended_at":null}],"more_shards":4}});
+    let run = json!({"type":"why","id":"r-1","waits":[],"finish":{
+        "outcome":"failed","cause":"the command exited with code 3","exit_code":3,"signal":null,
+        "log":"/runs/r-1/log","run_dir":"/runs/r-1","started_at":null,"ended_at":null}});
+    for (id, reply, cause, parts, last) in [
+        (
+            "g-1",
+            why,
+            "1 of 3 shards failed",
+            &[
+                "exit 1",
+                "run /runs/g-1 (gone)",
+                "shard unit 2: killed by SIGKILL",
+                "signal 9",
+                "log /logs/2",
+                "4 more failed shards",
+            ][..],
+            None,
+        ),
+        (
+            "r-1",
+            run,
+            "the command exited with code 3",
+            &["exit 3", "run /runs/r-1\n"][..],
+            Some("log /runs/r-1/log"),
+        ),
+    ] {
+        let output = scripted(&["why", id], |mut peer| {
+            peer.hello(None);
+            peer.expect(&json!({"type":"why","id":id}));
+            peer.send(reply);
+        });
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let shown = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(shown.lines().next(), Some(cause), "{shown}");
+        for part in parts {
+            assert!(shown.contains(part), "{part:?}: {shown}");
+        }
+        if let Some(last) = last {
+            assert_eq!(shown.lines().next_back(), Some(last), "{shown}");
+        }
+    }
+}
+
+#[test]
+fn a_daemon_with_status_pages_is_asked_for_the_short_or_the_full_form() {
+    let pages = || Some(json!({"status_pages":true}));
+    let short = json!({"type":"status_page","limit":20});
+    for (args, request) in [
+        (&["status", "--json"][..], short),
+        (
+            &["status", "--json", "--full"][..],
+            json!({"type":"status"}),
+        ),
+        (&["status", "--full"][..], json!({"type":"status"})),
+        (&["status", "--line"][..], json!({"type":"status"})),
+        (&["top", "--once"][..], json!({"type":"status"})),
+        (&["status"][..], json!({"type":"status"})),
+    ] {
+        let output = scripted(args, |mut peer| {
+            peer.hello(pages());
+            peer.expect(&request);
+            peer.send(status_with_work());
+        });
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        if args.contains(&"--json") {
+            assert_eq!(printed_json(&output), status_with_work(), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn a_section_is_printed_as_one_document_from_every_page() {
+    let fixture = Fixture::new();
+    let listener = fixture.listen();
+    let rows: Vec<Value> = (1..=3).map(|n| json!({"job":format!("j-{n}")})).collect();
+    let output = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for (after, page, next) in [
+                (None, &rows[..2], Some("j-2")),
+                (Some("j-2"), &rows[2..], None),
+            ] {
+                let mut peer = Peer::accept(&listener);
+                peer.hello(Some(json!({"status_pages":true})));
+                let mut request = json!({"type":"status_page","section":"queued","limit":200});
+                if let Some(after) = after {
+                    request["after"] = json!(after);
+                }
+                peer.expect(&request);
+                peer.send(json!({"type":"status_page","section":"queued","rows":page,"next":next}));
+            }
+        });
+        fixture.output(&["status", "--section", "queued"])
+    });
+    assert_eq!(
+        printed_json(&output),
+        json!({"type":"status_page","section":"queued","rows":rows,"next":null})
+    );
+}
+
+#[test]
+fn a_daemon_without_status_pages_has_its_full_answer_printed() {
+    for args in [
+        &["status", "--json"][..],
+        &["status", "--section", "gates"][..],
+    ] {
+        let output = scripted(args, |mut peer| {
+            peer.request();
+            peer.send(status_with_work());
+        });
+        assert_eq!(printed_json(&output), status_with_work(), "{args:?}");
+    }
+}
+
+#[test]
+fn the_status_forms_exclude_one_another() {
+    let fixture = Fixture::new();
+    for args in [
+        &["status", "--full", "--line"][..],
+        &["status", "--full", "--section", "gates"][..],
+        &["status", "--section", "gates", "--line"][..],
+        &["status", "--section", "holds"][..],
+    ] {
+        let output = fixture.output(args);
+        assert_eq!(output.status.code(), Some(64), "{args:?}: {output:?}");
+        assert_eq!(output.stdout, b"", "{args:?}");
+    }
+}
+
+#[test]
+fn doctor_notes_queued_work_that_will_not_survive_a_restart_without_failing() {
+    for (detail, note) in [
+        (
+            "no: the service has no file descriptor store",
+            vec![
+                "queued work will not survive a restart: the service has no file descriptor store",
+            ],
+        ),
+        ("yes", vec![]),
+    ] {
+        let output = scripted(&["doctor"], |mut peer| {
+            peer.hello(None);
+            peer.expect(&json!({"type":"doctor"}));
+            peer.send(json!({"type":"doctor","checks":[
+                {"name":"queued_survives_restart","ok":true,"detail":detail}
+            ]}));
+        });
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let notes: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("queued work"))
+            .collect();
+        assert_eq!(notes, note, "{text}");
+    }
 }

@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -8,11 +10,17 @@ use airspace_model::{HostFacts, HostSnapshot, JobId, MemoryMode, RequestId, Wait
 use airspace_proto::{PendingProposal, WaitRecord};
 use airspace_provision::Pools;
 use airspace_sched::{Controls, RunningJob, Scheduler};
-use airspace_store::{AppendLog, Estimates, Ledger, LedgerRecord, StateDirLock, lock_state_dir};
+use airspace_store::{
+    AppendLog, DaemonOwner, Estimates, Ledger, LedgerRecord, StateDirLock, StoreError,
+    lock_state_dir, read_owner, write_owner,
+};
 use jiff::{SignedDuration, Timestamp};
 
 use crate::enforce::Enforcement;
-use crate::exec::{HookProcess, Job, Running, StopReason};
+use crate::exec::{HookProcess, Job, RecordedExits, Running, StopReason, stated_limit_size};
+use crate::inputs::{InputStore, Keeping};
+use crate::maintenance::UPGRADING;
+use crate::prune::{Pruning, mark_pruned};
 use crate::reconcile::{WAIT_LOG, load_waits};
 use crate::requests::RequestState;
 use crate::sampler::Sampler;
@@ -52,6 +60,13 @@ pub struct Engine {
     pub(crate) used_jobs: BTreeSet<JobId>,
     pub(crate) reconciling_until: u64,
     pub(crate) replaying: bool,
+    /// Set while a restart settles work: what becomes ready then may have been ready for a while.
+    pub(crate) recovering: bool,
+    pub(crate) last_client: u64,
+    pub(crate) keeping: Keeping,
+    /// What was last logged about `maintenance.json`, so that no tick repeats it.
+    pub(crate) maintenance_notice: Option<String>,
+    pub(crate) pruning: Pruning,
     _lock: StateDirLock,
 }
 
@@ -95,6 +110,51 @@ pub(crate) fn scheduler_config(
     config
 }
 
+fn refuse_claimed(state_dir: &Path) -> Result<(), EngineError> {
+    let unit = match read_owner(state_dir) {
+        Ok(None) => return Ok(()),
+        Ok(Some(owner)) => owner.unit,
+        // The file is the claim, so one this build cannot parse still counts.
+        Err(StoreError::Json(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    Err(EngineError::DaemonOwned {
+        state_dir: state_dir.to_path_buf(),
+        unit,
+    })
+}
+
+fn claim(deps: &EngineDeps) -> Result<(), EngineError> {
+    let pid = std::process::id();
+    let boot_id = deps.host.boot_id()?;
+    let starttime = deps
+        .host
+        .start_token(pid)?
+        .map_or(0, |token| token.starttime);
+    let owner = daemon_owner(pid, boot_id, starttime, Path::new("/proc/self/cgroup"));
+    write_owner(&deps.state_dir, &owner)?;
+    Ok(())
+}
+
+fn daemon_owner(pid: u32, boot_id: String, starttime: u64, cgroup_file: &Path) -> DaemonOwner {
+    DaemonOwner {
+        pid,
+        boot_id,
+        starttime,
+        version: env!("CARGO_PKG_VERSION").into(),
+        unit: std::fs::read_to_string(cgroup_file)
+            .ok()
+            .and_then(|cgroup| service_unit(&cgroup)),
+    }
+}
+
+fn service_unit(cgroup: &str) -> Option<String> {
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    path.rsplit('/')
+        .find(|part| part.ends_with(".service"))
+        .map(str::to_owned)
+}
+
 pub(crate) fn add_ms(ts: Timestamp, ms: u64) -> Option<Timestamp> {
     ts.checked_add(SignedDuration::from_millis(i64::try_from(ms).ok()?))
         .ok()
@@ -102,9 +162,34 @@ pub(crate) fn add_ms(ts: Timestamp, ms: u64) -> Option<Timestamp> {
 
 impl Engine {
     pub fn open(deps: EngineDeps) -> Result<Self, EngineError> {
+        Self::open_keeping(deps, None)
+    }
+
+    /// Like [`Self::open`], but holds what queued work needs to launch in `inputs`, too.
+    pub fn open_with_inputs(
+        deps: EngineDeps,
+        inputs: Arc<dyn InputStore>,
+    ) -> Result<Self, EngineError> {
+        Self::open_keeping(deps, Some(inputs))
+    }
+
+    fn open_keeping(
+        mut deps: EngineDeps,
+        inputs: Option<Arc<dyn InputStore>>,
+    ) -> Result<Self, EngineError> {
+        deps.spawner = Arc::new(RecordedExits(deps.spawner));
+        if deps.in_process {
+            refuse_claimed(&deps.state_dir)?;
+        }
         let lock = lock_state_dir(&deps.state_dir)?;
+        if deps.in_process {
+            // A daemon may have claimed the folder and exited since the check above.
+            refuse_claimed(&deps.state_dir)?;
+        } else {
+            claim(&deps)?;
+        }
         let unreadable_runs = crate::legacy::clean_run_artifacts(&deps.state_dir);
-        let (ledger, records) = Ledger::open(&deps.state_dir)?;
+        let (ledger, mut records) = Ledger::open(&deps.state_dir)?;
         let facts = deps.host.facts()?;
         let boot_id = deps.host.boot_id()?;
         let time = Time::read(&deps);
@@ -117,6 +202,7 @@ impl Engine {
         let mut waits = BTreeMap::new();
         // The append writer truncates an incomplete final row on open.
         let corrupt_wait_lines = load_waits(&deps.state_dir, &mut waits)?;
+        let keeping = Keeping::new(inputs, deps.in_process);
         let mut engine = Self {
             waits_log: AppendLog::open(&deps.state_dir, WAIT_LOG, rotate)?,
             decisions_log: AppendLog::open(&deps.state_dir, "decisions.jsonl", rotate)?,
@@ -154,10 +240,18 @@ impl Engine {
             used_jobs: BTreeSet::new(),
             reconciling_until: 0,
             replaying: false,
+            recovering: false,
+            last_client: 0,
+            keeping,
+            maintenance_notice: None,
+            pruning: Pruning::default(),
             _lock: lock,
         };
+        let pruned = mark_pruned(&engine.deps.state_dir, &mut records);
         engine.reconcile(records, &unreadable_runs)?;
+        engine.settle_pruned(&pruned);
         engine.quarantine_legacy_hooks();
+        engine.reclaim_inputs();
         engine.expire_controls()?;
         engine.recheck_enforcement();
         engine.append(LedgerRecord::DaemonStarted {
@@ -178,8 +272,10 @@ impl Engine {
         self.expire_controls()?;
         self.poll_jobs()?;
         self.poll_relays()?;
-        self.poll_hooks()?;
-        self.collect_retired_leaves()?;
+        self.note_setups();
+        let stopped = self.starts_stopped();
+        self.poll_hooks(stopped)?;
+        self.collect_retired_leaves();
         self.dispose_orphans()?;
         self.expire_requests()?;
         self.recheck_enforcement();
@@ -191,8 +287,11 @@ impl Engine {
             self.record_decision(&decision)?;
         }
         self.maybe_stop()?;
-        self.admit()?;
-        self.record_utilisation()
+        self.admit(stopped)?;
+        self.record_utilisation()?;
+        self.release_inputs();
+        self.prune_runs();
+        Ok(())
     }
 
     pub fn run_loop(&mut self, stop: &AtomicBool) -> Result<(), EngineError> {
@@ -283,13 +382,18 @@ impl Engine {
         Ok(())
     }
 
-    fn admit(&mut self) -> Result<(), EngineError> {
+    fn admit(&mut self, stopped: bool) -> Result<(), EngineError> {
         let reconciling = self.time.ms < self.reconciling_until
             && (!self.recovered_setups.is_empty()
                 || self
                     .jobs
                     .values()
                     .any(|job| job.running.as_ref().is_some_and(|running| running.adopted)));
+        let held = if stopped {
+            Some((WaitReason::Hold, UPGRADING))
+        } else {
+            reconciling.then_some((WaitReason::Reconciling, "waiting for restarted jobs"))
+        };
         let mut deferred = BTreeMap::new();
         let mut positions = BTreeMap::new();
         let waits = loop {
@@ -318,34 +422,42 @@ impl Engine {
             let mut rejected = false;
             for candidate in plan.candidates {
                 let id = candidate.job.clone();
-                if let Some(wait) = self.candidate_wait(candidate, reconciling)? {
+                // A start that could not be recorded ends its whole request.
+                if !self.jobs.contains_key(&id) {
+                    continue;
+                }
+                if let Some(wait) = self.candidate_wait(candidate, held.as_ref())? {
                     self.scheduler.remove(&id);
                     deferred.insert(id, wait);
                     rejected = true;
                 }
             }
-            if !rejected || reconciling || plan.waits.is_empty() {
+            if !rejected || held.is_some() || plan.waits.is_empty() {
                 break plan.waits;
             }
         };
 
         let mut remaining = Vec::with_capacity(deferred.len() + waits.len());
         for wait in waits {
-            let (reason, need) = if reconciling {
-                (WaitReason::Reconciling, None)
-            } else {
-                (wait.reason, Some(wait.need))
+            let (reason, detail, need) = match &held {
+                Some((reason, detail)) => {
+                    (reason.clone(), stopped.then(|| String::from(*detail)), None)
+                }
+                None => (wait.reason, None, Some(wait.need)),
             };
-            remaining.push((wait.job, reason, None, need));
+            remaining.push((wait.job, reason, detail, need));
         }
         for (id, (reason, detail)) in deferred {
-            let job = &self.jobs[&id];
+            let Some(job) = self.jobs.get(&id) else {
+                continue;
+            };
             if job.ready_at.is_none() {
                 self.scheduler
                     .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
             }
             remaining.push((id, reason, Some(detail), None));
         }
+        remaining.retain(|(id, ..)| self.jobs.contains_key(id));
         remaining.sort_by_key(|(id, ..)| positions.get(id).copied());
         let depth = count(remaining.len());
         for (index, (id, reason, detail, need)) in remaining.into_iter().enumerate() {
@@ -358,15 +470,24 @@ impl Engine {
     fn candidate_wait(
         &mut self,
         candidate: airspace_sched::Candidate,
-        reconciling: bool,
+        held: Option<&(WaitReason, &str)>,
     ) -> Result<Option<(WaitReason, String)>, EngineError> {
-        if reconciling {
-            return Ok(Some((
-                WaitReason::Reconciling,
-                "waiting for restarted jobs".into(),
-            )));
+        if let Some((reason, detail)) = held {
+            return Ok(Some((reason.clone(), String::from(*detail))));
         }
         let id = &candidate.job;
+        if let Some(wait) = self.launch_wait(id) {
+            return Ok(Some(wait));
+        }
+        // Before the memory assessment, which would log a decision at every tick of the wait.
+        if stated_limit_size(&self.jobs[id].spec).is_some()
+            && let Some(cause) = self.no_limit_cause()
+        {
+            return Ok(Some((
+                WaitReason::Memory,
+                format!("no limit can be set for its --mem: {cause}"),
+            )));
+        }
         let estimate = self.job_estimate(&self.jobs[id]);
         let assessment = self.memory.assess(
             id,
@@ -383,5 +504,39 @@ impl Engine {
             return Ok(Some((reason, detail)));
         }
         self.admit_candidate(candidate, estimate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{daemon_owner, service_unit};
+
+    #[test]
+    fn the_daemon_record_names_the_unit_in_its_cgroup_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cgroup = dir.path().join("cgroup");
+        std::fs::write(&cgroup, "0::/app.slice/airspace-x.service\n").unwrap();
+
+        let owner = daemon_owner(1, "boot".into(), 2, &cgroup);
+
+        assert_eq!(owner.unit.as_deref(), Some("airspace-x.service"));
+    }
+
+    #[test]
+    fn the_unit_is_the_last_service_in_the_cgroup_path() {
+        for (cgroup, unit) in [
+            (
+                "0::/user.slice/user@1000.service/app.slice/airspace.service\n",
+                Some("airspace.service"),
+            ),
+            (
+                "0::/user.slice/user@1000.service/app.slice/x.service/daemon\n",
+                Some("x.service"),
+            ),
+            ("0::/user.slice/session-2.scope\n", None),
+            ("1:name=systemd:/a.service\n", None),
+        ] {
+            assert_eq!(service_unit(cgroup).as_deref(), unit, "{cgroup}");
+        }
     }
 }

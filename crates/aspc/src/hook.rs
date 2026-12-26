@@ -3,12 +3,13 @@ use std::io::{self, Read as _, Write as _};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
-use airspace_model::{CpuList, HostFacts, MachineConfig};
+use airspace_model::{CpuList, HostFacts, MachineConfig, resolve_state_dir};
 use serde_json::{Map, Value, json};
 
-use crate::local::{Paths, read_config_text};
+use crate::local::{config_path, read_config_text};
 
 const PREFIX: &str = "aspc run -- ";
+const NO_INPUT: &str = " </dev/null";
 const MAX_INPUT: u64 = 4 << 20;
 
 pub struct Route {
@@ -18,18 +19,18 @@ pub struct Route {
 
 impl Route {
     fn load(get: &impl Fn(&str) -> Option<OsString>) -> Self {
-        let paths = Paths::from_env(get);
+        // A bad state folder pointer must not cost the hook the user's routing rules.
+        let state_dir = resolve_state_dir(None, get).unwrap_or_default();
         let facts = HostFacts {
             name: String::new(),
             threads: 1,
             mem_total: 1 << 30,
             l3_cpu0: CpuList::default(),
         };
-        read_config_text(&paths.config)
+        read_config_text(&config_path(get))
             .ok()
             .and_then(|text| {
-                MachineConfig::resolve_with_state_dir(text.as_deref(), &facts, &paths.state_dir)
-                    .ok()
+                MachineConfig::resolve_with_state_dir(text.as_deref(), &facts, &state_dir).ok()
             })
             .map_or(
                 Self {
@@ -110,13 +111,18 @@ pub fn decide(input: &str, env: &impl Fn(&str) -> Option<String>, route: &Route)
 #[derive(Debug)]
 enum Token {
     Word(Word),
-    Redirect,
+    Redirect {
+        /// Whether it replaces stdin.
+        input: bool,
+    },
     Control(&'static str),
 }
 
 #[derive(Debug)]
 struct Word {
     start: usize,
+    /// Where it stops in the command. A line continuation is not in `raw`, so its length cannot tell.
+    end: usize,
     raw: String,
     value: String,
 }
@@ -133,17 +139,18 @@ fn lex(command: &str) -> Option<Vec<Token>> {
     let mut tokens = Vec::new();
     let mut chars = command.char_indices().peekable();
     let mut word: Option<Word> = None;
-    let finish = |word: &mut Option<Word>, tokens: &mut Vec<Token>| {
-        if let Some(word) = word.take() {
+    let finish = |word: &mut Option<Word>, tokens: &mut Vec<Token>, end: usize| {
+        if let Some(mut word) = word.take() {
+            word.end = end;
             tokens.push(Token::Word(word));
         }
     };
     while let Some((index, ch)) = chars.next() {
         let next = chars.peek().map(|(_, next)| *next);
         match ch {
-            ' ' | '\t' => finish(&mut word, &mut tokens),
+            ' ' | '\t' => finish(&mut word, &mut tokens, index),
             '\n' => {
-                finish(&mut word, &mut tokens);
+                finish(&mut word, &mut tokens, index);
                 tokens.push(Token::Control(";"));
             }
             '#' if word.is_none() => while chars.next_if(|(_, next)| *next != '\n').is_some() {},
@@ -176,29 +183,26 @@ fn lex(command: &str) -> Option<Vec<Token>> {
                 if next == Some('(') || (ch == '<' && next == Some('<')) {
                     return None;
                 }
-                if word
-                    .as_ref()
-                    .is_some_and(|word| word.raw.bytes().all(|byte| byte.is_ascii_digit()))
-                {
-                    word = None;
-                }
-                finish(&mut word, &mut tokens);
+                let descriptor =
+                    word.take_if(|word| word.raw.bytes().all(|byte| byte.is_ascii_digit()));
+                let input = ch == '<' && descriptor.is_none_or(|word| word.raw == "0");
+                finish(&mut word, &mut tokens, index);
                 chars.next_if(|(_, next)| matches!(next, '>' | '&' | '|'));
-                tokens.push(Token::Redirect);
+                tokens.push(Token::Redirect { input });
             }
             '&' => {
-                finish(&mut word, &mut tokens);
+                finish(&mut word, &mut tokens, index);
                 if chars.next_if(|(_, next)| *next == '&').is_some() {
                     tokens.push(Token::Control("&&"));
                 } else if chars.next_if(|(_, next)| *next == '>').is_some() {
                     chars.next_if(|(_, next)| *next == '>');
-                    tokens.push(Token::Redirect);
+                    tokens.push(Token::Redirect { input: false });
                 } else {
                     tokens.push(Token::Control("&"));
                 }
             }
             '|' => {
-                finish(&mut word, &mut tokens);
+                finish(&mut word, &mut tokens, index);
                 if chars.next_if(|(_, next)| *next == '|').is_some() {
                     tokens.push(Token::Control("||"));
                 } else {
@@ -207,7 +211,7 @@ fn lex(command: &str) -> Option<Vec<Token>> {
                 }
             }
             ';' | '(' | ')' => {
-                finish(&mut word, &mut tokens);
+                finish(&mut word, &mut tokens, index);
                 tokens.push(Token::Control(match ch {
                     ';' => ";",
                     '(' => "(",
@@ -221,7 +225,7 @@ fn lex(command: &str) -> Option<Vec<Token>> {
             }
         }
     }
-    finish(&mut word, &mut tokens);
+    finish(&mut word, &mut tokens, command.len());
     Some(tokens)
 }
 
@@ -257,6 +261,7 @@ impl Word {
     fn at(start: usize) -> Self {
         Self {
             start,
+            end: start,
             raw: String::new(),
             value: String::new(),
         }
@@ -285,32 +290,211 @@ fn rewrite(command: &str, heavy: &[String]) -> Option<String> {
             _ => {}
         }
     }
+    let commands = commands(&tokens);
+    let whole = expansions_are_whole(command);
     let mut inserts = Vec::new();
-    for segment in tokens.split(|token| matches!(token, Token::Control(_))) {
-        let mut words = Vec::new();
-        let mut skip_target = false;
-        for token in segment {
-            match token {
-                Token::Redirect => skip_target = true,
-                Token::Word(_) if skip_target => skip_target = false,
-                Token::Word(word) => words.push(word),
-                Token::Control(_) => {}
-            }
-        }
-        if let Some(index) = executable(&words)
-            && is_heavy(&words[index..], heavy)
+    for (index, part) in commands.iter().enumerate() {
+        if let Some(at) = executable(&part.words)
+            && is_heavy(&part.words[at..], heavy)
         {
-            inserts.push(words[index].start);
+            inserts.push((part.words[at].start, PREFIX));
+            // `(` right behind a word continues it, as in `tests/(unit|e2e)`.
+            let cut = command[part.end..]
+                .trim_start_matches([' ', '\t'])
+                .starts_with('(');
+            if whole && !cut && takes_loop_input(&commands, index) {
+                inserts.push((part.end, NO_INPUT));
+            }
         }
     }
     if inserts.is_empty() {
         return None;
     }
     let mut rewritten = command.to_owned();
-    for start in inserts.into_iter().rev() {
-        rewritten.insert_str(start, PREFIX);
+    for (at, text) in inserts.into_iter().rev() {
+        rewritten.insert_str(at, text);
     }
     Some(rewritten)
+}
+
+/// The lexer reads neither `${…}` nor `$'…\'…'` as a unit, so it can end a word in the middle of
+/// one. A `${…}` with nothing to split or quote before its `}` is safe.
+fn expansions_are_whole(command: &str) -> bool {
+    !(command.contains("$'") && command.contains("\\'"))
+        && command.split("${").skip(1).all(|rest| {
+            rest.find(|ch| "} \t\n|&;()<>'\"\\`".contains(ch))
+                .is_some_and(|at| rest[at..].starts_with('}'))
+        })
+}
+
+/// The words between two control operators, without redirections.
+struct Command<'a> {
+    /// The operator before it, empty for the first.
+    after: &'static str,
+    words: Vec<&'a Word>,
+    /// Behind its last word or redirection target.
+    end: usize,
+    /// Whether a redirection replaces its stdin.
+    input: bool,
+}
+
+impl Command<'_> {
+    fn is_empty(&self) -> bool {
+        self.end == 0
+    }
+
+    fn ends_in_array_name(&self) -> bool {
+        self.words
+            .last()
+            .is_some_and(|word| word.raw.ends_with('='))
+    }
+}
+
+fn commands(tokens: &[Token]) -> Vec<Command<'_>> {
+    let empty = |after| Command {
+        after,
+        words: Vec::new(),
+        end: 0,
+        input: false,
+    };
+    let mut commands = Vec::new();
+    let mut command = empty("");
+    let mut target = false;
+    for token in tokens {
+        match token {
+            Token::Control(operator) => {
+                commands.push(std::mem::replace(&mut command, empty(operator)));
+                target = false;
+            }
+            Token::Redirect { input } => {
+                command.input |= input;
+                target = true;
+            }
+            Token::Word(word) => {
+                command.end = word.end;
+                if !std::mem::take(&mut target) {
+                    command.words.push(word);
+                }
+            }
+        }
+    }
+    commands.push(command);
+    commands
+}
+
+/// A compound command or subshell.
+struct Scope {
+    closer: &'static str,
+    parent: Option<usize>,
+    /// Whether its stdin is a pipe or a redirection of its own.
+    own_input: bool,
+    /// Whether it is a loop in which `read` takes lines from the loop's stdin.
+    reads: bool,
+}
+
+impl Scope {
+    fn is_loop(&self) -> bool {
+        self.closer == "done"
+    }
+}
+
+/// Whether the command at `index` has the stdin that a loop around it takes lines from with
+/// `read`. False for any structure that is not followed here, as a redirection would then override
+/// input the command was given.
+fn takes_loop_input(commands: &[Command<'_>], index: usize) -> bool {
+    let Some((mut scopes, places)) = scopes(commands) else {
+        return false;
+    };
+    for (command, place) in commands.iter().zip(&places) {
+        if !reads_stdin(command) {
+            continue;
+        }
+        let mut place = *place;
+        while let Some(scope) = place.map(|at| &mut scopes[at]) {
+            scope.reads |= scope.is_loop();
+            place = scope.parent.filter(|_| !scope.own_input);
+        }
+    }
+    let mut place = places[index];
+    while let Some(scope) = place.map(|at| &scopes[at]) {
+        if scope.reads {
+            return true;
+        }
+        place = scope.parent.filter(|_| !scope.own_input);
+    }
+    false
+}
+
+fn reads_stdin(command: &Command<'_>) -> bool {
+    let Some(at) = executable(&command.words) else {
+        return false;
+    };
+    // Any later `-…u…` counts, as telling options from their values is not needed to err towards
+    // no redirect.
+    command.words[at].plain() == Some("read")
+        && !command.words[at + 1..]
+            .iter()
+            .any(|word| word.value.starts_with('-') && word.value.contains('u'))
+}
+
+/// Every scope, and for each command the scope whose stdin it has; `None` for a command with input
+/// of its own.
+fn scopes(commands: &[Command<'_>]) -> Option<(Vec<Scope>, Vec<Option<usize>>)> {
+    let mut scopes: Vec<Scope> = Vec::new();
+    let mut places = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    // Stays set over a newline behind `|`, as the next command is still its reader.
+    let mut piped = false;
+    for (index, command) in commands.iter().enumerate() {
+        let mut enter = |closer, open: &mut Vec<usize>, piped: &mut bool| {
+            scopes.push(Scope {
+                closer,
+                parent: open.last().copied(),
+                own_input: std::mem::take(piped),
+                reads: false,
+            });
+            open.push(scopes.len() - 1);
+        };
+        let mut closed = Vec::new();
+        match command.after {
+            "|" => piped = true,
+            "(" => enter(")", &mut open, &mut piped),
+            ")" => {
+                if commands[index - 1].is_empty()
+                    && commands[index - 1].after == "("
+                    && !commands[index - 2].ends_in_array_name()
+                {
+                    // A function's body has the stdin of its callers.
+                    return None;
+                }
+                closed.push((open.pop()?, ")"));
+            }
+            _ => {}
+        }
+        for word in &command.words {
+            match word.plain() {
+                Some("while" | "until" | "for" | "select") => enter("done", &mut open, &mut piped),
+                Some("if") => enter("fi", &mut open, &mut piped),
+                Some("{") => enter("}", &mut open, &mut piped),
+                Some("then" | "elif" | "else" | "do" | "!" | "time") => {}
+                Some("done") => closed.push((open.pop()?, "done")),
+                Some("fi") => closed.push((open.pop()?, "fi")),
+                Some("}") => closed.push((open.pop()?, "}")),
+                Some("case" | "function" | "coproc") => return None,
+                _ => break,
+            }
+        }
+        for (scope, closer) in closed {
+            if scopes[scope].closer != closer {
+                return None;
+            }
+            scopes[scope].own_input |= command.input;
+        }
+        let own_input = command.input || piped;
+        places.push(open.last().copied().filter(|_| !own_input));
+        piped &= command.is_empty();
+    }
+    open.is_empty().then_some((scopes, places))
 }
 
 fn is_assignment(word: &Word) -> bool {
@@ -527,6 +711,99 @@ mod tests {
     }
 
     #[test]
+    fn keeps_a_loops_list_from_the_commands_in_its_body() {
+        for (command, expected) in [
+            (
+                "while read -r t; do cargo test \"$t\"; done < tests.txt",
+                "while read -r t; do aspc run -- cargo test \"$t\" </dev/null; done < tests.txt",
+            ),
+            (
+                "ls | while IFS= read -r t\ndo\n  make \"$t\" >log 2>&1 # all\ndone",
+                "ls | while IFS= read -r t\ndo\n  aspc run -- make \"$t\" >log 2>&1 </dev/null # all\ndone",
+            ),
+            (
+                "done=(); while :; do read -r t || break; if true; then (cd x && make) || exit; fi; done",
+                "done=(); while :; do read -r t || break; if true; then (cd x && aspc run -- make </dev/null) || exit; fi; done",
+            ),
+            (
+                "make && while read t; do { make; } 3<x; done <y; make",
+                "aspc run -- make && while read t; do { aspc run -- make </dev/null; } 3<x; done <y; aspc run -- make",
+            ),
+            (
+                "for d in a b; do make; while read t; do :; done; done <y",
+                "for d in a b; do aspc run -- make </dev/null; while read t; do :; done; done <y",
+            ),
+            (
+                "while read -r t; do make \"${t%.rs}\" ${t#tests/}; done <y",
+                "while read -r t; do aspc run -- make \"${t%.rs}\" ${t#tests/} </dev/null; done <y",
+            ),
+            (
+                "while IFS=$'\\t' read -r a b; do make \"$a\"; done <y",
+                "while IFS=$'\\t' read -r a b; do aspc run -- make \"$a\" </dev/null; done <y",
+            ),
+        ] {
+            assert_eq!(heavy(command).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn leaves_a_loops_command_the_input_it_was_given() {
+        for body in [
+            "echo x | make",
+            "echo x |\n make",
+            "make <x",
+            "make 0<&3",
+            "echo x | (cd y && make)",
+            "echo x | { make; }",
+            "{ make; } <x",
+            "(make) <x",
+            "if true; then make; fi <x",
+            "echo x | while :; do make; done",
+            "f() { make; }; f <x",
+            "case $t in a) make;; esac",
+        ] {
+            let command = format!("while read -r t; do {body}; done <y");
+            let expected = command.replace("make", "aspc run -- make");
+            assert_eq!(heavy(&command), Some(expected));
+        }
+        for command in [
+            "while read -r t <&3; do make; done 3<y",
+            "while read -ru3 t; do make; done 3<y",
+            "while true; do make; done",
+            "for d in a b; do make; while read t; do :; done <y; done",
+            "read -r t; make",
+            "while read -t 5 -u 3 t; do make; done 3<y",
+            "while read -r -d '' -u 3 f; do make; done 3<y",
+            "while read -p x -u 3 t; do make; done 3<y",
+        ] {
+            let expected = command.replace("make", "aspc run -- make");
+            assert_eq!(heavy(command), Some(expected));
+        }
+        // The hook's lexer ends a word inside each of these.
+        for (command, program) in [
+            (
+                "while read -r l; do cargo test ${l%%|*}; done < list",
+                "cargo",
+            ),
+            (
+                "while read -r l; do make \"${l:-\"a|b\"}\"; done < list",
+                "make",
+            ),
+            (
+                "while read -r t; do pytest tests/(unit|e2e)/$t; done < list",
+                "pytest",
+            ),
+            (
+                "while read -r t; do make $'a\\'|b' \\'; done < list",
+                "make",
+            ),
+        ] {
+            let expected = command.replace(program, &format!("aspc run -- {program}"));
+            assert_eq!(heavy(command), Some(expected));
+        }
+    }
+
+    #[test]
     fn skips_wrappers_and_their_options() {
         assert_eq!(
             heavy("RUST_LOG=debug FOO='a b' cargo build").as_deref(),
@@ -679,6 +956,8 @@ mod tests {
                     Just("'"), Just("\""), Just("\\"), Just("2>&1"), Just(">"), Just("<<"),
                     Just("$("), Just(")"), Just("("), Just("env"), Just("-u"), Just("timeout"),
                     Just("nice"), Just("-n"), Just("X=1"), Just("make"), Just("\n"), Just("#"),
+                    Just("while"), Just("read"), Just("do"), Just("done"), Just("<"), Just("{"),
+                    Just("}"),
                 ],
                 0..12,
             )

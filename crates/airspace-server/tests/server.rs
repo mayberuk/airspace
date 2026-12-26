@@ -10,10 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use airspace_decl::GoLister;
-use airspace_engine::{Engine, EngineDeps};
+use airspace_engine::{CallerKind, Engine, EngineDeps};
 use airspace_host::fake::{FakeClock, FakeHost, FakePorts, FakeSpawner};
 use airspace_host::{
-    Clock as _, ExitRecord, HostError, JobStdio, Signal, SpawnRequest, Spawned, Spawner,
+    Channel, Clock as _, ExitRecord, HeldRequest, HeldShim, HostError, Signal, SpawnRequest,
+    Spawned, Spawner,
 };
 use airspace_model::{CounterIds, CpuList, HostFacts, HostSnapshot, MachineConfig, PressureSample};
 use airspace_server::{
@@ -24,6 +25,9 @@ use jiff::tz::TimeZone;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 use serde_json::{Value, json};
+
+#[path = "../../airspace-host/tests/support/mod.rs"]
+mod host_support;
 
 const GIB: u64 = 1 << 30;
 const EPOCH: &str = "2026-12-11T00:00:00Z";
@@ -53,26 +57,29 @@ impl GoLister for NoGo {
 struct Jobs {
     fake: FakeSpawner,
     host: Arc<FakeHost>,
-    stdio: Mutex<BTreeMap<u32, [File; 3]>>,
+    /// The shims' ends of the captured jobs' input.
+    inputs: Mutex<BTreeMap<u32, UnixListener>>,
 }
 
 impl Spawner for Jobs {
     fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError> {
-        let handed = match &request.stdio {
-            JobStdio::Handed {
-                stdin,
-                stdout,
-                stderr,
-            } => Some([stdin, stdout, stderr].map(|fd| File::from(fd.try_clone().unwrap()))),
-            JobStdio::Log(_) => None,
-        };
         let spawned = self.fake.spawn(request)?;
         self.host
             .set_start_token(spawned.pid, Some(spawned.start_token.clone()));
-        if let Some(handed) = handed {
-            self.stdio.lock().unwrap().insert(spawned.pid, handed);
-        }
         Ok(spawned)
+    }
+
+    fn hold(&self, request: HeldRequest) -> Result<HeldShim, HostError> {
+        let capture = request.capture.clone();
+        let held = self.fake.hold(request)?;
+        let Spawned { pid, start_token } = held.spawned.clone();
+        self.host.set_start_token(pid, Some(start_token));
+        if let Some(capture) = capture {
+            let (_folder, short) = host_support::socket_path(&capture.input);
+            let listener = UnixListener::bind(short).unwrap();
+            self.inputs.lock().unwrap().insert(pid, listener);
+        }
+        Ok(held)
     }
 
     fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
@@ -132,7 +139,7 @@ impl Fixture {
             jobs: Arc::new(Jobs {
                 fake: FakeSpawner::new(),
                 host,
-                stdio: Mutex::new(BTreeMap::new()),
+                inputs: Mutex::new(BTreeMap::new()),
             }),
             _dir: dir,
         }
@@ -203,8 +210,15 @@ impl Fixture {
         wait_for("a spawned job", || self.jobs.fake.running().last().copied())
     }
 
-    fn job_stdio(&self, pid: u32) -> [File; 3] {
-        self.jobs.stdio.lock().unwrap().remove(&pid).unwrap()
+    fn job_input(&self, pid: u32) -> UnixStream {
+        let listener = self.jobs.inputs.lock().unwrap().remove(&pid).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (input, _) = wait_for("the input owner", || listener.accept().ok());
+        input
+    }
+
+    fn print(&self, pid: u32, channel: Channel, bytes: &[u8]) {
+        assert!(self.jobs.fake.push_output(pid, channel, bytes));
     }
 
     fn finish(&self, pid: u32, code: i32) {
@@ -215,6 +229,8 @@ impl Fixture {
                 signal: None,
                 ended_at: Timestamp::try_from(self.clock.wall()).unwrap(),
                 max_rss_kib: 128,
+                not_launched: false,
+                output_lost: false,
             },
         ));
         self.jobs.host.set_start_token(pid, None);
@@ -377,8 +393,123 @@ fn hello_with_protocol_one_answers_the_protocol_range_version_and_pid() {
         json!({
             "type": "hello", "proto": 1, "min_proto": 1, "submission_tokens": true, "submission_fingerprints": true,
             "repro_env_guard": true, "server_version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
+            "server": {"commit": airspace_build::COMMIT, "state_dir": fixture.state,
+                "options": ["caller_env", "reason", "follow", "rejoin_ms"], "status_pages": true,
+                "maintenance": true},
         })
     );
+}
+
+#[test]
+fn options_the_daemon_does_not_take_are_refused_by_name_and_nothing_is_accepted() {
+    let fixture = Fixture::new();
+    let _running = fixture.start();
+    let mut submit = fixture.run_request(false);
+    submit["submission_token"] = json!("t-1");
+    for (options, named) in [
+        (json!({"max_cores": 2}), "`max_cores`"),
+        (json!({"follow": true, "max_cores": 2}), "`max_cores`"),
+        (json!({"follow": true, "rejoin_ms": 1_800_001}), "1800000"),
+    ] {
+        let reply =
+            fixture.ask(&json!({"type": "with_options", "options": options, "request": submit}));
+        assert_eq!(
+            (&reply["type"], &reply["code"]),
+            (&json!("error"), &json!("bad_request")),
+            "{reply}"
+        );
+        let message = reply["message"].as_str().unwrap();
+        assert!(message.contains(named), "{named}: {message}");
+    }
+
+    let mut client = fixture.raw();
+    client.send(&json!({"type": "with_options", "options": {"max_cores": 2},
+        "request": {"type": "hello", "proto": 1, "client": "test", "client_version": "0"}}));
+    assert_eq!(client.recv().unwrap()["code"], "bad_request");
+    assert_eq!(client.recv(), None);
+
+    let ledger = fs::read_to_string(fixture.state.join("ledger.jsonl")).unwrap_or_default();
+    assert!(!ledger.contains("request_submitted"), "{ledger}");
+    assert_eq!(fixture.jobs.fake.spawns().len(), 0);
+
+    // With no option set the frame is an ordinary request.
+    let reply =
+        fixture.ask(&json!({"type": "with_options", "options": {}, "request": {"type": "status"}}));
+    assert_eq!(reply["type"], "status", "{reply}");
+}
+
+#[test]
+fn every_planned_submission_runs_with_the_callers_home_and_path_it_was_sent_with() {
+    let fixture = Fixture::new();
+    write_oversized_lint_repo(&fixture);
+    fs::write(
+        fixture.repo.join("airspace.toml"),
+        "version = 1\n[steps.unit]\nrun = 'true'\nunits = ['*.case']\n[gates]\ndefault = ['unit']\n",
+    )
+    .unwrap();
+    fs::remove_file(fixture.repo.join("large_test.go")).unwrap();
+    fs::write(fixture.repo.join("one.case"), "").unwrap();
+    fs::write(
+        fixture.repo.join("airspace.serial.toml"),
+        "version = 1\n[[serial]]\nstep = 'unit'\nunit = 'one.case'\nreason = 'r'\nsince = 2026-12-11\n",
+    )
+    .unwrap();
+    let _running = fixture.start();
+    let gate = json!({"type": "submit_gate", "repo": fixture.repo, "gate": "default",
+        "steps": [], "base": null, "env": {}, "fail_fast": false, "guard": "off"});
+    let mut linted = gate.clone();
+    linted["base"] = json!("HEAD");
+    let prove = json!({"type": "serial_prove", "repo": fixture.repo, "step": "unit",
+        "unit": "one.case", "runs": 1, "seed": 7, "label": null, "client": null});
+    let mut original = String::new();
+    for (kind, request) in [
+        ("gate", Some(gate)),
+        ("linted-gate", Some(linted)),
+        ("serial-prove", Some(prove)),
+        ("repro", None),
+    ] {
+        let mut request = request.unwrap_or_else(|| {
+            json!({"type": "submit_repro", "id": original, "step": "unit", "shard": 1,
+                "label": null})
+        });
+        request["submission_token"] = json!(kind);
+        let sent = json!({"HOME": format!("/caller/{kind}"), "PATH": format!("/bin/{kind}")});
+        let frame = json!({"type": "with_options", "options": {"caller_env": sent},
+            "request": request});
+        let started = fixture.jobs.fake.spawns().len();
+        let mut owner = fixture.client();
+        owner.send(&frame);
+        let id = owner.recv_until("accepted")["id"].clone();
+        let pid = fixture.running_pid();
+        let env = fixture.jobs.fake.spawns()[started].env.clone();
+        // A repro keeps what its original was sent while the daemon still holds it.
+        let from = if kind == "repro" { "gate" } else { kind };
+        assert_eq!(
+            (&env["HOME"], &env["PATH"]),
+            (&format!("/caller/{from}"), &format!("/bin/{from}")),
+            "{kind}"
+        );
+
+        let mut retry = fixture.client();
+        retry.send(&frame);
+        assert_eq!(retry.recv_until("accepted")["id"], id, "{kind}");
+        let mut other = frame.clone();
+        other["options"]["caller_env"]["PATH"] = json!("/another/bin");
+        assert_eq!(fixture.ask(&other)["code"], "submission_conflict", "{kind}");
+        assert_eq!(
+            fixture.ask(&request)["code"],
+            "submission_conflict",
+            "{kind}"
+        );
+
+        fixture.finish(pid, 0);
+        for client in [&mut owner, &mut retry] {
+            client.recv_until("gate_finished");
+        }
+        if kind == "gate" {
+            original = id.as_str().unwrap().to_owned();
+        }
+    }
 }
 
 #[test]
@@ -497,7 +628,7 @@ fn status_and_queue_answer_their_documents_with_the_queued_request() {
 }
 
 #[test]
-fn submit_run_runs_the_command_on_the_three_passed_descriptors_in_order() {
+fn submit_run_relays_the_command_over_the_three_passed_descriptors_in_order() {
     let fixture = Fixture::new();
     let _running = fixture.start();
     let mut pipes = ClientPipes::new();
@@ -505,16 +636,16 @@ fn submit_run_runs_the_command_on_the_three_passed_descriptors_in_order() {
     client.send_with(&fixture.run_request(false), pipes.fds());
     assert_eq!(client.recv_until("accepted")["type"], "accepted");
     let pid = fixture.running_pid();
-    let [mut job_in, mut job_out, mut job_err] = fixture.job_stdio(pid);
+    let mut job_in = fixture.job_input(pid);
 
-    job_out.write_all(b"to stdout\n").unwrap();
-    job_err.write_all(b"to stderr\n").unwrap();
+    fixture.print(pid, Channel::Stdout, b"to stdout\n");
+    fixture.print(pid, Channel::Stderr, b"to stderr\n");
     pipes.stdin.write_all(b"from stdin\n").unwrap();
     assert_eq!(read_within(&mut pipes.stdout, 10), b"to stdout\n");
     assert_eq!(read_within(&mut pipes.stderr, 10), b"to stderr\n");
-    assert_eq!(read_within(&mut job_in, 11), b"from stdin\n");
+    assert_eq!(read_within(&mut job_in, 15), b"\x0b\0\0\0from stdin\n");
 
-    drop((job_in, job_out, job_err));
+    fixture.print(pid, Channel::Stdout, b"last");
     fixture.finish(pid, 0);
     let finished = client.recv_until("run_finished");
     assert_eq!(
@@ -522,6 +653,7 @@ fn submit_run_runs_the_command_on_the_three_passed_descriptors_in_order() {
         (&json!("passed"), &json!(0))
     );
     assert_eq!(client.recv(), None);
+    assert_eq!(read_within(&mut pipes.stdout, 4), b"last");
 }
 
 #[test]
@@ -541,6 +673,12 @@ fn submit_run_without_exactly_three_descriptors_is_refused() {
         assert_eq!(reply["code"], "bad_request", "{} descriptors", fds.len());
         assert_eq!(client.recv(), None);
     }
+    let follow = json!({"type": "with_options", "options": {"follow": true},
+        "request": fixture.run_request(false)});
+    let mut client = fixture.client();
+    client.send_with(&follow, pipes.fds());
+    assert_eq!(client.recv().expect("a refusal")["code"], "bad_request");
+    assert_eq!(client.recv(), None);
     assert_eq!(fixture.jobs.fake.spawns().len(), 0);
 
     let mut client = fixture.client();
@@ -606,10 +744,8 @@ fn a_client_that_disconnects_and_attaches_within_client_grace_resumes_the_stream
     fixture.ask(&json!({"type": "release_starts"}));
 
     let pid = fixture.running_pid();
-    let [job_in, mut job_out, job_err] = fixture.job_stdio(pid);
-    job_out.write_all(b"resumed\n").unwrap();
+    fixture.print(pid, Channel::Stdout, b"resumed\n");
     assert_eq!(read_within(&mut second.stdout, 8), b"resumed\n");
-    drop((job_in, job_out, job_err));
     fixture.finish(pid, 0);
     let finished = client.recv_until("run_finished");
     assert_eq!(
@@ -623,13 +759,25 @@ fn a_client_that_disconnects_and_attaches_within_client_grace_resumes_the_stream
 }
 
 #[test]
-fn a_disconnected_request_not_attached_within_client_grace_is_cancelled() {
+fn a_disconnected_request_is_cancelled_after_client_grace_or_its_own_rejoin_time() {
+    for (options, limit) in [
+        (json!({}), 30),
+        (json!({"rejoin_ms": 5000}), 5),
+        (json!({"rejoin_ms": 60_000}), 60),
+    ] {
+        assert_cancelled_after(&options, limit * 1000);
+    }
+}
+
+fn assert_cancelled_after(options: &Value, limit_ms: u64) {
     let fixture = Fixture::new();
     let _running = fixture.start();
     fixture.ask(&json!({"type": "hold_starts", "for_ms": null, "until": null}));
     let pipes = ClientPipes::new();
     let mut client = fixture.client();
-    client.send_with(&fixture.run_request(false), pipes.fds());
+    let submit = json!({"type": "with_options", "options": options,
+        "request": fixture.run_request(false)});
+    client.send_with(&submit, pipes.fds());
     let id = client.recv_until("accepted")["id"]
         .as_str()
         .unwrap()
@@ -639,16 +787,16 @@ fn a_disconnected_request_not_attached_within_client_grace_is_cancelled() {
     wait_for("the detach", || {
         fixture.ledger_has("detached", &id).then_some(())
     });
-    fixture.clock.advance(Duration::from_secs(31));
+    let waiting = |status: &Value| status["queued"].as_array().unwrap().len();
+    fixture.clock.advance(Duration::from_millis(limit_ms - 1));
+    for _ in 0..3 {
+        assert_eq!(waiting(&fixture.ask(&json!({"type": "status"}))), 1);
+    }
+    fixture.clock.advance(Duration::from_millis(1));
 
     // Polled through status, since an attach would itself end the detached state.
     wait_for("the cancellation", || {
-        let status = fixture.ask(&json!({"type": "status"}));
-        status["queued"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-            .then_some(())
+        (waiting(&fixture.ask(&json!({"type": "status"}))) == 0).then_some(())
     });
     let mut client = fixture.client();
     client.send(&json!({"type": "attach", "id": id}));
@@ -1107,4 +1255,332 @@ fn oversized_read_only_reply_is_a_truncation_not_an_unknown_outcome() {
     let reply = fixture.ask(&json!({"type":"gate_detail", "id":id}));
     assert_eq!(reply["type"], "error");
     assert_eq!(reply["code"], "result_truncated");
+}
+
+#[test]
+fn a_control_row_names_the_caller_from_the_socket_and_the_sent_reason() {
+    let fixture = Fixture::new();
+    let _running = fixture.start();
+    let hold = json!({"type": "hold_starts", "for_ms": null, "until": null});
+    let last_control = || {
+        let ledger = fs::read_to_string(fixture.state.join("ledger.jsonl")).unwrap();
+        let mut row = ledger
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["rec"].take())
+            .rfind(|record| record["type"] == "control")
+            .unwrap();
+        row.as_object_mut().unwrap().remove("ts");
+        row
+    };
+
+    let refused = fixture.ask(
+        &json!({"type": "with_options", "options": {"reason": "a\nb"},
+        "request": hold}),
+    );
+    assert_eq!(refused["code"], "bad_request", "{refused}");
+    assert_eq!(
+        fixture.ask(&json!({"type": "status"}))["holds"]["starts"],
+        Value::Null
+    );
+    let row = last_control();
+    assert_eq!(row.get("reason"), None);
+    assert!(
+        row["result"]
+            .as_str()
+            .unwrap()
+            .contains("control characters"),
+        "{row}"
+    );
+
+    let applied = fixture.ask(
+        &json!({"type": "with_options", "options": {"reason": "testing"},
+        "request": hold}),
+    );
+    assert_eq!(applied["type"], "applied", "{applied}");
+    assert_eq!(
+        last_control(),
+        json!({"type": "control", "op": "hold_starts", "caller": "local", "target": "starts",
+            "uid": rustix::process::getuid().as_raw(), "pid": std::process::id(),
+            "client": "aspc", "reason": "testing", "result": "applied"})
+    );
+}
+
+#[test]
+fn a_cancel_through_the_daemon_is_recorded_with_who_asked_and_why() {
+    let fixture = Fixture::new();
+    let _running = fixture.start();
+    let pipes = ClientPipes::new();
+    let mut owner = fixture.client();
+    owner.send_with(&fixture.run_request(false), pipes.fds());
+    let id = owner.recv_until("accepted")["id"].clone();
+    let pid = fixture.running_pid();
+
+    let mut canceller = fixture.client();
+    canceller.send(
+        &json!({"type": "with_options", "options": {"reason": "testing"},
+        "request": {"type": "cancel", "id": id}}),
+    );
+    let row = wait_for("the control row", || {
+        let ledger = fs::read_to_string(fixture.state.join("ledger.jsonl")).unwrap();
+        ledger
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|mut frame| frame["rec"].take())
+            .find(|record| record["type"] == "control")
+    });
+    assert_eq!(
+        (
+            &row["op"],
+            &row["target"],
+            &row["client"],
+            &row["reason"],
+            &row["result"]
+        ),
+        (
+            &json!("cancel"),
+            &id,
+            &json!("aspc"),
+            &json!("testing"),
+            &json!("applied")
+        )
+    );
+    assert_eq!(row["uid"], rustix::process::getuid().as_raw());
+    assert_eq!(row["pid"], std::process::id());
+    fixture.finish(pid, 0);
+}
+
+#[test]
+fn a_status_over_one_frame_is_named_and_can_still_be_read_in_pages() {
+    let fixture = Fixture::new();
+    let _running = fixture.start();
+    let mut request = fixture.run_request(false);
+    request["argv"] = json!(["cat", "x".repeat(600 * 1024)]);
+    let pipes: Vec<_> = (0..2).map(|_| ClientPipes::new()).collect();
+    let _owners: Vec<_> = pipes
+        .iter()
+        .map(|pipes| {
+            let mut owner = fixture.client();
+            owner.send_with(&request, pipes.fds());
+            owner.recv_until("accepted");
+            owner
+        })
+        .collect();
+    wait_for("both jobs", || {
+        (fixture.jobs.fake.running().len() == 2).then_some(())
+    });
+
+    let full = fixture.ask(&json!({"type": "status"}));
+    assert_eq!(full["code"], "result_truncated", "{full}");
+    let message = full["message"].as_str().unwrap();
+    assert!(message.contains("--section"), "{message}");
+
+    let short = fixture.ask(&json!({"type": "status_page", "limit": 1}));
+    assert_eq!(short["type"], "status");
+    assert_eq!(short["running"].as_array().unwrap().len(), 1);
+    assert_eq!(short["facts"]["totals"]["running"], 2);
+
+    let first = fixture.ask(&json!({"type": "status_page", "section": "running", "limit": 1}));
+    let second = fixture.ask(&json!({"type": "status_page", "section": "running",
+        "after": first["next"], "limit": 1}));
+    assert_eq!(first["next"], first["rows"][0]["job"]);
+    // Two such rows exceed one page, so it ends early however many rows were asked for.
+    let capped = fixture.ask(&json!({"type": "status_page", "section": "running", "limit": 200}));
+    assert_eq!(
+        capped["rows"].as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        capped["type"]
+    );
+    assert_eq!(capped["next"], first["next"]);
+    assert_eq!(second["next"], Value::Null);
+    assert_ne!(first["rows"][0]["job"], second["rows"][0]["job"]);
+
+    for refused in [
+        json!({"type": "status_page", "section": "holds", "limit": 20}),
+        json!({"type": "status_page", "limit": 0}),
+        json!({"type": "status_page", "limit": 201}),
+    ] {
+        assert_eq!(fixture.ask(&refused)["code"], "bad_request", "{refused}");
+    }
+    let ledger = fs::read_to_string(fixture.state.join("ledger.jsonl")).unwrap();
+    assert!(!ledger.contains("status_page"));
+}
+
+fn block(fixture: &Fixture, level: &str) {
+    let reply = fixture.ask(
+        &json!({"type": "maintenance", "action": "block", "level": level,
+        "owner": "upgrade-1", "for_ms": 60_000}),
+    );
+    assert_eq!(
+        (&reply["type"], &reply["op"]),
+        (&json!("applied"), &json!("maintenance_block")),
+        "{reply}"
+    );
+}
+
+#[test]
+fn every_new_submission_is_refused_while_the_block_is_set_and_takes_no_token() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.repo.join("airspace.toml"),
+        "version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n",
+    )
+    .unwrap();
+    let _running = fixture.start();
+    let mut run = fixture.run_request(false);
+    run["submission_token"] = json!("t-run");
+    let gate = json!({"type": "submit_gate", "submission_token": "t-gate", "repo": fixture.repo,
+        "gate": "default", "steps": [], "base": null, "env": {}, "fallback_argv": null,
+        "fail_fast": false, "deadline_ms": null, "guard": "off", "label": null, "client": null});
+    // A scan of this unknown base would fail with another code.
+    let mut linted = gate.clone();
+    linted["base"] = json!("no-such-base");
+    let repro = json!({"type": "submit_repro", "submission_token": "t-repro", "id": "g-1",
+        "step": null, "shard": 1, "label": null});
+    let prove = json!({"type": "serial_prove", "submission_token": "t-prove",
+        "repo": fixture.repo, "step": "unit", "unit": "one", "runs": 1, "seed": null,
+        "label": null, "client": null});
+    let null = File::open("/dev/null").unwrap();
+    let submit = |request: &Value| {
+        let mut client = fixture.client();
+        if request["type"] == "submit_run" {
+            client.send_with(request, [null.as_fd(); 3]);
+        } else {
+            client.send(request);
+        }
+        client.recv().unwrap()
+    };
+    for level in ["drain", "stop"] {
+        block(&fixture, level);
+        for request in [&run, &gate, &linted, &repro, &prove] {
+            assert_eq!(
+                submit(request),
+                json!({"type": "error", "code": "maintenance", "message":
+                    "airspace is being upgraded and accepts no new work until \
+                     2026-12-11T00:01:00Z at the latest"}),
+                "{request}"
+            );
+            let attach = json!({"type": "attach_submission",
+                "submission_token": request["submission_token"]});
+            assert_eq!(fixture.ask(&attach)["code"], "unknown_id");
+        }
+    }
+    let ledger = fs::read_to_string(fixture.state.join("ledger.jsonl")).unwrap();
+    assert!(!ledger.contains("request_submitted"), "{ledger}");
+
+    let open = json!({"type": "maintenance", "action": "open", "owner": "upgrade-1"});
+    assert_eq!(fixture.ask(&open)["type"], "applied");
+    assert_eq!(submit(&run)["type"], "accepted");
+    fixture.finish(fixture.running_pid(), 0);
+}
+
+#[test]
+fn accepted_work_is_attached_retried_and_cancelled_during_the_block() {
+    let fixture = Fixture::new();
+    let _running = fixture.start();
+    let mut submit = fixture.run_request(false);
+    submit["submission_token"] = json!("t-1");
+    let null = File::open("/dev/null").unwrap();
+    let mut first = fixture.client();
+    first.send_with(&submit, [null.as_fd(); 3]);
+    let accepted = first.recv().unwrap();
+    assert_eq!(accepted["type"], "accepted");
+    let pid = fixture.running_pid();
+    block(&fixture, "stop");
+
+    let mut again = fixture.client();
+    again.send_with(&submit, [null.as_fd(); 3]);
+    assert_eq!(again.recv().unwrap()["id"], accepted["id"]);
+    let mut attached = fixture.client();
+    attached.send(&json!({"type": "attach", "id": accepted["id"]}));
+    assert_eq!(attached.recv().unwrap()["id"], accepted["id"]);
+    let status = fixture.ask(&json!({"type": "status"}));
+    assert_eq!(
+        status["facts"]["notes"],
+        json!([
+            "airspace is being upgraded: nothing new is accepted or started until \
+                2026-12-11T00:01:00Z; set by upgrade-1: aspc upgrade"
+        ])
+    );
+    assert_eq!(fixture.jobs.fake.spawns().len(), 1);
+    let mut cancel = fixture.client();
+    cancel.send(&json!({"type": "cancel", "id": accepted["id"]}));
+    wait_for("the signal", || {
+        (!fixture.jobs.fake.signals().is_empty()).then_some(())
+    });
+    fixture.finish(pid, 143);
+    assert_eq!(cancel.recv().unwrap()["type"], "applied");
+    assert_eq!(first.recv_until("run_finished")["outcome"], "cancelled");
+    assert_eq!(attached.recv_until("run_finished")["outcome"], "cancelled");
+}
+
+#[test]
+fn a_second_owner_is_refused_over_the_socket_with_the_first_one_named() {
+    let fixture = Fixture::new();
+    let _running = fixture.start();
+    block(&fixture, "drain");
+    for action in ["block", "open"] {
+        let reply = fixture.ask(&json!({"type": "maintenance", "action": action,
+            "level": "stop", "owner": "upgrade-2"}));
+        assert_eq!(
+            reply,
+            json!({"type": "error", "code": "forbidden", "message":
+                "the maintenance block belongs to upgrade-1; it ends at 2026-12-11T00:01:00Z"})
+        );
+    }
+}
+
+#[test]
+fn a_restarted_daemon_keeps_the_block_and_accepts_work_once_it_ends() {
+    let fixture = Fixture::new();
+    let mut before = fixture.engine();
+    let request = json!({"type": "maintenance", "action": "block", "level": "drain",
+        "owner": "upgrade-1", "for_ms": 60_000});
+    before
+        .control(serde_json::from_value(request).unwrap(), CallerKind::Local)
+        .unwrap();
+    drop(before);
+    let _running = fixture.start();
+    let mut submit = fixture.run_request(false);
+    submit["submission_token"] = json!("t-1");
+    let null = File::open("/dev/null").unwrap();
+    let send = || {
+        let mut client = fixture.client();
+        client.send_with(&submit, [null.as_fd(); 3]);
+        client.recv().unwrap()
+    };
+    assert_eq!(send()["code"], "maintenance");
+    fixture.clock.advance(Duration::from_secs(60));
+    assert_eq!(send()["type"], "accepted");
+    fixture.finish(fixture.running_pid(), 0);
+}
+
+#[test]
+fn a_repro_of_a_pruned_run_says_that_its_files_are_gone() {
+    let fixture = Fixture::new();
+    let _running = fixture.start();
+    let null = File::open("/dev/null").unwrap();
+    let mut client = fixture.client();
+    client.send_with(&fixture.run_request(false), [null.as_fd(); 3]);
+    let id = client.recv().unwrap()["id"].as_str().unwrap().to_owned();
+    fixture.finish(fixture.running_pid(), 0);
+    client.recv_until("run_finished");
+    drop(client);
+    fixture.clock.advance(Duration::from_secs(8 * 24 * 60 * 60));
+    let folder = fixture.state.join("runs").join(&id);
+    wait_for("the folder to go", || (!folder.exists()).then_some(()));
+    let reply = fixture.ask(
+        &json!({"type": "submit_repro", "id": id, "step": null, "shard": 1,
+        "label": null}),
+    );
+    assert_eq!(reply["code"], "bad_request");
+    assert_eq!(
+        reply["message"],
+        format!(
+            "the files of {id} are gone, so it cannot be run again; airspace removes a run's \
+             files 7 days after it ends"
+        )
+    );
+    let why = fixture.ask(&json!({"type": "why", "id": id}));
+    assert_eq!(why["finish"]["run_dir_gone"], true, "{why}");
 }
