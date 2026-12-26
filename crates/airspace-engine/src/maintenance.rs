@@ -8,7 +8,7 @@ use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{add_ms, timestamp};
-use crate::exec::{HookAction, HookProcess, ProcessState, atomic_write};
+use crate::exec::atomic_write;
 use crate::requests::bad;
 use crate::{Engine, EngineError};
 
@@ -250,39 +250,6 @@ impl Engine {
             BlockState::Blocked(block) => Some(format!("{UPGRADING}: {}", describe(&block))),
             BlockState::Open | BlockState::Ended(_) => None,
         }
-    }
-
-    /// Takes out each setup whose end would start a job or another hook; the caller puts them back.
-    pub(crate) fn park_finished_setups(&mut self) -> Result<Vec<HookProcess>, EngineError> {
-        let mut parked = Vec::new();
-        let mut hooks = std::mem::take(&mut self.hooks).into_iter();
-        let mut result = Ok(());
-        for mut hook in hooks.by_ref() {
-            let waits =
-                if matches!(hook.action, HookAction::Setup { .. }) && hook.running.stop.is_none() {
-                    self.process_state(&mut hook.running).map(|state| {
-                        matches!(state, ProcessState::Finished(Some(exit))
-                        if exit.not_launched || exit.exit_code == Some(0))
-                    })
-                } else {
-                    Ok(false)
-                };
-            match waits {
-                Ok(true) => parked.push(hook),
-                Ok(false) => self.hooks.push(hook),
-                Err(error) => {
-                    self.hooks.push(hook);
-                    result = Err(error);
-                    break;
-                }
-            }
-        }
-        self.hooks.extend(hooks);
-        if let Err(error) = result {
-            self.hooks.append(&mut parked);
-            return Err(error);
-        }
-        Ok(parked)
     }
 }
 

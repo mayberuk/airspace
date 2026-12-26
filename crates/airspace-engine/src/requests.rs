@@ -355,6 +355,14 @@ impl Engine {
                 {
                     let id = id.clone();
                     let files = self.output_files(&id)?;
+                    // `add_client` ends a ready hold, so an `attach` after it has none to record.
+                    if self.run_job(&id).is_some_and(|job| job.ready_at.is_some()) {
+                        self.append(LedgerRecord::Attached {
+                            ts: self.time.wall,
+                            id: id.clone(),
+                            output: true,
+                        })?;
+                    }
                     self.add_client(&id, None, Output::Waiting(stdio), files)?;
                 }
                 return Ok(id.clone());
@@ -1978,7 +1986,7 @@ fn read_lint_input(path: &Path) -> std::io::Result<String> {
 
 #[cfg(test)]
 #[path = "../tests/sim_support.rs"]
-mod sim_support;
+pub(crate) mod sim_support;
 
 #[cfg(test)]
 mod tests {

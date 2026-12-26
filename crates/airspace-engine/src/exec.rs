@@ -620,6 +620,8 @@ impl Engine {
             .into_iter()
             .find(|record| record.instance == name)
             .unwrap();
+        // A name is used again, and a record left behind would answer for the new setup.
+        remove_if_present(&self.setup_path(name))?;
         let path = self.instance_path(name);
         atomic_write(
             &path,
@@ -2443,7 +2445,8 @@ impl Engine {
         }
     }
 
-    pub(crate) fn poll_hooks(&mut self) -> Result<(), EngineError> {
+    /// While `stopped`, keeps each setup whose end would start a job or another hook.
+    pub(crate) fn poll_hooks(&mut self, stopped: bool) -> Result<(), EngineError> {
         let instances: Vec<_> = self.recovered_setups.keys().cloned().collect();
         for instance in instances {
             let mut process = self.recovered_setups.remove(&instance).unwrap();
@@ -2471,6 +2474,17 @@ impl Engine {
                 self.hooks.push(hook);
                 continue;
             };
+            // Decided on the one reading above: a hook can end between two.
+            if stopped
+                && matches!(hook.action, HookAction::Setup { .. })
+                && process.stop.is_none()
+                && exit
+                    .as_ref()
+                    .is_some_and(|exit| exit.not_launched || exit.exit_code == Some(0))
+            {
+                self.hooks.push(hook);
+                continue;
+            }
             if let Some(leaf) = &process.leaf {
                 self.retire_leaf(leaf.clone());
             }
@@ -2595,13 +2609,14 @@ impl Engine {
         repo: String,
         resource: String,
     ) -> Result<(), EngineError> {
-        remove_if_present(&self.setup_path(name))?;
         self.append(LedgerRecord::InstanceDestroyed {
             ts: self.time.wall,
             repo: repo.into(),
             resource,
             name: name.into(),
         })?;
+        // Removed only after the row, or a restart reads a completed setup as unfinished.
+        remove_if_present(&self.setup_path(name))?;
         remove_if_present(&self.instance_path(name))?;
         Ok(())
     }

@@ -1,10 +1,15 @@
 mod sim_support;
 
 use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use airspace_engine::{CallerKind, Engine, EngineError, MaintenanceMark, read_mark, write_mark};
-use airspace_host::ExitRecord;
+use airspace_host::fake::FakeSpawner;
+use airspace_host::{
+    ExitRecord, HeldRequest, HeldShim, HostError, Signal, SpawnRequest, Spawned, Spawner,
+};
 use airspace_proto::{BlockLevel, Guard, MaintenanceAction, Message, Outcome, Request, Response};
 use jiff::Timestamp;
 use serde_json::json;
@@ -287,6 +292,67 @@ fn a_setup_that_ends_during_stop_starts_neither_the_next_setup_nor_the_job() {
         }
     }
     assert_eq!(outcome(&events), (Outcome::Passed, 0));
+}
+
+/// Has no exit record at the first look for one of `file`, as when a shim writes it just after.
+struct LateRecord {
+    spawner: Arc<FakeSpawner>,
+    file: Mutex<Option<PathBuf>>,
+}
+
+impl Spawner for LateRecord {
+    fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError> {
+        self.spawner.spawn(request)
+    }
+
+    fn hold(&self, request: HeldRequest) -> Result<HeldShim, HostError> {
+        self.spawner.hold(request)
+    }
+
+    fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
+        self.spawner.signal_session(sid, signal)
+    }
+
+    fn read_exit(&self, exit_file: &Path) -> Result<Option<ExitRecord>, HostError> {
+        if self
+            .file
+            .lock()
+            .unwrap()
+            .take_if(|file| file == exit_file)
+            .is_some()
+        {
+            return Ok(None);
+        }
+        self.spawner.read_exit(exit_file)
+    }
+}
+
+#[test]
+fn a_setup_that_ends_while_stop_looks_at_it_starts_nothing() {
+    let sim = Sim::new("", None);
+    sim.declaration(TWO_RESOURCES);
+    let late = Arc::new(LateRecord {
+        spawner: sim.spawner.clone(),
+        file: Mutex::new(None),
+    });
+    let mut engine = sim.open_with_spawner(late.clone()).unwrap();
+    engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.tick(&mut engine, 1);
+    block(&mut engine, BlockLevel::Stop);
+    let setup = sim.spawner.spawns().pop().unwrap();
+    sim.finish(setup.pid, 0);
+    sim.host
+        .set_start_token(setup.pid, Some(FakeSpawner::start_token_for(setup.pid)));
+    *late.file.lock().unwrap() = Some(setup.exit_file);
+
+    for _ in 0..2 {
+        sim.tick(&mut engine, 1);
+        sim.host.set_start_token(setup.pid, None);
+        assert_eq!(commands(&sim), ["make-db"]);
+    }
+    open(&mut engine);
+    sim.tick(&mut engine, 1);
+    assert_eq!(commands(&sim), ["make-db", "make-cache"]);
 }
 
 #[test]

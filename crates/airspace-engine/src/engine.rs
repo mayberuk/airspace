@@ -271,14 +271,7 @@ impl Engine {
         self.poll_relays()?;
         self.note_setups();
         let stopped = self.starts_stopped();
-        let parked = if stopped {
-            self.park_finished_setups()?
-        } else {
-            Vec::new()
-        };
-        let polled = self.poll_hooks();
-        self.hooks.extend(parked);
-        polled?;
+        self.poll_hooks(stopped)?;
         self.collect_retired_leaves();
         self.dispose_orphans()?;
         self.expire_requests()?;

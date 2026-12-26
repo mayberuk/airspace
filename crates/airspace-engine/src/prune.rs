@@ -445,7 +445,12 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::{Item, Runs};
+    use crate::exec::HookAction;
+    use crate::requests::sim_support::Sim;
     use airspace_model::RequestId;
+    use airspace_proto::Guard;
+    use airspace_provision::Hook;
+    use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -453,6 +458,48 @@ mod tests {
         Item {
             id: RequestId(id.into()),
             set_aside: false,
+        }
+    }
+
+    /// Nothing in the engine leaves either behind, so the state is made by hand.
+    #[test]
+    fn a_setup_hook_or_a_lease_that_names_an_ended_run_keeps_its_folder() {
+        for leased in [false, true] {
+            let sim = Sim::new("[resources]\nsetup_timeout = '720h'\n", None);
+            sim.declaration(
+                "version = 1\n[resources.db]\nsetup = 'make'\nteardown = 'drop'\n\
+                 [steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n",
+            );
+            let mut engine = sim.open();
+            let (id, _events) = sim.submit_run(&mut engine, 1, 1);
+            let job = engine.jobs.keys().next().unwrap().clone();
+            sim.tick(&mut engine, 1);
+            sim.finish(sim.spawner.spawns()[0].pid, 0);
+            sim.tick(&mut engine, 0);
+            engine.detach(id.clone()).unwrap();
+            if leased {
+                let hook = Hook {
+                    setup: "make".into(),
+                    teardown: Some("drop".into()),
+                    pool: 1,
+                };
+                engine
+                    .pools
+                    .acquire("/elsewhere", "db", &hook, &job, &BTreeMap::new())
+                    .unwrap();
+            } else {
+                engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+                sim.tick(&mut engine, 1);
+                let HookAction::Setup { job: holder, .. } = &mut engine.hooks[0].action else {
+                    panic!("expected a setup");
+                };
+                *holder = job;
+            }
+            sim.tick(&mut engine, 8 * 24 * 60 * 60 * 1000);
+            assert!(
+                sim.state.join("runs").join(id.as_str()).is_dir(),
+                "{leased}"
+            );
         }
     }
 

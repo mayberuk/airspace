@@ -181,6 +181,18 @@ impl Peer {
     }
 }
 
+impl Peer {
+    fn pass_the_gate(&mut self) {
+        self.send(&json!({"type": "accepted", "id": "g-1", "state": "running", "run": false}));
+        self.send(&json!({"type": "gate_finished", "id": "g-1", "result":
+            {"type": "gate_result", "proto": 1, "id": "g-1", "repo": "/placeholder",
+            "gate": "default", "outcome": "passed", "exit_code": 0,
+            "submitted_at": "2026-12-11T10:00:00Z", "finished_at": "2026-12-11T10:00:05Z",
+            "wall_ms": 0, "waited_ms": 0, "steps": [], "serial_proposals": [],
+            "serial_written": false, "lint": [], "resource_interruptions": []}}));
+    }
+}
+
 struct Aspc {
     child: Child,
     stderr: PathBuf,
@@ -342,13 +354,20 @@ fn a_daemon_that_drops_every_submission_ends_the_wait_with_72() {
 
 #[test]
 fn a_client_that_meets_the_block_submits_again_with_the_same_token() {
-    for options in [&["follow", "rejoin_ms"][..], &[]] {
+    let run = [&["run"][..], &APPEND].concat();
+    let followed = &["follow", "rejoin_ms"][..];
+    for (args, kind, options) in [
+        (&run[..], "submit_run", followed),
+        (&run, "submit_run", &[]),
+        (&["gate"], "submit_gate", followed),
+        (&["gate"], "submit_gate", &[]),
+    ] {
         let fixture = Fixture::new();
         // Shorter than the refusals last, so that only the longer wait gets to the end of them.
         fixture.configure("[queue]\nclient_grace = '1s'\n");
-        let mut aspc = fixture.launch(&[&["run"], &APPEND]);
+        let mut aspc = fixture.launch(&[args]);
         let (mut peer, first) = fixture.request_with(options);
-        assert_eq!(inner(&first)["type"], "submit_run");
+        assert_eq!(inner(&first)["type"], kind);
         peer.refuse("maintenance");
         for _ in 0..2 {
             let refused = Instant::now();
@@ -359,9 +378,19 @@ fn a_client_that_meets_the_block_submits_again_with_the_same_token() {
         }
         let (mut peer, last) = fixture.request_with(options);
         assert_eq!(last, first);
-        peer.run_to_the_end();
-        assert_eq!(aspc.exit(), 0, "{}", aspc.stderr());
-        assert_eq!(aspc.stderr(), format!("{UPGRADING}20 minutes to submit\n"));
+        if kind == "submit_gate" {
+            peer.pass_the_gate();
+        } else {
+            peer.run_to_the_end();
+        }
+        assert_eq!(aspc.exit(), 0, "{args:?}: {}", aspc.stderr());
+        assert!(
+            aspc.stderr()
+                .starts_with(&format!("{UPGRADING}20 minutes to submit\n")),
+            "{}",
+            aspc.stderr()
+        );
+        assert_eq!(aspc.lines_with(UPGRADING), 1, "{args:?}");
         assert_eq!(fixture.ran(), "");
     }
 }

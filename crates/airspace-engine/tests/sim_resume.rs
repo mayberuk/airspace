@@ -612,6 +612,38 @@ fn inputs_that_do_not_match_are_released_and_the_request_says_which_check_failed
 }
 
 #[test]
+fn a_request_with_no_job_recorded_says_which_check_refused_its_inputs() {
+    for gate in [false, true] {
+        let (sim, store, mut engine) = waiting_world();
+        let request = if gate {
+            secret_gate(&sim, ONE_STEP)
+        } else {
+            secret_run(&sim, false)
+        };
+        let id = submit(&sim, &mut engine, request);
+        store.change(&store.only_name(), |inputs| {
+            inputs.boot_id = "another".into();
+        });
+        drop(engine);
+        truncate_after(&sim, "request_submitted");
+        let _engine = open(&sim, &store);
+        assert_eq!(store.names(), Vec::<String>::new());
+        assert_eq!(ended(&sim, &id), as_ended("error", 70));
+        let result = &records(&sim, "request_finished")[0]["result"];
+        let reason = if gate {
+            &result["resource_interruptions"][0]["detail"]
+        } else {
+            &result["reason"]
+        };
+        assert_eq!(
+            reason,
+            "stored launch environment refused: its boot id does not match, resubmit the request",
+            "{gate}"
+        );
+    }
+}
+
+#[test]
 fn refused_inputs_are_released_at_once_while_their_run_goes_on() {
     let sim = Sim::new(ONE_AT_A_TIME, None);
     let store = Arc::new(Held::default());
@@ -956,6 +988,33 @@ fn a_ready_run_waits_for_its_client_as_long_as_without_a_restart() {
     }
 }
 
+#[test]
+fn a_ready_run_submitted_again_by_its_id_is_not_stopped_after_a_restart() {
+    let (sim, store, mut engine) = waiting_world();
+    let mut request = secret_run(&sim, true);
+    let Request::SubmitRun { id, .. } = &mut request else {
+        unreachable!()
+    };
+    *id = Some("nightly".into());
+    let id = submit(&sim, &mut engine, request.clone());
+    engine.attach(id.clone(), None).unwrap();
+    sim.tick(&mut engine, 1);
+    idle(&sim, &mut engine);
+    assert_eq!(engine.queue()[0].reason, "not_attached");
+
+    busy(&sim, &mut engine);
+    // A client that sends no submission token, as the server handles it.
+    assert_eq!(submit(&sim, &mut engine, request), id);
+    engine.attach(id.clone(), None).unwrap();
+    idle(&sim, &mut engine);
+    assert_eq!(sim.spawner.spawns().len(), 1);
+    let mut engine = restart(&sim, &store, engine, 1);
+    sim.tick(&mut engine, READY_HOLD_MS);
+    assert!(results(&sim).is_empty(), "{:?}", results(&sim));
+    finish_newest(&sim, &mut engine, 0);
+    assert_eq!(ended(&sim, &id), as_ended("passed", 0));
+}
+
 /// The simulated clock with a wall clock that somebody sets.
 struct SetWall {
     clock: Arc<FakeClock>,
@@ -1016,6 +1075,39 @@ fn waiting_requests_keep_their_place_and_age_when_the_wall_clock_was_set_back() 
     assert!(results(&sim).is_empty());
     sim.tick(&mut engine, 1);
     assert_eq!(ended(&sim, &gate), as_ended("deadline", 124));
+}
+
+#[test]
+fn a_ready_hold_lasts_as_long_when_the_wall_clock_was_set_back() {
+    let sim = Sim::new(ONE_AT_A_TIME, None);
+    let store = Arc::new(Held::default());
+    let clock = Arc::new(SetWall {
+        clock: sim.clock.clone(),
+        behind_ms: AtomicU64::new(0),
+    });
+    let open = || {
+        let deps = EngineDeps {
+            clock: clock.clone(),
+            ..sim.deps()
+        };
+        Engine::open_with_inputs(deps, store.clone()).unwrap()
+    };
+    let mut engine = open();
+    busy(&sim, &mut engine);
+    let id = submit(&sim, &mut engine, secret_run(&sim, true));
+    engine.attach(id.clone(), None).unwrap();
+    sim.tick(&mut engine, 1);
+    idle(&sim, &mut engine);
+    assert_eq!(engine.queue()[0].reason, "not_attached");
+    clock.behind_ms.store(3_600_000, Ordering::SeqCst);
+    drop(engine);
+    sim.clock.advance(Duration::from_millis(READY_HOLD_MS - 2));
+
+    let mut engine = open();
+    sim.tick(&mut engine, 1);
+    assert!(results(&sim).is_empty());
+    sim.tick(&mut engine, 1);
+    assert_eq!(ended(&sim, &id), as_ended("cancelled", 130));
 }
 
 #[test]
@@ -1240,6 +1332,74 @@ fn an_unfinished_setup_ends_its_request_and_a_finished_one_is_done_again() {
             assert_eq!(result["resource_interruptions"][0]["detail"], LOST);
         }
     }
+}
+
+#[test]
+fn a_completed_setup_stays_completed_when_the_daemon_dies_as_its_instance_goes() {
+    let sim = Sim::new(ONE_AT_A_TIME, None);
+    let store = Arc::new(Held::default());
+    let mut engine = open(&sim, &store);
+    let id = submit(&sim, &mut engine, secret_gate(&sim, HOOKED));
+    sim.tick(&mut engine, 1);
+    let setup = sim.spawner.spawns().pop().unwrap();
+    sim.finish(setup.pid, 0);
+
+    let mut engine = restart(&sim, &store, engine, 1);
+    sim.tick(&mut engine, 1);
+    let teardown = sim.spawner.spawns().pop().unwrap();
+    assert!(
+        teardown.command.starts_with("drop "),
+        "{}",
+        teardown.command
+    );
+    engine.ledger_mut().fail_next_append("instance_destroyed");
+    sim.finish(teardown.pid, 0);
+    assert!(engine.tick().is_err());
+
+    let mut engine = restart(&sim, &store, engine, 1);
+    engine.attach(id.clone(), None).unwrap();
+    for _ in 0..4 {
+        sim.tick(&mut engine, 1);
+        for pid in sim.spawner.running() {
+            sim.finish(pid, 0);
+        }
+    }
+    assert_eq!(ended(&sim, &id), as_ended("passed", 0));
+}
+
+#[test]
+fn a_record_of_an_earlier_setup_does_not_answer_for_a_new_one() {
+    let sim = Sim::new(ONE_AT_A_TIME, None);
+    let store = Arc::new(Held::default());
+    let mut engine = open(&sim, &store);
+    let first = submit(&sim, &mut engine, secret_gate(&sim, HOOKED));
+    sim.tick(&mut engine, 1);
+    let setup = sim.spawner.spawns().pop().unwrap();
+    let name = setup.command.strip_prefix("make ").unwrap().to_owned();
+    let record = sim.state.join(format!("instances/{name}.setup.json"));
+    let left_over = fs::read(&record).unwrap();
+    for _ in 0..3 {
+        for pid in sim.spawner.running() {
+            sim.finish(pid, 0);
+        }
+        sim.tick(&mut engine, 1);
+    }
+    assert_eq!(ended(&sim, &first), as_ended("passed", 0));
+    for _ in 0..3 {
+        sim.tick(&mut engine, 60 * 60 * 1000);
+        for pid in sim.spawner.running() {
+            sim.finish(pid, 0);
+        }
+    }
+    assert!(!record.exists());
+    // What a daemon leaves when it dies after the row that ends an instance.
+    fs::write(&record, left_over).unwrap();
+
+    submit(&sim, &mut engine, secret_gate(&sim, HOOKED));
+    // Stops right after the name is taken, before the new setup has a record of its own.
+    engine.ledger_mut().fail_next_append("instance_created");
+    assert!(engine.tick().is_err());
+    assert!(!record.exists());
 }
 
 /// The row types of commit b2f00cc, frozen: a change here would hide that it cannot read a row.

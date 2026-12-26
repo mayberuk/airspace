@@ -347,6 +347,56 @@ fn prove_across_a_restart(stored: bool) {
 }
 
 #[test]
+fn a_prove_run_that_failed_before_a_restart_still_fails_the_prove() {
+    let sim = Sim::new("", None);
+    let store = Arc::new(Held::default());
+    let open = || Engine::open_with_inputs(sim.deps(), store.clone()).unwrap();
+    sim.declaration("version = 1\n[steps.unit]\nrun = 'true'\nunits = ['*.case']\n[gates]\ndefault = ['unit']\n");
+    fs::write(sim.repo.join("one.case"), "").unwrap();
+    let repo = sim.repo.display().to_string();
+    let mut engine = open();
+    sim_support::control(
+        &mut engine,
+        Request::SerialAdd {
+            repo: repo.clone(),
+            step: "unit".into(),
+            unit: "one.case".into(),
+            reason: "interference".into(),
+            evidence: None,
+            note: None,
+        },
+    );
+    let serial = sim.repo.join("airspace.serial.toml");
+    let id = engine
+        .submit_prove(Request::SerialProve {
+            submission_token: None,
+            repo,
+            step: "unit".into(),
+            unit: "one.case".into(),
+            runs: 2,
+            seed: Some(13),
+            label: None,
+            client: None,
+        })
+        .unwrap();
+    sim.tick(&mut engine, 1);
+    sim.finish(1000, 1);
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.spawns().len(), 2);
+    drop(engine);
+    let mut engine = open();
+    let events = engine.attach(id, None).unwrap();
+    sim.finish(1001, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Failed, 1));
+    let kept = fs::read_to_string(serial).unwrap();
+    assert!(
+        kept.contains("one.case") && kept.contains("failed 1/2"),
+        "{kept}"
+    );
+}
+
+#[test]
 fn rotated_and_archived_ledgers_omit_nested_environments() {
     let sim = Sim::new("", None);
     let mut request = sim.run(1, 1, false, true);
