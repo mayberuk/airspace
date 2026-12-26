@@ -497,7 +497,8 @@ fn request_socket(daemon: &Daemon, request: Request) -> Option<Message> {
     socket_reply(
         &daemon.dir.path().join("run/aspc.sock"),
         request,
-        Duration::from_millis(250),
+        // Under the 5 s history timeout, so a request queued behind a stalled read still fails.
+        Duration::from_secs(2),
     )
     .expect("socket request stalled during the archive read")
 }
