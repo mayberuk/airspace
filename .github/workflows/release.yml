@@ -131,7 +131,7 @@ jobs:
           overwrite: true
 
   publish:
-    needs: assets
+    needs: [check, assets]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
@@ -149,4 +149,5 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: sh .github/scripts/release.sh publish "$TAG" release-assets
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: sh .github/scripts/release.sh publish "$TAG" "$COMMIT" release-assets

@@ -7,6 +7,7 @@ shell=$(command -v sh)
 real_sha256sum=$(command -v sha256sum)
 real_path=$PATH
 work=$(mktemp -d)
+trap 'rm -r -- "${work:?}"' EXIT
 failures=0
 cases=0
 

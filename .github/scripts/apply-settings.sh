@@ -3,7 +3,7 @@
 set -eu
 
 usage() {
-  echo 'apply-settings: usage: apply-settings.sh [--apply] ruleset|reporting|immutable|pages|all' >&2
+  echo 'apply-settings: usage: apply-settings.sh [--apply] ruleset|tags|approval|reporting|immutable|pages|all' >&2
   exit 64
 }
 
@@ -19,11 +19,11 @@ if [ "${1:-}" = --apply ]; then
 fi
 [ "$#" -eq 1 ] || usage
 case $1 in
-  ruleset | reporting | immutable | pages | all) target=$1 ;;
+  ruleset | tags | approval | reporting | immutable | pages | all) target=$1 ;;
   *) usage ;;
 esac
 
-ruleset_file=$(cd "$(dirname "$0")/../rulesets" && pwd)/main.json
+rulesets=$(cd "$(dirname "$0")/../rulesets" && pwd)
 
 repo=${REPO:-}
 if [ -z "$repo" ]; then
@@ -43,49 +43,105 @@ get_unless_absent() {
   exit "$status"
 }
 
-# change METHOD ENDPOINT [FILE]; sets `response` when applying.
+# change METHOD ENDPOINT [ARGS...]; sets `response` when applying.
 change() {
+  verb=$1
+  path=repos/$repo/$2
+  shift 2
   if [ "$apply" = no ]; then
-    printf '%s: would run: gh api -X %s repos/%s/%s%s\n' "$name" "$1" "$repo" "$2" "${3:+ --input $3}"
+    printf '%s: would run: gh api -X %s %s%s\n' "$name" "$verb" "$path" "${*:+ $*}"
   else
-    response=$(gh api -X "$1" "repos/$repo/$2" ${3:+--input "$3"})
+    response=$(gh api -X "$verb" "$path" "$@")
   fi
 }
 
-apply_ruleset() {
-  name=ruleset
-  meta=$(gh api "repos/$repo")
-  branch=$(printf '%s\n' "$meta" | jq -r .default_branch)
-  # 15368 is GitHub Actions, the only app whose ci-ok the ruleset accepts.
-  runs=$(gh api "repos/$repo/commits/$branch/check-runs?check_name=ci-ok&app_id=15368&filter=latest")
-  verdict=$(printf '%s\n' "$runs" | jq -r '.check_runs | max_by(.id) | .conclusion')
-  [ "$verdict" = success ] || die 'ci-ok has not passed on main; merge the workflow first'
+# Only the parameters the file states are compared, because GitHub adds its own.
+# shellcheck disable=SC2016 # jq variables
+summary='([$want[0].rules[] | {key: .type, value: (.parameters // {})}] | from_entries) as $stated
+  | {target, enforcement,
+     conditions: (.conditions.ref_name // {}
+       | {include: (.include // [] | sort), exclude: (.exclude // [] | sort)}),
+     rules: ([(.rules // [])[] | .type as $type
+       | {key: $type, value: (.parameters // {}
+           | with_entries(select(.key as $key | $stated[$type] // {} | has($key)))
+           | if .required_status_checks then
+               .required_status_checks |= (map({context, integration_id}) | sort)
+             else . end)}] | from_entries),
+     bypass_actors: (.bypass_actors
+       | if . then map({actor_id, actor_type, bypass_mode}) | sort else . end)}'
 
-  summary='{enforcement, rules: (.rules | map(.type) | sort),
-    bypass_actors: (.bypass_actors // [] | map({actor_id, actor_type, bypass_mode}) | sort)}'
-  title=$(jq -r .name "$ruleset_file")
+# shellcheck disable=SC2016
+differences='def flat: del(.rules) + (.rules | with_entries(.key |= "rule " + .));
+  ($now | flat) as $now | ($wanted | flat) as $wanted
+  | [($now + $wanted | keys[]) as $key | select($now[$key] != $wanted[$key])
+      | "differs: \($key): now \($now[$key] | tojson), wanted \($wanted[$key] | tojson)"]
+  | if . == [] then ["no differences"] else . end
+  | .[] | "\($name): \(.)"'
+
+# apply_ruleset NAME FILE
+apply_ruleset() {
+  name=$1
+  file=$2
+  wanted=$(jq -cS --slurpfile want "$file" "$summary" "$file")
+  title=$(jq -r .name "$file")
   list=$(gh api --paginate "repos/$repo/rulesets?includes_parents=false&per_page=100")
   id=$(printf '%s\n' "$list" |
     jq -rs --arg title "$title" 'add | map(select(.name == $title)) | .[0].id // empty')
 
   if [ -n "$id" ]; then
     current=$(gh api "repos/$repo/rulesets/$id")
-    state=$(printf '%s\n' "$current" | jq -cS "$summary")
-    printf 'ruleset: now: %s\n' "$state"
-    change PUT "rulesets/$id" "$ruleset_file"
+    state=$(printf '%s\n' "$current" | jq -cS --slurpfile want "$file" "$summary")
+    printf '%s: now: %s\n' "$name" "$state"
+    jq -rn --arg name "$name" --argjson now "$state" --argjson wanted "$wanted" "$differences"
+    change PUT "rulesets/$id" --input "$file"
   else
-    printf 'ruleset: now: no ruleset named "%s"\n' "$title"
-    change POST rulesets "$ruleset_file"
+    printf '%s: now: no ruleset named "%s"\n' "$name" "$title"
+    change POST rulesets --input "$file"
   fi
   [ "$apply" = yes ] || return 0
 
   [ -n "$id" ] || id=$(printf '%s\n' "$response" | jq -r .id)
-  actual=$(gh api "repos/$repo/rulesets/$id")
-  wanted=$(jq -cS "$summary" "$ruleset_file")
-  got=$(printf '%s\n' "$actual" | jq -cS "$summary")
-  bypass=$(printf '%s\n' "$actual" | jq -r .current_user_can_bypass)
-  [ "$got" = "$wanted" ] && [ "$bypass" = always ] || die 'ruleset did not take effect'
-  echo 'ruleset: applied'
+  get_unless_absent "rulesets/$id" || die "$name did not take effect"
+  got=$(printf '%s\n' "$current" | jq -cS --slurpfile want "$file" "$summary")
+  bypass=$(printf '%s\n' "$current" | jq -r .current_user_can_bypass)
+  may=$(jq -r 'if .bypass_actors == [] then "never" else "always" end' "$file")
+  [ "$got" = "$wanted" ] && [ "$bypass" = "$may" ] || die "$name did not take effect"
+  echo "$name: applied"
+}
+
+apply_branch_ruleset() {
+  meta=$(gh api "repos/$repo")
+  branch=$(printf '%s\n' "$meta" | jq -r .default_branch)
+  # 15368 is GitHub Actions, the only app whose ci-ok the ruleset accepts.
+  runs=$(gh api "repos/$repo/commits/$branch/check-runs?check_name=ci-ok&app_id=15368&filter=latest")
+  verdict=$(printf '%s\n' "$runs" | jq -r '.check_runs | max_by(.id) | .conclusion')
+  [ "$verdict" = success ] || die 'ci-ok has not passed on main; merge the workflow first'
+  apply_ruleset ruleset "$rulesets/main.json"
+}
+
+apply_tag_rulesets() {
+  apply_ruleset tag-creation "$rulesets/tag-creation.json"
+  apply_ruleset tag-lock "$rulesets/tag-lock.json"
+}
+
+# A fork's workflows then wait for a maintainer, however often its author has contributed.
+apply_approval() {
+  name=approval
+  endpoint=actions/permissions/fork-pr-contributor-approval
+  policy=all_external_contributors
+  if get_unless_absent "$endpoint"; then
+    state=$(printf '%s\n' "$current" | jq -c .)
+  else
+    state='not set'
+  fi
+  printf '%s: now: %s\n' "$name" "$state"
+  change PUT "$endpoint" -f "approval_policy=$policy"
+  [ "$apply" = yes ] || return 0
+
+  get_unless_absent "$endpoint" &&
+    [ "$(printf '%s\n' "$current" | jq -r .approval_policy)" = "$policy" ] ||
+    die "$name did not take effect"
+  echo "$name: applied"
 }
 
 turn_on() {
@@ -99,9 +155,8 @@ turn_on() {
   change PUT "$2"
   [ "$apply" = yes ] || return 0
 
-  actual=$(gh api "repos/$repo/$2")
-  enabled=$(printf '%s\n' "$actual" | jq -r .enabled)
-  [ "$enabled" = true ] || die "$name did not take effect"
+  get_unless_absent "$2" && [ "$(printf '%s\n' "$current" | jq -r .enabled)" = true ] ||
+    die "$name did not take effect"
   echo "$name: applied"
 }
 
@@ -125,20 +180,23 @@ apply_pages() {
   file=$(mktemp)
   trap 'rm -f "$file"' EXIT
   printf '%s\n' "$body" >"$file"
-  change "$method" pages "$file"
-  actual=$(gh api "repos/$repo/pages")
-  build_type=$(printf '%s\n' "$actual" | jq -r .build_type)
-  [ "$build_type" = workflow ] || die 'pages did not take effect'
+  change "$method" pages --input "$file"
+  get_unless_absent pages && [ "$(printf '%s\n' "$current" | jq -r .build_type)" = workflow ] ||
+    die 'pages did not take effect'
   echo 'pages: applied'
 }
 
 case $target in
-  ruleset) apply_ruleset ;;
+  ruleset) apply_branch_ruleset ;;
+  tags) apply_tag_rulesets ;;
+  approval) apply_approval ;;
   reporting) turn_on reporting private-vulnerability-reporting ;;
   immutable) turn_on immutable immutable-releases ;;
   pages) apply_pages ;;
   all)
-    apply_ruleset
+    apply_branch_ruleset
+    apply_tag_rulesets
+    apply_approval
     turn_on reporting private-vulnerability-reporting
     turn_on immutable immutable-releases
     ;;

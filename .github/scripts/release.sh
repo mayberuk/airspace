@@ -11,7 +11,7 @@ usage: release.sh check TAG
        release.sh archive TARGET OUT_DIR
        release.sh smoke ARCHIVE VERSION COMMIT
        release.sh assets VERSION IN_DIR OUT_DIR
-       release.sh publish TAG ASSET_DIR
+       release.sh publish TAG COMMIT ASSET_DIR
 USAGE
   exit 64
 }
@@ -164,20 +164,24 @@ licenses' ] || die 'smoke: the archive root does not hold exactly bundle and lic
   [ "$failed" -eq 0 ] || exit 1
 }
 
+holds_exactly() {
+  for name in $2; do
+    [ -f "$1/$name" ] || complain "$name is missing"
+  done
+  for path in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    [ -e "$path" ] || [ -L "$path" ] || continue
+    printf '%s\n' "$2" | grep -qxF -e "${path##*/}" ||
+      complain "${path##*/} does not belong in this release"
+  done
+  [ "$failed" -eq 0 ] || exit 1
+}
+
 assets() {
   version=$1
   in=$2
   out=$3
   names=$(archive_names "$version")
-  for name in $names; do
-    [ -f "$in/$name" ] || complain "$name is missing"
-  done
-  for path in "$in"/* "$in"/.[!.]* "$in"/..?*; do
-    [ -e "$path" ] || [ -L "$path" ] || continue
-    printf '%s\n' "$names" | grep -qxF -e "${path##*/}" ||
-      complain "${path##*/} does not belong in this release"
-  done
-  [ "$failed" -eq 0 ] || exit 1
+  holds_exactly "$in" "$names"
 
   mkdir -p "$out"
   # Everything in this folder is published, so a leftover from another run must not stay in it.
@@ -208,9 +212,12 @@ release_state() {
 
 publish() {
   tag=$1
-  dir=$2
+  commit=$2
+  dir=$3
   version=${tag#v}
-  [ -f "$dir/SHA256SUMS" ] || die 'SHA256SUMS is missing'
+  names=$(printf 'SHA256SUMS\n' && archive_names "$version")
+  [ ! -e packaging/make-bootstrap.sh ] || names=$(printf '%s\ninstall.sh' "$names")
+  holds_exactly "$dir" "$names"
   # A sums file that lost a line would still pass for the archive it does name.
   [ "$(sed 's/^[0-9a-f]*  //' "$dir/SHA256SUMS")" = "$(archive_names "$version")" ] ||
     die "SHA256SUMS does not name both archives of $version"
@@ -232,16 +239,27 @@ publish() {
   esac
   gh release create "$tag" "$@" "$dir"/* || die "the draft of $tag was not created"
 
-  (cd "$dir" && stat -c '%s %n' -- *) | LC_ALL=C sort >"$tmp/local"
-  gh release view "$tag" --json assets --jq '.assets[] | "\(.size) \(.name)"' >"$tmp/uploaded" ||
+  # shellcheck disable=SC2086
+  (cd "$dir" && sha256sum -- $names) | sed 's/^/sha256:/; s/  / /' | LC_ALL=C sort >"$tmp/local"
+  gh release view "$tag" --json assets --jq '.assets[] | "\(.digest) \(.name)"' >"$tmp/uploaded" ||
     die "the assets of $tag could not be looked up; it stays a draft"
   LC_ALL=C sort "$tmp/uploaded" | diff "$tmp/local" - >&2 ||
     die "the uploaded assets of $tag differ from $dir; it stays a draft"
 
+  # GitHub finds no commit for an annotated tag under the shorter commits/tags/TAG.
+  named=$(gh api "repos/{owner}/{repo}/commits/refs/tags/$tag" --jq .sha) ||
+    die "the commit of tag $tag could not be looked up; it stays a draft"
+  [ "$named" = "$commit" ] ||
+    die "tag $tag names $named, not the tested commit $commit; it stays a draft"
+
   gh release edit "$tag" --draft=false || die "$tag was not published"
-  state=$(release_state "$tag")
-  [ "$state" = 'false true' ] ||
-    die "$tag is published but not immutable; turn on immutable releases, then follow docs/releasing.md"
+  # Only a repository admin can read the immutable releases setting, so this cannot be checked first.
+  state=$(release_state "$tag") ||
+    die "$tag is public, but may not be immutable; follow docs/releasing.md"
+  [ "$state" != 'false true' ] || return 0
+  gh release edit "$tag" --draft=true ||
+    die "$tag is public and not immutable, and could not be made a draft again; follow docs/releasing.md"
+  die "$tag was not immutable, so it is a draft again; turn on immutable releases, then follow docs/releasing.md"
 }
 
 failed=0
@@ -252,7 +270,7 @@ case $command:$# in
   archive:2) set -- "$1" "$(absolute "$2")" ;;
   smoke:3) set -- "$(absolute "$1")" "$2" "$3" ;;
   assets:3) set -- "$1" "$(absolute "$2")" "$(absolute "$3")" ;;
-  publish:2) set -- "$1" "$(absolute "$2")" ;;
+  publish:3) set -- "$1" "$2" "$(absolute "$3")" ;;
   *) usage ;;
 esac
 

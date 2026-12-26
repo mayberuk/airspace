@@ -45,25 +45,67 @@ fi
 # An unclosed comment hides the rest only from the start of a line, as GitHub renders it.
 problems=$(
   tr -d '\r' <"$body_file" | awk '
-    { text = text $0 "\n" }
+    { raw[NR] = $0 }
 
-    function visible(s,    out, open, rest, close_at, before) {
-      out = ""
-      while ((open = index(s, "<!--")) > 0) {
-        before = out substr(s, 1, open - 1)
-        rest = substr(s, open + 4)
-        close_at = index(rest, "-->")
-        if (close_at > 0) {
-          out = before
-          s = substr(rest, close_at + 3)
-        } else if (before ~ /(^|\n)[ \t]*$/) {
-          return before
-        } else {
-          out = before "<!--"
-          s = rest
+    # The backticks or tildes that start a line, which may open or close a code fence.
+    function fence_run(line,    run) {
+      if (!match(line, /^ ? ? ?(````*|~~~~*)/)) return ""
+      run = substr(line, 1, RLENGTH)
+      sub(/^ +/, "", run)
+      return run
+    }
+
+    function closes_later(rest, from,    i) {
+      if (index(rest, "-->")) return 1
+      for (i = from + 1; i <= NR; i++) if (index(raw[i], "-->")) return 1
+      return 0
+    }
+
+    function emit(line, is_code) {
+      shown[++count] = line
+      code[count] = is_code
+    }
+
+    # Drops comments. Inside a code fence a comment opener is ordinary text.
+    function strip(    i, line, kept, at, before, run, fence, hidden) {
+      for (i = 1; i <= NR; i++) {
+        line = raw[i]
+        run = hidden ? "" : fence_run(line)
+        if (fence != "") {
+          if (index(run, fence) == 1 && substr(line, RLENGTH + 1) ~ /^[ \t]*$/) fence = ""
+          emit(line, 1)
+          continue
         }
+        if (run != "" && !(run ~ /^`/ && index(substr(line, RLENGTH + 1), "`"))) {
+          fence = run
+          emit(line, 1)
+          continue
+        }
+        kept = ""
+        while (1) {
+          if (hidden) {
+            at = index(line, "-->")
+            if (!at) break
+            line = substr(line, at + 3)
+            hidden = 0
+          } else {
+            at = index(line, "<!--")
+            if (!at) { kept = kept line; break }
+            before = kept substr(line, 1, at - 1)
+            line = substr(line, at + 4)
+            if (closes_later(line, i)) {
+              kept = before
+              hidden = 1
+            } else if (before ~ /^[ \t]*$/) {
+              emit(before, 0)
+              return
+            } else {
+              kept = before "<!--"
+            }
+          }
+        }
+        emit(kept, 0)
       }
-      return out s
     }
 
     function present(name) {
@@ -79,11 +121,16 @@ problems=$(
     }
 
     END {
-      count = split(visible(text), lines, "\n")
+      strip()
       section = ""
       for (i = 1; i <= count; i++) {
-        line = lines[i]
+        line = shown[i]
         sub(/[ \t]+$/, "", line)
+        if (code[i]) {
+          if (line != "") content[section] = content[section] line "\n"
+          if (section == "AI use" && line !~ /^ *(```|~~~)/) detail = 1
+          continue
+        }
         if (line ~ /^## /) {
           section = substr(line, 4)
           seen[section] = 1
@@ -101,6 +148,10 @@ problems=$(
           } else if (line ~ /^[ \t]*[-*][ \t]+\[[ xX]\][ \t]+AI tools helped/) {
             boxes += ticked
             helped += ticked
+            rest = line
+            sub(/^[^]]*\][ \t]+AI tools helped/, "", rest)
+            sub(/\(say which, and for what, below\)/, "", rest)
+            if (ticked && rest ~ /[A-Za-z0-9]/) detail = 1
           } else {
             detail = 1
           }

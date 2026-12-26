@@ -64,10 +64,21 @@ cat >"$work/stubs/objdump" <<'STUB'
 cat "$STUB_SYMBOLS/${2##*/}"
 STUB
 
-# Holds one release in $STUB_GH: draft (true or false), immutable and assets/.
+# Holds one release in $STUB_GH: draft (true or false), immutable, assets/ and the repository remote.
 cat >"$work/stubs/gh" <<'STUB'
 #!/bin/sh
 cd "$STUB_GH" || exit 99
+if [ "$1" = api ]; then
+  echo "$*" >>calls
+  [ "$#" -eq 4 ] && [ "$3 $4" = '--jq .sha' ] || exit 99
+  case $2 in
+    'repos/{owner}/{repo}/commits/refs/tags/'*) ;;
+    *) exit 99 ;;
+  esac
+  git -C remote rev-parse --verify --quiet "refs/${2#*/commits/refs/}^{commit}" && exit
+  echo 'gh: No commit found (HTTP 422)' >&2
+  exit 1
+fi
 [ "$1" = release ] || exit 99
 verb=$2
 tag=$3
@@ -84,7 +95,9 @@ done
 [ "$verb" != view ] || called="view $tag $2"
 echo "$called" >>calls
 
-if [ -e "fails.$verb" ] || { [ "$verb" = view ] && [ -e "fails.view.$2" ]; }; then
+if [ -e "fails.$verb" ] || { [ "$verb" = view ] && [ -e "fails.view.$2" ]; } ||
+  { [ "$verb" = edit ] && [ -e "fails.edit$1" ]; } ||
+  { [ "$verb" = view ] && [ -e fails.view.published ] && [ "$(cat draft)" = false ]; }; then
   echo "HTTP 502: Bad Gateway" >&2
   exit 1
 fi
@@ -97,14 +110,15 @@ case $verb in
       exit 1
     fi
     for file in assets/*; do
-      [ ! -e "$file" ] || stat -c '%s %n' "$file"
+      [ ! -e "$file" ] ||
+        echo "$(stat -c %s "$file") sha256:$(sha256sum <"$file" | cut -c1-64) ${file#assets/}"
     done | jq -Rnr --argjson draft "$(cat draft)" --argjson immutable "$(cat immutable)" "
       {isDraft: \$draft, isImmutable: \$immutable,
-       assets: [inputs | split(\" \") | {size: (.[0] | tonumber), name: (.[1] | ltrimstr(\"assets/\"))}]}
+       assets: [inputs | split(\" \") | {size: (.[0] | tonumber), digest: .[1], name: .[2]}]}
       | $4" ;;
   create)
     [ ! -e draft ] || { echo 'a release with the same tag name already exists' >&2; exit 1; }
-    [ -e tag ] || { echo 'the tag does not exist' >&2; exit 1; }
+    git -C remote rev-parse --verify --quiet "refs/tags/$tag" >/dev/null || { echo 'the tag does not exist' >&2; exit 1; }
     echo true >draft
     echo false >immutable
     mkdir -p assets
@@ -116,15 +130,21 @@ case $verb in
           name=${1##*/}
           if [ -e "loses.$name" ]; then :
           elif [ -e "cuts.$name" ]; then head -c 3 "$1" >"assets/$name"
+          elif [ -e "alters.$name" ]; then tr a-z b-za <"$1" >"assets/$name"
           else cp "$1" "assets/$name"
           fi ;;
       esac
       shift
-    done ;;
+    done
+    [ ! -e deletes-tag ] || git -C remote tag -d "$tag" >/dev/null ;;
   edit)
-    [ "$*" = --draft=false ] || exit 99
-    echo false >draft
-    [ -e mutable ] || echo true >immutable ;;
+    case $* in
+      --draft=false)
+        echo false >draft
+        [ -e mutable ] || echo true >immutable ;;
+      --draft=true) echo true >draft ;;
+      *) exit 99 ;;
+    esac ;;
   delete)
     [ "$*" = --yes ] || exit 99
     mv draft deleted-draft
@@ -232,7 +252,7 @@ calls() {
   if [ -e "$here/$1" ]; then cat "$here/$1"; fi
 }
 
-for usage in '' 'bogus' 'check' 'check v1 v2' 'notes' 'archive x' 'smoke a b' 'assets a b' 'publish v1' 'die x'; do
+for usage in '' 'bogus' 'check' 'check v1 v2' 'notes' 'archive x' 'smoke a b' 'assets a b' 'publish v1' 'publish v1 x' 'die x'; do
   fresh
   # shellcheck disable=SC2086
   run $usage
@@ -683,9 +703,12 @@ airspace-1.2.4-$intel.tar.gz is missing
 airspace-1.2.3-$arm.tar.gz does not belong in this release
 airspace-1.2.3-$intel.tar.gz does not belong in this release"
 
-# Puts a finished asset folder for version $1 into $here/assets; its tag exists on GitHub.
+# Puts a finished asset folder for version $1 into $here/assets; its annotated tag is on GitHub.
 fresh_assets() {
   fresh
+  : >"$repo/packaging/make-bootstrap.sh"
+  git clone --quiet --bare "$repo" "$here/gh/remote"
+  git -C "$here/gh/remote" tag -a -m release "v$1" "$commit"
   mkdir "$here/assets"
   (
     cd "$here/assets"
@@ -694,7 +717,10 @@ fresh_assets() {
     sha256sum "airspace-$1-$arm.tar.gz" "airspace-$1-$intel.tar.gz" >SHA256SUMS
     echo 'the bootstrap' >install.sh
   )
-  : >"$here/gh/tag"
+}
+move_tag() {
+  other=$(git -C "$here/gh/remote" commit-tree -m other "$commit^{tree}")
+  git -C "$here/gh/remote" tag -f "$@" v1.2.3 "$other" >/dev/null
 }
 existing_release() {
   echo "$1" >"$here/gh/draft"
@@ -704,14 +730,16 @@ existing_release() {
 }
 look='isDraft,isImmutable'
 create_call="create v1.2.3 --draft --verify-tag --title v1.2.3 --notes-file NOTES SHA256SUMS airspace-1.2.3-$arm.tar.gz airspace-1.2.3-$intel.tar.gz install.sh"
+tag_call='api repos/{owner}/{repo}/commits/refs/tags/v1.2.3 --jq .sha'
 
 fresh_assets 1.2.3
 from=$here
-run publish v1.2.3 assets
+run publish v1.2.3 "$commit" assets
 accepted 'publish'
 expect 'publish: a checked draft comes before the release' "view v1.2.3 $look
 $create_call
 view v1.2.3 assets
+$tag_call
 edit v1.2.3 --draft=false
 view v1.2.3 $look" "$(calls gh/calls)"
 expect 'publish: the notes of the version' '### Added
@@ -722,7 +750,7 @@ expect 'publish: the notes of the version' '### Added
 diff -r "$here/assets" "$here/gh/assets" >&2 || fail 'publish: the uploaded files differ'
 
 fresh_assets 1.3.0-rc.1
-run publish v1.3.0-rc.1 "$here/assets"
+run publish v1.3.0-rc.1 "$commit" "$here/assets"
 accepted 'publish a prerelease'
 expect 'publish a prerelease: marked, and never the latest' \
   "create v1.3.0-rc.1 --draft --verify-tag --title v1.3.0-rc.1 --notes-file NOTES --prerelease --latest=false SHA256SUMS airspace-1.3.0-rc.1-$arm.tar.gz airspace-1.3.0-rc.1-$intel.tar.gz install.sh" \
@@ -731,43 +759,44 @@ expect 'publish a prerelease: the unreleased notes' '- Not out yet.' "$(cat "$he
 
 fresh_assets 1.2.3
 existing_release true false
-run publish v1.2.3 "$here/assets"
+run publish v1.2.3 "$commit" "$here/assets"
 accepted 'publish over a leftover draft'
 expect 'publish over a leftover draft: replaces it' "view v1.2.3 $look
 delete v1.2.3 --yes
 $create_call
 view v1.2.3 assets
+$tag_call
 edit v1.2.3 --draft=false
 view v1.2.3 $look" "$(calls gh/calls)"
-[ -e "$here/gh/tag" ] || fail 'publish over a leftover draft: the tag is gone'
 diff -r "$here/assets" "$here/gh/assets" >&2 ||
   fail 'publish over a leftover draft: old files stay'
 
 for immutable in true false; do
   fresh_assets 1.2.3
   existing_release false "$immutable"
-  run publish v1.2.3 "$here/assets"
+  run publish v1.2.3 "$commit" "$here/assets"
   refused "publish twice (immutable $immutable)" 'v1.2.3 is already published; cut a new version'
   expect "publish twice (immutable $immutable): only looks" "view v1.2.3 $look" "$(calls gh/calls)"
 done
 
 fresh_assets 1.2.3
 existing_release null false
-run publish v1.2.3 "$here/assets"
+run publish v1.2.3 "$commit" "$here/assets"
 refused 'publish over an unreadable state' 'the release for v1.2.3 has an unknown state: null false'
 expect 'publish over an unreadable state: only looks' "view v1.2.3 $look" "$(calls gh/calls)"
 
 fresh_assets 1.2.3
 : >"$here/gh/fails.view"
-run publish v1.2.3 "$here/assets"
+run publish v1.2.3 "$commit" "$here/assets"
 refused 'publish when the lookup fails' 'the release for v1.2.3 could not be looked up'
 expect 'publish when the lookup fails: stops there' "view v1.2.3 $look" "$(calls gh/calls)"
 grep -qx 'HTTP 502: Bad Gateway' "$here/stderr" || fail "publish when the lookup fails: hides gh's error"
 
-for upload in "loses.airspace-1.2.3-$arm.tar.gz" "cuts.airspace-1.2.3-$intel.tar.gz" loses.install.sh; do
+for upload in "loses.airspace-1.2.3-$arm.tar.gz" "cuts.airspace-1.2.3-$intel.tar.gz" \
+  loses.install.sh alters.install.sh "alters.airspace-1.2.3-$arm.tar.gz"; do
   fresh_assets 1.2.3
   : >"$here/gh/$upload"
-  run publish v1.2.3 "$here/assets"
+  run publish v1.2.3 "$commit" "$here/assets"
   refused "an upload that $upload" \
     "the uploaded assets of v1.2.3 differ from $here/assets; it stays a draft"
   expect "an upload that $upload: stays a draft" true "$(cat "$here/gh/draft")"
@@ -778,56 +807,128 @@ done
 
 fresh_assets 1.2.3
 : >"$here/gh/fails.view.assets"
-run publish v1.2.3 "$here/assets"
+run publish v1.2.3 "$commit" "$here/assets"
 refused 'publish when the upload cannot be checked' \
   'the assets of v1.2.3 could not be looked up; it stays a draft'
 expect 'publish when the upload cannot be checked: stays a draft' true "$(cat "$here/gh/draft")"
 
 fresh_assets 1.2.3
+git -C "$here/gh/remote" tag -f v1.2.3 "$commit" >/dev/null
+run publish v1.2.3 "$commit" "$here/assets"
+accepted 'publish from a lightweight tag'
+
+for kind in lightweight annotated; do
+  fresh_assets 1.2.3
+  if [ "$kind" = annotated ]; then move_tag -a -m moved; else move_tag; fi
+  run publish v1.2.3 "$commit" "$here/assets"
+  refused "publish after a moved $kind tag" \
+    "tag v1.2.3 names $other, not the tested commit $commit; it stays a draft"
+  expect "publish after a moved $kind tag: is not edited" "view v1.2.3 $look
+$create_call
+view v1.2.3 assets
+$tag_call" "$(calls gh/calls)"
+  expect "publish after a moved $kind tag: stays a draft" true "$(cat "$here/gh/draft")"
+done
+
+fresh_assets 1.2.3
+: >"$here/gh/deletes-tag"
+run publish v1.2.3 "$commit" "$here/assets"
+refused 'publish after the tag is gone' \
+  'the commit of tag v1.2.3 could not be looked up; it stays a draft'
+expect 'publish after the tag is gone: stays a draft' true "$(cat "$here/gh/draft")"
+
+fresh_assets 1.2.3
 : >"$here/gh/fails.create"
-run publish v1.2.3 "$here/assets"
+run publish v1.2.3 "$commit" "$here/assets"
 refused 'publish when the draft fails' 'the draft of v1.2.3 was not created'
 
 fresh_assets 1.2.3
 existing_release true false
 : >"$here/gh/fails.delete"
-run publish v1.2.3 "$here/assets"
+run publish v1.2.3 "$commit" "$here/assets"
 refused 'publish when the leftover stays' 'the leftover draft of v1.2.3 was not deleted'
 expect 'publish when the leftover stays: makes no second draft' "view v1.2.3 $look
 delete v1.2.3 --yes" "$(calls gh/calls)"
 
 fresh_assets 1.2.3
 : >"$here/gh/fails.edit"
-run publish v1.2.3 "$here/assets"
+run publish v1.2.3 "$commit" "$here/assets"
 refused 'publish when the last step fails' 'v1.2.3 was not published'
 
 fresh_assets 1.2.3
 : >"$here/gh/mutable"
-run publish v1.2.3 "$here/assets"
+run publish v1.2.3 "$commit" "$here/assets"
 refused 'publish without immutable releases' \
-  'v1.2.3 is published but not immutable; turn on immutable releases, then follow docs/releasing.md'
+  'v1.2.3 was not immutable, so it is a draft again; turn on immutable releases, then follow docs/releasing.md'
+expect 'publish without immutable releases: takes the release back' "view v1.2.3 $look
+$create_call
+view v1.2.3 assets
+$tag_call
+edit v1.2.3 --draft=false
+view v1.2.3 $look
+edit v1.2.3 --draft=true" "$(calls gh/calls)"
+expect 'publish without immutable releases: ends as a draft' true "$(cat "$here/gh/draft")"
+
+mv "$here/gh/mutable" "$here/moved"
+run publish v1.2.3 "$commit" "$here/assets"
+accepted 'publish again with immutable releases'
+
+fresh_assets 1.2.3
+: >"$here/gh/mutable"
+: >"$here/gh/fails.edit--draft=true"
+run publish v1.2.3 "$commit" "$here/assets"
+refused 'publish when the release cannot be taken back' \
+  'v1.2.3 is public and not immutable, and could not be made a draft again; follow docs/releasing.md'
+
+fresh_assets 1.2.3
+: >"$here/gh/fails.view.published"
+run publish v1.2.3 "$commit" "$here/assets"
+refused 'publish when the final lookup fails' 'the release for v1.2.3 could not be looked up
+v1.2.3 is public, but may not be immutable; follow docs/releasing.md'
 
 fresh_assets 1.2.3
 echo 'other bytes' >"$here/assets/airspace-1.2.3-$arm.tar.gz"
-run publish v1.2.3 "$here/assets"
+run publish v1.2.3 "$commit" "$here/assets"
 refused 'publish a changed archive' 'an archive does not match SHA256SUMS'
 expect 'publish a changed archive: never asks GitHub' '' "$(calls gh/calls)"
 
 fresh_assets 1.2.3
 sed 1d "$here/assets/SHA256SUMS" >"$here/one-sum"
 cp "$here/one-sum" "$here/assets/SHA256SUMS"
-run publish v1.2.3 "$here/assets"
+run publish v1.2.3 "$commit" "$here/assets"
 refused 'publish with one sum' 'SHA256SUMS does not name both archives of 1.2.3'
 expect 'publish with one sum: never asks GitHub' '' "$(calls gh/calls)"
 
 fresh_assets 1.2.3
 mv "$here/assets/SHA256SUMS" "$here/moved"
-run publish v1.2.3 "$here/assets"
+run publish v1.2.3 "$commit" "$here/assets"
 refused 'publish without sums' 'SHA256SUMS is missing'
+
+fresh_assets 1.2.3
+mv "$here/assets/install.sh" "$here/moved"
+run publish v1.2.3 "$commit" "$here/assets"
+refused 'publish without the bootstrap' 'install.sh is missing'
+expect 'publish without the bootstrap: never asks GitHub' '' "$(calls gh/calls)"
+
+for extra in notes.txt .hidden "airspace-1.2.4-$arm.tar.gz"; do
+  fresh_assets 1.2.3
+  echo extra >"$here/assets/$extra"
+  run publish v1.2.3 "$commit" "$here/assets"
+  refused "publish with $extra" "$extra does not belong in this release"
+  expect "publish with $extra: never asks GitHub" '' "$(calls gh/calls)"
+done
+
+fresh_assets 1.2.3
+mv "$repo/packaging/make-bootstrap.sh" "$here/moved"
+run publish v1.2.3 "$commit" "$here/assets"
+refused 'publish an unexpected bootstrap' 'install.sh does not belong in this release'
+mv "$here/assets/install.sh" "$here/moved-asset"
+run publish v1.2.3 "$commit" "$here/assets"
+accepted 'publish without a bootstrap script'
 
 fresh_assets 1.4.0
 existing_release true false
-run publish v1.4.0 "$here/assets"
+run publish v1.4.0 "$commit" "$here/assets"
 refused 'publish without notes' 'CHANGELOG.md has no notes for 1.4.0'
 expect 'publish without notes: leaves the draft alone' '' "$(calls gh/calls)"
 

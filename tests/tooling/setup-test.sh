@@ -6,6 +6,7 @@ unset AIRSPACE_TEST_CHROME
 setup=$(cd "$(dirname "$0")" && pwd)/setup.sh
 shell=$(command -v sh)
 work=$(mktemp -d)
+trap 'rm -r -- "${work:?}"' EXIT
 failures=0
 cases=0
 newline='

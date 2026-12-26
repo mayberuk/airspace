@@ -18,10 +18,13 @@ Keep each pull request to one problem. Two unrelated fixes are two pull requests
 ## Set up
 
 ```sh
-just setup
+sh tests/tooling/setup.sh
 just check
 just tooling
 ```
+
+The first command installs `just` and the other cargo tools if you lack them, and names any system
+package that is missing. It needs `cargo` and `rustup`, from [rustup.rs](https://rustup.rs).
 
 ## Tools you need
 
@@ -56,6 +59,9 @@ git commit -s
 
 To sign off commits you have already made, run `git rebase --signoff main`.
 
+CI does not check merge commits for sign-off. New code that you write while resolving a conflict
+still needs it, so finish such a merge with `git commit -s`.
+
 ## AI help
 
 AI help is welcome when you say so: name the tool and what it did. A named person must have read,
@@ -70,6 +76,10 @@ the fields of the pull request template.
 People judge the rest: whether the change is wanted, whether the design fits, and whether the tests
 would catch a real mistake.
 
+Improvements to the checks are welcome too. A pull request that changes `.github/`, the `justfile`,
+or any script or test tool that CI runs controls the checks that judge it, so it is never merged on
+a green check alone: a maintainer reads its diff first.
+
 ## Your pull request
 
 Fill in every field of the template. A pull request that ignores these rules is closed without a
@@ -77,7 +87,8 @@ review. That is no judgement of you: read this page again and you are welcome to
 
 If you fix only the description, close and reopen the pull request so that the check runs again.
 
-If this is your first contribution, CI starts after a maintainer approves the run.
+If you are not a member of this repository, CI starts only after a maintainer approves the run.
+This holds for every pull request, not only your first.
 
 ## License
 

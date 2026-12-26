@@ -1,12 +1,20 @@
 #!/bin/sh
+# Backticks and dollar signs in the descriptions below are literal text.
+# shellcheck disable=SC2016
 set -eu
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 script=$root/.github/scripts/contribution.sh
 template=$root/.github/PULL_REQUEST_TEMPLATE.md
 work=$(mktemp -d)
+# Git's objects are read-only, and rm would stop to ask about them at a terminal.
+trap 'chmod -R u+w "${work:?}"; rm -r -- "${work:?}"' EXIT
 failed=0
 
+# A hook exports GIT_DIR and friends, which would send these commits into the caller's repository.
+for variable in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do
+  unset "$variable"
+done
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=Ann GIT_AUTHOR_EMAIL=ann@example.com
 export GIT_COMMITTER_NAME=Ann GIT_COMMITTER_EMAIL=ann@example.com
@@ -151,7 +159,6 @@ edited 'unclosed comment at the start of a line' 1 'contribution: "How I tested 
 contribution: the description has no "## AI use" section; start from .github/PULL_REQUEST_TEMPLATE.md
 contribution: the description has no "## Before you submit" section; start from .github/PULL_REQUEST_TEMPLATE.md' \
   's/^just check$/<!-- just check/'
-# shellcheck disable=SC2016 # the backticks are literal text in the description
 edited 'comment opener quoted in a sentence' 0 '' 's/^just check$/Typed `<!--` into the form./'
 edited 'text between two comments' 0 '' 's/^just check$/<!-- a --> ran it <!-- b -->/'
 
@@ -170,12 +177,31 @@ edited 'AI help with no detail' 1 'contribution: "AI use" says AI tools helped b
   's/\[x\] No AI/[ ] No AI/; s/\[ \] AI tools.*/[X] AI tools helped (say which, and for what, below)/'
 edited 'AI help with detail' 0 '' \
   's/\[x\] No AI/[ ] No AI/; s/\[ \] AI tools.*/[x] AI tools helped (say which, and for what, below)\nClaude wrote the test./'
+edited 'AI detail after the label' 0 '' \
+  's/\[x\] No AI/[ ] No AI/; s/\[ \] AI tools.*/[x] AI tools helped: Claude wrote the test/'
+edited 'AI detail after the hint' 0 '' \
+  's/\[x\] No AI/[ ] No AI/; s/\[ \] AI tools.*/[x] AI tools helped (say which, and for what, below) - Claude, the test/'
+edited 'AI detail in place of the hint' 0 '' \
+  's/\[x\] No AI/[ ] No AI/; s/\[ \] AI tools.*/[x] AI tools helped (Claude wrote the test)/'
+edited 'punctuation is not AI detail' 1 'contribution: "AI use" says AI tools helped but not which or for what' \
+  's/\[x\] No AI/[ ] No AI/; s/\[ \] AI tools.*/[x] AI tools helped./'
+
+edited 'comment opener inside a code fence' 0 '' 's/^just check$/```\n<!--\n```/'
+edited 'comment opener inside a tilde fence' 0 '' 's/^just check$/~~~text\n<!--\n~~~/'
+edited 'a shorter fence does not close a longer one' 0 '' 's/^just check$/````\n```\n<!--\n````/'
+edited 'fence marker inside a comment opens nothing' 0 '' 's/^just check$/<!--\n```\n-->\njust check/'
+edited 'comment after a closed fence is still stripped' 1 'contribution: "Linked issue" is empty' \
+  's/^just check$/```\njust check\n```/; s/^#12$/<!-- #12 -->/'
+edited 'inline backticks are not a fence' 1 'contribution: "Linked issue" is empty' \
+  's/^just check$/```x``` ran/; s/^#12$/<!-- #12 -->/'
+edited 'heading inside a code fence is not a section' 1 \
+  'contribution: the description has no "## How I tested it" section; start from .github/PULL_REQUEST_TEMPLATE.md' \
+  's/^## How I tested it$/```\n## How I tested it\n```/'
 
 edited 'understanding box not ticked' 1 \
   'contribution: the box about reading, running and understanding every line is not ticked' \
   's/\[x\] I have read/[ ] I have read/'
 
-# shellcheck disable=SC2016 # the command substitution must reach the script unexpanded
 edited 'body text is never run' 0 '' 's/^just check$/$(touch ran) `touch ran`/'
 if [ -e ran ]; then
   printf 'FAIL body text is never run: a command in the description ran\n' >&2

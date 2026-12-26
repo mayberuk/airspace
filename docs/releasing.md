@@ -2,15 +2,18 @@
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`. It checks the tag, builds the `x86_64` and
 `aarch64` Linux archives, smoke-tests each on a fresh runner, and publishes them with `SHA256SUMS`.
+Before it publishes, it checks the uploaded files and that the tag still names the tested commit.
 A release needs glibc 2.39 or later and systemd 254 or later.
 
 ## Before the first release
 
-- Turn on immutable releases, which locks a published release's tag and assets. This needs `gh`
+- Turn on immutable releases, which locks a published release's tag and assets, and protect
+  `v*` tags so that only an admin creates one and nobody moves or deletes one. This needs `gh`
   signed in as a repository admin:
 
   ```sh
   sh .github/scripts/apply-settings.sh --apply immutable
+  sh .github/scripts/apply-settings.sh --apply tags
   ```
 
 - `NOTICE` must have no line starting `Not yet covered:`. The tag check refuses every tag until then.
@@ -97,5 +100,13 @@ Always cut a new version. A deleted release's tag name can never be used again.
 ## When a run fails
 
 - Before publishing: rerun it with `gh run rerun RUN_ID --failed`. A leftover draft is replaced.
-- Published, but the run says the release is not immutable: turn on immutable releases, withdraw
-  that release, and cut a new version.
+- "names ..., not the tested commit": the tag moved during the run, and the release is still a draft.
+  Pushing the moved tag started a run of its own, which replaces the draft. If nobody meant to move
+  the tag, cancel that run, delete the draft with `gh release delete TAG`, and cut a new version.
+- "was not immutable, so it is a draft again": the release was public for a moment. Turn on immutable
+  releases as in [Before the first release](#before-the-first-release), then rerun the failed job as
+  above. It publishes the same files under the same tag. The workflow cannot check the setting
+  beforehand, because only a repository admin can read it.
+- "is public and not immutable" or "is public, but may not be immutable": see what
+  `gh release view TAG --json isDraft,isImmutable` says. If `isImmutable` is true, the release is
+  good. If not, run `gh release edit TAG --draft=true` at once and go on as in the previous point.

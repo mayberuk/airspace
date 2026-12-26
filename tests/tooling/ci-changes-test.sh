@@ -122,6 +122,10 @@ for path in .github/workflows/ci.yml .github/scripts/changes.sh tests/tooling/x-
   justfile deny.toml .config/nextest.toml unknown.txt other/Cargo.toml tests/AGENTS.md; do
   change "$path"
   check "everything for $path" 't t f t t f' "changes: everything, because $path has no rule"
+  if grep -qF 'chosen from' "$tmp/err"; then
+    printf 'FAIL everything for %s: the log also says the paths chose\n' "$path"
+    failed=1
+  fi
 done
 
 change docs/a.md docs/b.md
@@ -192,12 +196,26 @@ reset_event
 check 'own branch' 'f f t f t f'
 
 from "$base"
-git -C "$repo" rm -q site/build.sh
+write site/index.html
 base=$(commit)
 reset_event
-change site/index.html docs/a.md
-check 'site and docs without site/build.sh' 'f f t f f f'
+from "$base"
+git -C "$repo" rm -q site/build.sh
+head=$(commit)
+check 'site/build.sh deleted, site files left' 'f f f f t f'
+
+from "$base"
+git -C "$repo" rm -q site/build.sh site/index.html
+head=$(commit)
+check 'the whole site deleted' 'f f f f f f'
+
+from "$base"
+git -C "$repo" rm -q site/build.sh site/index.html
+base=$(commit)
+reset_event
+change docs/a.md
+check 'docs before there is a site' 'f f t f f f'
 change unknown.txt
-check 'everything without site/build.sh' 't t f t f f'
+check 'everything before there is a site' 't t f t f f'
 
 exit "$failed"

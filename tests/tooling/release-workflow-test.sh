@@ -91,7 +91,7 @@ has 'publish has exactly the tag push guard: on the publish job' "$publish" \
 has 'build needs check' "$(block 2 build)" '    needs: check'
 has 'smoke needs build' "$(block 2 smoke)" '    needs: [check, build]'
 has 'assets needs smoke' "$(block 2 assets)" '    needs: [check, smoke]'
-has 'publish needs assets' "$publish" '    needs: assets'
+has 'publish needs assets' "$publish" '    needs: [check, assets]'
 
 matrix='        include:
           - target: x86_64-unknown-linux-gnu
@@ -101,7 +101,7 @@ matrix='        include:
 for job in build smoke; do
   text=$(block 2 "$job")
   same "$job runs both targets on 24.04" "$(printf '%s\n' "$text" |
-    awk '/^ {0,7}[^ ]/ { inside = 0 } /^        include:/ { inside = 1 } inside')" "$matrix"
+    awk 'match($0, /[^ ]/) <= 8 { inside = 0 } /^        include:/ { inside = 1 } inside')" "$matrix"
   has "$job runs on the matrix runner" "$text" '    runs-on: ${{ matrix.runner }}'
 done
 for job in check assets publish; do
@@ -135,7 +135,8 @@ has 'the artifact holds the assets folder' "$assets" '          path: release-as
 
 has 'publish downloads release-assets' "$publish" '          name: release-assets'
 has 'publish publishes what it downloaded' "$publish" \
-  '        run: sh .github/scripts/release.sh publish "$TAG" release-assets'
+  '        run: sh .github/scripts/release.sh publish "$TAG" "$COMMIT" release-assets'
+has 'publish gets the tested commit' "$publish" '          COMMIT: ${{ needs.check.outputs.commit }}'
 has 'publish passes the tag name' "$publish" '          TAG: ${{ github.ref_name }}'
 has 'publish has a token for gh' "$publish" '          GH_TOKEN: ${{ github.token }}'
 
@@ -222,6 +223,8 @@ broken 'rust cache' 'no cache' \
   '{ print } job == "build" && /^    steps:$/ { print "      - uses: Swatinem/rust-cache@x" }'
 broken 'publish without assets' 'publish needs assets' \
   'job == "publish" && /needs:/ { sub(/assets/, "smoke") } { print }'
+broken 'publish of whatever is checked out' 'publish gets the tested commit' \
+  'job == "publish" && /COMMIT:/ { sub(/needs.check.outputs.commit/, "github.sha") } { print }'
 broken 'assets without smoke' 'assets needs smoke' \
   'job == "assets" && /needs:/ { sub(/smoke/, "build") } { print }'
 broken 'smoke without build' 'smoke needs build' \

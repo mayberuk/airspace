@@ -97,6 +97,30 @@ done
 
 # A skipped required check counts as passed, and !cancelled() would let ci-ok be skipped.
 [ "$(fact if ci-ok)" = 'always()' ] || fail 'ci-ok must run if always()'
+require_line ci-ok 'NEEDS: ${{ toJSON(needs) }}'
+require_line ci-ok 'run: sh .github/scripts/ci-ok.sh'
+
+# A missing site script must fail the job, so neither call may be made conditional.
+require_line site '- run: sh site/build.sh "$RUNNER_TEMP/site"'
+require_line site '- run: sh site/check.sh "$RUNNER_TEMP/site"'
+
+require_line msrv 'run: rustup toolchain install "$MSRV" --profile minimal'
+require_line msrv 'run: cargo "+$MSRV" check --workspace --all-targets --locked'
+[ "$(job_block msrv | grep -cxF -- 'MSRV: ${{ steps.msrv.outputs.version }}')" -eq 2 ] ||
+  fail 'job msrv must pass the version to both steps through env'
+
+! grep -Eq '[$][{][{][^}]*secrets[.[]|secrets: inherit' "$ci" ||
+  fail 'ci.yml runs on pull requests, so it must use no secret'
+
+# Nothing here pushes, so no later step needs the token left in the git config.
+checkouts=$(grep -c '^ *- uses: actions/checkout@' "$ci")
+unpersisted=$(awk '
+  /^ *- uses: actions\/checkout@/ { checkout = 1; next }
+  /^ *- / || /^  [^ ]/ { checkout = 0 }
+  checkout && /^ *persist-credentials: false$/ { count++; checkout = 0 }
+  END { print count + 0 }
+' "$ci")
+[ "$checkouts" -eq "$unpersisted" ] || fail 'every checkout in ci.yml must set persist-credentials: false'
 
 # A workflow skipped by a filter leaves its required check pending forever.
 awk '
@@ -192,6 +216,9 @@ problems=$(
     column >= 0 && /[$][{][{][^}]*github[.]event/ {
       printf "%s:%d: event text is pasted into a script; pass it through env\n", FILENAME, FNR
     }
+    column >= 0 && FILENAME ~ /\/ci[.]yml$/ && /[$][{][{][^}]*steps[.]/ {
+      printf "%s:%d: a step output is pasted into a script; pass it through env\n", FILENAME, FNR
+    }
   ' "$@"
 )
 
@@ -258,7 +285,9 @@ broken 'job removed' 's/^  site:$/  website:/' \
   "FAIL job website is not in ci-ok.sh --jobs
 FAIL job website is not in ci-ok's needs list
 FAIL ci-ok.sh --jobs lists site, which ci.yml does not have
-FAIL ci-ok needs site, which ci.yml does not have"
+FAIL ci-ok needs site, which ci.yml does not have
+FAIL job site lacks the line: - run: sh site/build.sh \"\$RUNNER_TEMP/site\"
+FAIL job site lacks the line: - run: sh site/check.sh \"\$RUNNER_TEMP/site\""
 
 broken 'wrong group' "/^  arm64:\$/,/runs-on/s/outputs\\.rust/outputs.docs/" \
   "FAIL job arm64 must run only if needs.changes.outputs.rust == 'true'"
@@ -292,6 +321,59 @@ broken 'fork check blinded' 's/HEAD_REPO: .*/HEAD_REPO: ${{ github.repository }}
 
 broken 'commit range reversed' 's/"\$BASE_SHA" "\$HEAD_SHA"$/"$HEAD_SHA" "$BASE_SHA"/' \
   'FAIL job contribution lacks the line: run: sh .github/scripts/contribution.sh "$RUNNER_TEMP/body" "$BASE_SHA" "$HEAD_SHA"'
+
+broken 'verdict replaced' 's|run: sh \.github/scripts/ci-ok\.sh$|run: true|' \
+  'FAIL job ci-ok lacks the line: run: sh .github/scripts/ci-ok.sh'
+
+broken 'verdict ignored' 's~run: sh \.github/scripts/ci-ok\.sh$~& || true~' \
+  'FAIL job ci-ok lacks the line: run: sh .github/scripts/ci-ok.sh'
+
+broken 'results not handed over' 's/NEEDS: .*/NEEDS: "{}"/' \
+  'FAIL job ci-ok lacks the line: NEEDS: ${{ toJSON(needs) }}'
+
+broken 'site check made optional' 's~run: sh site/check\.sh .*~run: "[ ! -f site/check.sh ] || sh site/check.sh"~' \
+  'FAIL job site lacks the line: - run: sh site/check.sh "$RUNNER_TEMP/site"'
+
+broken 'credentials kept' '0,/persist-credentials: false/{/persist-credentials: false/d;}' \
+  'FAIL every checkout in ci.yml must set persist-credentials: false'
+
+broken 'secret handed to a pull request' 's/GH_TOKEN: .*/GH_TOKEN: ${{ secrets.PAT }}/' \
+  'FAIL ci.yml runs on pull requests, so it must use no secret'
+
+fresh
+sed 's/run: rustup toolchain install "\$MSRV"/run: rustup toolchain install "${{ steps.msrv.outputs.version }}"/' \
+  "$dir/ci.yml" >"$copy/ci.yml"
+at=$(line_of 'run: rustup toolchain install "${{')
+expect 'version pasted into a script' "FAIL job msrv lacks the line: run: rustup toolchain install \"\$MSRV\" --profile minimal
+FAIL $copy/ci.yml:$at: a step output is pasted into a script; pass it through env"
+
+# The run block of the step that reads rust-version, run as the workflow's bash would run it.
+awk '
+  /^  [^ ]/ { msrv = ($0 == "  msrv:") }
+  msrv && /^ +run: \|$/ { block = 1; next }
+  block && /^          / { print substr($0, 11); next }
+  { block = 0 }
+' "$ci" >"$tmp/msrv.sh"
+[ -s "$tmp/msrv.sh" ] || fail 'found no script that reads rust-version'
+
+# read_version LINES STATUS OUTPUT
+read_version() {
+  printf '%s\n' "$1" >"$tmp/Cargo.toml"
+  : >"$tmp/output"
+  status=0
+  (cd "$tmp" && GITHUB_OUTPUT=$tmp/output bash -eo pipefail msrv.sh) >/dev/null 2>&1 || status=$?
+  [ "$status" -eq "$2" ] && [ "$(cat "$tmp/output")" = "$3" ] ||
+    fail "rust-version '$1': exit $status, output '$(cat "$tmp/output")'"
+}
+
+read_version 'rust-version = "1.88"' 0 'version=1.88'
+read_version 'rust-version = "1.88.0"' 0 'version=1.88.0'
+read_version 'rust-version = "$(id)"' 1 ''
+read_version 'rust-version = "1.88 --force"' 1 ''
+read_version 'rust-version = "stable"' 1 ''
+read_version 'name = "no version"' 1 ''
+read_version 'rust-version = "1.88"
+rust-version = "1.89"' 1 ''
 
 checkout='actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
 for ref in v7 3d3c42e; do

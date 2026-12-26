@@ -19,8 +19,10 @@ everything() {
   site=true
 }
 
+widened=false
 everything_because() {
   everything
+  widened=true
   note "everything, because $1"
 }
 
@@ -79,7 +81,7 @@ select_groups() {
   done <<EOF
 $paths
 EOF
-  note 'chosen from the changed paths'
+  [ "$widened" = true ] || note 'chosen from the changed paths'
 }
 
 select_groups
@@ -90,7 +92,8 @@ if [ "$packaging" = true ]; then
 fi
 
 root=$(git rev-parse --show-toplevel) || root=.
-if [ ! -f "$root/site/build.sh" ]; then
+# Not the build script: deleting it while the site remains must fail the site job, not skip it.
+if [ ! -d "$root/site" ]; then
   site=false
 fi
 
