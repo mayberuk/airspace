@@ -119,6 +119,13 @@ In that case, `aspc gate` runs the engine in-process (advisory enforcement, same
 If the lock is busy it reports `engine_busy` and retries the daemon before each local attempt.
 `aspc run` runs CMD directly and unmanaged with a one-line stderr note.
 `--no-local` and the run option `--no-fallback` refuse fallback with exit 69.
+`run`, `gate`, `repro` and `serial prove` first wait for a daemon that may be coming back, also with
+those two options, and say so on stderr. While a maintenance block is in force
+(`maintenance.json` in the state directory, for at most 20 minutes), they wait up to 20 minutes and
+then exit 75 with `maintenance`. Without a block, but with a `daemon.json` from this boot there, they
+wait for `queue.client_grace`. `--rejoin-for` replaces either time, and `--fail-fast` skips only the
+wait for a block. The in-process engine never opens a state directory that holds a `daemon.json`: it
+exits 69 with `daemon_owned`.
 
 Every `run`, `gate`, `repro` and `serial prove` submission gets a fresh UUID by default.
 To make retries safe across client restarts, supply `--submission-token TOKEN` on the first
@@ -153,13 +160,17 @@ After a disconnect the client retries attachment or cancellation for `queue.clie
 acceptance on replacement connections uses the original reattachment window. A followed run is
 the exception: its acceptance and its output files, which come with every attach, start a new
 window if the connection that brought them lasted at least a second. Zero grace allows one attempt. A
-connected daemon can take longer to answer.
+connected daemon can take longer to answer. While a maintenance block is in force, reattachment
+without `--rejoin-for` goes on for at least 20 minutes; cancellation does not.
 A submission that got no answer is waited for 20 minutes, or `--rejoin-for`, whatever `client_grace`
 says. The client attaches by its token and resends the same submission only if the daemon does not
 know the token. It never runs the command itself, and exits 72 with `SUBMISSION_TOKEN=` when the wait
 ends. A refusal of the attach or of the resend (`inputs_full` and the like, or `maintenance` with
 `--fail-fast`) also ends with 72, since it says nothing about the earlier send. `submission_conflict`
 still exits 64: the token belongs to another submission, so this one was never recorded.
+A submission answered with `maintenance` is sent again with the same token every second, for 20
+minutes or `--rejoin-for`. If every send got that answer, the client exits 75: nothing was accepted.
+With `--fail-fast` it exits 75 at once when its first send gets that answer.
 If the cancellation connection cannot confirm an outcome, the CLI checks the original
 connection for a terminal result already waiting to be read.
 Direct runs keep interactive input available to the foreground command. Ctrl-C cancels the run
@@ -202,12 +213,15 @@ exit 69 because they need a running daemon. With no daemon, `aspc status --line`
 | 64 | `submission_conflict` | The token is reserved and the submission fingerprint differs or cannot be verified. |
 | 65 | `decl_invalid` | `airspace.toml`, `airspace.serial.toml` or `machine.toml` failed validation. |
 | 69 | `daemon_unreachable` | Connection or hello failed before the operation was sent. No local work ran. |
+| 69 | `daemon_owned` | The in-process engine was refused because a daemon owns the state directory. |
 | 70 | `internal` | An airspace bug, an unreadable state directory, or a daemon error code with no explicit CLI mapping, including `forbidden` and `token_required` (see the note below). |
 | 70 | `lint_unknown` | A test file could not be checked, or an older plan lacks the untracked lint verdict needed to confirm a pass. |
 | 70 | `result_truncated` | A reply exceeded the socket frame limit. For a gate with `--guard write`, the proposals remain in the ledger and the serial lane was not updated. For a read-only query such as `gate_detail` or `history`, nothing changed; narrow the query. |
 | 71 | `resource_interrupted` | The gate failed only through resource interruptions (a memory cap hit twice, a step stopped at the memory ceiling, a setup hook failure), never through a test failure; or a `run` was stopped for memory. |
 | 72 | `outcome_unknown` | The operation may have taken effect and its outcome could not be confirmed. |
 | 75 | `queued` | `--fail-fast` and the request could not start; the id is on stdout. |
+| 75 | `inputs_full` | The daemon has no room to keep another submission's launch inputs. Nothing was accepted; submit again later with the same token. |
+| 75 | `maintenance` | A maintenance block refuses new submissions. Nothing was accepted; submit again later with the same token. |
 | 76 | `preempted` | A `run` job was stopped for host pressure; it is not re-run. |
 | 78 | `version_skew` | Incompatible protocol or missing submission token or fingerprint capability. Upgrade airspace and restart airspaced. |
 | 124 | `deadline` | `--deadline` passed; the gate was cancelled. |
@@ -348,7 +362,8 @@ the current attempt. A prior attempt with the same token could still be running.
   `{"type":"applied","op":"<request type>","detail":"<short text>"}`; errors
   `{"type":"error","code":"<slug>","message":"…"}` with codes `version_skew`, `bad_request`,
   `unknown_id`, `decl_invalid`, `forbidden`, `internal`, `token_required`, `too_late`,
-  `unknown_profile`, `submission_conflict`, `lint_unknown`, `outcome_unknown`, `result_truncated`.
+  `unknown_profile`, `submission_conflict`, `lint_unknown`, `outcome_unknown`, `result_truncated`,
+  `inputs_full`, `maintenance`.
 - `profiles`: `{"type":"profiles","active":{"name","source":"default|set","until":null|"<ts>","set_at"},
   "default":"desk","profiles":[{"name","builtin","keep_cpus":"0-7,16-23","max_threads","margin_bytes",
   "new_work":"start|hold-heavy|hold-all","priority":{"<client>":"low|normal|high"}}]}` with every dial
