@@ -863,6 +863,16 @@ mod tests {
         command.split(' ').next().unwrap()
     }
 
+    const PAGE: usize = 4096;
+
+    /// A capture whose pipe holds one page, the least that Linux gives a user who has many pipes
+    /// open. A write of up to a page cannot block once the pipe has been drained.
+    fn one_page_capture() -> (SetupCapture, std::fs::File) {
+        let (capture, writer) = SetupCapture::pipe().unwrap();
+        rustix::pipe::fcntl_setpipe_size(&writer, PAGE).unwrap();
+        (capture, writer.into())
+    }
+
     #[test]
     fn a_setup_without_a_slot_may_print_64_kib_and_not_a_byte_more() {
         let limit = 64 * 1024;
@@ -870,11 +880,9 @@ mod tests {
             (limit, Ok(limit)),
             (limit + 1, Err("setup stdout exceeds 64 KiB")),
         ] {
-            let (mut capture, writer) = SetupCapture::pipe().unwrap();
-            let mut writer = std::fs::File::from(writer);
-            // In two parts, because the pipe holds no more than the limit.
-            for part in [limit / 2, length - limit / 2] {
-                writer.write_all(&vec![b'x'; part]).unwrap();
+            let (mut capture, mut writer) = one_page_capture();
+            for part in vec![b'x'; length].chunks(PAGE) {
+                writer.write_all(part).unwrap();
                 capture.drain();
             }
             drop(writer);
@@ -896,13 +904,12 @@ mod tests {
             let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
             sim.tick(&mut engine, 1);
             // The fake prints before the daemon reads, and no pipe holds this much at once.
-            let (capture, writer) = SetupCapture::pipe().unwrap();
+            let (capture, mut writer) = one_page_capture();
             let hook = &mut engine.hooks[0];
             assert!(matches!(hook.exports, Exports::Pipe(_)));
             hook.exports = Exports::Pipe(capture);
-            let mut writer = std::fs::File::from(writer);
             let exports = format!("DSN={}\n", "x".repeat(length - "DSN=\n".len()));
-            for part in exports.as_bytes().chunks(limit / 2) {
+            for part in exports.as_bytes().chunks(PAGE) {
                 writer.write_all(part).unwrap();
                 sim.tick(&mut engine, 1);
             }
