@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
-use std::env;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use airspace_model::{
@@ -20,8 +19,12 @@ fn host(threads: u32, mem_total: u64) -> HostFacts {
 #[test]
 fn no_file_resolves_every_published_default() {
     let facts = host(32, 64_424_509_440);
-    let c = MachineConfig::resolve(None, facts.clone()).unwrap();
-    assert_eq!(MachineConfig::resolve(Some(""), facts).unwrap(), c);
+    let state_dir = Path::new("/nonexistent/airspace-state");
+    let c = MachineConfig::resolve_with_state_dir(None, &facts, state_dir).unwrap();
+    assert_eq!(
+        MachineConfig::resolve_with_state_dir(Some(""), &facts, state_dir).unwrap(),
+        c
+    );
 
     assert_eq!(c.cpu.headroom_threads, 2);
     assert_eq!(c.cpu.window, Duration::from_secs(10));
@@ -76,17 +79,6 @@ fn no_file_resolves_every_published_default() {
         SocketAddr::from((Ipv4Addr::LOCALHOST, 7461))
     );
     assert_eq!(c.dashboard.lan, None);
-    let configured_dir = |name| {
-        env::var_os(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    let state_dir = configured_dir("AIRSPACE_STATE_DIR").unwrap_or_else(|| {
-        let home_state = configured_dir("XDG_STATE_HOME").unwrap_or_else(|| {
-            PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".local/state")
-        });
-        home_state.join("airspace")
-    });
     assert_eq!(c.dashboard.token_file, state_dir.join("dashboard.token"));
     assert_eq!(c.ports.range, 20_000..=29_999);
     assert_eq!(c.resources.setup_timeout, Duration::from_secs(300));
