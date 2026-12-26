@@ -7,6 +7,7 @@ use std::process::Command;
 use airspace_host::{ProtectedError, ProtectedFile, Slot, protected_memory};
 use rustix::fs::FlockOperation::{self, LockExclusive, LockShared};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 const CHILD: &str = "AIRSPACE_PROTECTED_CHILD";
 const MAX_SLOT: usize = 64 * 1024;
@@ -25,8 +26,8 @@ fn first_slot(payload: usize) -> usize {
     (PAYLOAD_AT + payload).next_multiple_of(64)
 }
 
-/// Locked memory is counted for the whole account, so a test that fills a limit of its own runs
-/// while no other test of this file holds secret memory. A file lock also covers separate processes.
+/// Locked memory is counted for the whole account, so the test that holds the most runs while no
+/// other test of this file holds secret memory. A file lock also covers separate processes.
 fn budget(operation: FlockOperation) -> File {
     let file = File::open(std::env::current_exe().unwrap()).unwrap();
     rustix::fs::flock(&file, operation).unwrap();
@@ -307,10 +308,17 @@ fn under_memlock_limit(test: &str, kib: u32) {
         eprintln!("skipped: root is not held to the locked-memory limit");
         return;
     }
-    let output = Command::new("/bin/sh")
+    let mut shell = Command::new("/bin/sh");
+    shell
         .args(["-c", r#"ulimit -l "$1" && shift && exec "$@""#, "sh"])
         .arg(kib.to_string())
-        .arg(std::env::current_exe().unwrap())
+        .arg(std::env::current_exe().unwrap());
+    run_child(shell, test);
+}
+
+/// `command` runs this test binary; it is told to run `test` alone, as the child.
+fn run_child(mut command: Command, test: &str) {
+    let output = command
         .args([test, "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
         .output()
@@ -323,35 +331,41 @@ fn under_memlock_limit(test: &str, kib: u32) {
     );
 }
 
-/// Whether pages stay charged after they are unmapped while their file is open. A kernel that
-/// charges only a live mapping adds nothing up across calls, so it cannot refuse the calls below.
+/// Whether the kernel has a page of secret memory for one more file.
 #[allow(unsafe_code)]
-fn charge_outlives_the_mapping(len: usize) -> bool {
+fn gets_a_page() -> bool {
+    let len = rustix::param::page_size();
     let (_read, write) = rustix::pipe::pipe().unwrap();
-    let touch = || {
-        let fd = memfd_secret().unwrap();
-        rustix::fs::ftruncate(&fd, len as u64).unwrap();
-        // SAFETY: a new mapping, read only by the kernel, which reports a page it cannot have.
-        unsafe {
-            let base = mmap(
-                std::ptr::null_mut(),
-                len,
-                ProtFlags::READ | ProtFlags::WRITE,
-                MapFlags::SHARED,
-                &fd,
-                0,
-            )
-            .unwrap();
-            let had = (0..len)
-                .step_by(rustix::param::page_size())
-                .all(|at| libc::write(write.as_raw_fd(), base.byte_add(at), 1) == 1);
-            munmap(base, len).unwrap();
-            (fd, had)
-        }
-    };
-    let (_first, had) = touch();
-    assert!(had, "one file does not fit the limit");
-    !touch().1
+    let fd = memfd_secret().unwrap();
+    rustix::fs::ftruncate(&fd, len as u64).unwrap();
+    // SAFETY: a new mapping, read only by the kernel, which reports a page it cannot have.
+    unsafe {
+        let base = mmap(
+            std::ptr::null_mut(),
+            len,
+            ProtFlags::READ | ProtFlags::WRITE,
+            MapFlags::SHARED,
+            &fd,
+            0,
+        )
+        .unwrap();
+        let had = libc::write(write.as_raw_fd(), base, 1) == 1;
+        munmap(base, len).unwrap();
+        had
+    }
+}
+
+/// The pages the file has been given, which looking does not add to.
+#[allow(unsafe_code)]
+fn pages_held(fd: impl AsFd) -> usize {
+    with_map(fd, |bytes| {
+        let mut pages = vec![0_u8; bytes.len().div_ceil(rustix::param::page_size())];
+        // SAFETY: the range is one mapping and the vector has a byte for each of its pages.
+        let asked =
+            unsafe { libc::mincore(bytes.as_mut_ptr().cast(), bytes.len(), pages.as_mut_ptr()) };
+        assert_eq!(asked, 0, "{}", io::Error::last_os_error());
+        pages.iter().filter(|&&page| page & 1 == 1).count()
+    })
 }
 
 #[test]
@@ -362,34 +376,49 @@ fn a_write_over_the_locked_memory_limit_is_refused_and_leaves_the_slot_as_it_was
         return;
     }
     if std::env::var_os(CHILD).is_none() {
+        if rustix::process::getuid().is_root() {
+            eprintln!("skipped: root is not held to the locked-memory limit");
+            return;
+        }
         let _budget = budget(LockExclusive);
-        // The largest payload takes 2 MiB, which leaves sixteen pages of 4 KiB.
-        under_memlock_limit(NAME, 2048 + 64);
-        return;
-    }
-    if !charge_outlives_the_mapping(1536 * 1024) {
-        eprintln!("skipped: the kernel charges locked memory only while it is mapped");
-        println!("child ran");
+        run_child(Command::new(std::env::current_exe().unwrap()), NAME);
         return;
     }
     let file = ProtectedFile::create(&vec![9; MAX_PAYLOAD], 8).unwrap();
-    // Each read costs the page of its slot's header, not the 64 KiB a slot can hold.
     for slot in 1..5 {
         assert!(matches!(file.read_slot(slot).unwrap(), Slot::Empty));
     }
     file.write_slot(0, b"old").unwrap();
+    // Each read costs the page of its slot's header, not the 64 KiB a slot can hold.
+    let payload_pages = (PAYLOAD_AT + MAX_PAYLOAD).div_ceil(rustix::param::page_size());
+    assert_eq!(pages_held(file.as_fd()), payload_pages + 5);
+
+    // A limit under what this file alone holds refuses every new page, whatever else the account
+    // holds, and is still wide enough to map a slot.
+    let usual = getrlimit(Resource::Memlock);
+    let under = Rlimit {
+        current: Some(1024 * 1024),
+        ..usual
+    };
+    setrlimit(Resource::Memlock, under).unwrap();
+    if gets_a_page() {
+        eprintln!("skipped: the kernel charges locked memory only while it is mapped");
+        println!("child ran");
+        return;
+    }
     let refused = file.write_slot(0, &vec![1; MAX_SLOT]);
+    let second = ProtectedFile::create(b"p", 0);
+    setrlimit(Resource::Memlock, usual).unwrap();
     assert!(
         matches!(refused, Err(ProtectedError::NoLockedMemory)),
         "{refused:?}"
     );
-    assert_eq!(complete(file.read_slot(0).unwrap()), b"old");
-    let second = ProtectedFile::create(&vec![9; MAX_PAYLOAD], 0);
     assert!(
         matches!(second, Err(ProtectedError::NoLockedMemory)),
         "{:?}",
         second.err()
     );
+    assert_eq!(complete(file.read_slot(0).unwrap()), b"old");
     assert_eq!(file.payload().unwrap().to_vec(), vec![9; MAX_PAYLOAD]);
     println!("child ran");
 }
