@@ -120,6 +120,8 @@ struct State {
     leave_on_stop: Vec<(u32, String)>,
     refuse_stop: bool,
     panic_on_reload: bool,
+    /// Fails the next reload only.
+    refuse_reload: bool,
     /// Runs this file at the next start in place of the installed one.
     start_instead: Option<PathBuf>,
     log: Vec<String>,
@@ -954,6 +956,9 @@ impl Service for Scripted<'_> {
     fn reload(&self) -> Result<(), String> {
         assert!(!self.0.state().panic_on_reload, "scripted panic");
         self.change("reload", |machine| {
+            if std::mem::take(&mut machine.state().refuse_reload) {
+                return Err("the reload was refused".into());
+            }
             machine.reload();
             Ok(())
         })
@@ -1800,6 +1805,89 @@ fn a_new_version_that_is_not_healthy_is_replaced_by_the_old_one() {
             "{fault}"
         );
     }
+}
+
+#[test]
+fn a_switch_that_cannot_be_put_in_place_names_the_step_that_failed() {
+    type Spoil = fn(&Machine);
+    let cases: [(Spoil, String); 3] = [
+        (
+            |machine| {
+                machine.on_step(Step::Replace, false, |machine| {
+                    fs::remove_file(machine.layout.lib.join(B).join("units").join(UNIT)).unwrap();
+                });
+            },
+            format!("installing the units of {B} failed: "),
+        ),
+        (
+            // Step::Replace is told of again on the way back, which needs the link movable.
+            |machine| {
+                machine.on_step(Step::Replace, false, |machine| {
+                    fs::create_dir(machine.layout.lib.join(".current.new")).unwrap();
+                });
+                machine.on_step(Step::Replace, false, |machine| {
+                    fs::remove_dir(machine.layout.lib.join(".current.new")).unwrap();
+                });
+            },
+            format!("moving the links to {B} failed: "),
+        ),
+        (
+            |machine| machine.state().refuse_reload = true,
+            format!("reloading systemd for {B} failed: the reload was refused"),
+        ),
+    ];
+    for (spoil, expected) in cases {
+        let machine = Machine::versioned();
+        machine.import(B, "");
+        spoil(&machine);
+
+        let ended = machine.upgrade();
+
+        assert_code(&ended, 1);
+        let message = message(&ended);
+        assert!(message.starts_with(&expected), "{expected}: {message}");
+        assert!(message.ends_with(&format!("; {A} is running")), "{message}");
+        machine.assert_settled(A);
+    }
+}
+
+#[test]
+fn the_command_that_ends_an_interrupted_switch_reports_what_it_saw_fail() {
+    let machine = Machine::legacy();
+    let legacy = machine.legacy_name();
+    machine.import(A, "");
+    machine.state().panic_on_reload = true;
+    assert!(catch_unwind(AssertUnwindSafe(|| machine.upgrade())).is_err());
+    machine.state().panic_on_reload = false;
+    machine.state().refuse_reload = true;
+
+    let ended = machine.upgrade();
+
+    assert_code(&ended, 1);
+    assert_eq!(
+        message(&ended),
+        format!("reloading systemd for {A} failed: the reload was refused; {legacy} is running")
+    );
+    machine.assert_settled(&legacy);
+
+    let machine = Machine::legacy();
+    machine.import(A, "");
+    machine.state().refuse_reload = true;
+    machine.on_step(Step::Replace, false, |_| {});
+    machine.on_step(Step::Replace, false, |machine| {
+        machine.state().panic_on_reload = true;
+    });
+    assert!(catch_unwind(AssertUnwindSafe(|| machine.upgrade())).is_err());
+    machine.state().panic_on_reload = false;
+
+    let ended = machine.upgrade();
+
+    assert_code(&ended, 1);
+    assert_eq!(
+        message(&ended),
+        format!("the switch to {A} failed: the switch back was interrupted; {legacy} is running")
+    );
+    machine.assert_settled(&legacy);
 }
 
 #[test]

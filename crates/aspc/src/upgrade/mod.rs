@@ -119,7 +119,7 @@ fn upgrade(
     }
     let layout = world.layout;
     let _lock = lock(&layout.lib)?;
-    let mut unhealthy = None;
+    let mut taken_back = None;
     if let Some(journal) = journal::read(world.state_dir)? {
         (world.tell)(Event::Note(&format!(
             "ending the unfinished switch from {} to {}",
@@ -128,7 +128,7 @@ fn upgrade(
         let mut left = Switch::resume(world, journal)?;
         let recovered = left.recover();
         *listing |= left.listing;
-        unhealthy = recovered?;
+        taken_back = recovered?.map(|failure| (left.to.name.clone(), failure));
     }
 
     let to = match &wanted.to {
@@ -142,14 +142,10 @@ fn upgrade(
         .installed()?
         .ok_or_else(|| Failure::usage("airspace is not installed; run install.sh instead"))?;
     ended.from = Some(from.name.clone());
-    if unhealthy.as_ref() == Some(&to.name) {
-        return Err(Failure::new(
-            TAKEN_BACK,
-            format!(
-                "{} failed its health check; {} is running",
-                to.name, from.name
-            ),
-        ));
+    if let Some((name, failure)) = taken_back
+        && name == to.name
+    {
+        return Err(failure);
     }
     let programs = if wanted.no_ci_fence {
         Vec::new()
@@ -857,11 +853,18 @@ impl<'a> Switch<'a> {
         };
         let replaced = layout
             .install_units(&to)
-            .and_then(|()| layout.activate(&to.name, previous))
-            .map_err(|failure| failure.message)
-            .and_then(|()| self.world.service.reload());
-        if let Err(why) = replaced {
-            return Err(self.go_back(&why));
+            .map_err(|failure| ("installing the units of", failure.message))
+            .and_then(|()| {
+                layout
+                    .activate(&to.name, previous)
+                    .map_err(|failure| ("moving the links to", failure.message))
+            })
+            .and_then(|()| {
+                let reloaded = self.world.service.reload();
+                reloaded.map_err(|why| ("reloading systemd for", why))
+            });
+        if let Err((step, why)) = replaced {
+            return Err(self.go_back(&format!("{step} {} failed", to.name), &why));
         }
         self.record_or_note(Step::Replace, true);
         self.record_or_note(Step::Start, false);
@@ -919,7 +922,8 @@ impl<'a> Switch<'a> {
         self.record_or_note(Step::Health, false);
         let to = self.to.clone();
         if let Err(why) = self.wait_healthy(&to, self.old_pid()) {
-            return Err(self.go_back(&why));
+            let failed = format!("{} failed its health check", to.name);
+            return Err(self.go_back(&failed, &why));
         }
         self.record_or_note(Step::Health, true);
         for why in self.fences.not_idle(self.world.timer.wall()) {
@@ -946,14 +950,14 @@ impl<'a> Switch<'a> {
     }
 
     /// Puts the previous version back after the new one failed.
-    fn go_back(&mut self, why: &str) -> Failure {
+    fn go_back(&mut self, failed: &str, why: &str) -> Failure {
         self.note(&format!("going back to {}: {why}", self.from.name));
         self.journal.back = true;
         self.record_or_note(Step::Stop, false);
         if let Err(error) = self.write_block() {
             self.note(&error);
         }
-        let failed = format!("{} failed its health check: {why}", self.to.name);
+        let failed = format!("{failed}: {why}");
         let failed_pid = self.pid().ok().flatten();
         if let Err(error) = self.world.service.stop(self.unit()) {
             self.note(&error);
@@ -1002,9 +1006,9 @@ impl<'a> Switch<'a> {
             })
     }
 
-    /// Ends what an earlier command left, going by what runs now. Returns the version that turned
-    /// out not to be healthy, if one did.
-    fn recover(&mut self) -> Result<Option<String>, Failure> {
+    /// Ends what an earlier command left, going by what runs now. Returns why the new version was
+    /// taken back, if it was.
+    fn recover(&mut self) -> Result<Option<Failure>, Failure> {
         let pid = self.pid()?;
         if self.journal.step < Step::Stop {
             self.undo();
@@ -1038,15 +1042,16 @@ impl<'a> Switch<'a> {
         };
         match result {
             Ok(_) => Ok(None),
-            Err(failure) if failure.code == TAKEN_BACK => Ok(Some(self.to.name.clone())),
+            Err(failure) if failure.code == TAKEN_BACK => Ok(Some(failure)),
             Err(failure) => Err(failure),
         }
     }
 
     fn recover_back(&mut self, pid: Option<u32>) -> Result<Failure, Failure> {
-        let failed = format!("{} failed its health check", self.to.name);
+        let failed = format!("the switch to {} failed", self.to.name);
+        let why = "the switch back was interrupted";
         let Some(pid) = pid else {
-            return Ok(self.go_back("the switch back was interrupted"));
+            return Ok(self.go_back(&failed, why));
         };
         if self.runs(&self.from, pid) && !self.runs(&self.to, pid) {
             return Ok(self.judge_back(&failed, None));
@@ -1062,7 +1067,7 @@ impl<'a> Switch<'a> {
                 format!("cannot go back to {} yet: {left}", self.from.name),
             ));
         }
-        Ok(self.go_back("the switch back was interrupted"))
+        Ok(self.go_back(&failed, why))
     }
 }
 

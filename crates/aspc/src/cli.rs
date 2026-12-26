@@ -117,7 +117,7 @@ pub enum Command {
         /// The version to switch to (default: the newest import).
         #[arg(long, value_name = "COMMIT")]
         to: Option<String>,
-        /// Do not ask the fence programs in ~/.config/airspace/upgrade.d to keep CI runners away.
+        /// Do not ask the fence programs in ${XDG_CONFIG_HOME:-$HOME/.config}/airspace/upgrade.d to keep CI runners away.
         #[arg(long)]
         no_ci_fence: bool,
     },
