@@ -313,23 +313,6 @@ fn launch(record: LaunchRecord, group: Option<OwnedFd>, sink: Option<Sink>) -> i
     shim::run(shell, group, &exit_file, sink)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{LaunchRecord, encode_launch};
-
-    #[test]
-    fn a_launch_without_a_log_cap_keeps_its_wire_format() {
-        let previous = concat!(
-            r#"{"command":"true","cwd":"/work","env":{},"exit_file":"/exit","#,
-            r#""group":false,"affinity":null,"capture":null}"#,
-        );
-        let record: LaunchRecord = serde_json::from_str(previous).unwrap();
-        let launch = encode_launch(&record, 0).unwrap();
-        assert_eq!(&launch[..4], &(previous.len() as u32).to_le_bytes());
-        assert_eq!(&launch[4..], previous.as_bytes());
-    }
-}
-
 fn pin(cpus: &CpuList) -> io::Result<()> {
     let set = cpu_set_for(cpus).map_err(io::Error::other)?;
     Ok(rustix::thread::sched_setaffinity(None, &set)?)
@@ -344,4 +327,22 @@ pub(crate) fn borrow_all<'a>(
         .chain(extra)
         .map(|fd| fd.as_fd())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LaunchRecord, encode_launch};
+
+    #[test]
+    fn a_launch_without_a_log_cap_keeps_its_wire_format() {
+        let previous = concat!(
+            r#"{"command":"true","cwd":"/work","env":{},"exit_file":"/exit","#,
+            r#""group":false,"affinity":null,"capture":null}"#,
+        );
+        let record: LaunchRecord = serde_json::from_str(previous).unwrap();
+        let launch = encode_launch(&record, 0).unwrap();
+        let previous_length = u32::try_from(previous.len()).unwrap();
+        assert_eq!(&launch[..4], &previous_length.to_le_bytes());
+        assert_eq!(&launch[4..], previous.as_bytes());
+    }
 }
