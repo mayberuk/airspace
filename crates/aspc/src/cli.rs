@@ -111,13 +111,13 @@ pub enum Command {
     },
     /// Switch to an imported version, and back if it is not healthy.
     Upgrade {
-        /// Wait until no work can be lost, for at most 15 minutes, and exit 75 if it still can.
+        /// Wait up to 15 minutes until no work can be lost; exit 75 if that never happens.
         #[arg(long, required = true)]
         when_safe: bool,
         /// The version to switch to (default: the newest import).
         #[arg(long, value_name = "COMMIT")]
         to: Option<String>,
-        /// Do not ask the fence programs in ${XDG_CONFIG_HOME:-$HOME/.config}/airspace/upgrade.d to keep CI runners away.
+        /// Skip the CI fence programs in the airspace/upgrade.d config folder.
         #[arg(long)]
         no_ci_fence: bool,
     },
