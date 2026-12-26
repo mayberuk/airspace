@@ -99,6 +99,12 @@ Module: `crates/airspace-store/src/ledger.rs`, `crates/airspace-store/src/histor
 | `reopen_preserves_order_and_duplicates` | `crates/airspace-store/tests/ledger.rs` |
 | `rotation_preserves_each_archive_and_reopens_with_only_live_records` | `crates/airspace-store/tests/ledger.rs` |
 | `torn_only_file_is_cut_but_committed_corruption_is_preserved` | `crates/airspace-store/tests/ledger.rs` |
+| `a_death_at_any_step_of_a_compaction_loses_no_live_record` | `crates/airspace-store/tests/ledger.rs` |
+| `a_full_disk_leaves_the_ledger_as_it_was_and_open_for_appends` | `crates/airspace-store/tests/ledger.rs` |
+| `the_newest_eight_archives_are_kept_and_files_of_other_names_are_not_touched` | `crates/airspace-store/tests/ledger.rs` |
+| `every_kind_of_record_has_its_place_in_a_compaction` | `crates/airspace-engine/tests/compaction.rs` |
+| `a_full_disk_is_reported_once_until_a_compaction_works_and_work_goes_on` | `crates/airspace-engine/tests/compaction.rs` |
+| `a_gate_in_several_files_counts_once_with_the_steps_that_one_of_them_kept` | `crates/airspace-store/tests/history.rs` |
 | `wait_leave_admit_and_measurements_survive_reopen` | `crates/airspace-engine/tests/sim_admission.rs` |
 | `seven_days_roll_up_waits_gate_results_and_memory_decisions` | `crates/airspace-store/tests/history.rs` |
 
@@ -132,6 +138,9 @@ Module: `crates/airspace-engine/src/reconcile.rs`,
 | `status_and_doctor_say_whether_queued_work_survives_a_restart` | `crates/airspace-engine/tests/sim_inputs.rs` |
 | `a_failure_at_any_step_of_a_launch_never_runs_the_command_twice` | `crates/airspace-engine/tests/held_launch.rs` |
 | `a_queued_run_and_gate_finish_for_their_clients_after_the_daemon_is_killed` | `crates/airspaced/tests/queued_inputs.rs` |
+| `a_reopened_daemon_goes_on_as_it_would_have_without_a_compaction_and_wherever_one_died` | `crates/airspace-engine/tests/compaction.rs` |
+| `a_token_starts_no_second_job_until_thirty_days_after_the_end` | `crates/airspace-engine/tests/compaction.rs` |
+| `a_daemon_that_keeps_crashing_at_its_start_rewrites_nothing` | `crates/airspace-engine/tests/compaction.rs` |
 | `a_running_gate_shard_survives_sigkill_and_restart_with_its_pid_and_exit_code` | `crates/airspaced/tests/restart.rs` |
 | `a_switch_keeps_a_run_a_gate_shard_and_a_queued_run_with_their_output_and_codes` | `crates/airspaced/tests/upgrade.rs` |
 
@@ -203,7 +212,7 @@ decision for this rule is listed below.
 | Ordered queue | `crates/airspace-sched/src/queue.rs` | `threads_granted_earlier_in_a_plan_leave_later_entries_waiting_at_their_position` (`crates/airspace-sched/tests/cpu.rs`); `a_removed_job_leaves_the_queue_and_later_entries_move_up` (`crates/airspace-sched/tests/queue.rs`) | met |
 | Runtime guard | `crates/airspace-gate/src/run.rs`, `crates/airspace-gate/src/guard.rs`, `crates/airspace-engine/src/reconcile.rs` | `one_bad_unit_in_454_is_named_within_the_default_budget`; `each_mode_excuses_only_what_it_may` (`crates/airspace-gate/tests/guard.rs`); `work_of_another_request_counts_whichever_of_the_two_started_first` (`crates/airspace-engine/tests/guard_overlap.rs`); `a_restart_at_any_step_of_a_split_goes_on_with_the_same_parts_to_the_same_result` (`crates/airspace-engine/tests/guard_replay.rs`); `guard_report_is_the_default_and_lists_proposals_without_writing` (`crates/aspc/tests/cli_local.rs`) | met |
 | Learned peaks | `crates/airspace-memory/src/estimate.rs` | `tail_is_the_ninety_fifth_percentile_with_percent_margin` | met |
-| Durable ledger and reconcile | `crates/airspace-store/src/ledger.rs`, `crates/airspace-engine/src/reconcile.rs` | `reopen_preserves_order_and_duplicates`; `reconcile_releases_admission_after_thirty_seconds` | met |
+| Durable ledger and reconcile | `crates/airspace-store/src/ledger.rs`, `crates/airspace-engine/src/reconcile.rs` | `reopen_preserves_order_and_duplicates`; `a_death_at_any_step_of_a_compaction_loses_no_live_record`; `reconcile_releases_admission_after_thirty_seconds` | met |
 | Process identity by start token | `crates/airspace-host/src/procfs.rs` | `foreign_boot_or_recycled_token_reports_lost_and_never_signals` | met |
 | Hard memory ceiling with systemd-oomd, for jobs | `crates/airspace-host/src/cgroup.rs` (writes `memory.max` for a run with `--mem`, for a job that states no size, and for every job in enforce mode, from `crates/airspace-engine/src/exec.rs`) | `a_leaf_with_memory_limits_also_gets_max_swap_max_and_oom_group` (`crates/airspace-host/tests/cgroupfs.rs`); `model_cap_decision_is_enforced_in_enforce_mode` (`crates/airspace-memory/tests/caps.rs`) | **deferred**: see below |
 | Agents never stopped | by construction (see rule 3) | none | by design |

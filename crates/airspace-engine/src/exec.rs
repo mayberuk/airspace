@@ -1025,6 +1025,7 @@ impl Engine {
                 log: record.log.clone(),
                 index,
                 input: exit.with_extension(INPUT),
+                max_bytes: self.deps.config.logs.max_bytes,
             })
         } else {
             None

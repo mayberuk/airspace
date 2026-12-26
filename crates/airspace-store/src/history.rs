@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
@@ -35,7 +36,9 @@ pub fn summarise_before(
     let period = from..now;
 
     let mut summary = LedgerSummary::default();
-    visit_ledger(scan, state_dir, |record| summary.observe(record, &period))?;
+    visit_ledger(scan, state_dir, |file, record| {
+        summary.observe(file, record, &period);
+    })?;
     let holds = gather_holds(summary.hold_events, &period);
 
     let mut hours = BTreeMap::<i128, Hour>::new();
@@ -171,10 +174,12 @@ fn visit_logs<T: DeserializeOwned>(
     Ok(())
 }
 
+/// Visits the archives, oldest first, and then the live file, with the place of each file in that
+/// order.
 fn visit_ledger(
     scan: Scan,
     state: &Path,
-    mut visit: impl FnMut(LedgerRecord),
+    mut visit: impl FnMut(usize, LedgerRecord),
 ) -> Result<(), StoreError> {
     // Rotation links the old active ledger before replacing it. Open the active file
     // first so a rotation cannot hide records between listing and opening.
@@ -200,17 +205,19 @@ fn visit_ledger(
         }
     }
     archives.sort_unstable();
+    let mut files = 0;
     for path in std::iter::once(state.join("ledger.jsonl.1")).chain(archives) {
         if let Some(file) = scan.open(&path)?
             && active
                 .as_ref()
                 .is_none_or(|active| active.identity != file.identity)
         {
-            visit_history_records(file, &mut visit)?;
+            visit_history_records(file, |record| visit(files, record))?;
+            files += 1;
         }
     }
     if let Some(file) = active {
-        visit_history_records(file, visit)?;
+        visit_history_records(file, |record| visit(files, record))?;
     }
     Ok(())
 }
@@ -220,8 +227,11 @@ type UnitSamples = BTreeMap<(String, String, String), Vec<u64>>;
 
 struct LedgerSummary {
     gates: HistoryGates,
-    seen_gates: HashSet<String>,
+    /// The gates counted so far, by id and end, and whether their steps are counted too: a
+    /// compacted ledger keeps a gate without them.
+    seen_gates: HashMap<(String, Timestamp), bool>,
     hold_events: Vec<HoldEvent>,
+    seen_holds: HashMap<HoldEvent, Seen>,
     unit_samples: UnitSamples,
 }
 
@@ -233,23 +243,43 @@ impl Default for LedgerSummary {
                 wall_ms: 0,
                 one_at_a_time_ms: 0,
             },
-            seen_gates: HashSet::new(),
+            seen_gates: HashMap::new(),
             hold_events: Vec::new(),
+            seen_holds: HashMap::new(),
             unit_samples: BTreeMap::new(),
         }
     }
 }
 
+/// How often an event was met. One file can hold equal events that all count, and a compacted ledger
+/// repeats events of its archive.
+#[derive(Default)]
+struct Seen {
+    file: usize,
+    in_file: usize,
+    in_one_earlier_file: usize,
+}
+
+impl Seen {
+    fn is_repeat(&mut self, file: usize) -> bool {
+        if self.file != file {
+            self.in_one_earlier_file = self.in_one_earlier_file.max(self.in_file);
+            self.in_file = 0;
+            self.file = file;
+        }
+        self.in_file += 1;
+        self.in_file <= self.in_one_earlier_file
+    }
+}
+
 impl LedgerSummary {
-    fn observe(&mut self, record: LedgerRecord, period: &Period) {
+    fn observe(&mut self, file: usize, record: LedgerRecord, period: &Period) {
         let event = match record {
             LedgerRecord::RequestFinished {
                 ts,
                 result: RequestResult::Gate(gate),
             } if period.contains(&ts) => {
-                if self.seen_gates.insert(gate.id.clone()) {
-                    self.add_gate(gate);
-                }
+                self.add_gate(ts, gate);
                 return;
             }
             LedgerRecord::HoldSet {
@@ -269,12 +299,26 @@ impl LedgerSummary {
             },
             _ => return,
         };
-        self.hold_events.push(event);
+        let seen = self.seen_holds.entry(event.clone()).or_default();
+        if !seen.is_repeat(file) {
+            self.hold_events.push(event);
+        }
     }
 
-    fn add_gate(&mut self, gate: GateResult) {
-        self.gates.count += 1;
-        self.gates.wall_ms = self.gates.wall_ms.saturating_add(gate.wall_ms);
+    fn add_gate(&mut self, ended: Timestamp, gate: GateResult) {
+        let has_steps = !gate.steps.is_empty();
+        match self.seen_gates.entry((gate.id.clone(), ended)) {
+            Entry::Vacant(entry) => {
+                entry.insert(has_steps);
+                self.gates.count += 1;
+                self.gates.wall_ms = self.gates.wall_ms.saturating_add(gate.wall_ms);
+            }
+            Entry::Occupied(mut entry) => {
+                if entry.insert(*entry.get() || has_steps) {
+                    return;
+                }
+            }
+        }
         for step in gate.steps {
             for shard in step.shards {
                 self.gates.one_at_a_time_ms = self
@@ -320,12 +364,14 @@ fn slowest_units(samples: UnitSamples) -> Vec<SlowUnit> {
     units
 }
 
+#[derive(Clone, Eq, Hash, PartialEq)]
 struct HoldEvent {
     ts: Timestamp,
     purpose: String,
     change: HoldChange,
 }
 
+#[derive(Clone, Eq, Hash, PartialEq)]
 enum HoldChange {
     Set {
         threads: u32,

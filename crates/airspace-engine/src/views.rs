@@ -22,7 +22,7 @@ use crate::control::{STARTS_TARGET, profile_source};
 use crate::engine::{count, elapsed};
 use crate::exec::{HookAction, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, TIMEOUT};
 use crate::maintenance::UPGRADING;
-use crate::requests::{Gate, RequestState, bad, proto_outcome};
+use crate::requests::{Forgotten, Gate, RequestState, bad, proto_outcome};
 use crate::{Engine, EngineError};
 
 impl Engine {
@@ -128,14 +128,23 @@ impl Engine {
 
     /// How a finished request ended, from the ledger and its run folder, so it survives a restart.
     pub(crate) fn finish_of(&self, id: &RequestId) -> Result<Option<Box<Finish>>, EngineError> {
-        let Some(result) = self
-            .requests
-            .get(id)
-            .and_then(|request| request.result.as_ref())
-        else {
+        let held = self.requests.get(id);
+        if held.is_some_and(|request| request.result.is_none()) {
+            return Ok(None);
+        }
+        let (trails, recorded) = self.trails_of(id)?;
+        let result = match (held, self.forgotten.get(id)) {
+            (Some(request), _) => request.result.as_ref(),
+            (None, Some(request)) if trails.is_empty() => {
+                return Ok(Some(Box::new(self.finish_without_jobs(id, request))));
+            }
+            (None, Some(_)) => recorded.as_ref().map(|(_, result)| result),
+            (None, None) => None,
+        };
+        let Some(result) = result else {
             return Ok(None);
         };
-        let (trails, ended) = self.trails_of(id)?;
+        let ended = recorded.as_ref().map(|(ts, _)| *ts);
 
         let run_dir = self.run_dir(id);
         let cancelled_by = self.canceller(id);
@@ -193,8 +202,41 @@ impl Engine {
         Ok(Some(Box::new(finish)))
     }
 
-    /// The request's jobs in submission order, and when the request ended.
-    fn trails_of(&self, id: &RequestId) -> Result<(Trails, Option<Timestamp>), EngineError> {
+    /// For a request whose job records are not in the ledger any more.
+    fn finish_without_jobs(&self, id: &RequestId, request: &Forgotten) -> Finish {
+        let run_dir = self.run_dir(id);
+        let cause = match request.outcome {
+            Outcome::Cancelled => cancelled_cause(self.canceller(id).as_deref()),
+            Outcome::Deadline => DEADLINE.into(),
+            _ => {
+                let waited = request.profile.as_ref().map_or_else(String::new, |name| {
+                    format!(" after a wait under profile {name}")
+                });
+                format!(
+                    "ended with code {}{waited}; the ledger and its archives hold what else is known",
+                    request.exit_code
+                )
+            }
+        };
+        Finish {
+            step: None,
+            shard: None,
+            outcome: request.outcome,
+            cause,
+            exit_code: Some(request.exit_code),
+            signal: None,
+            log: None,
+            run_dir_gone: !run_dir.is_dir(),
+            run_dir: run_dir.display().to_string(),
+            started_at: None,
+            ended_at: Some(request.finished.to_string()),
+            shards: Vec::new(),
+            more_shards: 0,
+        }
+    }
+
+    /// The request's jobs in submission order, and its recorded end.
+    fn trails_of(&self, id: &RequestId) -> Result<(Trails, Option<Recorded>), EngineError> {
         let mut trails = Trails::new();
         let mut ended = None;
         for record in self.ledger.request_records(id)? {
@@ -233,7 +275,7 @@ impl Engine {
                         trail.finished = Some((outcome, exit_code));
                     }
                 }
-                LedgerRecord::RequestFinished { ts, .. } => ended = Some(ts),
+                LedgerRecord::RequestFinished { ts, result } => ended = Some((ts, result)),
                 _ => {}
             }
         }
@@ -484,7 +526,7 @@ impl Engine {
     }
 
     pub fn why(&self, id: RequestId) -> Result<Vec<WaitRecord>, EngineError> {
-        if !self.used_ids.contains(&id) {
+        if !self.requests.contains_key(&id) && !self.forgotten.contains_key(&id) {
             return Err(EngineError::UnknownId(id));
         }
         let mut waits = self.waits.get(&id).cloned().unwrap_or_default();
@@ -1438,6 +1480,7 @@ impl Trail {
     }
 }
 
+type Recorded = (Timestamp, RequestResult);
 type Trails = BTreeMap<(usize, String), Trail>;
 type JobTrail<'a> = Option<(&'a (usize, String), &'a Trail)>;
 

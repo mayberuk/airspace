@@ -813,7 +813,6 @@ impl Engine {
         boot: Option<&BootTime>,
         ready: &mut HashMap<RequestId, Vec<ShardSpec>>,
     ) -> Result<(), EngineError> {
-        self.used_jobs.insert(spec.id.clone());
         if self.jobs.contains_key(&spec.id) || self.requests[&spec.request].expired {
             return Ok(());
         }

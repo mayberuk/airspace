@@ -155,7 +155,9 @@ To make retries safe across client restarts, supply `--submission-token TOKEN` o
 attempt and reuse it for that same submission only. This option requires a daemon.
 Use 1–128 ASCII letters, digits, underscores or hyphens. The token identifies the original
 request in that state directory even after daemon restart. A repeat follows the existing
-request, including its retained result. Expiry does not free the token for a new job.
+request, including its retained result. The token starts no second job until 30 days after the
+request ended, even though its result expires earlier. After that it is free, and the same
+submission starts a new job.
 The entire submission must match, including the verb, command, id, working directory,
 environment and scheduling options. A mismatch exits 64 with `submission_conflict` and
 leaves the original request alone. Output options such as `--json` and `--report` can change.
@@ -507,7 +509,7 @@ the current attempt. A prior attempt with the same token could still be running.
   `gate_result` with the original outcome and exit code and a `ledger_record {path, id}`
   reference. The CLI includes the reference in JSON and reports, and retains the gate's
   exit classification. The summary omits shard and proposal details. Find the complete
-  `request_finished` row by id in the ledger or its rotated archives once the request finishes.
+  `request_finished` row by id in the ledger or its archives once the request finishes.
   With `--guard write` and proposals to apply, an oversized result instead returns
   `result_truncated` and identifies the full ledger row. Unapplied proposals remain eligible
   to become pending at the end of result retention.
@@ -623,7 +625,9 @@ removes it. `for_ms` is at most 20 minutes. A file that cannot be read blocks ne
 |---|---|
 | `engine.lock` | The one engine that may use the folder. |
 | `daemon.json` | `{"pid","boot_id","starttime","version","unit"}` of the last daemon to take the folder. It stays after the daemon ends, and no in-process engine opens a folder that holds it. |
-| `ledger.jsonl` | Rows `{"v":1,"rec":{…}}`. |
+| `ledger.jsonl` | Rows `{"v":1,"rec":{…}}`. See [Ledger compaction](#ledger-compaction). |
+| `ledger.<time>.<number>.jsonl` | An archive: the whole ledger as it was before a compaction. The newest 8 stay. |
+| `ledger.pending` | A compaction that has not finished. The next start removes it. |
 | `waits.jsonl`, `decisions.jsonl`, `utilisation.jsonl` | See Durable logs. |
 | `estimates.json` | Duration and memory estimates. |
 | `dashboard.token` | Mode 0600, only once minted. |
@@ -633,6 +637,41 @@ removes it. `for_ms` is at most 20 minutes. A file that cannot be read blocks ne
 
 None of these saves a launch environment or a hook's output as environment data. Command arguments
 and job logs are recorded as they are, so a command that prints a value puts it in its log.
+
+### Ledger compaction
+Once an hour the daemon removes the run folders of requests that ended 7 days ago. A request is
+**forgotten** when it has ended, its result has expired, no client follows it and its run folder is
+gone. The daemon then holds only its id, token, fingerprints, end time, outcome, exit code and
+profile. `attach` and `cancel` answer `unknown_id`, as for any expired request, and `why` still gives
+the outcome. 30 days after its end, that and its token are dropped too. A request stays as it is while
+a live resource instance still needs its environment, while a `repro` of it is not forgotten yet, or
+when its end could not be recorded.
+
+After the same hourly pass, when `ledger.jsonl` is larger than `[sampler] rotate_bytes`, the daemon
+writes a smaller one:
+
+| Stays, in the order it was written | Goes |
+|---|---|
+| Every row of a request that is not forgotten. | `daemon_started` and `config_set` rows. |
+| `request_submitted` and `request_finished` of a forgotten request until 30 days after its end, with an empty `steps` and `serial_proposals` for a gate, and the row of who cancelled it. | The other rows of a forgotten request, and all of them after the 30 days. |
+| The last `profile_set`, each hold that is not released, each proposal that is not resolved, each live resource instance, and the `control` rows that set the profile and the holds in force. | What a later row replaced, released, resolved or destroyed, and all other `control` rows. |
+
+- The new file replaces the old one only when it is at most half as large. Otherwise nothing changes,
+  and the next pass tries again.
+- The first pass after a start never compacts, so a daemon that keeps crashing at its start does not
+  rewrite its ledger.
+- The old file becomes an archive before the new one takes its place. A daemon that dies at any point
+  starts again with either the whole old ledger or the whole new one.
+- When the disk is full or a write fails, the old ledger stays in use. The daemon logs one warning
+  until a compaction works again, and goes on accepting work.
+- `history` reads the archives and the ledger together, and counts what is in several of them once.
+  What is only in an archive that was removed is gone.
+- An explicit `--id` can be used again once no row of `ledger.jsonl` names it.
+
+An older version opens a compacted ledger, because the rows and their kinds are the same. It shows a
+forgotten request as an expired one without its waits, and a forgotten gate without its steps. It
+keeps the token of every request in the file for good, but knows no token that was dropped. It never
+compacts, and it leaves the archives where they are.
 
 ## Units and process groups
 `packaging/airspace.service` runs the daemon (`Type=notify`, `KillMode=process`,

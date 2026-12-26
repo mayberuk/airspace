@@ -371,7 +371,7 @@ impl Relay {
             Err(err) => (None, Some(err)),
         };
         Self {
-            log: LogWriter::open(&capture.log, &capture.index),
+            log: LogWriter::open(&capture.log, &capture.index, capture.max_bytes),
             socket,
             refusal,
             owner: None,

@@ -430,7 +430,13 @@ fn rotated_and_archived_ledgers_omit_nested_environments() {
     };
     let (mut ledger, _) = airspace_store::Ledger::open(&sim.state).unwrap();
     ledger.append(&row).unwrap();
-    assert!(ledger.rotate_if_over(0, &[row]).unwrap().is_some());
+    ledger.append(&row).unwrap();
+    let mut seen = 0;
+    let archive = ledger.compact(|record| {
+        seen += 1;
+        (seen == 1).then(|| std::borrow::Cow::Owned(record.clone()))
+    });
+    assert!(archive.unwrap().is_some());
     check_files(&sim.state);
 }
 

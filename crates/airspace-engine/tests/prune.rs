@@ -84,6 +84,11 @@ fn left(sim: &Sim) -> Vec<String> {
     names
 }
 
+/// How much the engine holds of requests, jobs, waits, submissions and forgotten requests.
+fn remembered(engine: &Engine) -> [usize; 5] {
+    engine.remembered().map(|(_, count)| count)
+}
+
 fn unexplained(engine: &Engine) -> Option<String> {
     engine
         .doctor_facts()
@@ -126,19 +131,30 @@ fn a_pruned_run_keeps_its_history_and_its_token() {
         unreachable!()
     };
     *submission_token = Some("only-once".into());
+    let hold = Request::HoldStarts {
+        for_ms: None,
+        until: None,
+    };
+    control(&mut engine, hold);
     let id = engine.submit_run(request.clone(), sim.stdio()).unwrap();
     engine.attach(id.clone(), None).unwrap();
+    sim.tick(&mut engine, 1);
+    control(&mut engine, Request::ReleaseStarts {});
     sim.tick(&mut engine, 1);
     sim.finish(sim.spawner.spawns()[0].pid, 3);
     sim.tick(&mut engine, 1);
     engine.detach(id.clone()).unwrap();
     let ledger = sim.rows("ledger.jsonl").len();
-    sim.tick(&mut engine, 7 * DAY);
+    sim.tick(&mut engine, 7 * DAY - HOUR);
+    assert_eq!(remembered(&engine), [1, 0, 1, 1, 0]);
+    sim.tick(&mut engine, HOUR);
     assert_eq!(left(&sim), [""; 0]);
+    assert_eq!(remembered(&engine), [0, 0, 0, 1, 1]);
     assert_eq!(sim.rows("ledger.jsonl").len(), ledger);
 
     drop(engine);
     let mut engine = sim.open();
+    assert_eq!(remembered(&engine), [0, 0, 0, 1, 1]);
     sim.tick(&mut engine, HOUR);
     assert_eq!(left(&sim), [""; 0]);
     assert_eq!(
@@ -163,6 +179,30 @@ fn a_pruned_run_keeps_its_history_and_its_token() {
             .starts_with(&format!("the files of {id} are gone")),
         "{error}"
     );
+}
+
+#[test]
+fn a_run_is_forgotten_only_when_nobody_can_ask_for_its_details() {
+    // The result is still retained.
+    let sim = Sim::new("[queue]\nresult_retention = '240h'\n", None);
+    let mut engine = sim.open();
+    ended_run(&sim, &mut engine);
+    sim.tick(&mut engine, 8 * DAY);
+    assert_eq!(remembered(&engine)[0], 1);
+    sim.tick(&mut engine, 2 * DAY);
+    assert_eq!(remembered(&engine)[0], 0);
+
+    // Something is in the place of its folder.
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let id = ended_run(&sim, &mut engine);
+    fs::remove_dir_all(folder(&sim, &id)).unwrap();
+    symlink(sim.dir.path(), folder(&sim, &id)).unwrap();
+    sim.tick(&mut engine, 8 * DAY);
+    assert_eq!(remembered(&engine)[0], 1);
+    fs::remove_file(folder(&sim, &id)).unwrap();
+    sim.tick(&mut engine, HOUR);
+    assert_eq!(remembered(&engine)[0], 0);
 }
 
 #[test]
@@ -235,9 +275,11 @@ fn a_client_that_still_reads_the_output_keeps_the_folder() {
     sim.tick(&mut engine, 1);
     sim.tick(&mut engine, 8 * DAY);
     assert!(folder(&sim, &id).is_dir());
+    assert_eq!(remembered(&engine)[0], 1);
     engine.detach(id.clone()).unwrap();
     sim.tick(&mut engine, HOUR);
     assert!(!folder(&sim, &id).exists());
+    assert_eq!(remembered(&engine)[0], 0);
 }
 
 #[test]
@@ -288,6 +330,11 @@ fn a_repro_in_progress_keeps_the_runs_it_repeats() {
         ids.each_ref().map(|path| path.is_dir()),
         [false, false, true]
     );
+    assert_eq!(remembered(&engine)[0], 3, "the repro can be repeated");
+    for (later, held) in [(8 * DAY, 2), (HOUR, 1), (HOUR, 0)] {
+        sim.tick(&mut engine, later);
+        assert_eq!(remembered(&engine)[0], held);
+    }
 }
 
 fn pending(sim: &Sim, engine: &mut Engine) -> Vec<PendingProposal> {

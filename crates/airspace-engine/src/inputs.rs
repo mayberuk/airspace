@@ -553,6 +553,12 @@ impl Engine {
         }
     }
 
+    /// Whether the store holds a file of the request, as it does while an instance that the request
+    /// set up is live.
+    pub(crate) fn has_stored_inputs(&self, id: &RequestId) -> bool {
+        self.keeping.store.is_some() && self.keeping.entries.contains_key(id)
+    }
+
     pub(crate) fn discard_inputs_of(&mut self, id: &RequestId) {
         let name = self.keeping.entries.remove(id);
         self.discard_inputs(name.as_deref());
@@ -672,7 +678,7 @@ impl Engine {
         let state = self.requests.get(request)?;
         let payload = self.file_of(request)?.payload().ok()?;
         let inputs = self
-            .check_inputs(&payload, &state.request, state.fingerprint.as_deref())
+            .check_inputs(&payload, &state.request, state.fingerprints.recorded())
             .ok()?;
         let env = match (inputs.repro_env, inputs.request) {
             (Some(repro), _) => repro.gate,

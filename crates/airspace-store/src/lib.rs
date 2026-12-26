@@ -115,12 +115,16 @@ impl PendingFile {
             if path.file_name() == destination.file_name() {
                 continue;
             }
-            match private_file().append(true).create_new(true).open(&path) {
-                Ok(file) => return Ok(Self { path, file }),
+            match Self::at(path) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
+                result => return result,
             }
         }
+    }
+
+    fn at(path: PathBuf) -> io::Result<Self> {
+        let file = private_file().append(true).create_new(true).open(&path)?;
+        Ok(Self { path, file })
     }
 
     fn replace(&self, destination: &Path) -> io::Result<()> {

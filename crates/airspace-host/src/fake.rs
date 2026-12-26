@@ -878,8 +878,16 @@ impl Spawner for FakeSpawner {
         let pid = spawned.pid;
         state.exports.extend(exports.map(|exports| (pid, exports)));
         state.held.insert(pid);
-        if let Some(Capture { log, index, .. }) = &request.capture {
-            state.outputs.insert(pid, LogWriter::open(log, index));
+        if let Some(Capture {
+            log,
+            index,
+            max_bytes,
+            ..
+        }) = &request.capture
+        {
+            state
+                .outputs
+                .insert(pid, LogWriter::open(log, index, *max_bytes));
         }
         let control = FakeControl {
             state: Arc::clone(&self.state),

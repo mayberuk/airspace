@@ -1,12 +1,15 @@
+use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use airspace_model::{JobId, RequestId};
+use airspace_store::ledger::CompactionFailure;
 use airspace_store::{Ledger, LedgerRecord, StoreError, lock_state_dir, lock_state_dir_blocking};
 use jiff::{Timestamp, civil::DateTime};
 use tempfile::tempdir;
@@ -146,21 +149,40 @@ fn torn_only_file_is_cut_but_committed_corruption_is_preserved() {
     assert_eq!(fs::read(&path).unwrap(), b"{\n");
 }
 
+/// Compacts to the records of these daemons.
+fn keep_started(ledger: &mut Ledger, kept: &[u32]) -> Result<Option<PathBuf>, StoreError> {
+    ledger.compact(|record| {
+        let LedgerRecord::DaemonStarted { pid, .. } = record else {
+            return None;
+        };
+        kept.contains(pid).then_some(Cow::Borrowed(record))
+    })
+}
+
+/// What is in the state folder beside the ledger.
+fn beside(state: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(state)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != LEDGER)
+        .collect();
+    names.sort();
+    names
+}
+
 #[test]
 fn rotation_preserves_each_archive_and_reopens_with_only_live_records() {
     let state = tempdir().unwrap();
     let path = state.path().join(LEDGER);
     let (mut ledger, _) = Ledger::open(state.path()).unwrap();
-    assert_eq!(ledger.rotate_if_over(0, &[]).unwrap(), None);
-    ledger.append(started(1)).unwrap();
+    assert_eq!(keep_started(&mut ledger, &[]).unwrap(), None);
+    for pid in [4, 1, 2, 1] {
+        ledger.append(started(pid)).unwrap();
+    }
     let old = fs::read(&path).unwrap();
-    let bytes = fs::metadata(&path).unwrap().len();
-    assert_eq!(ledger.rotate_if_over(bytes, &[]).unwrap(), None);
+    assert_eq!(ledger.size().unwrap(), old.len() as u64);
 
-    let first = ledger
-        .rotate_if_over(bytes - 1, &[started(4), started(2)])
-        .unwrap()
-        .unwrap();
+    let first = keep_started(&mut ledger, &[4, 2]).unwrap().unwrap();
     let name = first.file_name().unwrap().to_str().unwrap();
     assert_eq!(first.parent(), Some(state.path()));
     let stamp = name
@@ -178,7 +200,7 @@ fn rotation_preserves_each_archive_and_reopens_with_only_live_records() {
     let (mut ledger, records) = Ledger::open(state.path()).unwrap();
     assert_eq!(records, [started(4), started(2), started(3)]);
     let before_second = fs::read(&path).unwrap();
-    let second = ledger.rotate_if_over(0, &[]).unwrap().unwrap();
+    let second = keep_started(&mut ledger, &[]).unwrap().unwrap();
     assert_ne!(first, second);
     assert_eq!(fs::read(first).unwrap(), old);
     assert_eq!(fs::read(second).unwrap(), before_second);
@@ -187,6 +209,169 @@ fn rotation_preserves_each_archive_and_reopens_with_only_live_records() {
         Ledger::open(state.path()).unwrap().1,
         [] as [LedgerRecord; 0]
     );
+}
+
+#[test]
+fn a_ledger_that_would_stay_over_half_its_size_is_left_alone() {
+    for (rows, published) in [([1, 1, 2, 2], true), ([1, 1, 1, 2], false)] {
+        let state = tempdir().unwrap();
+        let (mut ledger, _) = Ledger::open(state.path()).unwrap();
+        for pid in rows {
+            ledger.append(started(pid)).unwrap();
+        }
+        let before = fs::read(state.path().join(LEDGER)).unwrap();
+        let archive = keep_started(&mut ledger, &[1]).unwrap();
+        assert_eq!(archive.is_some(), published, "{rows:?}");
+        assert_eq!(beside(state.path()).len(), usize::from(published));
+        if !published {
+            assert_eq!(fs::read(state.path().join(LEDGER)).unwrap(), before);
+        }
+        ledger.append(started(3)).unwrap();
+        drop(ledger);
+        let mut expected: Vec<_> = rows
+            .into_iter()
+            .filter(|pid| !published || *pid == 1)
+            .collect();
+        expected.push(3);
+        assert_eq!(
+            Ledger::open(state.path()).unwrap().1,
+            expected.into_iter().map(started).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn a_kept_record_is_copied_byte_for_byte_and_a_changed_one_is_written_anew() {
+    let state = tempdir().unwrap();
+    let path = state.path().join(LEDGER);
+    let row = |pid: u32, more: &str| {
+        format!(
+            r#"{{"rec":{{"ts":"1970-01-01T00:00:00Z","pid":{pid},"type":"daemon_started"{more}}},"v":1}}"#
+        ) + "\n"
+    };
+    let from_a_newer_version = row(1, r#","added_later":true"#);
+    let filler = row(9, &format!(r#","filler":"{}""#, "x".repeat(400)));
+    fs::write(&path, from_a_newer_version.clone() + &row(2, "") + &filler).unwrap();
+    let (mut ledger, _) = Ledger::open(state.path()).unwrap();
+    ledger
+        .compact(|record| match record {
+            LedgerRecord::DaemonStarted { pid: 1, .. } => Some(Cow::Borrowed(record)),
+            LedgerRecord::DaemonStarted { pid: 2, .. } => Some(Cow::Owned(started(7))),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+    let written = fs::read_to_string(&path).unwrap();
+    let (first, second) = written.split_once('\n').unwrap();
+    assert_eq!(first.to_owned() + "\n", from_a_newer_version);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(second).unwrap(),
+        serde_json::json!({
+            "v": 1,
+            "rec": {"type": "daemon_started", "ts": "1970-01-01T00:00:00Z", "pid": 7}
+        })
+    );
+}
+
+#[test]
+fn a_death_at_any_step_of_a_compaction_loses_no_live_record() {
+    let old = [1, 2, 3, 4, 5, 6];
+    for (at, left, records, archives) in [
+        (CompactionFailure::DeathAfterWrite, 1, old.as_slice(), 0),
+        (CompactionFailure::DeathAfterLink, 2, &old, 0),
+        (CompactionFailure::DeathAfterRename, 1, &[2, 5], 1),
+    ] {
+        for torn in [false, true] {
+            let state = tempdir().unwrap();
+            let path = state.path().join(LEDGER);
+            let (mut ledger, _) = Ledger::open(state.path()).unwrap();
+            for pid in old {
+                ledger.append(started(pid)).unwrap();
+            }
+            let before = fs::read(&path).unwrap();
+            ledger.fail_next_compaction(at);
+            keep_started(&mut ledger, &[2, 5]).unwrap_err();
+            drop(ledger);
+            assert_eq!(beside(state.path()).len(), left, "{at:?}: what death left");
+            if torn {
+                let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+                file.write_all(b"{\"v\":1,\"rec\":{").unwrap();
+            }
+
+            let expected: Vec<_> = records.iter().copied().map(started).collect();
+            let (mut ledger, replayed) = Ledger::open(state.path()).unwrap();
+            assert_eq!(replayed, expected, "{at:?} {torn}");
+            assert_eq!(ledger.torn_lines(), u64::from(torn), "{at:?}");
+            let kept = beside(state.path());
+            assert_eq!(kept.len(), archives, "{at:?} {torn}: {kept:?}");
+            for archive in kept {
+                let archived = fs::read(state.path().join(archive)).unwrap();
+                assert!(archived.starts_with(&before), "{at:?} {torn}");
+            }
+
+            ledger.append(started(7)).unwrap();
+            keep_started(&mut ledger, &[7]).unwrap().unwrap();
+            drop(ledger);
+            assert_eq!(Ledger::open(state.path()).unwrap().1, [started(7)]);
+        }
+    }
+}
+
+#[test]
+fn a_full_disk_leaves_the_ledger_as_it_was_and_open_for_appends() {
+    let state = tempdir().unwrap();
+    let path = state.path().join(LEDGER);
+    let (mut ledger, _) = Ledger::open(state.path()).unwrap();
+    for pid in [1, 2, 3, 4] {
+        ledger.append(started(pid)).unwrap();
+    }
+    let before = fs::read(&path).unwrap();
+    ledger.fail_next_compaction(CompactionFailure::DiskFull);
+    let Err(StoreError::Io(error)) = keep_started(&mut ledger, &[1]) else {
+        panic!("expected an i/o error");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(beside(state.path()), [""; 0]);
+    ledger.append(started(5)).unwrap();
+    assert!(keep_started(&mut ledger, &[1, 5]).unwrap().is_some());
+    drop(ledger);
+    assert_eq!(
+        Ledger::open(state.path()).unwrap().1,
+        [started(1), started(5)]
+    );
+}
+
+#[test]
+fn the_newest_eight_archives_are_kept_and_files_of_other_names_are_not_touched() {
+    let state = tempdir().unwrap();
+    // The clock was ahead when this one was made.
+    let ahead = "ledger.20991231T000000.000000000.0000000003.jsonl";
+    let mine = ["ledger.before-upgrade.jsonl", "ledger.jsonl.1"];
+    for name in [ahead].iter().chain(&mine) {
+        fs::write(state.path().join(name), "").unwrap();
+    }
+    let (mut ledger, _) = Ledger::open(state.path()).unwrap();
+    let mut made = vec![state.path().join(ahead)];
+    for round in 0..10 {
+        ledger.append(started(round)).unwrap();
+        made.push(keep_started(&mut ledger, &[]).unwrap().unwrap());
+        let mut expected: Vec<_> = made[made.len().saturating_sub(8)..]
+            .iter()
+            .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+            .chain(mine.map(str::to_owned))
+            .collect();
+        expected.sort();
+        assert_eq!(beside(state.path()), expected, "{round}");
+    }
+    drop(ledger);
+
+    let extra = "ledger.20200101T000000.000000000.0000000000.jsonl";
+    fs::write(state.path().join(extra), "").unwrap();
+    drop(Ledger::open(state.path()).unwrap());
+    let left = beside(state.path());
+    assert_eq!(left.len(), 8 + mine.len(), "{left:?}");
+    assert!(!left.contains(&extra.to_owned()));
 }
 
 #[test]
@@ -269,6 +454,7 @@ fn the_first_cancel_and_the_latest_of_any_other_control_are_kept() {
     for op in ["cancel", "limit"] {
         ledger.append(control(op, "r-1", "aspc")).unwrap();
         ledger.append(control(op, "r-1", "dashboard")).unwrap();
+        ledger.append(control(op, "r-2", "aspc")).unwrap();
     }
     for reopened in [false, true] {
         if reopened {
@@ -283,6 +469,15 @@ fn the_first_cancel_and_the_latest_of_any_other_control_are_kept() {
             ledger.last_applied("limit", "r-1"),
             Some(&control("limit", "r-1", "dashboard"))
         );
+    }
+    let last_limit = control("limit", "r-1", "dashboard");
+    ledger
+        .compact(|record| (*record == last_limit).then_some(Cow::Borrowed(record)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ledger.last_applied("limit", "r-1"), Some(&last_limit));
+    for (op, target) in [("cancel", "r-1"), ("limit", "r-2")] {
+        assert_eq!(ledger.last_applied(op, target), None, "{op} {target}");
     }
 }
 
@@ -330,7 +525,17 @@ fn a_requests_job_records_are_read_alone_after_reopen_and_rotation() {
     drop(ledger);
     let (mut ledger, _) = Ledger::open(&state).unwrap();
     assert_eq!(read(&ledger), expected);
-    ledger.rotate_if_over(0, &records[2..]).unwrap().unwrap();
+    for _ in 0..20 {
+        ledger.append(&records[1]).unwrap();
+    }
+    ledger
+        .compact(|record| {
+            records[2..]
+                .contains(record)
+                .then_some(Cow::Borrowed(record))
+        })
+        .unwrap()
+        .unwrap();
     assert_eq!(
         read(&ledger),
         [] as [LedgerRecord; 0],
@@ -340,4 +545,57 @@ fn a_requests_job_records_are_read_alone_after_reopen_and_rotation() {
         ledger.append(record).unwrap();
     }
     assert_eq!(read(&ledger), expected);
+}
+
+#[test]
+fn an_id_is_free_again_once_no_record_names_it() {
+    let finish = |id: &str| -> LedgerRecord {
+        serde_json::from_value(serde_json::json!({
+            "type": "request_finished", "ts": "1970-01-01T00:00:00Z",
+            "result": {"type": "run_result", "proto": 1, "id": id, "outcome": "passed",
+                "exit_code": 0, "waited_ms": 0, "wall_ms": 0, "peak_bytes": 0}
+        }))
+        .unwrap()
+    };
+    let queued = |job: &str, request: &str| -> LedgerRecord {
+        serde_json::from_value(serde_json::json!({
+            "type": "job_queued", "ts": "1970-01-01T00:00:00Z",
+            "job": {"id": job, "request": request, "kind": "run", "argv": [], "cwd": "/",
+                "env": {}, "threads": {"min": 1, "max": 1}, "mem_bytes": null,
+                "preemptible": false, "rerunnable": false, "label": null, "client": null,
+                "repo": null, "repo_name": null, "gate": null, "step": null, "shard": null,
+                "seed": 0}
+        }))
+        .unwrap()
+    };
+    let names = |ledger: &Ledger, id: &str, job: &str| {
+        let id = RequestId(id.into());
+        let named = [
+            ledger.names_request(&id),
+            ledger.holds_finish(&id),
+            ledger.names_job(&JobId(job.into())),
+        ];
+        named.map(u8::from)
+    };
+    let kept = queued("j-2", "r-2");
+    let state = tempdir().unwrap();
+    let (mut ledger, _) = Ledger::open(state.path()).unwrap();
+    for record in [&queued("j-1", "r-1"), &finish("r-1"), &kept] {
+        ledger.append(record).unwrap();
+    }
+    for reopened in [false, true] {
+        if reopened {
+            drop(ledger);
+            (ledger, _) = Ledger::open(state.path()).unwrap();
+        }
+        assert_eq!(names(&ledger, "r-1", "j-1"), [1, 1, 1]);
+        assert_eq!(names(&ledger, "r-2", "j-2"), [1, 0, 1]);
+        assert_eq!(names(&ledger, "r-3", "j-3"), [0, 0, 0]);
+    }
+    ledger
+        .compact(|record| (*record == kept).then_some(Cow::Borrowed(record)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(names(&ledger, "r-1", "j-1"), [0, 0, 0]);
+    assert_eq!(names(&ledger, "r-2", "j-2"), [1, 0, 1]);
 }

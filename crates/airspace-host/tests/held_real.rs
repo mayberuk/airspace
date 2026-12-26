@@ -96,6 +96,7 @@ impl Job {
             log: self.path("job.log"),
             index: self.path("job.idx"),
             input: self.input(),
+            max_bytes: None,
         }
     }
 
@@ -490,6 +491,38 @@ fn a_log_that_cannot_be_written_loses_the_output_and_not_the_job() {
         let index = fs::metadata(job.path("job.idx")).map_or(0, |index| index.len());
         assert_eq!(index, 0, "{case}");
     }
+}
+
+#[test]
+fn a_command_past_its_log_cap_runs_to_its_own_end() {
+    let (host, job) = (host(), Job::new());
+    let mut request = job.captured("head -c 300000 /dev/zero; echo x > ran; exit 4");
+    request.capture.as_mut().unwrap().max_bytes = Some(10);
+    job.start(&host, request);
+    let record = job.wait(&host);
+    assert_eq!(
+        (record.exit_code, record.output_lost, record.not_launched),
+        (Some(4), true, false)
+    );
+    assert!(job.path("ran").exists());
+    let notice = "\nairspace: log cut at 10; the job keeps running and later output is dropped\n";
+    assert_eq!(job.log(), [&[0; 10][..], notice.as_bytes()].concat());
+}
+
+#[test]
+fn a_capture_without_a_cap_is_written_as_the_previous_version_wrote_it() {
+    let job = Job::new();
+    let mut capture = job.capture();
+    let previous = format!(
+        r#"{{"log":{},"index":{},"input":{}}}"#,
+        json!(capture.log),
+        json!(capture.index),
+        json!(capture.input)
+    );
+    assert_eq!(serde_json::to_string(&capture).unwrap(), previous);
+    assert_eq!(serde_json::from_str::<Capture>(&previous).unwrap(), capture);
+    capture.max_bytes = Some(4096);
+    assert_eq!(serde_json::to_value(&capture).unwrap()["max_bytes"], 4096);
 }
 
 #[test]

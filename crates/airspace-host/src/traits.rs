@@ -350,6 +350,10 @@ pub struct Capture {
     pub index: PathBuf,
     /// The socket for [`crate::connect_input`].
     pub input: PathBuf,
+    /// The most bytes of output the log stores; the rest is read and dropped. Left out when unset,
+    /// because a shim of the previous version refuses a launch record with a field it does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

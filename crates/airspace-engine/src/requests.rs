@@ -67,9 +67,7 @@ pub(crate) struct RequestState {
     pub(crate) caller: Caller,
     /// The gate environment that a resumed repro took from its original.
     pub(crate) repro_env: Option<BTreeMap<String, String>>,
-    pub(crate) fingerprint: Option<String>,
-    /// The fingerprints sent by clients that joined although no `caller_env` was recorded.
-    joined_as: BTreeSet<String>,
+    pub(crate) fingerprints: Fingerprints,
     queued_reply: Option<Response>,
     pub(crate) request: Request,
     /// The submitting client's HOME and PATH. Held in memory only, never stored.
@@ -93,6 +91,48 @@ pub(crate) struct RequestState {
     cancel_waiters: Vec<(Sender<Message>, Option<Response>)>,
     pub(crate) expired: bool,
     proposals: ProposalState,
+}
+
+/// What tells a repeated submission from another one that uses its token.
+#[derive(Default)]
+pub(crate) struct Fingerprints {
+    recorded: Option<String>,
+    /// Sent by clients that joined although no `caller_env` was recorded.
+    joined_as: BTreeSet<String>,
+}
+
+impl Fingerprints {
+    pub(crate) fn recorded(&self) -> Option<&str> {
+        self.recorded.as_deref()
+    }
+
+    fn know(&self, sent: &str) -> bool {
+        self.recorded() == Some(sent) || self.joined_as.contains(sent)
+    }
+
+    /// Also accepts a client that now sends a `caller_env` for a submission recorded without one.
+    fn join(&mut self, request: &Request, options: &RequestOptions) -> Result<(), EngineError> {
+        let sent = request.fingerprint_with(options);
+        if self.recorded != sent {
+            if self.recorded != request.submission_fingerprint() {
+                return Err(EngineError::SubmissionConflict);
+            }
+            self.joined_as.extend(sent);
+        }
+        Ok(())
+    }
+}
+
+/// What stays in memory of a request that ended, so that its token starts no second job and `why`
+/// can still name the outcome.
+pub(crate) struct Forgotten {
+    pub(crate) token: Option<String>,
+    fingerprints: Fingerprints,
+    pub(crate) finished: Timestamp,
+    pub(crate) outcome: Outcome,
+    pub(crate) exit_code: i32,
+    /// The profile it last waited under.
+    pub(crate) profile: Option<String>,
 }
 
 /// What the ledger keeps of a submission beside the request itself.
@@ -194,6 +234,21 @@ impl RequestState {
         }
     }
 
+    /// `None` while the request has not ended.
+    pub(crate) fn forget(self, profile: Option<String>) -> Option<Forgotten> {
+        Some(Forgotten {
+            outcome: self.outcome()?,
+            exit_code: match self.result.as_ref()? {
+                RequestResult::Run(run) => run.exit_code,
+                RequestResult::Gate(gate) => gate.exit_code,
+            },
+            token: self.request.submission_token().map(str::to_owned),
+            finished: self.finished?,
+            fingerprints: self.fingerprints,
+            profile,
+        })
+    }
+
     pub(crate) fn accepted(&self, ready: bool) -> AcceptedState {
         if self.result.is_some() {
             AcceptedState::Finished
@@ -270,14 +325,30 @@ impl Engine {
             .submissions
             .get(token)
             .ok_or_else(|| EngineError::UnknownId(RequestId(token.to_owned())))?;
-        let state = &self.requests[id];
-        if let Some(fingerprint) = fingerprint
-            && state.fingerprint.as_deref() != Some(fingerprint)
-            && !state.joined_as.contains(fingerprint)
-        {
+        let fingerprints = match (self.requests.get(id), self.forgotten.get(id)) {
+            (Some(state), _) => &state.fingerprints,
+            (None, Some(forgotten)) => &forgotten.fingerprints,
+            (None, None) => return Err(EngineError::UnknownId(id.clone())),
+        };
+        if fingerprint.is_some_and(|fingerprint| !fingerprints.know(fingerprint)) {
             return Err(EngineError::SubmissionConflict);
         }
         Ok(id.clone())
+    }
+
+    /// For an id that came from a client.
+    fn request(&self, id: &RequestId) -> Result<&RequestState, EngineError> {
+        self.requests
+            .get(id)
+            .ok_or_else(|| EngineError::UnknownId(id.clone()))
+    }
+
+    /// The ledger is asked, too: a record that names an id would be replayed as one of the request
+    /// that took the id again.
+    fn is_taken(&self, id: &RequestId) -> bool {
+        self.requests.contains_key(id)
+            || self.forgotten.contains_key(id)
+            || self.ledger.names_request(id)
     }
 
     pub fn existing_submission(
@@ -288,7 +359,8 @@ impl Engine {
     }
 
     /// Also finds a submission recorded without a `caller_env`, as a daemon that did not know the
-    /// option records it, for a client that now sends one.
+    /// option records it, for a client that now sends one. A token is found for 30 days after its
+    /// request ended.
     pub fn existing_submission_with(
         &mut self,
         request: &Request,
@@ -300,19 +372,17 @@ impl Engine {
         else {
             return Ok(None);
         };
-        let state = self.requests.get_mut(id).unwrap();
-        let sent = request.fingerprint_with(options);
-        if state.fingerprint != sent {
-            if state.fingerprint != request.submission_fingerprint() {
-                return Err(EngineError::SubmissionConflict);
-            }
-            state.joined_as.extend(sent);
-        }
+        let fingerprints = match (self.requests.get_mut(id), self.forgotten.get_mut(id)) {
+            (Some(state), _) => &mut state.fingerprints,
+            (None, Some(forgotten)) => &mut forgotten.fingerprints,
+            (None, None) => return Err(EngineError::UnknownId(id.clone())),
+        };
+        fingerprints.join(request, options)?;
         Ok(Some(id.clone()))
     }
 
     pub fn queued_retry(&self, id: &RequestId) -> Option<Receiver<Message>> {
-        let state = &self.requests[id];
+        let state = self.requests.get(id)?;
         if state.started.is_some() || state.result.is_some() {
             return None;
         }
@@ -390,7 +460,7 @@ impl Engine {
                 }
                 return Ok(id.clone());
             }
-            if self.used_ids.contains(id) {
+            if self.is_taken(id) {
                 return Err(bad("request id already used"));
             }
         }
@@ -582,7 +652,7 @@ impl Engine {
                 return Err(bad("invalid gate request id"));
             }
             let id = RequestId(id.clone());
-            if self.used_ids.contains(&id) {
+            if self.is_taken(&id) {
                 return Err(bad("request id already used"));
             }
             id
@@ -627,7 +697,7 @@ impl Engine {
     fn request_id(&self, kind: RequestKind) -> RequestId {
         loop {
             let id = self.deps.ids.request_id(kind);
-            if safe_component(id.as_str()) && !self.used_ids.contains(&id) {
+            if safe_component(id.as_str()) && !self.is_taken(&id) {
                 return id;
             }
         }
@@ -636,7 +706,10 @@ impl Engine {
     fn job_id(&self, kind: JobKind) -> JobId {
         loop {
             let id = self.deps.ids.job_id(kind);
-            if safe_component(id.as_str()) && !self.used_jobs.contains(&id) {
+            if safe_component(id.as_str())
+                && !self.jobs.contains_key(&id)
+                && !self.ledger.names_job(&id)
+            {
                 return id;
             }
         }
@@ -694,12 +767,13 @@ impl Engine {
         if let Some(token) = request.submission_token() {
             self.submissions.insert(token.to_owned(), id.clone());
         }
-        self.used_ids.insert(id.clone());
         self.requests.insert(
             id,
             RequestState {
-                fingerprint,
-                joined_as: BTreeSet::new(),
+                fingerprints: Fingerprints {
+                    recorded: fingerprint,
+                    joined_as: BTreeSet::new(),
+                },
                 caller_env: BTreeMap::new(),
                 queued_reply: None,
                 inputs: Inputs::Submitted,
@@ -1293,7 +1367,6 @@ impl Engine {
         })?;
         self.scheduler
             .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
-        self.used_jobs.insert(job.spec.id.clone());
         self.jobs.insert(job.spec.id.clone(), job);
         Ok(())
     }
@@ -1563,8 +1636,7 @@ impl Engine {
             _ => return Err(bad("expected a cancellation")),
         };
         let (send, receive) = mpsc::channel();
-        let state = &self.requests[&id];
-        if let Some(result) = &state.result {
+        if let Some(result) = &self.request(&id)?.result {
             let _ = send
                 .send(reply.map_or_else(|| self.terminal_reply(&id, result), Message::Response));
         } else {
