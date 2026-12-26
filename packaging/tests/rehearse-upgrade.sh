@@ -124,10 +124,31 @@ check() {
 # Every change this script makes to the manager is between these two.
 installed=0
 upgrade_pid=
+# A whole switch and its way back, each step at its own limit, take less.
+upgrade_end_limit=900
 declare -A client_of=()
 
 release() {
   [ ! -p "$shm/$1.fifo" ] || echo 1<>"$shm/$1.fifo"
+}
+upgrade_held() {
+  jobs -pr | grep -qx "$upgrade_pid"
+}
+# An upgrade that has begun its switch only notes a signal and goes on using the manager.
+end_upgrade() {
+  local try
+  [ -n "$upgrade_pid" ] || return 0
+  if upgrade_held; then echo "note: waiting for the upgrade to end"; fi
+  for ((try = 0; try < upgrade_end_limit * 10; try++)); do
+    upgrade_held || break
+    sleep 0.1
+  done
+  if upgrade_held; then
+    echo "note: the upgrade did not end in ${upgrade_end_limit}s and is killed"
+    kill -KILL "$upgrade_pid" 2>/dev/null || true
+  fi
+  wait "$upgrade_pid" 2>/dev/null || true
+  upgrade_pid=
 }
 teardown() {
   local fifo pid name running
@@ -139,6 +160,7 @@ teardown() {
   for pid in $running; do
     kill "$pid" 2>/dev/null || true
   done
+  end_upgrade
   if [ -s "$shm/first.left" ]; then
     pid=$(<"$shm/first.left")
     if [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = sleep ]; then kill "$pid" 2>/dev/null || true; fi
@@ -154,10 +176,16 @@ teardown() {
   done
   rm -f -- "$manager/$unit.d/rehearsal.conf" "$runtime/airspace-r$$-jobs.lock"
   rmdir -- "$manager/$unit.d" 2>/dev/null || true
+  # The unit preserves its runtime folder over a stop.
+  if [ -d "$runtime/airspace-r$$" ]; then
+    rmdir -- "${runtime:?}/airspace-r$$" || echo "note: left $runtime/airspace-r$$"
+  fi
   systemctl --user daemon-reload || true
   systemctl --user reset-failed "$unit" "$holder" >/dev/null 2>&1 || true
 }
 finish() {
+  # A second interrupt must not cut the teardown short.
+  trap '' INT TERM
   teardown
   rm -f -- "$shm"/* "$shm"/.[!.]* 2>/dev/null || true
   rmdir -- "$shm" 2>/dev/null || true
@@ -170,11 +198,11 @@ snapshot() {
   find "$source_state" -mindepth 1 \( -type f -o -type l \) -printf '%i\t%s\t%T@\t%P\n' >"$1"
 }
 
-# A live daemon goes on appending while this runs; anything else that differs is a failure.
+# A live daemon goes on with its own files while this runs; anything else that differs is a failure.
 source_unchanged() {
   snapshot "$work/source.after"
   python3 -I - "$work/source.before" "$work/source.after" "$source_state" "$live_daemon" "$tag" <<'PY'
-import os, sys
+import os, re, sys
 
 before_file, after_file, root, live, tag = sys.argv[1:]
 
@@ -195,6 +223,13 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
     except OSError:
         continue
 
+# What a running daemon removes, and what it writes. daemon.json and the like it writes only as it
+# starts, so a change to those is not excused.
+passing = r"(runs|hooks|instances)/.+|ledger\.[^/]+\.jsonl|maintenance\.json|\.airspace-\d+-\d+\.tmp"
+kept = r"(ledger|waits|decisions|utilisation)\.jsonl(\.1)?|estimates\.json"
+removes = re.compile(passing)
+writes = re.compile(f"{passing}|{kept}")
+
 before, after = load(before_file), load(after_file)
 failed = False
 for name in sorted(before.keys() | after.keys()):
@@ -206,9 +241,13 @@ for name in sorted(before.keys() | after.keys()):
     if new and os.path.isfile(path):
         with open(path, "rb") as file:
             mine = mine or tag.encode() in file.read()
-    grew = old is None or (new is not None and (new[1] >= old[1] or new[0] != old[0]))
-    if new and not mine and (path in writers or (live == "1" and grew)):
-        print(f"note: the live daemon wrote {name}")
+    if new is None:
+        daemons = live == "1" and removes.fullmatch(name)
+    else:
+        grew = old is None or new[1] >= old[1] or new[0] != old[0]
+        daemons = path in writers or (live == "1" and grew and writes.fullmatch(name))
+    if daemons and not mine:
+        print(f"note: the live daemon {'wrote' if new else 'removed'} {name}")
     else:
         print(f"note: changed in the source: {name}")
         failed = True
@@ -216,12 +255,13 @@ sys.exit(failed)
 PY
 }
 
+# Every version's daemon holds this open; an installed one may not write daemon.json.
+daemon_holds() {
+  [ -n "$(find /proc/[0-9]*/fd -maxdepth 1 -lname "$1/engine.lock" -print -quit 2>/dev/null)" ]
+}
+
 live_daemon=0
-pid=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' \
-  "$source_state/daemon.json" 2>/dev/null) || pid=
-if [ -n "$pid" ] && [[ $(readlink "/proc/$pid/exe" 2>/dev/null) == */airspaced* ]]; then
-  live_daemon=1
-fi
+if daemon_holds "$source_state"; then live_daemon=1; fi
 
 home=$work/home
 lib=$home/.local/lib/airspace
@@ -337,7 +377,9 @@ still_waiting() {
 }
 
 totals() {
-  aspc report --json | field "print(json.dumps({k: d.get(k) for k in '$1'.split()}, sort_keys=True))"
+  # Longer than any history, so that nothing leaves the period between two readings.
+  aspc report --days 36500 --json |
+    field "print(json.dumps({k: d.get(k) for k in '$1'.split()}, sort_keys=True))"
 }
 # How each request ended, as attaching to it tells. The old version's `why` does not say.
 finished() {

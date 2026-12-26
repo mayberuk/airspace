@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs rehearse-upgrade.sh against a stand-in user manager, with the debug binaries in both roles.
 # Nothing here reaches the real manager: the runtime folder is private.
-# shellcheck disable=SC2016
+# Functions taken from the script by eval read variables and stubs that shellcheck cannot see used.
+# shellcheck disable=SC2016,SC2034,SC2329
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -136,6 +137,9 @@ class Unit:
         env.update(item.split("=", 1) for item in settings["Environment"])
         for key in settings["UnsetEnvironment"]:
             env.pop(key, None)
+        if settings.get("RuntimeDirectory"):
+            runtime = os.path.join(os.environ["XDG_RUNTIME_DIR"], settings["RuntimeDirectory"])
+            os.makedirs(runtime, exist_ok=True)
         notify = settings.get("Type") == "notify"
         fds = [fd for _, fd in self.store] if notify else []
         if notify:
@@ -261,6 +265,106 @@ printf '#!/bin/sh\ncat "$STAND_TABLE"\n' >"$stand/systemd-analyze"
 chmod +x "$stand/systemctl" "$stand/systemd-analyze"
 export PATH=$stand:$PATH
 
+# The text of one function of the script, to run it without a rehearsal.
+body() {
+  sed -n "/^$1() {\$/,/^}\$/p" "$here/rehearse-upgrade.sh"
+}
+
+# $1 whether a live daemon exists; the rest changes the source, which is the working folder.
+compare() (
+  live_daemon=$1
+  shift
+  folder=$(mktemp -d "$t/compare.XXXXXX")
+  source_state=$folder/source work=$folder tag=rehearsal-1
+  mkdir -p "$source_state/instances" "$source_state/runs"
+  cd "$source_state"
+  for name in daemon.json estimates.json ledger.jsonl instances/db.json .airspace-7-1.tmp; do
+    echo old >"$name"
+  done
+  eval "$(body snapshot)"
+  eval "$(body source_unchanged)"
+  snapshot "$work/source.before"
+  eval "$*"
+  status=0
+  source_unchanged || status=$?
+  echo "exit $status"
+)
+# Renaming out of the source takes a file from it.
+take() {
+  local name
+  for name in "$@"; do mv -- "$name" "$(mktemp "$t/taken.XXXXXX")"; done
+}
+
+expect_eq "what a live daemon does to its own files is excused" \
+  "note: the live daemon removed .airspace-7-1.tmp
+note: the live daemon wrote estimates.json
+note: the live daemon removed instances/db.json
+note: the live daemon wrote ledger.jsonl
+note: the live daemon wrote runs/job.log
+exit 0" "$(compare 1 'take .airspace-7-1.tmp instances/db.json; echo more >>ledger.jsonl
+  echo newer-estimate >estimates.json; echo out >runs/job.log')"
+expect_eq "other changes beside a live daemon fail" \
+  "note: changed in the source: daemon.json
+note: changed in the source: estimates.json
+note: changed in the source: ledger.jsonl
+note: changed in the source: stray
+exit 1" "$(compare 1 'echo newer-daemon >daemon.json; take estimates.json; : >ledger.jsonl; : >stray')"
+expect_eq "the rehearsal's own files are not excused" \
+  "note: changed in the source: instances/db.json
+note: changed in the source: runs/rehearsal-1-old
+exit 1" "$(compare 1 'echo rehearsal-1 >instances/db.json; : >runs/rehearsal-1-old')"
+expect_eq "without a live daemon nothing closed is excused" \
+  "note: changed in the source: instances/db.json
+note: changed in the source: ledger.jsonl
+exit 1" "$(compare 0 'take instances/db.json; echo more >>ledger.jsonl')"
+expect_eq "a file held open for writing is excused" \
+  "note: the live daemon wrote held
+exit 0" "$(compare 0 'exec 9>held; echo x >&9')"
+
+mkdir "$t/locked"
+: >"$t/locked/engine.lock"
+locked() (
+  eval "$(body daemon_holds)"
+  if daemon_holds "$t/locked"; then echo held; else echo free; fi
+)
+expect_eq "a lock nobody has open shows no daemon" free "$(locked)"
+expect_eq "an open lock shows a daemon" held "$(exec 9<>"$t/locked/engine.lock" && locked)"
+
+# $1 the limit in seconds, $2 what the stand-in upgrade does with TERM.
+torn_down() (
+  d=$(mktemp -d "$t/teardown.XXXXXX")
+  shm=$d manager=$d/manager runtime=$d/run installed=1 upgrade_end_limit=$1
+  unit=airspace-r$$.service holder=airspace-r$$-jobs.service
+  mkdir -p "$manager" "$runtime/airspace-r$$"
+  systemctl() {
+    [ "$2" = stop ] || return 0
+    local seen="not ended"
+    [ ! -e "$d/upgrade" ] || seen=ended
+    echo "stop, upgrade $seen" >>"$d/calls"
+  }
+  eval "$(body upgrade_held)"
+  eval "$(body end_upgrade)"
+  eval "$(body teardown)"
+  # Bounded and off the output, so that a teardown that leaves it running fails and does not hang.
+  bash -c "trap '$2' TERM; : >\"\$0/ready\"; for _ in {1..200}; do sleep 0.1; done" "$d" >/dev/null &
+  upgrade_pid=$!
+  child=$upgrade_pid
+  until [ -e "$d/ready" ]; do sleep 0.1; done
+  teardown
+  cat "$d/calls"
+  if kill -0 "$child" 2>/dev/null; then echo "upgrade still runs"; fi
+  echo "runtime folders left: $(find "$runtime" -mindepth 1 | wc -l)"
+)
+expect_eq "teardown waits for an upgrade that goes on after TERM" \
+  "note: waiting for the upgrade to end
+stop, upgrade ended
+runtime folders left: 0" "$(torn_down 30 'sleep 1; echo ended >"$0/upgrade"; exit')"
+expect_eq "teardown kills an upgrade that outlasts the limit" \
+  "note: waiting for the upgrade to end
+note: the upgrade did not end in 1s and is killed
+stop, upgrade not ended
+runtime folders left: 0" "$(torn_down 1 :)"
+
 python3 -I "$stand/stand.py" keep &
 keeper=$!
 seeded_job=
@@ -315,6 +419,8 @@ show_output() {
 }
 no_unit_left() {
   expect_eq "$1: no unit is left in the manager" "" "$(find "$t/run/systemd/user" -mindepth 1)"
+  expect_eq "$1: no runtime folder is left" "" \
+    "$(find "$t/run" -maxdepth 1 -type d -name 'airspace-r*')"
 }
 
 before_switch="PASS copied the state folder
@@ -353,6 +459,36 @@ expect_eq "an empty state folder: every check" "$whole" "$lines"
 expect_eq "an empty state folder stays empty" "" "$(find "$t/empty" -mindepth 1)"
 no_unit_left "an empty state folder"
 [ "$status" -eq 0 ] || show_output
+
+# A gate from years back stays in the totals, so that none can age out between two readings.
+mkdir -p "$t/aged/state" "$t/aged/repo"
+printf '%s\n' '[cpu]' 'headroom_threads = 0' '[dashboard]' 'enabled = false' \
+  '[enforcement]' 'conflicts = []' >"$t/aged/machine.toml"
+aged_env=(HOME="$t/home" AIRSPACE_STATE_DIR="$t/aged/state" AIRSPACE_SOCKET="$t/aged/sock"
+  AIRSPACE_CONFIG="$t/aged/machine.toml")
+env "${aged_env[@]}" "$bin/airspaced" >"$t/aged/daemon.log" 2>&1 &
+aged_daemon=$!
+for ((try = 0; try < 100; try++)); do
+  [ -S "$t/aged/sock" ] && break
+  sleep 0.1
+done
+env "${aged_env[@]}" "$bin/aspc" gate --no-local --repo "$t/aged/repo" -- true \
+  >"$t/aged/client.log" 2>&1
+kill -TERM "$aged_daemon"
+wait "$aged_daemon" || true
+sed -i -E 's/"ts":"[0-9]{4}-/"ts":"2020-/g' "$t/aged/state/ledger.jsonl"
+gates() {
+  python3 -I -c 'import json,sys; print(json.load(sys.stdin)["gates"]["count"])'
+}
+aged_totals() (
+  aspc() { env "${aged_env[@]}" "$bin/aspc" "$@"; }
+  eval "$(sed -n '/^field() /p' "$here/rehearse-upgrade.sh")"
+  eval "$(body totals)"
+  totals gates | gates
+)
+expect_eq "the seeded gate is older than the report's default period" 0 \
+  "$(env "${aged_env[@]}" "$bin/aspc" report --json | gates)"
+expect_eq "the totals count a gate of any age" 1 "$(aged_totals)"
 
 # A state folder left by a daemon that was killed while a job ran: the job is still alive, and
 # only the copy may forget it.

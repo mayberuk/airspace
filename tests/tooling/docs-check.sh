@@ -26,7 +26,7 @@ for document in docs/checklist.md docs/contract.md README.md \
     fi
 done
 
-# Prints one "kind|line|name|file" record for each test the checklist names. A table's test column
+# Prints one "kind|line|name|files" record for each test the checklist names. A table's test column
 # is the one headed "Test" or "Named test"; outside tables only names of four words or more count,
 # so that field names are not taken for tests.
 checklist_names() {
@@ -59,7 +59,12 @@ checklist_names() {
         if ($0 ~ /^\|[-| :]+$/) next
         n = spans(cell[test_column], found)
         if (file_column) {
-            if (n && spans(cell[file_column], path)) print "row|" NR "|" found[1] "|" path[1]
+            paths = spans(cell[file_column], path)
+            files = ""
+            for (j = 1; j <= paths; j++) files = files (j > 1 ? " " : "") path[j]
+            for (i = 1; i <= n; i++)
+                if (i == 1 || is_name(found[i]))
+                    print (paths ? "row" : "any") "|" NR "|" found[i] "|" files
             next
         }
         waiting = 0
@@ -86,17 +91,26 @@ checklist_names >"$work/tests"
 if ! grep -q '^row|' "$work/tests"; then
     mismatch "docs/checklist.md: no table row names a test and a file"
 fi
-while IFS='|' read -r kind line name file; do
-    file=${file%%:*}
+while IFS='|' read -r kind line name files; do
     if [ "$kind" = any ]; then
         if ! grep -rEq "(^|[^A-Za-z0-9_])fn ${name}[[:space:]]*[<(]" crates; then
             mismatch "docs/checklist.md:$line: no test $name"
         fi
-    elif [ ! -f "$file" ]; then
-        mismatch "docs/checklist.md:$line: $name is named in $file, which does not exist"
-    elif ! has_function "$name" "$file"; then
-        mismatch "docs/checklist.md:$line: no function $name in $file"
+        continue
     fi
+    found=
+    searched=
+    for file in $files; do
+        file=${file%%:*}
+        if [ ! -f "$file" ]; then
+            mismatch "docs/checklist.md:$line: $name is named in $file, which does not exist"
+            found=yes
+        elif has_function "$name" "$file"; then
+            found=yes
+        fi
+        searched="$searched${searched:+ or }$file"
+    done
+    [ -n "$found" ] || mismatch "docs/checklist.md:$line: no function $name in $searched"
 done <"$work/tests"
 
 # Prints every code span of a markdown file, and every line of its fenced blocks.

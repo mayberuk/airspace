@@ -682,17 +682,19 @@ the newest without `--to`. It refuses to run inside an airspace job. It goes in 
 
 It waits at most 15 minutes for the fences and accepted work. `release` runs on every path that ends
 the command. Submissions made meanwhile wait up to 20 minutes. A daemon from before the maintenance
-block cannot be blocked: upgrade waits until it is idle with no client, moves its socket aside, looks
-again, and only then stops it. A switch that did not finish is recorded in `<state>/switch.json`,
+block cannot be blocked: upgrade waits until accepted work has finished, the old job group is empty
+and the fences are idle, then moves its socket aside, waits up to 45 seconds for connected clients
+to leave, looks again, and only then stops it. If a client stays or new work has appeared, the socket
+goes back and upgrade tries again. A switch that did not finish is recorded in `<state>/switch.json`,
 and the next `aspc upgrade` finishes or undoes it first. To roll back, pass `--to` with the name
 that the `previous` link points to.
 
 | Exit | Meaning |
 |---|---|
 | 0 | Switched, or already on that version. |
-| 75 | Not safe within the time limit, or another upgrade is running. Nothing changed. |
-| 1 | The new version failed its health check, and the previous one is running. |
-| 70 | The service is down and needs a person. The message names the folders, the unit, the command that starts it and any process left. |
+| 75 | Not switched: not safe within the time limit, or another upgrade is running. The installed version is as this command found it, but the service may have been stopped and started again. If an unfinished switch back cannot go back yet, the version that failed its health check may still be the one running. |
+| 1 | The new version failed its health check, or installing its units, moving the links or reloading systemd failed. The previous version was restored and is running. |
+| 70 | The service is down and needs a person, or an internal error ended the command, such as an unreadable boot id, a failed `systemctl` query or a switch journal that cannot be written. Only an outage says `<unit> needs a person` and names the folders, the unit, the command that starts it and any process left. An internal error does not mean that upgrade stopped the service. |
 | 64 | Usage error, or no fence program. |
 | 65 | The bundle or version folder is damaged. |
 | 130, 143 | Interrupted before the service was touched. |
@@ -701,8 +703,8 @@ With `--json` it prints a `{"type":"step","step":…}` line for each step and a 
 `{"type":"result","exit_code","message","from","to","outside"}` line. `outside` lists commands that
 `aspc run` started unmanaged because no daemon was there.
 
-A fence program is an executable in `~/.config/airspace/upgrade.d/`, owned by the user and not
-writable by others. It is called as `PROGRAM fence`, `PROGRAM status` or `PROGRAM release`, with no
+A fence program is an executable in `${XDG_CONFIG_HOME:-$HOME/.config}/airspace/upgrade.d/`, owned by the user
+and not writable by others. It is called as `PROGRAM fence`, `PROGRAM status` or `PROGRAM release`, with no
 input, 30 seconds, `AIRSPACE_UPGRADE_ID`, and `AIRSPACE_UPGRADE_UNTIL` (seconds since 1970, at most
 20 minutes ahead).
 
@@ -996,8 +998,9 @@ pressure files readable), `meminfo`, `conflicts` (each conflict entry and whethe
 `enforcement` (state and reason), `systemd-oomd` (active; informational in shadow mode),
 `port-range` (free ports in the range), `machine-config` (valid), `repo-declaration` (valid when cwd
 is inside a repo with `airspace.toml`), `queued_survives_restart` (whether queued work would survive a
-restart). `job-group` (why jobs have no group) and `unit-limits` (a limit set on either unit) appear only
-when they apply. `--json` prints
+restart). `job-group` (why jobs have no group), `run-folders` (run folders kept because the ledger
+does not name their run) and `unit-limits` (a limit set on either unit) appear only when they apply.
+`--json` prints
 `{"type":"doctor","checks":[{"name","ok","detail"}]}`.
 
 ## machine.toml defaults

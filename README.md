@@ -68,7 +68,8 @@ Switch only with `aspc upgrade`. Do not restart the service or copy binaries by 
 ```
 
 It waits until no work can be lost. It needs a fence program that stops new CI jobs, in
-`~/.config/airspace/upgrade.d/`. On a machine that runs no CI jobs, pass `--no-ci-fence`.
+`${XDG_CONFIG_HOME:-$HOME/.config}/airspace/upgrade.d/`. On a machine that runs no CI jobs,
+pass `--no-ci-fence`.
 
 ### Roll back
 

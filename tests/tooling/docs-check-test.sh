@@ -201,6 +201,26 @@ fresh
 shell_row refuses_a_good_unit
 rejects "a shell test that does not exist" 'no function refuses_a_good_unit in tests/install.sh'
 
+file_row() {
+    append docs/checklist.md ''
+    append docs/checklist.md '| Test | File |'
+    append docs/checklist.md '|---|---|'
+    append docs/checklist.md "$1"
+}
+
+fresh
+file_row '| `a_queued_run_is_told_its_id`, `a_second_test_nobody_wrote` | `crates/aspc/tests/cli.rs` |'
+rejects "a second test in one row" 'no function a_second_test_nobody_wrote in crates/aspc/tests/cli.rs'
+
+fresh
+file_row '| `a_row_with_no_file_nobody_wrote` | the CLI tests |'
+rejects "a row with no file span" 'no test a_row_with_no_file_nobody_wrote'
+
+fresh
+printf 'fn a_test_in_the_other_file() {}\n' >"$root/crates/aspc/tests/other.rs"
+file_row '| `a_queued_run_is_told_its_id`, `a_test_in_the_other_file` | `crates/aspc/tests/cli.rs`, `crates/aspc/tests/other.rs` |'
+passes "two tests in two files"
+
 fresh
 rm "$root/README.md"
 rejects "a missing document" 'README.md is missing'
