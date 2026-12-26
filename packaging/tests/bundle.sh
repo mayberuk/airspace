@@ -129,6 +129,12 @@ $(build_call "$commit")" "$(<"$work/calls")"
 check_bundle "$work/configured" "$commit"
 
 plain_env=("${target_env[@]}")
+nested='"metadata":{"text":"a \"} ]","target_directory":"/wrong"}'
+target_env+=(STUB_METADATA="{\"packages\":[{$nested}],\"target_directory\":\"$work/configured target\",\"version\":1,$nested}")
+bundle "$work/nested"
+expect_eq "a target_directory inside metadata is not cargo's" 0 "$status"
+[ "$status" -ne 0 ] || check_bundle "$work/nested" "$commit"
+
 target_env=(-u CARGO_TARGET_DIR STUB_CONFIGURED_TARGET="$work/"$'a"b\\nc\\/d\te\ef\\'
   STUB_METADATA='{"packages":[],"target_directory":"'"$work"'\/a\"b\\nc\\/d\te\u001bf\\","version":1}')
 bundle "$work/escaped"

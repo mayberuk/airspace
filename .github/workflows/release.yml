@@ -130,7 +130,7 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  publish:
+  draft:
     needs: [check, assets]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
@@ -150,5 +150,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           COMMIT: ${{ needs.check.outputs.commit }}
-        # exec, so that a cancelled run signals the script and it can return the release to draft.
-        run: exec sh .github/scripts/release.sh publish "$TAG" "$COMMIT" release-assets
+        run: sh .github/scripts/release.sh draft "$TAG" "$COMMIT" release-assets

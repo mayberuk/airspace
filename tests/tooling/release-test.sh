@@ -64,20 +64,30 @@ cat >"$work/stubs/objdump" <<'STUB'
 cat "$STUB_SYMBOLS/${2##*/}"
 STUB
 
-# Holds one release in $STUB_GH: draft (true or false), immutable, assets/ and the repository remote.
+# Holds one release in $STUB_GH: draft (true or false), immutable, assets/ and the repository remote;
+# and the repository's setting in enabled and its newest release run in run.
 cat >"$work/stubs/gh" <<'STUB'
 #!/bin/sh
 cd "$STUB_GH" || exit 99
 if [ "$1" = api ]; then
   echo "$*" >>calls
-  [ "$#" -eq 4 ] && [ "$3 $4" = '--jq .sha' ] || exit 99
-  case $2 in
-    'repos/{owner}/{repo}/commits/refs/tags/'*) ;;
+  [ "$#" -eq 4 ] && [ "$3" = --jq ] || exit 99
+  case "$2 $4" in
+    'repos/{owner}/{repo}/commits/refs/tags/'*' .sha')
+      git -C remote rev-parse --verify --quiet "refs/${2#*/commits/refs/}^{commit}" && exit
+      echo 'gh: No commit found (HTTP 422)' >&2
+      exit 1 ;;
+    'repos/{owner}/{repo}/immutable-releases .enabled') answer=enabled ;;
+    'repos/{owner}/{repo}/actions/workflows/release.yml/runs?event=push&branch=v1.2.3&per_page=1 '*) answer=run ;;
     *) exit 99 ;;
   esac
-  git -C remote rev-parse --verify --quiet "refs/${2#*/commits/refs/}^{commit}" && exit
-  echo 'gh: No commit found (HTTP 422)' >&2
-  exit 1
+  if [ ! -e "$answer" ]; then
+    echo '{"message":"Not Found","status":"404"}'
+    echo 'gh: Not Found (HTTP 404)' >&2
+    exit 1
+  fi
+  jq -r "$4" "$answer"
+  exit
 fi
 [ "$1" = release ] || exit 99
 verb=$2
@@ -95,10 +105,7 @@ done
 [ "$verb" != view ] || called="view $tag $2"
 echo "$called" >>calls
 
-if [ -e "fails.$verb" ] || { [ "$verb" = view ] && [ -e "fails.view.$2" ]; } ||
-  { [ "$verb" = edit ] && [ -e "fails.edit$1" ]; } ||
-  { [ "$verb" = view ] && [ -s published-lookups ] && [ "$(cat draft)" = false ] &&
-    sed -i 1d published-lookups; }; then
+if [ -e "fails.$verb" ] || { [ "$verb" = view ] && [ -e "fails.view.$2" ]; }; then
   echo "HTTP 502: Bad Gateway" >&2
   exit 1
 fi
@@ -136,24 +143,18 @@ case $verb in
           fi ;;
       esac
       shift
-    done
-    [ ! -e deletes-tag ] || git -C remote tag -d "$tag" >/dev/null ;;
+    done ;;
   edit)
-    case $* in
-      --draft=false)
-        echo false >draft
-        [ -e mutable ] || echo true >immutable ;;
-      --draft=true) echo true >draft ;;
-      *) exit 99 ;;
-    esac
-    if [ -e "signal.edit$1" ]; then
-      kill -s "$(cat "signal.edit$1")" "$PPID"
-      exit 130
-    fi
-    if [ -e "unanswered.edit$1" ]; then
+    [ "$*" = --draft=false ] || exit 99
+    echo false >draft
+    [ -e mutable ] || echo true >immutable
+    if [ -e unanswered.edit ]; then
       echo "HTTP 502: Bad Gateway" >&2
       exit 1
     fi ;;
+  download)
+    [ "$#" -eq 2 ] && [ "$1" = --dir ] || exit 99
+    cp assets/* assets/.[!.]* "$2" 2>/dev/null || : ;;
   delete)
     [ "$*" = --yes ] || exit 99
     mv draft deleted-draft
@@ -162,11 +163,6 @@ case $verb in
 esac
 STUB
 
-cat >"$work/stubs/sleep" <<'STUB'
-#!/bin/sh
-echo "sleep $*" >>"$STUB_GH/calls"
-[ ! -e "$STUB_GH/signal.sleep" ] || kill -s "$(cat "$STUB_GH/signal.sleep")" "$PPID"
-STUB
 chmod +x "$work"/stubs/*
 
 # Makes a repository that every command accepts, committed on main, in $repo.
@@ -177,7 +173,8 @@ fresh() {
   from=$repo
   mkdir -p "$repo/.github/scripts" "$repo/.config" "$repo/crates/airspace-web/assets/fonts" \
     "$here/programs" "$here/symbols" "$here/gh"
-  cp "$source_root/.github/scripts/release.sh" "$repo/.github/scripts/"
+  cp "$source_root/.github/scripts/release.sh" "$source_root/.github/scripts/publish-release.sh" \
+    "$repo/.github/scripts/"
   cp "$source_root/.config/about.toml" "$source_root/.config/about.hbs" "$repo/.config/"
   mkdir "$repo/packaging"
   for file in bundle.sh install.sh uninstall.sh airspace.service airspace-jobs.service; do
@@ -241,23 +238,29 @@ set_version() {
 }
 
 run() {
+  script release "$@"
+}
+
+script() {
+  ran=$1
+  shift
   status=0
   (
     cd "$from"
     env LC_ALL=C TMPDIR="$work/tmp" PATH="$work/stubs:$PATH" STUB_CALLS="$here/calls" \
       STUB_PROGRAMS="$here/programs" STUB_SYSROOT="${sysroot:-$work/sysroot}" STUB_HOST="$host" \
       STUB_SYMBOLS="$here/symbols" STUB_GH="$here/gh" CARGO_TARGET_DIR="$here/target" \
-      sh "$repo/.github/scripts/release.sh" "$@"
+      sh "$repo/.github/scripts/$ran.sh" "$@"
   ) >"$here/stdout" 2>"$here/stderr" || status=$?
   out=$(cat "$here/stdout")
-  said=$(sed -n 's/^release: //p' "$here/stderr")
+  said=$(sed -n "s/^$ran: //p" "$here/stderr")
 }
 
 accepted() {
   expect "$1: exits 0" "0 " "$status $(cat "$here/stderr")"
 }
 
-# Every problem of a refusal is given, in order, without the "release: " prefix.
+# Every problem of a refusal is given, in order, without the script's prefix.
 refused() {
   expect "$1: exits 1" 1 "$status"
   expect "$1: says why" "$2" "$said"
@@ -267,7 +270,7 @@ calls() {
   if [ -e "$here/$1" ]; then cat "$here/$1"; fi
 }
 
-for usage in '' 'bogus' 'check' 'check v1 v2' 'notes' 'archive x' 'smoke a b' 'assets a b' 'publish v1' 'publish v1 x' 'die x'; do
+for usage in '' 'bogus' 'check' 'check v1 v2' 'notes' 'archive x' 'smoke a b' 'assets a b' 'draft v1' 'draft v1 x' 'publish v1 x y' 'die x'; do
   fresh
   # shellcheck disable=SC2086
   run $usage
@@ -680,8 +683,8 @@ run assets 1.2.3 in out
 accepted 'assets with a bootstrap script'
 expect 'assets with a bootstrap script: it gets the version and the sums' "for 1.2.3
 $(sums)" "$(cat "$here/out/install.sh")"
-expect 'assets with a bootstrap script: the sums still name only the archives' "$(sums)" \
-  "$(cat "$here/out/SHA256SUMS")"
+expect 'assets with a bootstrap script: the published sums name it too' "$(sums)
+$(cd "$here/out" && sha256sum install.sh)" "$(cat "$here/out/SHA256SUMS")"
 
 for body in ':' ': >"$3"'; do
   fresh_archives
@@ -722,6 +725,7 @@ airspace-1.2.3-$intel.tar.gz does not belong in this release"
 fresh_assets() {
   fresh
   : >"$repo/packaging/make-bootstrap.sh"
+  commit_all
   git clone --quiet --bare "$repo" "$here/gh/remote"
   git -C "$here/gh/remote" tag -a -m release "v$1" "$commit"
   mkdir "$here/assets"
@@ -729,8 +733,8 @@ fresh_assets() {
     cd "$here/assets"
     echo 'arm bytes' >"airspace-$1-$arm.tar.gz"
     echo 'intel bytes' >"airspace-$1-$intel.tar.gz"
-    sha256sum "airspace-$1-$arm.tar.gz" "airspace-$1-$intel.tar.gz" >SHA256SUMS
     echo 'the bootstrap' >install.sh
+    sha256sum "airspace-$1-$arm.tar.gz" "airspace-$1-$intel.tar.gz" install.sh >SHA256SUMS
   )
 }
 move_tag() {
@@ -743,300 +747,312 @@ existing_release() {
   mkdir "$here/gh/assets"
   echo old >"$here/gh/assets/old.tar.gz"
 }
-# Makes the next $1 lookups of the release fail once it is public.
-failing_lookups() {
-  seq "$1" >"$here/gh/published-lookups"
-}
-look='isDraft,isImmutable'
+look=isDraft
 create_call="create v1.2.3 --draft --verify-tag --title v1.2.3 --notes-file NOTES SHA256SUMS airspace-1.2.3-$arm.tar.gz airspace-1.2.3-$intel.tar.gz install.sh"
 tag_call='api repos/{owner}/{repo}/commits/refs/tags/v1.2.3 --jq .sha'
-# The calls that follow the draft's checks.
-after_draft() {
-  calls gh/calls | awk 'on { print } index($0, "api ") == 1 { on = 1 }'
-}
-
 fresh_assets 1.2.3
 from=$here
-run publish v1.2.3 "$commit" assets
-accepted 'publish'
-expect 'publish: a checked draft comes before the release' "view v1.2.3 $look
+run draft v1.2.3 "$commit" assets
+accepted 'draft'
+expect 'draft: checks the tag, makes the draft, checks it and stops' "$tag_call
+view v1.2.3 $look
 $create_call
-view v1.2.3 assets
-$tag_call
-edit v1.2.3 --draft=false
-view v1.2.3 $look" "$(calls gh/calls)"
-expect 'publish: the notes of the version' '### Added
+view v1.2.3 assets" "$(calls gh/calls)"
+expect 'draft: the notes of the version' '### Added
 
 - First.
 
 - Second [link](https://example.invalid).' "$(cat "$here/gh/notes")"
-diff -r "$here/assets" "$here/gh/assets" >&2 || fail 'publish: the uploaded files differ'
+diff -r "$here/assets" "$here/gh/assets" >&2 || fail 'draft: the uploaded files differ'
 
 fresh_assets 1.3.0-rc.1
-run publish v1.3.0-rc.1 "$commit" "$here/assets"
-accepted 'publish a prerelease'
-expect 'publish a prerelease: marked, and never the latest' \
+run draft v1.3.0-rc.1 "$commit" "$here/assets"
+accepted 'draft a prerelease'
+expect 'draft a prerelease: marked, and never the latest' \
   "create v1.3.0-rc.1 --draft --verify-tag --title v1.3.0-rc.1 --notes-file NOTES --prerelease --latest=false SHA256SUMS airspace-1.3.0-rc.1-$arm.tar.gz airspace-1.3.0-rc.1-$intel.tar.gz install.sh" \
   "$(grep '^create' "$here/gh/calls")"
-expect 'publish a prerelease: the unreleased notes' '- Not out yet.' "$(cat "$here/gh/notes")"
+expect 'draft a prerelease: the unreleased notes' '- Not out yet.' "$(cat "$here/gh/notes")"
 
 fresh_assets 1.2.3
 existing_release true false
-run publish v1.2.3 "$commit" "$here/assets"
-accepted 'publish over a leftover draft'
-expect 'publish over a leftover draft: replaces it' "view v1.2.3 $look
+run draft v1.2.3 "$commit" "$here/assets"
+accepted 'draft over a leftover draft'
+expect 'draft over a leftover draft: replaces it' "$tag_call
+view v1.2.3 $look
 delete v1.2.3 --yes
 $create_call
-view v1.2.3 assets
-$tag_call
-edit v1.2.3 --draft=false
-view v1.2.3 $look" "$(calls gh/calls)"
+view v1.2.3 assets" "$(calls gh/calls)"
 diff -r "$here/assets" "$here/gh/assets" >&2 ||
-  fail 'publish over a leftover draft: old files stay'
+  fail 'draft over a leftover draft: old files stay'
 
 for immutable in true false; do
   fresh_assets 1.2.3
   existing_release false "$immutable"
-  run publish v1.2.3 "$commit" "$here/assets"
-  refused "publish twice (immutable $immutable)" 'v1.2.3 is already published; cut a new version'
-  expect "publish twice (immutable $immutable): only looks" "view v1.2.3 $look" "$(calls gh/calls)"
+  run draft v1.2.3 "$commit" "$here/assets"
+  refused "draft twice (immutable $immutable)" 'v1.2.3 is already published; cut a new version'
+  expect "draft twice (immutable $immutable): only looks" "$tag_call
+view v1.2.3 $look" "$(calls gh/calls)"
 done
 
 fresh_assets 1.2.3
 existing_release null false
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish over an unreadable state' 'the release for v1.2.3 has an unknown state: null false'
-expect 'publish over an unreadable state: only looks' "view v1.2.3 $look" "$(calls gh/calls)"
+run draft v1.2.3 "$commit" "$here/assets"
+refused 'draft over an unreadable state' 'the release for v1.2.3 has an unknown state: null'
+expect 'draft over an unreadable state: only looks' "$tag_call
+view v1.2.3 $look" "$(calls gh/calls)"
 
 fresh_assets 1.2.3
 : >"$here/gh/fails.view"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish when the lookup fails' 'the release for v1.2.3 could not be looked up'
-expect 'publish when the lookup fails: stops there' "view v1.2.3 $look" "$(calls gh/calls)"
-grep -qx 'HTTP 502: Bad Gateway' "$here/stderr" || fail "publish when the lookup fails: hides gh's error"
+run draft v1.2.3 "$commit" "$here/assets"
+refused 'draft when the lookup fails' 'the release for v1.2.3 could not be looked up'
+expect 'draft when the lookup fails: stops there' "$tag_call
+view v1.2.3 $look" "$(calls gh/calls)"
+grep -qx 'HTTP 502: Bad Gateway' "$here/stderr" || fail "draft when the lookup fails: hides gh's error"
 
 for upload in "loses.airspace-1.2.3-$arm.tar.gz" "cuts.airspace-1.2.3-$intel.tar.gz" \
   loses.install.sh alters.install.sh "alters.airspace-1.2.3-$arm.tar.gz"; do
   fresh_assets 1.2.3
   : >"$here/gh/$upload"
-  run publish v1.2.3 "$commit" "$here/assets"
+  run draft v1.2.3 "$commit" "$here/assets"
   refused "an upload that $upload" \
-    "the uploaded assets of v1.2.3 differ from $here/assets; it stays a draft"
-  expect "an upload that $upload: stays a draft" true "$(cat "$here/gh/draft")"
-  expect "an upload that $upload: is not edited" "view v1.2.3 $look
-$create_call
-view v1.2.3 assets" "$(calls gh/calls)"
+    "the uploaded assets of v1.2.3 differ from $here/assets"
 done
 
 fresh_assets 1.2.3
 : >"$here/gh/fails.view.assets"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish when the upload cannot be checked' \
-  'the assets of v1.2.3 could not be looked up; it stays a draft'
-expect 'publish when the upload cannot be checked: stays a draft' true "$(cat "$here/gh/draft")"
+run draft v1.2.3 "$commit" "$here/assets"
+refused 'draft when the upload cannot be checked' \
+  'the assets of v1.2.3 could not be looked up'
 
 fresh_assets 1.2.3
 git -C "$here/gh/remote" tag -f v1.2.3 "$commit" >/dev/null
-run publish v1.2.3 "$commit" "$here/assets"
-accepted 'publish from a lightweight tag'
+run draft v1.2.3 "$commit" "$here/assets"
+accepted 'draft from a lightweight tag'
 
 for kind in lightweight annotated; do
   fresh_assets 1.2.3
+  existing_release true false
   if [ "$kind" = annotated ]; then move_tag -a -m moved; else move_tag; fi
-  run publish v1.2.3 "$commit" "$here/assets"
-  refused "publish after a moved $kind tag" \
-    "tag v1.2.3 names $other, not the tested commit $commit; it stays a draft"
-  expect "publish after a moved $kind tag: is not edited" "view v1.2.3 $look
-$create_call
-view v1.2.3 assets
-$tag_call" "$(calls gh/calls)"
-  expect "publish after a moved $kind tag: stays a draft" true "$(cat "$here/gh/draft")"
+  run draft v1.2.3 "$commit" "$here/assets"
+  refused "draft after a moved $kind tag" \
+    "tag v1.2.3 names $other, not the tested commit $commit"
+  expect "draft after a moved $kind tag: leaves its draft alone" "$tag_call" "$(calls gh/calls)"
 done
 
 fresh_assets 1.2.3
-: >"$here/gh/deletes-tag"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish after the tag is gone' \
-  'the commit of tag v1.2.3 could not be looked up; it stays a draft'
-expect 'publish after the tag is gone: stays a draft' true "$(cat "$here/gh/draft")"
+git -C "$here/gh/remote" tag -d v1.2.3 >/dev/null
+run draft v1.2.3 "$commit" "$here/assets"
+refused 'draft after the tag is gone' 'the commit of tag v1.2.3 could not be looked up'
 
 fresh_assets 1.2.3
 : >"$here/gh/fails.create"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish when the draft fails' 'the draft of v1.2.3 was not created'
+run draft v1.2.3 "$commit" "$here/assets"
+refused 'draft when the draft fails' 'the draft of v1.2.3 was not created'
 
 fresh_assets 1.2.3
 existing_release true false
 : >"$here/gh/fails.delete"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish when the leftover stays' 'the leftover draft of v1.2.3 was not deleted'
-expect 'publish when the leftover stays: makes no second draft' "view v1.2.3 $look
+run draft v1.2.3 "$commit" "$here/assets"
+refused 'draft when the leftover stays' 'the leftover draft of v1.2.3 was not deleted'
+expect 'draft when the leftover stays: makes no second draft' "$tag_call
+view v1.2.3 $look
 delete v1.2.3 --yes" "$(calls gh/calls)"
 
 fresh_assets 1.2.3
-: >"$here/gh/fails.edit"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish when the last step fails' \
-  'v1.2.3 could not be published; it was last seen as a draft; follow docs/releasing.md'
-expect 'publish when the last step fails: stays a draft' true "$(cat "$here/gh/draft")"
-
-fresh_assets 1.2.3
-: >"$here/gh/fails.edit--draft=false"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish when only the promotion fails' \
-  'v1.2.3 could not be published; it is a draft again; follow docs/releasing.md'
-
-fresh_assets 1.2.3
-: >"$here/gh/unanswered.edit--draft=false"
-run publish v1.2.3 "$commit" "$here/assets"
-expect 'publish when the promotion works but its answer is lost' 0 "$status"
-
-fresh_assets 1.2.3
-: >"$here/gh/mutable"
-: >"$here/gh/unanswered.edit--draft=false"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish mutably when the answer is lost' \
-  'v1.2.3 was not immutable; it is a draft again; follow docs/releasing.md'
-expect 'publish mutably when the answer is lost: ends as a draft' true "$(cat "$here/gh/draft")"
-
-fresh_assets 1.2.3
-: >"$here/gh/mutable"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish without immutable releases' \
-  'v1.2.3 was not immutable; it is a draft again; follow docs/releasing.md'
-expect 'publish without immutable releases: takes the release back' "view v1.2.3 $look
-$create_call
-view v1.2.3 assets
-$tag_call
-edit v1.2.3 --draft=false
-view v1.2.3 $look
-edit v1.2.3 --draft=true" "$(calls gh/calls)"
-expect 'publish without immutable releases: ends as a draft' true "$(cat "$here/gh/draft")"
-
-mv "$here/gh/mutable" "$here/moved"
-run publish v1.2.3 "$commit" "$here/assets"
-accepted 'publish again with immutable releases'
-
-fresh_assets 1.2.3
-: >"$here/gh/mutable"
-: >"$here/gh/fails.edit--draft=true"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish when the release cannot be taken back' \
-  'v1.2.3 was not immutable; it may still be public and changeable; follow docs/releasing.md'
-expect 'publish when the release cannot be taken back: tries again' 4 \
-  "$(after_draft | grep -cxF 'edit v1.2.3 --draft=true')"
-
-fresh_assets 1.2.3
-failing_lookups 3
-run publish v1.2.3 "$commit" "$here/assets"
-expect 'publish when a later lookup works' '0 false' "$status $(cat "$here/gh/draft")"
-expect 'publish when a later lookup works: waits between lookups' "edit v1.2.3 --draft=false
-view v1.2.3 $look
-sleep 1
-view v1.2.3 $look
-sleep 2
-view v1.2.3 $look
-sleep 4
-view v1.2.3 $look" "$(after_draft)"
-
-fresh_assets 1.2.3
-: >"$here/gh/mutable"
-failing_lookups 1
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish mutably when the first lookup fails' \
-  'v1.2.3 was not immutable; it is a draft again; follow docs/releasing.md'
-expect 'publish mutably when the first lookup fails: ends as a draft' true "$(cat "$here/gh/draft")"
-
-fresh_assets 1.2.3
-: >"$here/gh/mutable"
-failing_lookups 9
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish when every lookup fails' \
-  'v1.2.3 could not be confirmed as immutable; it is a draft again; follow docs/releasing.md'
-expect 'publish when every lookup fails: ends as a draft' true "$(cat "$here/gh/draft")"
-
-fresh_assets 1.2.3
-: >"$here/gh/fails.edit--draft=true"
-failing_lookups 9
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish when nothing answers' \
-  'v1.2.3 could not be confirmed as immutable; it may still be public and changeable; follow docs/releasing.md'
-
-for signal in HUP INT TERM; do
-  fresh_assets 1.2.3
-  : >"$here/gh/mutable"
-  echo "$signal" >"$here/gh/signal.edit--draft=false"
-  run publish v1.2.3 "$commit" "$here/assets"
-  refused "publish stopped by $signal" \
-    'v1.2.3 was not immutable; it is a draft again; follow docs/releasing.md'
-  expect "publish stopped by $signal: ends as a draft" true "$(cat "$here/gh/draft")"
-done
-
-fresh_assets 1.2.3
-echo TERM >"$here/gh/signal.edit--draft=false"
-run publish v1.2.3 "$commit" "$here/assets"
-expect 'publish stopped once immutable' '0 false' "$status $(cat "$here/gh/draft")"
-
-fresh_assets 1.2.3
-: >"$here/gh/mutable"
-failing_lookups 9
-echo TERM >"$here/gh/signal.sleep"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish stopped between lookups' \
-  'v1.2.3 could not be confirmed as immutable; it is a draft again; follow docs/releasing.md'
-expect 'publish stopped between lookups: waits no more' "edit v1.2.3 --draft=false
-view v1.2.3 $look
-sleep 1
-view v1.2.3 $look
-view v1.2.3 $look
-view v1.2.3 $look
-edit v1.2.3 --draft=true" "$(after_draft)"
-
-fresh_assets 1.2.3
 echo 'other bytes' >"$here/assets/airspace-1.2.3-$arm.tar.gz"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish a changed archive' 'an archive does not match SHA256SUMS'
-expect 'publish a changed archive: never asks GitHub' '' "$(calls gh/calls)"
+run draft v1.2.3 "$commit" "$here/assets"
+refused 'draft a changed archive' 'a file does not match SHA256SUMS'
+expect 'draft a changed archive: never asks GitHub' '' "$(calls gh/calls)"
 
 fresh_assets 1.2.3
 sed 1d "$here/assets/SHA256SUMS" >"$here/one-sum"
 cp "$here/one-sum" "$here/assets/SHA256SUMS"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish with one sum' 'SHA256SUMS does not name both archives of 1.2.3'
-expect 'publish with one sum: never asks GitHub' '' "$(calls gh/calls)"
+run draft v1.2.3 "$commit" "$here/assets"
+refused 'draft with one sum' 'SHA256SUMS does not name every file of 1.2.3'
+expect 'draft with one sum: never asks GitHub' '' "$(calls gh/calls)"
 
 fresh_assets 1.2.3
 mv "$here/assets/SHA256SUMS" "$here/moved"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish without sums' 'SHA256SUMS is missing'
+run draft v1.2.3 "$commit" "$here/assets"
+refused 'draft without sums' 'SHA256SUMS is missing'
 
 fresh_assets 1.2.3
 mv "$here/assets/install.sh" "$here/moved"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish without the bootstrap' 'install.sh is missing'
-expect 'publish without the bootstrap: never asks GitHub' '' "$(calls gh/calls)"
+run draft v1.2.3 "$commit" "$here/assets"
+refused 'draft without the bootstrap' 'install.sh is missing'
+expect 'draft without the bootstrap: never asks GitHub' '' "$(calls gh/calls)"
 
 for extra in notes.txt .hidden "airspace-1.2.4-$arm.tar.gz"; do
   fresh_assets 1.2.3
   echo extra >"$here/assets/$extra"
-  run publish v1.2.3 "$commit" "$here/assets"
-  refused "publish with $extra" "$extra does not belong in this release"
-  expect "publish with $extra: never asks GitHub" '' "$(calls gh/calls)"
+  run draft v1.2.3 "$commit" "$here/assets"
+  refused "draft with $extra" "$extra does not belong in this release"
+  expect "draft with $extra: never asks GitHub" '' "$(calls gh/calls)"
 done
 
 fresh_assets 1.2.3
 mv "$repo/packaging/make-bootstrap.sh" "$here/moved"
-run publish v1.2.3 "$commit" "$here/assets"
-refused 'publish an unexpected bootstrap' 'install.sh does not belong in this release'
+run draft v1.2.3 "$commit" "$here/assets"
+refused 'draft an unexpected bootstrap' 'install.sh does not belong in this release'
 mv "$here/assets/install.sh" "$here/moved-asset"
-run publish v1.2.3 "$commit" "$here/assets"
-accepted 'publish without a bootstrap script'
+sed '$d' "$here/assets/SHA256SUMS" >"$here/archive-sums"
+cp "$here/archive-sums" "$here/assets/SHA256SUMS"
+run draft v1.2.3 "$commit" "$here/assets"
+accepted 'draft without a bootstrap script'
 
 fresh_assets 1.4.0
 existing_release true false
-run publish v1.4.0 "$commit" "$here/assets"
-refused 'publish without notes' 'CHANGELOG.md has no notes for 1.4.0'
-expect 'publish without notes: leaves the draft alone' '' "$(calls gh/calls)"
+run draft v1.4.0 "$commit" "$here/assets"
+refused 'draft without notes' 'CHANGELOG.md has no notes for 1.4.0'
+expect 'draft without notes: leaves the draft alone' '' "$(calls gh/calls)"
+
+# Makes the draft of v1.2.3 that CI leaves, with everything that publishing it needs.
+fresh_draft() {
+  fresh_assets 1.2.3
+  existing_release true false
+  mv "$here/gh/assets" "$here/moved"
+  cp -r "$here/assets" "$here/gh/assets"
+  echo '{"enabled":true,"enforced_by_owner":false}' >"$here/gh/enabled"
+  ran success "$commit"
+}
+ran() {
+  printf '{"workflow_runs":[{"conclusion":"%s","head_sha":"%s"}]}\n' "$1" "$2" >"$here/gh/run"
+}
+resum() {
+  (cd "$here/gh/assets" && sha256sum "$@" >SHA256SUMS)
+}
+stops() {
+  script publish-release --apply v1.2.3
+  refused "publish-release $1" "$2"
+  ! grep -q '^edit' "$here/gh/calls" || fail "publish-release $1: publishes"
+}
+checked="publish-release: v1.2.3 is a draft of COMMIT, and its files match SHA256SUMS"
+
+for usage in '' --apply 'v1.2.3 --apply' '--publish v1.2.3' 1.2.3 'v1/../2' 'v1&page=2' 'v1.2.3 x'; do
+  fresh_draft
+  # shellcheck disable=SC2086
+  script publish-release $usage
+  expect "publish-release '$usage' is a usage error" '64 ' "$status $(calls gh/calls)"
+done
+
+fresh_draft
+from=$here
+script publish-release v1.2.3
+accepted 'publish-release without the flag'
+expect 'publish-release without the flag: prints its plan' "$checked
+publish-release: would run: gh release edit v1.2.3 --draft=false" \
+  "$(printf '%s\n' "$out" | sed "s/$commit/COMMIT/")"
+expect 'publish-release without the flag: publishes nothing' 'true false' \
+  "$(cat "$here/gh/draft" "$here/gh/immutable" | paste -sd ' ' -)"
+! grep -q '^edit' "$here/gh/calls" || fail 'publish-release without the flag: edits the release'
+
+script publish-release --apply v1.2.3
+accepted 'publish-release'
+expect 'publish-release: says so' "$checked
+publish-release: v1.2.3 is published and immutable" "$(printf '%s\n' "$out" | sed "s/$commit/COMMIT/")"
+expect 'publish-release: publishes, then only reads' 'edit v1.2.3 --draft=false
+view v1.2.3 isDraft,isImmutable' "$(tail -n 2 "$here/gh/calls")"
+
+setting='immutable releases are not confirmed as on; as a repository admin, run sh .github/scripts/apply-settings.sh --apply immutable'
+for answer in '{"enabled":false}' '{"enabled":null}' '{}' ''; do
+  fresh_draft
+  echo "$answer" >"$here/gh/enabled"
+  stops "with the setting '$answer'" "$setting"
+done
+fresh_draft
+mv "$here/gh/enabled" "$here/moved-setting"
+stops 'with an unreadable setting' "$setting"
+
+fresh_draft
+echo false >"$here/gh/draft"
+stops 'of a public release' 'v1.2.3 is not a draft'
+fresh_draft
+mv "$here/gh/draft" "$here/moved-draft"
+stops 'without a release' 'the release v1.2.3 could not be read'
+
+for conclusion in failure cancelled null; do
+  fresh_draft
+  ran "$conclusion" "$commit"
+  stops "after a run that ended in $conclusion" 'the newest release run of v1.2.3 has not succeeded'
+done
+fresh_draft
+echo '{"workflow_runs":[]}' >"$here/gh/run"
+stops 'without a run' 'the newest release run of v1.2.3 has not succeeded'
+fresh_draft
+mv "$here/gh/run" "$here/moved-run"
+stops 'with an unreadable run' 'the release run of v1.2.3 could not be read'
+
+for kind in lightweight annotated; do
+  fresh_draft
+  if [ "$kind" = annotated ]; then move_tag -a -m moved; else move_tag; fi
+  stops "after a moved $kind tag" "tag v1.2.3 names $other, but CI built $commit"
+done
+fresh_draft
+git -C "$here/gh/remote" tag -d v1.2.3 >/dev/null
+stops 'after the tag is gone' 'the commit of tag v1.2.3 could not be read'
+fresh_draft
+move_tag
+ran success "$other"
+stops 'from a checkout without the commit' "this checkout does not have $other; run git fetch"
+
+fresh_draft
+: >"$here/gh/fails.download"
+stops 'when the download fails' 'the files of v1.2.3 could not be downloaded'
+for missing in SHA256SUMS install.sh "airspace-1.2.3-$arm.tar.gz"; do
+  fresh_draft
+  mv "$here/gh/assets/$missing" "$here/moved-asset"
+  stops "without $missing" 'v1.2.3 does not hold exactly the expected files; it holds:'
+done
+for extra in notes.txt .hidden; do
+  fresh_draft
+  echo extra >"$here/gh/assets/$extra"
+  stops "with $extra" 'v1.2.3 does not hold exactly the expected files; it holds:'
+done
+for altered in install.sh "airspace-1.2.3-$intel.tar.gz"; do
+  fresh_draft
+  echo other >"$here/gh/assets/$altered"
+  stops "with another $altered" 'a file of v1.2.3 does not match SHA256SUMS'
+done
+fresh_draft
+resum "airspace-1.2.3-$arm.tar.gz" "airspace-1.2.3-$intel.tar.gz"
+stops 'with a sum missing' 'SHA256SUMS of v1.2.3 does not name exactly the expected files'
+
+fresh_draft
+git -C "$repo" rm --quiet -f packaging/make-bootstrap.sh
+commit_all
+git -C "$here/gh/remote" fetch --quiet "$repo" main
+git -C "$here/gh/remote" tag -f v1.2.3 "$commit" >/dev/null
+ran success "$commit"
+: >"$repo/packaging/make-bootstrap.sh"
+stops 'with a bootstrap that its commit cannot make' \
+  'v1.2.3 does not hold exactly the expected files; it holds:'
+mv "$here/gh/assets/install.sh" "$here/moved-asset"
+resum "airspace-1.2.3-$arm.tar.gz" "airspace-1.2.3-$intel.tar.gz"
+script publish-release --apply v1.2.3
+accepted 'publish-release without a bootstrap in its commit'
+
+fresh_draft
+: >"$here/gh/mutable"
+script publish-release --apply v1.2.3
+refused 'publish-release of a release that is not immutable' \
+  'v1.2.3 is public but not immutable; run gh release edit v1.2.3 --draft=true, then turn on immutable releases and publish again'
+expect 'publish-release of a release that is not immutable: changes nothing further' \
+  'edit v1.2.3 --draft=false
+view v1.2.3 isDraft,isImmutable' "$(tail -n 2 "$here/gh/calls")"
+
+fresh_draft
+: >"$here/gh/unanswered.edit"
+script publish-release --apply v1.2.3
+expect 'publish-release when the answer is lost: the release read back decides' 0 "$status"
+fresh_draft
+: >"$here/gh/fails.edit"
+script publish-release --apply v1.2.3
+refused 'publish-release when GitHub refuses' 'v1.2.3 is still a draft; publish again'
+fresh_draft
+: >"$here/gh/fails.view.isDraft,isImmutable"
+script publish-release --apply v1.2.3
+refused 'publish-release when the release cannot be read back' \
+  'v1.2.3 may be public; run gh release view v1.2.3 --json isDraft,isImmutable, then follow docs/releasing.md'
 
 expect 'no run leaves a temporary folder' '' "$(ls -A "$work/tmp")"
 

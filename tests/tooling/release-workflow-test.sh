@@ -62,25 +62,27 @@ jobs=$(awk '
   /^[a-z]/ { inside = /^jobs:/ }
   inside && /^  [A-Za-z0-9_-]+:/ { sub(/:.*/, ""); print substr($0, 3) }
 ' "$file" | paste -sd ' ' -)
-same 'the jobs are check, build, smoke, assets and publish' "$jobs" 'check build smoke assets publish'
+same 'the jobs are check, build, smoke, assets and draft' "$jobs" 'check build smoke assets draft'
 
-same 'only publish has contents write: the default is read' "$(block 0 permissions)" \
+same 'only draft has contents write: the default is read' "$(block 0 permissions)" \
   'permissions:
   contents: read'
 for job in check build smoke assets; do
   ! block 2 "$job" | grep -q '^    permissions:' ||
-    fail "only publish has contents write: $job sets permissions"
+    fail "only draft has contents write: $job sets permissions"
 done
-publish=$(block 2 publish)
-same 'only publish has contents write: publish has it' \
-  "$(printf '%s\n' "$publish" | awk '/^    [^ ]/ { inside = /^    permissions:/ } inside')" \
+! grep -v '^ *#' "$file" | grep -Eq -e '--draft=|publish-release' ||
+  fail 'the workflow never publishes'
+draft=$(block 2 draft)
+same 'only draft has contents write: draft has it' \
+  "$(printf '%s\n' "$draft" | awk '/^    [^ ]/ { inside = /^    permissions:/ } inside')" \
   '    permissions:
       contents: write'
 
-same 'publish has exactly the tag push guard, and nothing else is conditional' \
+same 'draft has exactly the tag push guard, and nothing else is conditional' \
   "$(grep -E '^ *(- )?if:' "$file" || true)" \
   "    if: github.event_name == 'push' && github.ref_type == 'tag'"
-has 'publish has exactly the tag push guard: on the publish job' "$publish" \
+has 'draft has exactly the tag push guard: on the draft job' "$draft" \
   "    if: github.event_name == 'push' && github.ref_type == 'tag'"
 ! grep -v '^ *#' "$file" | grep -q 'continue-on-error' ||
   fail 'a failed job stops the release: continue-on-error'
@@ -91,7 +93,7 @@ has 'publish has exactly the tag push guard: on the publish job' "$publish" \
 has 'build needs check' "$(block 2 build)" '    needs: check'
 has 'smoke needs build' "$(block 2 smoke)" '    needs: [check, build]'
 has 'assets needs smoke' "$(block 2 assets)" '    needs: [check, smoke]'
-has 'publish needs assets' "$publish" '    needs: [check, assets]'
+has 'draft needs assets' "$draft" '    needs: [check, assets]'
 
 matrix='        include:
           - target: x86_64-unknown-linux-gnu
@@ -104,7 +106,7 @@ for job in build smoke; do
     awk 'match($0, /[^ ]/) <= 8 { inside = 0 } /^        include:/ { inside = 1 } inside')" "$matrix"
   has "$job runs on the matrix runner" "$text" '    runs-on: ${{ matrix.runner }}'
 done
-for job in check assets publish; do
+for job in check assets draft; do
   has "$job runs on 24.04" "$(block 2 "$job")" '    runs-on: ubuntu-24.04'
 done
 
@@ -133,12 +135,12 @@ has 'assets runs release.sh assets' "$assets" \
 has 'the rehearsal result is the artifact release-assets' "$assets" '          name: release-assets'
 has 'the artifact holds the assets folder' "$assets" '          path: release-assets'
 
-has 'publish downloads release-assets' "$publish" '          name: release-assets'
-has 'publish publishes what it downloaded' "$publish" \
-  '        run: exec sh .github/scripts/release.sh publish "$TAG" "$COMMIT" release-assets'
-has 'publish gets the tested commit' "$publish" '          COMMIT: ${{ needs.check.outputs.commit }}'
-has 'publish passes the tag name' "$publish" '          TAG: ${{ github.ref_name }}'
-has 'publish has a token for gh' "$publish" '          GH_TOKEN: ${{ github.token }}'
+has 'draft downloads release-assets' "$draft" '          name: release-assets'
+has 'draft uploads what it downloaded' "$draft" \
+  '        run: sh .github/scripts/release.sh draft "$TAG" "$COMMIT" release-assets'
+has 'draft gets the tested commit' "$draft" '          COMMIT: ${{ needs.check.outputs.commit }}'
+has 'draft passes the tag name' "$draft" '          TAG: ${{ github.ref_name }}'
+has 'draft has a token for gh' "$draft" '          GH_TOKEN: ${{ github.token }}'
 
 check=$(block 2 check)
 has 'check sees all history, to know what is on main' "$check" '          fetch-depth: 0'
@@ -205,26 +207,28 @@ broken() {
   fi
 }
 
-broken 'write by default' 'only publish has contents write: the default' \
+broken 'write by default' 'only draft has contents write: the default' \
   '/^  contents: read$/ { sub(/read/, "write") } { print }'
-broken 'write on build' 'only publish has contents write: build' \
+broken 'write on build' 'only draft has contents write: build' \
   '{ print } /^  build:$/ { print "    permissions:\n      contents: write" }'
-broken 'publish without write' 'only publish has contents write: publish' \
+broken 'draft without write' 'only draft has contents write: draft' \
   '/^      contents: write$/ { sub(/write/, "read") } { print }'
-broken 'no guard' 'publish has exactly the tag push guard' \
+broken 'a step that publishes' 'the workflow never publishes' \
+  '{ print } job == "draft" && /release.sh draft/ { print "      - run: gh release edit \"$TAG\" --draft=false" }'
+broken 'no guard' 'draft has exactly the tag push guard' \
   '!/^    if:/ { print }'
-broken 'guard that lets a manual run on a tag publish' 'publish has exactly the tag push guard' \
+broken 'guard that lets a manual run on a tag make a draft' 'draft has exactly the tag push guard' \
   '/^    if:/ { $0 = "    if: github.ref_type == \047tag\047" } { print }'
-broken 'guard that ignores failures' 'publish has exactly the tag push guard' \
+broken 'guard that ignores failures' 'draft has exactly the tag push guard' \
   '/^    if:/ { sub(/if: /, "if: always() \\&\\& ") } { print }'
 broken 'smoke that may fail' 'a failed job stops the release' \
   '{ print } /^  smoke:$/ { print "    continue-on-error: true" }'
 broken 'rust cache' 'no cache' \
   '{ print } job == "build" && /^    steps:$/ { print "      - uses: Swatinem/rust-cache@x" }'
-broken 'publish without assets' 'publish needs assets' \
-  'job == "publish" && /needs:/ { sub(/assets/, "smoke") } { print }'
-broken 'publish of whatever is checked out' 'publish gets the tested commit' \
-  'job == "publish" && /COMMIT:/ { sub(/needs.check.outputs.commit/, "github.sha") } { print }'
+broken 'draft without assets' 'draft needs assets' \
+  'job == "draft" && /needs:/ { sub(/assets/, "smoke") } { print }'
+broken 'draft of whatever is checked out' 'draft gets the tested commit' \
+  'job == "draft" && /COMMIT:/ { sub(/needs.check.outputs.commit/, "github.sha") } { print }'
 broken 'assets without smoke' 'assets needs smoke' \
   'job == "assets" && /needs:/ { sub(/smoke/, "build") } { print }'
 broken 'smoke without build' 'smoke needs build' \
@@ -240,6 +244,6 @@ broken 'shallow check' 'check sees all history' \
 broken 'swallowed refusal' 'a refused tag fails the check job' \
   '/release.sh check/ { $0 = $0 " || true" } { print }'
 broken 'expression in a script' 'event values reach scripts through env' \
-  '/release.sh publish/ { sub(/"\$TAG"/, "${{ github.ref_name }}") } { print }'
+  '/release.sh draft/ { sub(/"\$TAG"/, "${{ github.ref_name }}") } { print }'
 
 exit "$failed"

@@ -1,8 +1,8 @@
 # Releasing
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`. It checks the tag, builds the `x86_64` and
-`aarch64` Linux archives, smoke-tests each on a fresh runner, and publishes them with `SHA256SUMS`.
-Before it publishes, it checks the uploaded files and that the tag still names the tested commit.
+`aarch64` Linux archives, smoke-tests each on a fresh runner, and uploads them with `SHA256SUMS` to a
+draft release. A maintainer then publishes the draft with `.github/scripts/publish-release.sh`.
 A release needs glibc 2.39 or later and systemd 254 or later.
 
 ## Before the first release
@@ -20,7 +20,7 @@ A release needs glibc 2.39 or later and systemd 254 or later.
 
 ## Rehearse
 
-A run started by hand builds everything and publishes nothing, even on a tag:
+A run started by hand builds everything and makes no draft, even on a tag:
 
 ```sh
 gh workflow run release.yml
@@ -46,6 +46,23 @@ A pull request that changes the workflow, `.github/scripts/release.sh`, `.config
    git tag vX.Y.Z
    git push origin vX.Y.Z
    ```
+4. When the run has passed, [publish the draft](#publish).
+
+## Publish
+
+Publishing cannot be undone, so it is the maintainer's own decision: no agent ever runs this script
+with `--apply`. It needs `gh` signed in as a repository admin, because only an admin can read the
+immutable releases setting. Without `--apply` it makes every check and prints its plan:
+
+```sh
+git fetch --tags origin
+sh .github/scripts/publish-release.sh vX.Y.Z
+sh .github/scripts/publish-release.sh --apply vX.Y.Z
+```
+
+It publishes nothing unless immutable releases are on, the release is still a draft, the tag names
+the commit that CI built, and the draft, downloaded again, holds exactly the expected files and
+matches `SHA256SUMS`. Afterwards it checks that the release is public and immutable.
 
 ## v0.1.0
 
@@ -99,17 +116,19 @@ Always cut a new version. A deleted release's tag name can never be used again.
 
 ## When a run fails
 
-- Before publishing: rerun it with `gh run rerun RUN_ID --failed`. A leftover draft is replaced.
-- "names ..., not the tested commit": the tag moved during the run, and the release is still a draft.
-  Pushing the moved tag started a run of its own, which replaces the draft. If nobody meant to move
-  the tag, cancel that run, delete the draft with `gh release delete TAG`, and cut a new version.
-- "was not immutable; it is a draft again": the release was public for a moment. Turn on immutable
-  releases as in [Before the first release](#before-the-first-release), then rerun the failed job as
-  above. It publishes the same files under the same tag. The workflow cannot check the setting
-  beforehand, because only a repository admin can read it.
-- "could not be confirmed as immutable; it is a draft again" or "could not be published; it is a
-  draft again": GitHub did not answer, or refused. Rerun the failed job as above.
-- "may still be public and changeable" or "was last seen as a draft", or the publish job was cancelled
-  or cut off: see what `gh release view TAG --json isDraft,isImmutable` says. If `isImmutable` is
-  true, the release is good. If both are false, run `gh release edit TAG --draft=true` at once. Then
-  rerun the failed job as above.
+Nothing is public yet.
+
+- Rerun it with `gh run rerun RUN_ID --failed`. A leftover draft is replaced.
+- "names ..., not the tested commit": the tag moved during the run. Pushing the moved tag started a
+  run of its own, which makes the draft. If nobody meant to move the tag, cancel that run, delete any
+  draft with `gh release delete TAG`, and cut a new version.
+
+## When publishing fails
+
+A refusal before publishing names the check that failed, and changes nothing. After publishing:
+
+- "is still a draft": GitHub refused or did not answer. Publish again.
+- "is public but not immutable": run `gh release edit TAG --draft=true` at once. Then turn on immutable
+  releases as in [Before the first release](#before-the-first-release), and publish again.
+- "may be public": see what `gh release view TAG --json isDraft,isImmutable` says. If only
+  `isImmutable` is true, the release is good. Otherwise it is one of the two cases above.

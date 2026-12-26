@@ -53,6 +53,9 @@ Use `sh tests/tooling/comments-gate.sh PATH ...` to check specific files or dire
 Never merge a change to `.github/`, the `justfile`, or any script or test tool that CI runs on a
 green check alone. Read its diff first, because the change controls the checks that judge it.
 
+Never run `.github/scripts/publish-release.sh` with `--apply`. Publishing a release cannot be undone,
+so it is the maintainer's own decision.
+
 ## Testing
 
 - Use a temporary `AIRSPACE_STATE_DIR`, `AIRSPACE_SOCKET`, and `AIRSPACE_CONFIG` in every test.

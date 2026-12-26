@@ -11,7 +11,7 @@ usage: release.sh check TAG
        release.sh archive TARGET OUT_DIR
        release.sh smoke ARCHIVE VERSION COMMIT
        release.sh assets VERSION IN_DIR OUT_DIR
-       release.sh publish TAG COMMIT ASSET_DIR
+       release.sh draft TAG COMMIT ASSET_DIR
 USAGE
   exit 64
 }
@@ -195,13 +195,13 @@ assets() {
     bash packaging/make-bootstrap.sh "$version" "$out/SHA256SUMS" "$out/install.sh" ||
       die 'packaging/make-bootstrap.sh failed'
     [ -s "$out/install.sh" ] || die 'packaging/make-bootstrap.sh wrote nothing'
+    (cd "$out" && sha256sum install.sh >>SHA256SUMS)
   fi
 }
 
-# Prints "IS_DRAFT IS_IMMUTABLE", or "absent".
-release_state() {
-  if ! gh release view "$1" --json isDraft,isImmutable --jq '"\(.isDraft) \(.isImmutable)"' \
-    2>"$tmp/lookup"; then
+# Prints true, false or absent.
+is_draft() {
+  if ! gh release view "$1" --json isDraft --jq .isDraft 2>"$tmp/lookup"; then
     if ! grep -qx 'release not found' "$tmp/lookup"; then
       cat "$tmp/lookup" >&2
       return 1
@@ -210,57 +210,32 @@ release_state() {
   fi
 }
 
-# Publishes the draft, and succeeds only once GitHub says that the release is immutable.
-promote() {
-  interrupted=
-  # GitHub may apply an edit whose answer was lost, so neither a signal nor a failed command may
-  # end the script before the release's state is settled.
-  trap 'interrupted=1; trap "" HUP INT TERM' HUP INT TERM
-  problem="$1 could not be confirmed as immutable"
-  gh release edit "$1" --draft=false || problem="$1 could not be published"
-
-  # Only a repository admin can read the immutable releases setting, so this cannot be checked first.
-  for pause in 1 2 4 last; do
-    state=$(release_state "$1") || state=unknown
-    case $state:$pause in
-      'false true:'*) return 0 ;;
-      unknown:[!l]* | absent:[!l]*) ;;
-      *)
-        case $state in 'false '*) problem="$1 was not immutable" ;; esac
-        ! gh release edit "$1" --draft=true ||
-          die "$problem; it is a draft again; follow docs/releasing.md"
-        ;;
-    esac
-    # GitHub kills a cancelled run's step ten seconds after the first signal.
-    [ "$pause" = last ] || [ -n "$interrupted" ] || sleep "$pause" || :
-  done
-
-  case $state in
-    'true '*) die "$problem; it was last seen as a draft; follow docs/releasing.md" ;;
-    *) die "$problem; it may still be public and changeable; follow docs/releasing.md" ;;
-  esac
-}
-
-publish() {
+draft() {
   tag=$1
   commit=$2
   dir=$3
   version=${tag#v}
-  names=$(printf 'SHA256SUMS\n' && archive_names "$version")
+  names=$(archive_names "$version")
   [ ! -e packaging/make-bootstrap.sh ] || names=$(printf '%s\ninstall.sh' "$names")
-  holds_exactly "$dir" "$names"
-  # A sums file that lost a line would still pass for the archive it does name.
-  [ "$(sed 's/^[0-9a-f]*  //' "$dir/SHA256SUMS")" = "$(archive_names "$version")" ] ||
-    die "SHA256SUMS does not name both archives of $version"
+  holds_exactly "$dir" "$(printf 'SHA256SUMS\n%s' "$names")"
+  # A sums file that lost a line would still pass for the files it does name.
+  [ "$(sed 's/^[0-9a-f]*  //' "$dir/SHA256SUMS")" = "$names" ] ||
+    die "SHA256SUMS does not name every file of $version"
   (cd "$dir" && sha256sum --check --strict --quiet SHA256SUMS) ||
-    die 'an archive does not match SHA256SUMS'
+    die 'a file does not match SHA256SUMS'
   notes "$version" >"$tmp/notes"
 
-  state=$(release_state "$tag") || die "the release for $tag could not be looked up"
+  # Before the draft is touched, so that rerunning an old run cannot replace a moved tag's draft.
+  # GitHub finds no commit for an annotated tag under the shorter commits/tags/TAG.
+  named=$(gh api "repos/{owner}/{repo}/commits/refs/tags/$tag" --jq .sha) ||
+    die "the commit of tag $tag could not be looked up"
+  [ "$named" = "$commit" ] || die "tag $tag names $named, not the tested commit $commit"
+
+  state=$(is_draft "$tag") || die "the release for $tag could not be looked up"
   case $state in
     absent) ;;
-    'true '*) gh release delete "$tag" --yes || die "the leftover draft of $tag was not deleted" ;;
-    'false '*) die "$tag is already published; cut a new version" ;;
+    true) gh release delete "$tag" --yes || die "the leftover draft of $tag was not deleted" ;;
+    false) die "$tag is already published; cut a new version" ;;
     *) die "the release for $tag has an unknown state: $state" ;;
   esac
 
@@ -270,20 +245,11 @@ publish() {
   esac
   gh release create "$tag" "$@" "$dir"/* || die "the draft of $tag was not created"
 
-  # shellcheck disable=SC2086
-  (cd "$dir" && sha256sum -- $names) | sed 's/^/sha256:/; s/  / /' | LC_ALL=C sort >"$tmp/local"
+  (cd "$dir" && sha256sum -- *) | sed 's/^/sha256:/; s/  / /' | LC_ALL=C sort >"$tmp/local"
   gh release view "$tag" --json assets --jq '.assets[] | "\(.digest) \(.name)"' >"$tmp/uploaded" ||
-    die "the assets of $tag could not be looked up; it stays a draft"
+    die "the assets of $tag could not be looked up"
   LC_ALL=C sort "$tmp/uploaded" | diff "$tmp/local" - >&2 ||
-    die "the uploaded assets of $tag differ from $dir; it stays a draft"
-
-  # GitHub finds no commit for an annotated tag under the shorter commits/tags/TAG.
-  named=$(gh api "repos/{owner}/{repo}/commits/refs/tags/$tag" --jq .sha) ||
-    die "the commit of tag $tag could not be looked up; it stays a draft"
-  [ "$named" = "$commit" ] ||
-    die "tag $tag names $named, not the tested commit $commit; it stays a draft"
-
-  promote "$tag"
+    die "the uploaded assets of $tag differ from $dir"
 }
 
 failed=0
@@ -294,7 +260,7 @@ case $command:$# in
   archive:2) set -- "$1" "$(absolute "$2")" ;;
   smoke:3) set -- "$(absolute "$1")" "$2" "$3" ;;
   assets:3) set -- "$1" "$(absolute "$2")" "$(absolute "$3")" ;;
-  publish:3) set -- "$1" "$2" "$(absolute "$3")" ;;
+  draft:3) set -- "$1" "$2" "$(absolute "$3")" ;;
   *) usage ;;
 esac
 
