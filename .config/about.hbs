@@ -1,0 +1,14 @@
+airspace's programs contain the third-party crates listed here, each under the license that
+follows its name.
+{{#each licenses}}
+
+================================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+
+{{{text}}}
+{{/each}}
