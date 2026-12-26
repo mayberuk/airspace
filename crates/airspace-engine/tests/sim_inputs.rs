@@ -661,7 +661,7 @@ fn a_start_releases_entries_that_no_unfinished_request_of_this_boot_and_folder_o
         sim.tick(&mut engine, 1);
         let pid = sim.spawner.spawns()[0].pid;
         let cancelled = engine
-            .submit_run(with_secret(sim.run(8, 8, false, false)), sim.stdio())
+            .submit_run(with_secret(sim.run(7, 7, false, false)), sim.stdio())
             .unwrap();
         // Cancelled between two ticks, so only the next start can release its file.
         control(
