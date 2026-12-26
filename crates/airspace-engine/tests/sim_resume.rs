@@ -411,16 +411,7 @@ impl Outage {
             .collect();
         if !last_start_was_released {
             let pid = started.pop().unwrap();
-            let record = ExitRecord {
-                exit_code: None,
-                signal: None,
-                ended_at: Timestamp::UNIX_EPOCH,
-                max_rss_kib: 0,
-                not_launched: true,
-                output_lost: false,
-            };
-            assert!(self.sim.spawner.finish(pid, record));
-            self.sim.host.set_start_token(pid, None);
+            end_unreleased(&self.sim, pid);
         }
         for pid in self.sim.spawner.running() {
             if !started.contains(&pid) {
@@ -820,11 +811,18 @@ fn a_request_whose_client_does_not_come_back_is_cancelled() {
         Started,
         /// Between the two steps of a gate, the second of which the next daemon starts.
         HalfDone,
+        /// Recorded as started, but never let go.
+        Unreleased,
     }
-    for left in [Left::Queued, Left::Started, Left::HalfDone] {
+    for left in [
+        Left::Queued,
+        Left::Started,
+        Left::HalfDone,
+        Left::Unreleased,
+    ] {
         for (rejoin_ms, limit) in [(None, GRACE_MS), (Some(7_000), 7_000)] {
-            for back in [false, true] {
-                let case = format!("{left:?} {rejoin_ms:?} back: {back}");
+            for (back, detached) in [(false, false), (true, false), (false, true), (true, true)] {
+                let case = format!("{left:?} {rejoin_ms:?} back: {back}, detached: {detached}");
                 let options = RequestOptions {
                     rejoin_ms,
                     ..RequestOptions::default()
@@ -846,14 +844,30 @@ fn a_request_whose_client_does_not_come_back_is_cancelled() {
                     busy(&sim, &mut engine);
                     assert_eq!(finish_newest(&sim, &mut engine, 0).command, "first");
                 }
+                if matches!(left, Left::Unreleased) {
+                    idle(&sim, &mut engine);
+                }
+                if detached {
+                    engine.detach(id.clone()).unwrap();
+                }
+                if matches!(left, Left::Unreleased) {
+                    end_unreleased(&sim, sim.spawner.running()[0]);
+                }
                 let before = sim.spawner.spawns().len();
                 let mut engine = restart(&sim, &store, engine, 3 * GRACE_MS);
-                assert_eq!(records(&sim, "detached"), Vec::<Value>::new(), "{case}");
-                if !matches!(left, Left::Queued) {
-                    idle(&sim, &mut engine);
+                let rows = records(&sim, "detached").len();
+                assert_eq!(rows, usize::from(detached), "{case}");
+                // A launch that did not happen is tried again after a pause.
+                let waited = match left {
+                    Left::Queued => 0,
+                    Left::Started | Left::HalfDone => 1,
+                    Left::Unreleased => 100,
+                };
+                if waited > 0 {
+                    sim.host.set_snapshot(Sim::snapshot(0, 16 * GIB));
+                    sim.tick(&mut engine, waited);
                     assert_eq!(sim.spawner.spawns().len(), before + 1, "{case}");
                 }
-                let waited = u64::from(!matches!(left, Left::Queued));
                 sim.tick(&mut engine, limit - 1 - waited);
                 assert!(!results(&sim).contains_key(id.as_str()), "{case}");
                 assert!(!engine.cancelling(&id), "{case}");
@@ -877,6 +891,20 @@ fn a_request_whose_client_does_not_come_back_is_cancelled() {
             }
         }
     }
+}
+
+/// Ends a held command as its shim does when the daemon dies before releasing it.
+fn end_unreleased(sim: &Sim, pid: u32) {
+    let record = ExitRecord {
+        exit_code: None,
+        signal: None,
+        ended_at: Timestamp::UNIX_EPOCH,
+        max_rss_kib: 0,
+        not_launched: true,
+        output_lost: false,
+    };
+    assert!(sim.spawner.finish(pid, record));
+    sim.host.set_start_token(pid, None);
 }
 
 #[test]
@@ -1193,6 +1221,33 @@ fn work_that_was_not_recorded_as_queued_has_waited_since_its_request_came() {
             .map(|row| row["boot"].clone())
             .collect();
         assert_eq!(queued, vec![submitted; jobs], "{gate} {last}");
+    }
+}
+
+#[test]
+fn a_next_step_that_was_not_recorded_as_queued_has_waited_since_the_step_before_it_ended() {
+    for ended_while_down in [false, true] {
+        let sim = Sim::new(ONE_AT_A_TIME, None);
+        let store = Arc::new(Held::default());
+        let mut engine = open(&sim, &store);
+        submit(&sim, &mut engine, secret_gate(&sim, TWO_STEPS));
+        sim.tick(&mut engine, 500);
+        busy(&sim, &mut engine);
+        let ended_ms = sim.clock.now_ms();
+        if ended_while_down {
+            drop(engine);
+            sim.finish(sim.spawner.running()[0], 0);
+        } else {
+            finish_newest(&sim, &mut engine, 0);
+            drop(engine);
+            truncate_after(&sim, "job_finished");
+        }
+        sim.clock.advance(Duration::from_millis(5000));
+        let _engine = open(&sim, &store);
+        let queued = records(&sim, "job_queued");
+        assert_eq!(queued.len(), 2, "{ended_while_down}");
+        assert_eq!(queued[1]["boot"]["ms"], ended_ms, "{ended_while_down}");
+        assert_eq!(queued[1]["ts"], records(&sim, "job_finished")[0]["ts"]);
     }
 }
 

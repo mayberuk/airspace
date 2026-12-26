@@ -1056,7 +1056,29 @@ impl Engine {
         id: &RequestId,
         shard: ShardSpec,
     ) -> Result<(), EngineError> {
-        self.enqueue_shard_at(id, shard, self.time)
+        let since = if self.recovering {
+            self.ready_since(id)
+        } else {
+            self.time
+        };
+        self.enqueue_shard_at(id, shard, since)
+    }
+
+    /// When the request's last job to finish did so.
+    fn ready_since(&self, id: &RequestId) -> Time {
+        self.jobs
+            .values()
+            .filter(|job| job.spec.request == *id)
+            .filter_map(|job| Some((job, job.finished.as_ref()?.at)))
+            .max_by_key(|(_, at)| *at)
+            .map_or(self.time, |(job, at)| {
+                // Counted on from the job's own queueing, as the wall clock may have been set since.
+                let ran = elapsed(job.queued, at);
+                Time {
+                    ms: job.enqueued_ms.saturating_add(ran).min(self.time.ms),
+                    wall: at,
+                }
+            })
     }
 
     /// `since` is when it began to wait, for a shard whose queueing an earlier daemon did not record.

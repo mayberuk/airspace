@@ -60,6 +60,8 @@ pub struct Engine {
     pub(crate) used_jobs: BTreeSet<JobId>,
     pub(crate) reconciling_until: u64,
     pub(crate) replaying: bool,
+    /// Set while a restart settles work: what becomes ready then may have been ready for a while.
+    pub(crate) recovering: bool,
     pub(crate) last_client: u64,
     pub(crate) keeping: Keeping,
     /// What was last logged about `maintenance.json`, so that no tick repeats it.
@@ -238,6 +240,7 @@ impl Engine {
             used_jobs: BTreeSet::new(),
             reconciling_until: 0,
             replaying: false,
+            recovering: false,
             last_client: 0,
             keeping,
             maintenance_notice: None,

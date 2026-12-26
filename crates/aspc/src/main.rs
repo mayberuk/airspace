@@ -194,7 +194,7 @@ impl Ctx {
             let limit = match (&refused, &answer) {
                 (Some(_), _) if fail_fast => Duration::ZERO,
                 (Some(_), _) => self.upgrade_limit(),
-                (None, Ok(_)) if claimed_in_this_boot(&self.paths.state_dir) => self.rejoin_grace(),
+                (None, _) if claimed_in_this_boot(&self.paths.state_dir) => self.rejoin_grace(),
                 (None, _) => Duration::ZERO,
             };
             let left = limit.saturating_sub(since.elapsed());

@@ -292,6 +292,17 @@ fn a_setup_that_ends_during_stop_starts_neither_the_next_setup_nor_the_job() {
         }
     }
     assert_eq!(outcome(&events), (Outcome::Passed, 0));
+
+    assert_eq!(commands(&sim)[3..], ["drop-cache", "drop-db"]);
+    for pid in sim.spawner.running() {
+        sim.finish(pid, 0);
+    }
+    sim.tick(&mut engine, 1);
+    let destroyed = sim.rows("ledger.jsonl");
+    let destroyed = destroyed
+        .iter()
+        .filter(|row| row["rec"]["type"] == "instance_destroyed");
+    assert_eq!(destroyed.count(), 2);
 }
 
 /// Has no exit record at the first look for one of `file`, as when a shim writes it just after.

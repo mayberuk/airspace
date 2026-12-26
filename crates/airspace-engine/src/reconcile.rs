@@ -148,10 +148,12 @@ impl Engine {
         self.restore_live_leases()?;
         self.restore_instances(replay.instances)?;
         self.restore_pending(replay.ready)?;
+        self.recovering = true;
         self.restore_running()?;
         self.reconciling_until = self.time.ms.saturating_add(30_000);
         self.dispose_orphans()?;
         self.settle_requests()?;
+        self.recovering = false;
         // Last, because a job that turns out not to have run takes back its request's start.
         for id in self.active_requests() {
             self.await_client(&id);

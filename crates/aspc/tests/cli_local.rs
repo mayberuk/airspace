@@ -104,6 +104,23 @@ const TWO_STEPS: &str = "version = 1\n\
 [gates]\ndefault = [\"second\"]\n";
 
 #[test]
+fn in_process_repro_of_a_pruned_gate_says_its_files_are_gone() {
+    let env = Env::new("");
+    env.declare(TWO_STEPS);
+    let report = env.path("report.json");
+    let gate = env.aspc(&["gate", "--report", report.to_str().unwrap()]);
+    assert!(gate.status.success(), "{}", stderr(&gate));
+    let id = env.report("report.json")["id"].as_str().unwrap().to_owned();
+    fs::remove_dir_all(env.path("state/runs").join(&id)).unwrap();
+
+    let repro = env.aspc(&["repro", &id, "--shard", "1"]);
+
+    assert_eq!(repro.status.code(), Some(64), "{}", stderr(&repro));
+    let gone = format!("the files of {id} are gone, so it cannot be run again");
+    assert!(stderr(&repro).contains(&gone), "{}", stderr(&repro));
+}
+
+#[test]
 fn in_process_gate_passes_and_writes_its_report() {
     let env = Env::new("");
     env.declare(TWO_STEPS);

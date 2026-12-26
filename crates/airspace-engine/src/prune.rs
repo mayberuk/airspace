@@ -447,6 +447,7 @@ mod tests {
     use super::{Item, Runs};
     use crate::exec::HookAction;
     use crate::requests::sim_support::Sim;
+    use airspace_host::fake::FakeSpawner;
     use airspace_model::RequestId;
     use airspace_proto::Guard;
     use airspace_provision::Hook;
@@ -501,6 +502,37 @@ mod tests {
                 "{leased}"
             );
         }
+    }
+
+    #[test]
+    fn a_setup_taken_over_at_a_restart_keeps_every_folder_until_it_ends() {
+        let sim = Sim::new("[resources]\nsetup_timeout = '720h'\n", None);
+        sim.declaration(
+            "version = 1\n[resources.db]\nsetup = 'make'\nteardown = 'drop'\n\
+             [steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n",
+        );
+        let mut engine = sim.open();
+        let (id, _events) = sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, 1);
+        sim.finish(sim.spawner.spawns()[0].pid, 0);
+        sim.tick(&mut engine, 0);
+        engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+        sim.tick(&mut engine, 1);
+        let setup = sim.spawner.spawns().pop().unwrap().pid;
+        drop(engine);
+        let token = FakeSpawner::start_token_for(setup);
+        sim.host.set_start_token(setup, Some(token));
+        let mut engine = sim.open();
+        assert_eq!(engine.recovered_setups.len(), 1);
+        let folder = sim.state.join("runs").join(id.as_str());
+
+        sim.tick(&mut engine, 8 * 24 * 60 * 60 * 1000);
+        assert!(folder.is_dir());
+
+        sim.finish(setup, 0);
+        sim.tick(&mut engine, 1);
+        sim.tick(&mut engine, 60 * 60 * 1000);
+        assert!(!folder.exists());
     }
 
     #[test]

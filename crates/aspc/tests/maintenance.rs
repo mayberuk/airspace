@@ -627,6 +627,29 @@ fn a_gate_waits_for_the_daemon_that_owns_the_folder() {
 }
 
 #[test]
+fn a_daemon_that_ends_during_the_handshake_is_waited_for() {
+    let mut fixture = Fixture::new();
+    fixture.claim(&this_boot());
+    let mut aspc = fixture.launch(&[&["run"], &APPEND]);
+    let (stream, _) = fixture.listener.as_ref().unwrap().accept().unwrap();
+    stream.set_read_timeout(Some(BOUND)).unwrap();
+    let mut hello = String::new();
+    BufReader::new(&stream).read_line(&mut hello).unwrap();
+    fixture.stop();
+    drop(stream);
+    wait_for("the wait", || {
+        !aspc.running() || aspc.lines_with("but one owns") == 1
+    });
+    assert!(aspc.running(), "{}", aspc.stderr());
+    fixture.listen();
+    let (mut peer, request) = fixture.request();
+    assert_eq!(inner(&request)["type"], "submit_run");
+    peer.run_to_the_end();
+    assert_eq!(aspc.exit(), 0, "{}", aspc.stderr());
+    assert_eq!(fixture.ran(), "");
+}
+
+#[test]
 fn a_run_without_a_socket_waits_for_the_block_and_then_runs_directly() {
     let fixture = Fixture::without_daemon();
     fixture.configure("[queue]\nclient_grace = '1s'\n");
