@@ -37,7 +37,8 @@ zola=$(sh "$site/tools/zola.sh")
 stage=$(mktemp -d)
 mark=
 # Set for a failed build too: an output folder without the marker is refused by the next run.
-trap '[ -z "$mark" ] || [ ! -d "$out" ] || : >"$out/.airspace-site"; rm -rf "$stage"' EXIT
+# The marker is removed first because writing through a link would truncate a file outside OUT_DIR.
+trap '[ -z "$mark" ] || [ ! -d "$out" ] || { rm -f -- "$out/.airspace-site"; : >"$out/.airspace-site"; }; rm -rf "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 
 python3 -B "$site/tools/stage.py" --site "$site" --repo "$repo" --out "$stage" --base-url "$url"

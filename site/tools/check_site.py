@@ -307,6 +307,8 @@ class Checker:
                 target = self.resolve(url, own)
                 if target.other_host or (target.file is None and not target.problem):
                     self.report(file, f"{label} {url} is not a file on this site")
+                elif rel == "alternate" and target.file and target.file != file.with_suffix(".md"):
+                    self.report(file, f"{label} {url} is not this page's Markdown copy")
 
     def check_structured_data(self, file, page):
         types = set()
@@ -385,6 +387,9 @@ class Checker:
                 pages.append(file)
             else:
                 self.report(file, "manifest page is missing from the output")
+        not_found = self.out / "404.html"
+        if not not_found.is_file():
+            self.report(not_found, "is missing")
         self.check_sitemap(pages)
         self.check_llms(pages)
 

@@ -82,6 +82,21 @@ class Refusals(unittest.TestCase):
                     result = run(BUILD, out, env={"ZOLA": str(zola)})
                     self.assertEqual(result.returncode, 1, f"attempt {attempt}: {result.stderr}")
 
+    def test_linked_marker_is_not_written_through(self):
+        folder = temporary(self)
+        zola = script(
+            folder / "zola", '[ "$1" = --version ] && { echo "zola 0.23.6"; exit 0; }\nexit 1'
+        )
+        (folder / "keep.txt").write_text("mine")
+        out = folder / "out"
+        out.mkdir()
+        (out / ".airspace-site").symlink_to(folder / "keep.txt")
+        result = run(BUILD, out, env={"ZOLA": str(zola)})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((folder / "keep.txt").read_text(), "mine")
+        self.assertFalse((out / ".airspace-site").is_symlink())
+        self.assertTrue((out / ".airspace-site").is_file())
+
     def test_repository_and_its_parents_are_refused(self):
         for out in (REPO, REPO.parent, pathlib.Path("/"), REPO / "site" / ".."):
             with self.subTest(out=out):

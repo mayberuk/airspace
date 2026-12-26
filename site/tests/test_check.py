@@ -307,10 +307,18 @@ class CheckSiteTests(Sandbox):
             ("no alternate", name, alternate, "", [f"{name}: has no alternate Markdown link"]),
             ("dead alternate", name, "get-started/index.md", "get-started/gone.md",
              [f"{name}: {BASE}get-started/gone.md points to a missing file"]),
+            ("alternate is the HTML page", name, "get-started/index.md", "get-started/",
+             [f"{name}: alternate Markdown link {BASE}get-started/ is not this page's Markdown copy"]),
+            ("alternate is another page's copy", name, alternate, alternate.replace("get-started/", ""),
+             [f"{name}: alternate Markdown link {BASE}index.md is not this page's Markdown copy"]),
             ("no describedby", name, described, "", [f"{name}: has no describedby link"]),
             ("dead describedby", name, described, described.replace("llms.txt", "gone.txt"),
              [f"{name}: {BASE}gone.txt points to a missing file"]),
         ])
+
+    def test_missing_not_found_page(self):
+        (self.out / "404.html").unlink()
+        self.assert_problems("404.html: is missing")
 
     def test_structured_data(self):
         start = self.read("index.html").index('<script type="application/ld+json">')
