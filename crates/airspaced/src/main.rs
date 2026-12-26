@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::{fs, io::ErrorKind, sync::Arc};
 
 #[cfg(target_os = "linux")]
-use airspace_decl::GoList;
+use airspace_decl::PreparedGoList;
 #[cfg(target_os = "linux")]
 use airspace_engine::{Engine, EngineDeps, EngineError, ServiceStore};
 #[cfg(target_os = "linux")]
@@ -189,7 +189,7 @@ fn run(flags: Flags, passed: Vec<(String, OwnedFd)>) -> Result<(), Failure> {
         spawner: host.clone(),
         ports: host,
         ids: Arc::new(WallIds),
-        go: Arc::new(GoList),
+        go: Arc::new(PreparedGoList(airspace_host::prepare_helper)),
         in_process: false,
         zone: TimeZone::system(),
     };

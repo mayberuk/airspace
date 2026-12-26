@@ -59,6 +59,13 @@ pub fn raise_file_limit(at_least: u64) -> Result<FileLimit, HostError> {
     Ok(old)
 }
 
+/// For a program the daemon runs for itself: it gets the starting soft open-file limit and not
+/// the daemon's `NOTIFY_SOCKET`.
+pub fn prepare_helper(command: &mut Command) {
+    command.env_remove("NOTIFY_SOCKET");
+    keep_starting_file_limit(command);
+}
+
 /// Puts the starting soft limit back in a child before exec, for programs that use `select`.
 #[allow(unsafe_code)]
 pub(crate) fn keep_starting_file_limit(command: &mut Command) {

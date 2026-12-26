@@ -795,7 +795,7 @@ impl Engine {
             } if !self.replaying => {
                 let mut findings = match lint {
                     Some(lint) => lint.findings,
-                    None => lint_changed(&repo, base)?,
+                    None => lint_changed(&repo, base, !self.deps.in_process)?,
                 };
                 if let Some(decl) = &declaration {
                     findings.retain(|finding| !decl.lint.allow.contains(&finding.rule));
@@ -1977,12 +1977,12 @@ impl GateLint {
         Ok(Self {
             repo: repo.to_owned(),
             base: base.to_owned(),
-            findings: lint_changed(repo, base)?,
+            findings: lint_changed(repo, base, true)?,
         })
     }
 }
 
-fn lint_changed(repo: &Path, base: &str) -> Result<Vec<LintFinding>, EngineError> {
+fn lint_changed(repo: &Path, base: &str, in_daemon: bool) -> Result<Vec<LintFinding>, EngineError> {
     let mut paths = Vec::new();
     for args in [
         &[
@@ -1996,7 +1996,12 @@ fn lint_changed(repo: &Path, base: &str) -> Result<Vec<LintFinding>, EngineError
         ][..],
         &["ls-files", "--others", "--exclude-standard", "-z"],
     ] {
-        let output = Command::new("git").args(args).current_dir(repo).output()?;
+        let mut command = Command::new("git");
+        command.args(args).current_dir(repo);
+        if in_daemon {
+            airspace_host::prepare_helper(&mut command);
+        }
+        let output = command.output()?;
         if !output.status.success() {
             return Err(bad(String::from_utf8_lossy(&output.stderr).trim()));
         }

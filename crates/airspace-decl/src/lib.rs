@@ -19,7 +19,7 @@ pub use repo::{
     UnitPattern, load_repo, parse_repo,
 };
 pub use serial::{SERIAL_FILE, SerialEntry, SerialFile};
-pub use units::{GoList, GoLister, expand_units};
+pub use units::{GoList, GoLister, PreparedGoList, expand_units};
 
 /// A declaration problem located in its file; `line` is 1-based and absent when no line applies.
 #[derive(Clone, Debug, Eq, PartialEq)]

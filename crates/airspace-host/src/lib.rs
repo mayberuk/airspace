@@ -32,7 +32,7 @@ pub use holder::{
 pub use output_log::{Channel, IndexRecord, LogFollower};
 pub use protected::{ProtectedError, ProtectedFile, Slot, Zeroing, protected_memory};
 pub use shim::{shim_main, stop_marker};
-pub use spawn::{FileLimit, raise_file_limit};
+pub use spawn::{FileLimit, prepare_helper, raise_file_limit};
 pub use traits::*;
 
 #[must_use]
