@@ -865,8 +865,7 @@ mod tests {
 
     const PAGE: usize = 4096;
 
-    /// A capture whose pipe holds one page, the least that Linux gives a user who has many pipes
-    /// open. A write of up to a page cannot block once the pipe has been drained.
+    // Linux gives small pipes to a user who holds many, so these tests force the smallest.
     fn one_page_capture() -> (SetupCapture, std::fs::File) {
         let (capture, writer) = SetupCapture::pipe().unwrap();
         rustix::pipe::fcntl_setpipe_size(&writer, PAGE).unwrap();
