@@ -17,6 +17,8 @@ mod report_cmd;
 mod repro_cmd;
 mod serial_cmd;
 mod top;
+#[cfg(target_os = "linux")]
+mod upgrade;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -366,7 +368,7 @@ fn main() {
         out_level: level(io::stdout().is_terminal()),
         err_level: level(io::stderr().is_terminal()),
     };
-    if (submitting || matches!(cli.command, Verb::Attach(_)))
+    if (submitting || matches!(cli.command, Verb::Attach(_) | Verb::Upgrade { .. }))
         && let Err(error) = interrupt::install()
     {
         fail(&Failure::new(
@@ -445,9 +447,112 @@ fn dispatch(ctx: &Ctx, command: Verb) -> Done {
         Verb::Repro(args) => repro_cmd::repro(ctx, args),
         Verb::Doctor => render::doctor(ctx),
         Verb::Import { dir } => import_cmd::import(ctx, &dir),
+        Verb::Upgrade {
+            to, no_ci_fence, ..
+        } => upgrade(ctx, to, no_ci_fence),
         Verb::Version => render::version(ctx),
         Verb::Hook(HookCommand::PreToolUse) => Ok(ExitCode::Success),
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn upgrade(_: &Ctx, _: Option<String>, _: bool) -> Done {
+    Err(Failure::usage("aspc upgrade needs systemd"))
+}
+
+#[cfg(target_os = "linux")]
+fn upgrade(ctx: &Ctx, to: Option<String>, no_ci_fence: bool) -> Done {
+    struct SystemTimer(airspace_host::SystemClock);
+
+    impl airspace_host::Clock for SystemTimer {
+        fn now_ms(&self) -> u64 {
+            self.0.now_ms()
+        }
+
+        fn wall(&self) -> std::time::SystemTime {
+            self.0.wall()
+        }
+    }
+
+    impl upgrade::Timer for SystemTimer {
+        fn sleep(&self, time: Duration) {
+            std::thread::sleep(time);
+        }
+    }
+
+    // A closed pipe or terminal must not end a switch half-way, as `println` would.
+    let say = |text: &str| {
+        let _ = writeln!(io::stderr(), "aspc: {text}");
+    };
+    let print = |value: &serde_json::Value| {
+        let _ = writeln!(io::stdout(), "{value}");
+    };
+    let tell = |event: upgrade::Event<'_>| match event {
+        upgrade::Event::Note(text) => say(text),
+        upgrade::Event::Step { done: true, .. } => {}
+        upgrade::Event::Step { step, .. } if ctx.json => {
+            print(&serde_json::json!({ "type": "step", "step": step }));
+        }
+        upgrade::Event::Step { step, .. } => say(step.describe()),
+    };
+    let layout = layout::Layout::from_env(env_var);
+    let ended = upgrade::run(
+        &upgrade::World {
+            layout: &layout,
+            state_dir: &ctx.paths.state_dir,
+            socket: &ctx.socket,
+            processes: upgrade::service::Processes {
+                root: "/proc".into(),
+            },
+            service: &upgrade::service::Systemd {
+                mount: "/sys/fs/cgroup".into(),
+            },
+            fence: &upgrade::fence::Programs {
+                limit: Duration::from_secs(30),
+            },
+            timer: &SystemTimer(airspace_host::SystemClock::new()),
+            interrupted: &|| interrupt::pending().is_some(),
+            tell: &tell,
+        },
+        &upgrade::Wanted {
+            to,
+            no_ci_fence,
+            in_a_job: env_var("AIRSPACE_JOB_ID").is_some_and(|id| !id.is_empty()),
+        },
+    );
+    if ctx.json {
+        let (code, message) = match &ended.result {
+            Ok(message) => (0, message),
+            Err(failure) => {
+                let signal = interrupt::pending().filter(|_| failure.code == ExitCode::Cancelled);
+                let code = signal.map_or(failure.code.code(), |signal| 128 + signal.as_raw());
+                (code, &failure.message)
+            }
+        };
+        let outside = ended.outside.as_ref().map(|runs| {
+            runs.iter()
+                .map(|(pid, program)| serde_json::json!({ "pid": pid, "program": program }))
+                .collect::<Vec<_>>()
+        });
+        print(&serde_json::json!({
+            "type": "result",
+            "exit_code": code,
+            "message": message,
+            "from": ended.from,
+            "to": ended.to,
+            "outside": outside,
+        }));
+    } else {
+        for (pid, program) in ended.outside.iter().flatten() {
+            say(&format!(
+                "process {pid} runs {program} outside airspace, as it started while no daemon was there"
+            ));
+        }
+        if let Ok(message) = &ended.result {
+            let _ = writeln!(io::stdout(), "{message}");
+        }
+    }
+    ended.result.map(|_| ExitCode::Success)
 }
 
 fn cancel(ctx: &Ctx, id: String, reason: Option<String>) -> Done {

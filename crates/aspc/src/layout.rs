@@ -17,6 +17,12 @@ use crate::Failure;
 pub const FORMAT: u32 = 1;
 pub const MANIFEST_FILE: &str = "MANIFEST.json";
 const DEFAULT_UNIT: &str = "airspace.service";
+const DEFAULT_HOLDER: &str = "airspace-jobs.service";
+const HOLDER_FILE: &str = "units/airspace-jobs.service";
+const DAEMON_FILE: &str = "bin/airspaced";
+const LEGACY: &str = "legacy-";
+/// Rewritten each time the version is replaced, so its sums say nothing about the import.
+const SAVED: &str = "saved/";
 
 pub struct Layout {
     pub lib: PathBuf,
@@ -25,10 +31,12 @@ pub struct Layout {
     /// The daemon's service unit.
     pub unit: String,
     pub machine_toml: PathBuf,
+    pub fence_dir: PathBuf,
+    pub home: PathBuf,
+    /// Where a daemon keeps its state when nothing names another folder.
+    pub default_state: PathBuf,
 }
 
-// No command switches a version yet.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Link {
     Current,
@@ -37,9 +45,7 @@ pub enum Link {
     Airspaced,
 }
 
-// No command switches a version yet.
-#[allow(dead_code)]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Version {
     pub name: String,
     pub dir: PathBuf,
@@ -86,6 +92,13 @@ impl Layout {
                 .filter(|unit| !unit.is_empty())
                 .unwrap_or_else(|| DEFAULT_UNIT.to_owned()),
             machine_toml: crate::local::config_path(&get),
+            fence_dir: set("XDG_CONFIG_HOME")
+                .unwrap_or_else(|| home.join(".config"))
+                .join("airspace/upgrade.d"),
+            default_state: set("XDG_STATE_HOME")
+                .unwrap_or_else(|| home.join(".local/state"))
+                .join("airspace"),
+            home,
         }
     }
 
@@ -94,14 +107,48 @@ impl Layout {
         format!("{stem}-jobs.service")
     }
 
-    // No command switches a version yet.
-    #[allow(dead_code)]
     pub fn current(&self) -> Result<Option<Version>, Failure> {
         self.linked(Link::Current)
     }
 
-    // No command switches a version yet.
-    #[allow(dead_code)]
+    /// The version the unit starts: a plain install that replaced the links counts before them.
+    pub fn installed(&self) -> Result<Option<Version>, Failure> {
+        match self.capture_legacy()? {
+            None => self.current(),
+            legacy => Ok(legacy),
+        }
+    }
+
+    /// The version imported last. The manifest is never written again after the import, while the
+    /// folder's own time changes with `saved/`.
+    pub fn newest_import(&self) -> Result<Option<Version>, Failure> {
+        let entries = match fs::read_dir(&self.lib) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_failure(&self.lib, &error)),
+        };
+        let newest = entries
+            .filter_map(|entry| {
+                let entry = entry
+                    .ok()
+                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))?;
+                let name = entry.file_name().into_string().ok()?;
+                let manifest = entry.path().join(MANIFEST_FILE).symlink_metadata().ok()?;
+                (plain_name(&name) && !name.starts_with(LEGACY))
+                    .then_some((manifest.modified().ok()?, name))
+            })
+            .max();
+        newest.map(|(_, name)| self.version(&name)).transpose()
+    }
+
+    /// An imported version by its folder name.
+    pub fn imported(&self, name: &str) -> Result<Version, Failure> {
+        if !(plain_name(name) && self.lib.join(name).join(MANIFEST_FILE).is_file()) {
+            return Err(Failure::usage(format!("{name} is not an imported version")));
+        }
+        self.version(name)
+    }
+
     pub fn previous(&self) -> Result<Option<Version>, Failure> {
         self.linked(Link::Previous)
     }
@@ -140,13 +187,9 @@ impl Layout {
 
     /// Replaces a link by rename, so an interrupted call leaves the old one. `to` is a version
     /// name for `Current` and `Previous`, and the link target for the binaries.
-    // No command switches a version yet.
-    #[allow(dead_code)]
     pub fn point(&self, link: Link, to: &str) -> Result<(), Failure> {
-        if matches!(link, Link::Current | Link::Previous)
-            && !(plain_name(to) && self.lib.join(to).join(MANIFEST_FILE).is_file())
-        {
-            return Err(Failure::usage(format!("{to} is not an imported version")));
+        if matches!(link, Link::Current | Link::Previous) {
+            self.imported(to)?;
         }
         let path = self.link_path(link);
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -169,6 +212,90 @@ impl Layout {
             .map_err(|error| io_failure(&path, &error))
     }
 
+    /// Points every link at `version`, with `previous` as the way back.
+    pub fn activate(&self, version: &str, previous: Option<&str>) -> Result<(), Failure> {
+        if let Some(name) = previous {
+            self.point(Link::Previous, name)?;
+        } else {
+            let path = self.link_path(Link::Previous);
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(io_failure(&path, &error));
+                }
+                _ => {}
+            }
+        }
+        self.point(Link::Current, version)?;
+        for (link, name) in [(Link::Aspc, "aspc"), (Link::Airspaced, "airspaced")] {
+            let target = self.link_path(Link::Current).join("bin").join(name);
+            if fs::read_link(self.link_path(link)).ok().as_ref() != Some(&target) {
+                self.point(link, &target.to_string_lossy())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Installs the service unit of `version`, and its holder unit only where none is installed:
+    /// running jobs live in that one, so its file is never replaced.
+    pub fn install_units(&self, version: &Version) -> Result<(), Failure> {
+        self.write_unit(&version.dir.join("units").join(DEFAULT_UNIT), &self.unit)?;
+        let holder = self.holder_unit();
+        if version.has_holder() && self.units.join(&holder).symlink_metadata().is_err() {
+            self.write_unit(&version.dir.join(HOLDER_FILE), &holder)?;
+        }
+        Ok(())
+    }
+
+    /// Installs the service unit that was active when `version` was last replaced.
+    pub fn restore_unit(&self, version: &Version) -> Result<(), Failure> {
+        let saved = version.dir.join(SAVED).join(&self.unit);
+        self.write_unit(&saved, &self.unit)
+    }
+
+    fn write_unit(&self, from: &Path, name: &str) -> Result<(), Failure> {
+        let text = fs::read_to_string(from).map_err(|error| io_failure(from, &error))?;
+        let text = text.replace(DEFAULT_HOLDER, &self.holder_unit());
+        let path = self.units.join(name);
+        fs::create_dir_all(&self.units)
+            .and_then(|()| replace_file(&path, text.as_bytes(), 0o644))
+            .map_err(|error| io_failure(&path, &error))
+    }
+
+    /// Copies the active unit, drop-ins and machine settings into `version`.
+    pub fn save_active(&self, version: &Version) -> Result<(), Failure> {
+        let saved = version.dir.join(SAVED);
+        let drop_ins = saved.join(format!("{}.d", self.unit));
+        let mut wanted = vec![(self.units.join(&self.unit), saved.join(&self.unit))];
+        if self.machine_toml.exists() {
+            wanted.push((self.machine_toml.clone(), saved.join("machine.toml")));
+        }
+        for (source, name) in self.drop_ins()? {
+            wanted.push((source, drop_ins.join(name)));
+        }
+        fs::create_dir_all(&drop_ins).map_err(|error| io_failure(&drop_ins, &error))?;
+        for (source, target) in &wanted {
+            fs::read(source)
+                .and_then(|bytes| replace_file(target, &bytes, 0o600))
+                .map_err(|error| io_failure(source, &error))?;
+        }
+        for stale in conf_files(&drop_ins) {
+            if !wanted.iter().any(|(_, target)| *target == stale) {
+                fs::remove_file(&stale).map_err(|error| io_failure(&stale, &error))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The text of the installed service unit followed by its drop-ins, in systemd's order.
+    pub fn active_unit_text(&self) -> String {
+        unit_text(&self.units, &self.unit)
+    }
+
+    /// The same of the unit that was captured or saved with `version`.
+    pub fn saved_unit_text(&self, version: &Version) -> String {
+        unit_text(&version.dir.join(SAVED), &self.unit)
+    }
+
     /// Saves a plain install, whose binaries are files and not links, as a version that a
     /// rollback can return to. A second call for the same daemon binary keeps the first copy.
     pub fn capture_legacy(&self) -> Result<Option<Version>, Failure> {
@@ -176,7 +303,7 @@ impl Layout {
         if !plain_file(&daemon) {
             return Ok(None);
         }
-        let name = format!("legacy-{}", &sha256(&daemon)?[..8]);
+        let name = format!("{LEGACY}{}", &sha256(&daemon)?[..8]);
         let dir = self.lib.join(&name);
         if dir.join(MANIFEST_FILE).exists() {
             return self.version(&name).map(Some);
@@ -292,6 +419,86 @@ impl Layout {
     }
 }
 
+impl Version {
+    /// Captured from an install made before versions existed: it reports no commit and no state
+    /// folder, and it cannot be blocked.
+    pub fn is_legacy(&self) -> bool {
+        self.name.starts_with(LEGACY)
+    }
+
+    /// Checks every file of an import against its manifest once more.
+    pub fn verify(&self) -> Result<(), Failure> {
+        let unit = format!("units/{DEFAULT_UNIT}");
+        for needed in [DAEMON_FILE, &unit] {
+            if !self.manifest.files.contains_key(needed) {
+                return Err(damaged(format!("{} has no {needed}", self.dir.display())));
+            }
+        }
+        for (name, expected) in &self.manifest.files {
+            if name.starts_with(SAVED) {
+                continue;
+            }
+            let path = self.dir.join(name);
+            if !plain_file(&path) || sha256(&path)? != *expected {
+                return Err(damaged(format!(
+                    "{} is missing or does not match its checksum",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_holder(&self) -> bool {
+        self.manifest.files.contains_key(HOLDER_FILE)
+    }
+
+    pub fn daemon_sum(&self) -> Option<&str> {
+        self.manifest.files.get(DAEMON_FILE).map(String::as_str)
+    }
+}
+
+fn conf_files(folder: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "conf"))
+        .collect();
+    files.sort();
+    files
+}
+
+fn unit_text(folder: &Path, unit: &str) -> String {
+    std::iter::once(folder.join(unit))
+        .chain(conf_files(&folder.join(format!("{unit}.d"))))
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Writes a whole file or none.
+pub fn replace_file(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let new = parent.join(format!(".{}.new", name.to_string_lossy()));
+    match fs::remove_file(&new) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&new)?;
+    file.write_all(bytes)?;
+    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    file.sync_all()?;
+    fs::rename(&new, path)?;
+    sync_dir(parent)
+}
+
 fn plain_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains('/')
 }
@@ -311,6 +518,10 @@ fn open_no_follow(path: &Path) -> io::Result<File> {
 /// Users check a bundle with `sha256sum`, so the system's tool computes the sum.
 pub fn sha256(path: &Path) -> Result<String, Failure> {
     let file = open_no_follow(path).map_err(|error| io_failure(path, &error))?;
+    sha256_of(file, path)
+}
+
+pub fn sha256_of(file: File, path: &Path) -> Result<String, Failure> {
     let output = Command::new("sha256sum")
         .stdin(file)
         .stderr(Stdio::null())
