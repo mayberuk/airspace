@@ -34,8 +34,6 @@ while [ ! -e ../NAME.go ] && [ "$tries" -lt 600 ]; do
 done
 "#;
 
-/// `TestDaemon` hands the daemon this process's environment, so the test runs itself again with
-/// the file store announced rather than changing its own.
 fn with_file_store(test: &str, body: impl FnOnce()) {
     if std::env::var_os("SETUP_RESTART_CHILD").is_some() {
         return body();
