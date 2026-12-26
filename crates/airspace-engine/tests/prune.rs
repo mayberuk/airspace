@@ -186,7 +186,7 @@ fn a_pruned_run_keeps_its_history_and_its_token() {
     sim.tick(&mut engine, 1);
     sim.tick(&mut engine, 24 * DAY);
     drop(engine);
-    assert!(sim.rows("ledger.jsonl").is_empty());
+    assert_eq!(sim.rows("ledger.jsonl"), [] as [serde_json::Value; 0]);
     assert!(
         sim.rows("waits.jsonl")
             .iter()
