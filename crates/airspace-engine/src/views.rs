@@ -543,6 +543,43 @@ impl Engine {
         Ok(waits)
     }
 
+    /// The finish rides on the first page, so that joined pages carry it once.
+    pub(crate) fn why_page(
+        &self,
+        id: String,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Response, EngineError> {
+        let request = RequestId(id.clone());
+        let mut waits = self.why(request.clone())?;
+        // Records are only ever appended, so a record's position is a stable cursor.
+        let from = match after {
+            None => 0,
+            Some(after) => after
+                .parse::<usize>()
+                .map_err(|_| bad(format!("after: no wait record {after}")))?,
+        };
+        let finish = match after {
+            None => self.finish_of(&request)?,
+            Some(_) => None,
+        };
+        let carried = match &finish {
+            Some(finish) => serde_json::to_vec(finish)?.len(),
+            None => 0,
+        };
+        let mut rest = waits.split_off(from.min(waits.len()));
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let fits = fitting(&rest, limit, carried)?.len();
+        let next = (fits < rest.len()).then(|| (from + fits).to_string());
+        rest.truncate(fits);
+        Ok(Response::WhyPage {
+            id,
+            waits: rest,
+            finish,
+            next,
+        })
+    }
+
     pub fn doctor_facts(&self) -> DoctorDoc {
         let state_permissions = fs::metadata(&self.deps.state_dir).is_ok_and(|metadata| {
             use std::os::unix::fs::PermissionsExt as _;
@@ -1413,15 +1450,15 @@ fn cut_argv(argv: &mut Vec<String>) {
 
 type Page = (Vec<serde_json::Value>, Option<String>);
 
-/// Ends a page early rather than let it outgrow a frame.
-fn page<T: serde::Serialize>(
+/// The first rows of `all` for a reply that already carries `bytes`; it ends early rather than
+/// let the reply outgrow a frame.
+fn fitting<T: serde::Serialize>(
     all: &[T],
     limit: usize,
-    cursor: impl Fn(&T) -> &String,
-) -> Result<Page, EngineError> {
+    mut bytes: usize,
+) -> Result<Vec<serde_json::Value>, EngineError> {
     const PAGE_BYTES: usize = 768 * 1024;
     let mut rows = Vec::new();
-    let mut bytes = 0;
     for row in all.iter().take(limit) {
         let value = serde_json::to_value(row)?;
         bytes += serde_json::to_vec(&value)?.len();
@@ -1430,6 +1467,15 @@ fn page<T: serde::Serialize>(
         }
         rows.push(value);
     }
+    Ok(rows)
+}
+
+fn page<T: serde::Serialize>(
+    all: &[T],
+    limit: usize,
+    cursor: impl Fn(&T) -> &String,
+) -> Result<Page, EngineError> {
+    let rows = fitting(all, limit, 0)?;
     let next = (rows.len() < all.len()).then(|| cursor(&all[rows.len() - 1]).clone());
     Ok((rows, next))
 }

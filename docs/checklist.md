@@ -221,6 +221,14 @@ decision for this rule is listed below.
 | Auto-routing hook | `crates/aspc/src/hook.rs` | `rewrites_cargo_test_inside_a_cd_chain`; `keeps_pipes_and_routes_only_the_heavy_side`; `arbitrary_commands_never_fail_the_hook` (`crates/aspc/tests/hook.rs`); nine unit tests in `crates/aspc/src/hook.rs` | met |
 | Doctor checks | `crates/aspc/src/render.rs`, `crates/airspace-engine/src/views.rs` | `doctor_without_a_daemon_fails_the_socket_check` (`crates/aspc/tests/cli_local.rs`); `status_and_doctor_say_whether_queued_work_survives_a_restart` (`crates/airspace-engine/tests/sim_inputs.rs`); `systemd_must_be_254_or_newer`, `lingering_is_reported_and_never_fails_doctor` and `stored_environment_values_are_counted_and_never_shown` (`crates/aspc/tests/doctor.rs`) | **partial**: see below |
 | Removal of environment values that older versions stored | `crates/airspace-store/src/ledger.rs`, `crates/aspc/src/local.rs` | `every_ledger_file_is_cleared_and_nothing_else_is_touched`; `a_frame_that_does_not_decode_leaves_its_file_alone_and_names_it` (`crates/airspace-store/tests/scrub.rs`); `purge_without_yes_or_a_terminal_changes_nothing`; `purge_asks_on_a_terminal_and_acts_only_on_yes`; `purge_refuses_while_the_state_folder_is_owned` (`crates/aspc/tests/doctor.rs`) | met |
+| Routed commands: `extra` and `skip` | `crates/aspc/src/hook.rs` | `route_config_disables_or_replaces_the_heavy_list`; `the_hook_adds_route_extra_and_lets_skip_win_over_every_list` (`crates/aspc/tests/hook.rs`) | met |
+| Dashboard `hosts` | `crates/airspaced/src/main.rs`, `crates/airspace-web` | `hosts_from_machine_toml_reach_the_dashboard`; `any_hosts_entry_that_is_not_a_host_stops_the_daemon_from_starting` (`crates/airspaced/tests/dashboard.rs`) | met |
+| Log cap and its notice | `crates/airspace-host/src/output_log.rs` | `a_job_past_its_log_cap_keeps_its_exit_code_and_the_client_is_told`; `shards_and_teardown_hooks_use_the_configured_merged_log` (`crates/airspaced/tests/log_cap.rs`) | met |
+| Upgrade names what holds it back | `crates/aspc/src/upgrade/mod.rs` | `what_holds_a_switch_back_is_named_up_to_three_of_each_kind` (`crates/aspc/src/upgrade/mod.rs`) | met |
+| Closing line of `run` and `attach` | `crates/aspc/src/main.rs` | `the_last_line_on_stderr_says_how_a_run_or_attach_ended` (`crates/aspc/tests/follow.rs`) | met |
+| `why` by pages | `crates/airspace-engine/src/views.rs`, `crates/aspc/src/render.rs` | `why_pages_follow_one_another_and_carry_the_finish_once` (`crates/airspace-engine/tests/sim_why.rs`); `a_wait_history_over_one_frame_is_refused_whole_and_read_in_pages` (`crates/airspace-server/tests/server.rs`); `why_joins_the_pages_of_a_daemon_that_has_them_and_prints_what_one_reply_would` (`crates/aspc/tests/views.rs`) | met |
+| Refused callers exit 77 | `crates/airspace-proto/src/exit.rs` | `exit_codes_match_the_contract` (`crates/airspace-proto/tests/protocol.rs`); `a_refused_control_command_exits_77` (`crates/aspc/tests/control_cmd.rs`) | met |
+| Dismissed proposals stay dismissed | `crates/airspace-engine/src/control.rs` | `a_report_proposal_stays_dismissed_after_a_restart`; `a_write_proposal_dismissed_after_its_client_was_cut_off_is_not_written_on_attach` (`crates/airspaced/tests/dismissed_proposal.rs`) | met |
 | Private socket, JSON lines | `crates/airspace-proto/src/framing.rs`, `crates/airspace-server/src/listen.rs` | `framing_bounds_each_line_and_preserves_the_next_message`; `framing_rejects_truncation_bad_utf8_and_non_objects`; `start_makes_the_directory_private_and_the_socket_owner_only` | met |
 | Profiles | `crates/airspace-sched/src/profiles.rs`, `crates/airspace-model/src/config.rs` | `hold_all_holds_every_new_start`; `a_profile_without_kept_cpus_pins_nothing` (`crates/airspace-sched/tests/profiles.rs`); `use_until_an_rfc3339_time_ends_at_that_instant` (`crates/aspc/tests/profile_cmd.rs`) | met |
 
@@ -269,9 +277,6 @@ Unmet: items the code does not meet, or meets only in part, for a decision.
    pauses and stops in `decisions.jsonl` and starts shards anyway. Proposed: defer with item 1.
 3. **Waive: rule 11 met by absence.** The search found nothing, but no test asserts the absence.
    Proposed: waive.
-4. **Decision: exit codes for `forbidden` and `token_required`.** The code exits 70 (`internal`) for
-   both because neither has an explicit CLI mapping. `bad_request` maps to exit 64 and prints
-   `ERROR_CODE=usage`. Options: give the two their own codes, or keep 70 as documented in the contract.
-5. **Partial coverage, no code change proposed:** the doctor checks other than `socket`,
+4. **Partial coverage, no code change proposed:** the doctor checks other than `socket`,
    `queued_survives_restart`, `systemd`, `lingering` and `stored environments` have no named test; the utilisation sampler's write cadence has no test; "agents never stopped" and "one
    lifecycle owner" hold by construction, with no test that asserts them.

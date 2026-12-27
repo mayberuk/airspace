@@ -559,6 +559,49 @@ fn gate_outcomes_map_to_their_exit_codes() {
         );
         let expected_stdout = if outcome == "queued" { "g-7\n" } else { "" };
         assert_eq!(stdout(&output), expected_stdout, "{outcome}");
+        assert!(
+            stderr(&output)
+                .lines()
+                .any(|line| line.starts_with("aspc: gate g-7 ")
+                    && line.ends_with(&format!(" · exit {code}"))),
+            "{outcome}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn gate_result_reports_the_process_status_when_report_writing_fails() {
+    for abbreviated in [false, true] {
+        let daemon = Daemon::start(vec![script(move |peer| {
+            peer.request();
+            let mut result = gate_result("g-7", "passed", 0, &json!([]));
+            if abbreviated {
+                result["ledger_record"] = json!({"id": "g-7", "path": "/ledger"});
+            }
+            peer.send(&json!({"type": "gate_finished", "id": "g-7", "result": result}));
+        })]);
+        let repo = repo_with(&daemon, DECLARATION);
+        let report = daemon.path("missing/report.json");
+        let output = daemon
+            .command(&repo, &["gate", "--report", report.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let stderr = stderr(&output);
+        assert_eq!(output.status.code(), Some(70), "{stderr}");
+        assert_eq!(error_codes(&output), ["internal"]);
+        let line = stderr
+            .lines()
+            .find(|line| line.starts_with("aspc: gate g-7 "))
+            .expect("gate result line");
+        if abbreviated {
+            assert_eq!(
+                line,
+                "aspc: gate g-7 result abbreviated, exit 70. See request_finished in /ledger"
+            );
+        } else {
+            assert!(line.ends_with(" · exit 70"), "{line}");
+        }
     }
 }
 
@@ -663,6 +706,18 @@ fn run_hands_its_stdio_to_the_daemon_and_exits_with_the_commands_status() {
         written,
         json!({"type": "run_result", "proto": 1, "id": "r-1", "outcome": "failed",
             "exit_code": 3, "waited_ms": 5, "wall_ms": 10, "peak_bytes": 99})
+    );
+}
+
+#[test]
+fn run_help_describes_memory_pressure() {
+    let daemon = Daemon::start(vec![]);
+    let output = daemon.aspc(&["run", "--help"]);
+    let help = stdout(&output);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        help.contains("Keep this job from being stopped for host memory pressure"),
+        "{help}"
     );
 }
 
@@ -913,4 +968,28 @@ fn run_json_never_prints_events_on_stdout() {
         "{}",
         stderr(&output)
     );
+}
+
+#[allow(dead_code)]
+#[path = "../src/cli.rs"]
+mod cli;
+
+#[test]
+fn every_visible_argument_of_every_command_has_a_help_text() {
+    fn walk(command: &clap::Command, path: &str, bare: &mut Vec<String>) {
+        for arg in command.get_arguments() {
+            let help = arg.get_help().or_else(|| arg.get_long_help());
+            if !arg.is_hide_set() && help.is_none_or(|help| help.to_string().trim().is_empty()) {
+                bare.push(format!("{path} {}", arg.get_id()));
+            }
+        }
+        for sub in command.get_subcommands() {
+            walk(sub, &format!("{path} {}", sub.get_name()), bare);
+        }
+    }
+    let mut command = <cli::Cli as clap::CommandFactory>::command();
+    command.build();
+    let mut bare = Vec::new();
+    walk(&command, "aspc", &mut bare);
+    assert_eq!(bare, Vec::<String>::new());
 }

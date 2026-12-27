@@ -216,6 +216,7 @@ impl Engine {
                 after,
                 limit,
             } => self.status_page(section, after.as_deref(), limit)?,
+            Request::WhyPage { id, after, limit } => self.why_page(id, after.as_deref(), limit)?,
             Request::Doctor {} => Response::Doctor(self.doctor_facts()),
             Request::DashboardToken { rotate } => {
                 let token = read_or_mint_token(

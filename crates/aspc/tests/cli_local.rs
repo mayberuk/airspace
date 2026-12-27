@@ -727,8 +727,22 @@ fn repro_of_a_shard_the_gate_never_had_exits_64() {
 #[test]
 fn run_without_a_daemon_executes_directly_with_the_commands_status() {
     let env = Env::new("");
-    let output = env.aspc(&["run", "--", "sh", "-c", "printf direct; exit 7"]);
+    let report = env.path("direct.json");
+    let output = env.aspc(&[
+        "run",
+        "--report",
+        report.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        "printf direct; exit 7",
+    ]);
     assert_eq!(output.status.code(), Some(7));
+    let id = env.report("direct.json")["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        stderr(&output).lines().last(),
+        Some(format!("aspc: {id} exited 7").as_str())
+    );
     assert_eq!(stdout(&output), "direct");
     assert_eq!(
         error_codes(&output),

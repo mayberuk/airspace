@@ -65,6 +65,12 @@ const REQUESTS: &[RequestCase] = request_cases![
     (Queue, r#"{"type":"queue"}"#, false, true),
     (Why, r#"{"type":"why","id":"r-1"}"#, false, true),
     (
+        WhyPage,
+        r#"{"type":"why_page","id":"r-1","after":"20","limit":20}"#,
+        false,
+        true,
+    ),
+    (
         StatusPage,
         r#"{"type":"status_page","section":"queued","after":"j-1","limit":20}"#,
         false,
@@ -425,6 +431,8 @@ fn responses_and_events_round_trip_and_ignore_extensions() {
                 "exit_code":null,"signal":9,"log":"/logs/2","run_dir":"/runs/g-1",
                 "started_at":null,"ended_at":null}],"more_shards":3}}),
         json!({"type":"status_page","section":"gates","rows":[{"id":"g-1"}],"next":"g-1"}),
+        json!({"type":"why_page","id":"g-1","waits":[wait],"next":"1"}),
+        json!({"type":"why_page","id":"g-1","waits":[],"next":null}),
         json!({"type":"doctor","checks":[{"name":"psi","ok":false,"detail":"missing"}]}),
         json!({"type":"serial","repo":"/abs","entries":[serial_entry],"proposals":[proposal]}),
         json!({"type":"token","token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}),
@@ -464,6 +472,7 @@ fn assert_response_variant_and_extensions(document: &Value) {
         Message::Response(Response::Why { finish: None, .. }) => ("why", &["", "/waits/0"]),
         Message::Response(Response::Why { .. }) => ("why", &["", "/finish", "/finish/shards/0"]),
         Message::Response(Response::StatusPage { .. }) => ("status_page", &[""]),
+        Message::Response(Response::WhyPage { .. }) => ("why_page", &[""]),
         Message::Response(Response::Doctor(_)) => ("doctor", &["", "/checks/0"]),
         Message::Response(Response::Serial(_)) => ("serial", &["", "/entries/0", "/proposals/0"]),
         Message::Response(Response::Token { .. }) => ("token", &[""]),
@@ -950,14 +959,14 @@ fn exit_codes_match_the_contract() {
         ("not_found", 127),
         ("cancelled", 130),
         ("bad_request", 64),
-        ("forbidden", 70),
-        ("token_required", 70),
+        ("forbidden", 77),
+        ("token_required", 77),
         ("unknown_error", 70),
     ] {
         let exit = airspace_proto::for_error_code(slug);
         let expected_slug = match slug {
             "bad_request" => "usage",
-            "forbidden" | "token_required" | "unknown_error" => "internal",
+            "unknown_error" => "internal",
             _ => slug,
         };
         assert_eq!(exit.code(), code, "{slug}");
@@ -1063,6 +1072,7 @@ const STORED_FIELDS: &[(&str, &[&str])] = &[
     ("log", &["id", "step", "shard", "offset", "max_bytes"]),
     ("history", &["days"]),
     ("status_page", &["section", "after", "limit"]),
+    ("why_page", &["id", "after", "limit"]),
     (
         "maintenance",
         &["action", "level", "owner", "reason", "for_ms"],
@@ -1303,6 +1313,7 @@ fn hello_carries_the_daemons_facts_only_when_it_has_some() {
         options: vec!["follow".into()],
         status_pages: true,
         maintenance: true,
+        why_pages: true,
     };
     let commit_only = ServerFacts {
         commit: Some("abc".into()),
@@ -1312,7 +1323,7 @@ fn hello_carries_the_daemons_facts_only_when_it_has_some() {
         (
             every,
             json!({"commit":"abc","state_dir":"/state","options":["follow"],
-                "status_pages":true,"maintenance":true}),
+                "status_pages":true,"maintenance":true,"why_pages":true}),
         ),
         (commit_only, json!({"commit":"abc"})),
     ] {
@@ -1445,4 +1456,13 @@ fn replies_about_output_do_not_end_a_follow() {
     };
     assert!(!output.ends_follow());
     assert!(!Response::OutputLost { id, job }.ends_follow());
+}
+
+#[test]
+fn why_page_takes_a_limit_of_1_to_200() {
+    for (limit, taken) in [(0, false), (1, true), (200, true), (201, false)] {
+        let line = format!("{{\"type\":\"why_page\",\"id\":\"r-1\",\"limit\":{limit}}}");
+        let decoded = decode(&serde_json::from_str(&line).unwrap());
+        assert_eq!(decoded.is_ok(), taken, "{limit}: {decoded:?}");
+    }
 }

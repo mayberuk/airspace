@@ -5,7 +5,7 @@ Every key is optional. A missing file means every default below. `aspc config se
 key and keeps the file's comments.
 
 A key the running version does not know makes it refuse the file. Before rolling back to an older
-version, remove every key that version does not have. airspace adds no key to the file by itself.
+version, remove every key that version does not have, and a table that is then empty. airspace adds no key to the file by itself.
 
 A size is a byte count (`1048576`), or a number with a unit: `K`, `M`, `G`, `T`, `KiB`, `MiB`, `GiB`
 or `TiB`, all powers of 1024. A decimal fraction such as `1.5GiB` needs a unit. `KB`, `MB`, `GB` and
@@ -174,7 +174,7 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `stop_some`: memory "some" pressure above this, held for `stop_windows`, stops a job.
 - `stop_windows`: consecutive windows of high pressure needed before a stop.
 - `resume_some`: a window counts as calm only with memory "some" pressure below this.
-- `resume_full`: and with memory "full" pressure below this. A missing or unreadable reading restarts the count of calm windows.
+- `resume_full`: and with memory "full" pressure below this. A missing or unreadable reading restarts the count of calm windows. Remove it before rolling back to a version without it.
 - `resume_windows`: consecutive calm windows needed before starts resume.
 
 ### `[queue]`
@@ -201,7 +201,7 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `token_file`: where the dashboard write token is stored. Defaults to the state directory. Rotating the token revokes browser sessions.
 - `session_absolute_timeout`: maximum browser session lifetime after sign-in. Defaults to `12h`.
 - `session_idle_timeout`: maximum time between authenticated browser requests. Defaults to `1h`. An open event stream or download does not extend the idle timeout.
-- `hosts`: extra `name` or `name:port` values the dashboard accepts as `Host` and `Origin`. An entry may not be empty.
+- `hosts`: extra `name` or `name:port` values the dashboard accepts as `Host` and `Origin`. An entry may not be empty. Remove it before rolling back to a version without it.
 
 The dashboard keeps up to 64 sessions in memory and evicts the oldest on sign-in when full. A same-origin `POST /logout` revokes the session in its cookie.
 
@@ -243,11 +243,11 @@ socket = "$XDG_RUNTIME_DIR/other-scheduler/daemon.sock"
 ### `[route]`
 - `enabled`: whether the Claude Code hook rewrites heavy commands through `aspc run`.
 - `heavy`: an empty list uses the built-in heavy-command list; a non-empty list replaces it.
-- `extra`: commands to add to the routed list. An entry may not be empty.
-- `skip`: commands to take out of the routed list. An entry may not be empty.
+- `extra`: commands to add to the routed list, each a program and optionally its first arguments, such as `task e2e`. An entry may not be empty. Remove it before rolling back to a version without it.
+- `skip`: commands to take out of the routed list, written the same way; it wins over `heavy` and `extra`. An entry may not be empty. Remove it before rolling back to a version without it.
 
 ### `[client]`
-- `pass_env`: names of the caller's variables passed to jobs, besides `HOME` and `PATH`. A name may not be empty, contain `=`, or start with `AIRSPACE_`.
+- `pass_env`: names of the caller's variables passed to jobs, besides `HOME` and `PATH`. A name may not be empty, contain `=`, or start with `AIRSPACE_`. Remove it before rolling back to a version without it.
 
 ### `[logs]`
-- `max_bytes`: largest stored log for one job; `"off"` removes the cap. `0` is refused.
+- `max_bytes`: largest stored log for one job; `"off"` removes the cap. `0` is refused. Remove it before rolling back to a version without it.

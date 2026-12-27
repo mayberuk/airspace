@@ -212,6 +212,14 @@ pub enum Request {
         after: Option<String>,
         limit: u32,
     },
+    /// The wait records of one request that follow `after`, for a history too long for one
+    /// reply.
+    WhyPage {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+        limit: u32,
+    },
     /// Stops new work for an upgrade. Only a local caller may send it.
     Maintenance {
         action: MaintenanceAction,
@@ -319,6 +327,8 @@ pub struct ServerFacts {
     pub status_pages: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub maintenance: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub why_pages: bool,
 }
 
 impl ServerFacts {
@@ -401,6 +411,9 @@ impl Request {
             }
             Self::StatusPage { limit, .. } if !(1..=MAX_STATUS_PAGE).contains(limit) => {
                 Err("status_page takes a limit of 1 to 200")
+            }
+            Self::WhyPage { limit, .. } if !(1..=MAX_STATUS_PAGE).contains(limit) => {
+                Err("why_page takes a limit of 1 to 200")
             }
             Self::Maintenance {
                 action: MaintenanceAction::Block | MaintenanceAction::Open,
@@ -507,7 +520,8 @@ pub fn remote_allowed(message: &Message) -> bool {
         | Request::GateDetail { .. }
         | Request::Log { .. }
         | Request::History { .. }
-        | Request::StatusPage { .. } => true,
+        | Request::StatusPage { .. }
+        | Request::WhyPage { .. } => true,
     }
 }
 
@@ -549,6 +563,15 @@ pub enum Response {
         section: StatusSection,
         rows: Vec<serde_json::Value>,
         /// The `after` of the next page; none on the last.
+        next: Option<String>,
+    },
+    WhyPage {
+        id: String,
+        waits: Vec<WaitRecord>,
+        /// On the first page of a finished run or gate only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish: Option<Box<Finish>>,
+        /// Pass as `after` for the records that follow; none on the last page.
         next: Option<String>,
     },
     Doctor(DoctorDoc),

@@ -36,6 +36,7 @@ pub enum Command {
     Attach(AttachArgs),
     /// Cancel a request; running jobs are stopped.
     Cancel {
+        /// The id of the request to cancel
         id: String,
         #[arg(long, value_name = "TEXT", help = REASON_HELP)]
         reason: Option<String>,
@@ -55,7 +56,10 @@ pub enum Command {
     /// The ordered queue.
     Queue,
     /// Every wait record of a request.
-    Why { id: String },
+    Why {
+        /// The id of the request
+        id: String,
+    },
     /// Validate airspace.toml and airspace.serial.toml and print the resolved plan.
     Check(RepoArg),
     /// Flag unsafe test patterns.
@@ -73,7 +77,9 @@ pub enum Command {
     Release(ReleaseCommand),
     /// Update the thread limit for a gate.
     Limit {
+        /// The id of the gate
         id: String,
+        /// The most threads the gate may use, or none to lift the limit
         #[arg(long, value_name = "N|none")]
         threads: String,
         #[arg(long, value_name = "TEXT", help = REASON_HELP)]
@@ -90,13 +96,16 @@ pub enum Command {
     State(StateCommand),
     /// Show a live board of host use and work.
     Top {
+        /// How often to redraw
         #[arg(long, value_name = "DUR", default_value = "1s")]
         interval: String,
+        /// Print one frame and exit
         #[arg(long)]
         once: bool,
     },
     /// Summarise recent scheduler history.
     Report {
+        /// How many days of history to summarise
         #[arg(long, default_value_t = 7)]
         days: u32,
     },
@@ -181,20 +190,25 @@ pub struct RunArgs {
     /// Without it, the machine config's `unstated_ceiling` is the limit.
     #[arg(long, value_name = "SIZE")]
     pub mem: Option<String>,
+    /// Name the job in status and history
     #[arg(long, value_name = "TEXT")]
     pub label: Option<String>,
     /// Exit 75 with the id on stdout when the job cannot start at once.
     #[arg(long)]
     pub fail_fast: bool,
+    /// Use this id for the request instead of a generated one
     #[arg(long, value_name = "ID")]
     pub id: Option<String>,
+    /// Keep this job from being stopped for host memory pressure
     #[arg(long)]
     pub no_preempt: bool,
     /// Exit 69 instead of running CMD directly when no daemon answers.
     #[arg(long)]
     pub no_fallback: bool,
+    /// Write the result as JSON to FILE when the run ends
     #[arg(long, value_name = "FILE")]
     pub report: Option<PathBuf>,
+    /// The command to run and its arguments
     #[arg(last = true, required = true, value_name = "CMD")]
     pub command: Vec<String>,
 }
@@ -220,29 +234,42 @@ pub struct GateArgs {
     pub rejoin: RejoinArgs,
     #[command(flatten)]
     pub submission: SubmissionArgs,
+    /// The gate to run, as airspace.toml declares it
     pub name: Option<String>,
+    /// The repository to run in (default: the one holding the working directory)
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
+    /// Run only this step and what it needs; repeatable
     #[arg(long = "step", value_name = "ID")]
     pub steps: Vec<String>,
+    /// Also check the test files changed since REV
     #[arg(long, value_name = "REV")]
     pub base: Option<String>,
+    /// Set a variable for the steps; repeatable
     #[arg(long = "env", value_name = "K=V")]
     pub env: Vec<String>,
+    /// Read variables for the steps from FILE
     #[arg(long, value_name = "FILE")]
     pub env_file: Option<PathBuf>,
+    /// Exit 75 with the id on stdout when the gate cannot start at once
     #[arg(long)]
     pub fail_fast: bool,
+    /// Cancel the gate if it has not finished within DUR
     #[arg(long, value_name = "DUR")]
     pub deadline: Option<String>,
+    /// What to do with a unit that fails among parallel shards and passes alone
     #[arg(long, value_enum)]
     pub guard: Option<GuardArg>,
+    /// Which step logs to print when the gate ends
     #[arg(long, value_enum, default_value_t = PrintLogs::Failed)]
     pub print_logs: PrintLogs,
+    /// Name the gate in status and history
     #[arg(long, value_name = "TEXT")]
     pub label: Option<String>,
+    /// Name the program that submits the gate
     #[arg(long, value_name = "NAME")]
     pub client: Option<String>,
+    /// Write the result as JSON to FILE when the gate ends
     #[arg(long, value_name = "FILE")]
     pub report: Option<PathBuf>,
     /// Fallback single step when the repository does not declare the gate.
@@ -254,28 +281,35 @@ pub struct GateArgs {
 pub struct AttachArgs {
     #[command(flatten)]
     pub rejoin: RejoinArgs,
+    /// The id of the request to attach to
     #[arg(
         required_unless_present = "submission_token",
         conflicts_with = "submission_token"
     )]
     pub id: Option<String>,
+    /// Attach to the request submitted with this token instead of by id
     #[arg(long, value_name = "TOKEN")]
     pub submission_token: Option<String>,
+    /// Write the result as JSON to FILE when the request ends
     #[arg(long, value_name = "FILE")]
     pub report: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
 pub struct RepoArg {
+    /// The repository (default: the one holding the working directory)
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
 pub struct LintArgs {
+    /// The test files to check
     pub paths: Vec<PathBuf>,
+    /// The repository to check (default: the one holding the working directory)
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
+    /// Check the test files changed since REV
     #[arg(long, value_name = "REV")]
     pub base: Option<String>,
 }
@@ -285,22 +319,29 @@ pub enum SerialCommand {
     /// Entries and pending proposals.
     List(RepoArg),
     Add {
+        /// The step the unit belongs to
         #[arg(long)]
         step: String,
+        /// The unit to run alone
         #[arg(long)]
         unit: String,
+        /// Why the unit has to run alone
         #[arg(long)]
         reason: String,
+        /// What showed it, such as a run id
         #[arg(long)]
         evidence: Option<String>,
+        /// A remark kept with the entry
         #[arg(long)]
         note: Option<String>,
         #[command(flatten)]
         repo: RepoArg,
     },
     Remove {
+        /// The step the entry names
         #[arg(long)]
         step: String,
+        /// The unit the entry names
         #[arg(long)]
         unit: String,
         #[command(flatten)]
@@ -308,8 +349,10 @@ pub enum SerialCommand {
     },
     /// Drop a pending proposal.
     Dismiss {
+        /// The step the proposal names
         #[arg(long)]
         step: String,
+        /// The unit the proposal names
         #[arg(long)]
         unit: String,
         #[command(flatten)]
@@ -319,12 +362,16 @@ pub enum SerialCommand {
     Prove {
         #[command(flatten)]
         submission: SubmissionArgs,
+        /// The step the unit belongs to
         #[arg(long)]
         step: String,
+        /// The unit to prove
         #[arg(long)]
         unit: String,
+        /// How many runs have to pass (default: set in the machine config)
         #[arg(long)]
         runs: Option<u32>,
+        /// The seed of the first run, to replay an earlier one
         #[arg(long)]
         seed: Option<u64>,
         #[command(flatten)]
@@ -343,13 +390,17 @@ pub enum ProfileCommand {
     List,
     /// One profile; the active one by default.
     Show {
+        /// The profile to show
         name: Option<String>,
     },
     /// Switch profile, optionally until a time.
     Use {
+        /// The profile to switch to
         name: String,
+        /// Switch back after DUR
         #[arg(long = "for", value_name = "DUR", conflicts_with = "until")]
         for_: Option<String>,
+        /// Switch back at TIME
         #[arg(long, value_name = "TIME")]
         until: Option<String>,
         #[arg(long, value_name = "TEXT", help = REASON_HELP)]
@@ -360,18 +411,23 @@ pub enum ProfileCommand {
 #[derive(Debug, Subcommand)]
 pub enum HoldCommand {
     Starts {
+        /// Hold for DUR
         #[arg(long = "for", value_name = "DUR", conflicts_with = "until")]
         for_: Option<String>,
+        /// Hold until TIME
         #[arg(long, value_name = "TIME")]
         until: Option<String>,
         #[arg(long, value_name = "TEXT", help = REASON_HELP)]
         reason: Option<String>,
     },
     Threads {
+        /// How many threads to keep out of use
         #[arg(value_parser = clap::value_parser!(u32).range(1..))]
         threads: u32,
+        /// What the threads are held for; release them by this name
         #[arg(long, value_name = "NAME")]
         purpose: String,
+        /// Hold for DUR
         #[arg(
             long = "for",
             value_name = "DUR",
@@ -379,6 +435,7 @@ pub enum HoldCommand {
             required_unless_present = "until"
         )]
         for_: Option<String>,
+        /// Hold until TIME
         #[arg(long, value_name = "TIME")]
         until: Option<String>,
         #[arg(long, value_name = "TEXT", help = REASON_HELP)]
@@ -393,6 +450,7 @@ pub enum ReleaseCommand {
         reason: Option<String>,
     },
     Threads {
+        /// The name the threads were held under
         purpose: String,
         #[arg(long, value_name = "TEXT", help = REASON_HELP)]
         reason: Option<String>,
@@ -410,7 +468,9 @@ pub enum Section {
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
     Set {
+        /// The dotted name of the setting
         key: String,
+        /// The new value
         #[arg(allow_hyphen_values = true)]
         value: String,
     },
@@ -419,6 +479,7 @@ pub enum ConfigCommand {
 #[derive(Debug, Subcommand)]
 pub enum DashboardCommand {
     Token {
+        /// Replace the token with a new one
         #[arg(long)]
         rotate: bool,
     },
@@ -430,13 +491,18 @@ pub struct ReproArgs {
     pub rejoin: RejoinArgs,
     #[command(flatten)]
     pub submission: SubmissionArgs,
+    /// The id of the gate to take the shard from
     pub id: String,
+    /// The shard number
     #[arg(long)]
     pub shard: u32,
+    /// The step the shard belongs to
     #[arg(long)]
     pub step: Option<String>,
+    /// Write the result as JSON to FILE when the repro ends
     #[arg(long, value_name = "FILE")]
     pub report: Option<PathBuf>,
+    /// Which step logs to print when the run ends
     #[arg(long, value_enum, default_value_t = PrintLogs::Failed)]
     pub print_logs: PrintLogs,
 }

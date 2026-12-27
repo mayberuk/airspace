@@ -20,7 +20,7 @@ mod top;
 #[cfg(target_os = "linux")]
 mod upgrade;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -39,8 +39,9 @@ use airspace_model::{
     IdSource as _, RequestKind, ThreadRange, WallIds, parse_duration, parse_size,
 };
 use airspace_proto::{
-    ExitCode, GateResult, Guard, Message, Outcome, PARENT_JOB_OP, PROTOCOL, Request,
-    RequestOptions, Response, RunResult, SerialProposal, Severity, Threads, TruncatedGateResult,
+    ExitCode, GateResult, Guard, LedgerRecordRef, Message, Outcome, PARENT_JOB_OP, PROTOCOL,
+    Request, RequestOptions, Response, RunResult, SerialProposal, Severity, Threads,
+    TruncatedGateResult,
 };
 use airspace_store::{DaemonOwner, StoreError, read_owner};
 use airspace_term::progress::render_guard_skip;
@@ -95,6 +96,44 @@ pub struct Ctx {
     pub rejoin_for: Option<Duration>,
     /// Set once the caller has been told that an upgrade holds the submission up.
     told_of_upgrade: Cell<bool>,
+    closing: RefCell<Closing>,
+}
+
+#[derive(Default)]
+struct Closing {
+    /// Unset until a request is known: there is nothing to name before.
+    id: Option<String>,
+    /// The job's status alone does not show that airspace stopped it for resources.
+    stopped_for_resources: bool,
+    gate: Option<GateClosing>,
+}
+
+impl Closing {
+    fn of(result: &RunResult) -> Self {
+        Self {
+            id: Some(result.id.clone()),
+            stopped_for_resources: result.outcome == Outcome::ResourceInterrupted
+                || (result.outcome == Outcome::Error && result.exit_code == 71),
+            gate: None,
+        }
+    }
+}
+
+enum GateClosing {
+    Full(String),
+    Abbreviated(LedgerRecordRef),
+}
+
+impl GateClosing {
+    fn say(&self, status: i32) {
+        match self {
+            Self::Full(line) => eprintln!("{line} · exit {status}"),
+            Self::Abbreviated(record) => eprintln!(
+                "aspc: gate {} result abbreviated, exit {status}. See request_finished in {}",
+                record.id, record.path,
+            ),
+        }
+    }
 }
 
 fn boot_id() -> Option<String> {
@@ -360,6 +399,7 @@ fn main() {
     let ctx = Ctx {
         rejoin_for,
         told_of_upgrade: Cell::new(false),
+        closing: RefCell::default(),
         json: cli.json,
         no_local: cli.no_local || submission.is_some_and(Option::is_some),
         socket: client::socket_path(cli.socket.as_deref(), env_var),
@@ -376,42 +416,94 @@ fn main() {
             fail(&Failure::new(ExitCode::Internal, detail))
         });
     }
+    let closes = matches!(cli.command, Verb::Run(_) | Verb::Attach(_));
     let result = dispatch(&ctx, cli.command);
+    conclude(&ctx, result, closes, submitting);
+}
+
+fn conclude(ctx: &Ctx, result: Done, closes: bool, submitting: bool) -> ! {
+    let end = |code: ExitCode, why: Option<ExitCode>| -> ! {
+        let status = code.code();
+        let closing = ctx.closing.borrow();
+        if let Some(gate) = &closing.gate {
+            gate.say(status);
+        }
+        if closes {
+            say_closing(&closing, status, why);
+        }
+        leave(code);
+    };
     if let Some(signal) = interrupt::pending() {
         let code = ExitCode::Command(128 + signal.as_raw());
         match &result {
             Ok(ExitCode::Cancelled) => {
                 eprintln!("ERROR_CODE=cancelled");
-                exit(code);
+                end(code, Some(ExitCode::Cancelled));
             }
             Err(failure) if failure.code == ExitCode::Cancelled => {
                 if submitting {
                     eprintln!("ERROR_CODE=not_submitted");
                 }
-                exit(code);
+                end(code, None);
             }
             _ => {}
         }
     }
-    match result {
-        Ok(code) => exit(code),
-        Err(failure) => fail(&failure),
-    }
+    let code = match result {
+        Ok(code) => {
+            say_error_code(code);
+            code
+        }
+        Err(failure) => {
+            say_failure(&failure);
+            failure.code
+        }
+    };
+    end(code, Some(code));
 }
 
-fn exit(code: ExitCode) -> ! {
+/// The last line of `run` and `attach`, so that the tail of a log says how it ended. A reason is
+/// given when the status is airspace's verdict rather than the job's own.
+fn say_closing(closing: &Closing, status: i32, why: Option<ExitCode>) {
+    let Some(id) = &closing.id else {
+        return;
+    };
+    let why = if closing.stopped_for_resources {
+        ExitCode::ResourceInterrupted.slug()
+    } else {
+        why.filter(|code| *code != ExitCode::GateFailed)
+            .and_then(ExitCode::slug)
+    };
+    let why = why.map_or_else(String::new, |why| format!(" ({why})"));
+    eprintln!("aspc: {id} exited {status}{why}");
+}
+
+fn say_error_code(code: ExitCode) {
     if let Some(slug) = code.slug() {
         eprintln!("ERROR_CODE={slug}");
     }
+}
+
+fn say_failure(failure: &Failure) {
+    if !failure.message.is_empty() {
+        eprintln!("aspc: {}", failure.message);
+    }
+    say_error_code(failure.code);
+}
+
+fn exit(code: ExitCode) -> ! {
+    say_error_code(code);
+    leave(code)
+}
+
+fn leave(code: ExitCode) -> ! {
     let _ = io::stdout().flush();
     std::process::exit(code.code());
 }
 
 fn fail(failure: &Failure) -> ! {
-    if !failure.message.is_empty() {
-        eprintln!("aspc: {}", failure.message);
-    }
-    exit(failure.code);
+    say_failure(failure);
+    leave(failure.code)
 }
 
 fn dispatch(ctx: &Ctx, command: Verb) -> Done {
@@ -423,7 +515,7 @@ fn dispatch(ctx: &Ctx, command: Verb) -> Done {
         Verb::Status { line: true, .. } => render::status_line(ctx),
         Verb::Status { full, section, .. } => render::status(ctx, full, section),
         Verb::Queue => render::queue(ctx),
-        Verb::Why { id } => render::why(ctx, id),
+        Verb::Why { id } => render::why(ctx, &id),
         Verb::Check(args) => render::check(ctx, args.repo.as_deref()),
         Verb::Lint(args) => lint_cmd::lint(ctx, &args),
         Verb::Serial(command) => serial_cmd::serial(ctx, command),
@@ -909,7 +1001,7 @@ fn follow(
                 {
                     announce_seeds(stream, &accepted, runs, seed);
                 }
-                id = Some(accepted);
+                id = Some(ctx.closing.borrow_mut().id.insert(accepted).clone());
             }
             Response::Error { code, message } => {
                 let failure = unconfirmed(client::error_failure(&code, &message));
@@ -950,6 +1042,7 @@ fn follow(
                     peak_bytes,
                 };
                 stream.drain_output(None);
+                *ctx.closing.borrow_mut() = Closing::of(&result);
                 return finish_run(&result, options.report.as_deref());
             }
             event => {
@@ -1005,6 +1098,7 @@ fn finish_run(result: &RunResult, report: Option<&Path>) -> Done {
 pub fn run_exit(outcome: Outcome, exit_code: i32) -> ExitCode {
     match outcome {
         Outcome::Passed => ExitCode::Success,
+        Outcome::Failed => ExitCode::Command(exit_code),
         Outcome::Queued => ExitCode::Queued,
         Outcome::Preempted => ExitCode::Preempted,
         Outcome::Cancelled => ExitCode::Cancelled,
@@ -1085,14 +1179,18 @@ fn finish_gate(
         );
     }
     print_logs(&result, options.print_logs);
-    if let Some(line) = render_progress(
+    let code = gate_exit(&result, options.prove.is_some());
+    let line = render_progress(
         &Response::GateFinished {
             id: result.id.clone(),
             result: Box::new(result.clone()),
         },
         ctx.err_level,
-    ) {
-        eprintln!("{line}");
+    );
+    {
+        let mut closing = ctx.closing.borrow_mut();
+        closing.id = Some(result.id.clone());
+        closing.gate = line.map(GateClosing::Full);
     }
     if ctx.json {
         print_following(&json_line(&result)?);
@@ -1100,7 +1198,6 @@ fn finish_gate(
     if let Some(path) = &options.report {
         write_report(path, &result)?;
     }
-    let code = gate_exit(&result, options.prove.is_some());
     if code == ExitCode::Queued && !ctx.json {
         print_following(&result.id);
     }
@@ -1108,17 +1205,18 @@ fn finish_gate(
 }
 
 fn finish_gate_summary(ctx: &Ctx, result: &TruncatedGateResult, options: &Follow) -> Done {
-    eprintln!(
-        "aspc: gate {} result abbreviated. See request_finished in {}",
-        result.ledger_record.id, result.ledger_record.path,
-    );
+    {
+        let mut closing = ctx.closing.borrow_mut();
+        closing.id = Some(result.summary.id.clone());
+        closing.gate = Some(GateClosing::Abbreviated(result.ledger_record.clone()));
+    }
+    let code = gate_exit(&result.summary, options.prove.is_some());
     if ctx.json {
         print_following(&json_line(result)?);
     }
     if let Some(path) = &options.report {
         write_report(path, result)?;
     }
-    let code = gate_exit(&result.summary, options.prove.is_some());
     if code == ExitCode::Queued && !ctx.json {
         print_following(&result.summary.id);
     }
@@ -1493,7 +1591,7 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
         if mem_bytes.is_some() {
             eprintln!("aspc: nested in an airspace job, so --mem sets no limit of its own");
         }
-        return run_direct(ctx, &args.command, args.report.as_deref());
+        return run_direct(ctx, &args.command, args.report.as_deref(), direct_id());
     }
     let conn = match ctx.connect_or_wait("submit", args.fail_fast)? {
         Connect::Ready(conn) => conn,
@@ -1518,7 +1616,9 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
                 ctx.socket.display(),
                 how_to_start(&ctx.paths.state_dir)
             );
-            return run_direct(ctx, &args.command, args.report.as_deref());
+            let id = direct_id();
+            ctx.closing.borrow_mut().id = Some(id.clone());
+            return run_direct(ctx, &args.command, args.report.as_deref(), id);
         }
     };
     let cwd = ctx
@@ -1884,7 +1984,11 @@ fn caller_options(ctx: &Ctx, supports: impl Fn(&str) -> bool, request: &Request)
     options
 }
 
-fn run_direct(ctx: &Ctx, command: &[String], report: Option<&Path>) -> Done {
+fn direct_id() -> String {
+    WallIds.request_id(RequestKind::Run).to_string()
+}
+
+fn run_direct(ctx: &Ctx, command: &[String], report: Option<&Path>, id: String) -> Done {
     // A broken machine config must not stop a command that runs without the daemon.
     let grace = ctx
         .config()
@@ -1909,7 +2013,7 @@ fn run_direct(ctx: &Ctx, command: &[String], report: Option<&Path>) -> Done {
     let result = RunResult {
         reason: None,
         proto: PROTOCOL,
-        id: WallIds.request_id(RequestKind::Run).to_string(),
+        id,
         outcome: if interrupted.is_some() {
             Outcome::Cancelled
         } else if exit_code == 0 {
@@ -1944,6 +2048,7 @@ fn spawn_failure(program: &str, error: &io::Error) -> Failure {
 }
 
 fn attach(ctx: &Ctx, args: cli::AttachArgs) -> Done {
+    ctx.closing.borrow_mut().id.clone_from(&args.id);
     let absent = || ctx.unreachable("attach needs a running daemon");
     let conn = match ctx.connect_or_wait("attach", false) {
         Ok(Connect::Ready(conn)) => conn,

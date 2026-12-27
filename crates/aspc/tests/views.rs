@@ -614,7 +614,7 @@ fn report_uses_the_requested_window_and_all_history_sections_without_a_daemon() 
             "held windows  1\n  build  2 thr  {} → {}\n",
             "waiting per day (UTC)\n  {}  5s · hold 5s\n",
             "slowest units\n  project  test  alpha  1s median · 1 runs\n",
-            "memory model  enforce · 1/7 days recorded · 1 paused · 1 waited · 1 stopped\n",
+            "memory model  enforce · 1 day recorded (7 needed) · 1 paused · 1 waited · 1 stopped\n",
             "  {}  j-7  project  test  2.0G\n",
             "  would have stopped 1 job (shadow)\n"
         ),
@@ -1128,5 +1128,52 @@ fn doctor_notes_queued_work_that_will_not_survive_a_restart_without_failing() {
             .filter(|line| line.starts_with("queued work"))
             .collect();
         assert_eq!(notes, note, "{text}");
+    }
+}
+
+#[test]
+fn why_joins_the_pages_of_a_daemon_that_has_them_and_prints_what_one_reply_would() {
+    let record = |at: u32| {
+        json!({"ts":"2026-12-11T10:00:00Z","event":"wait","id":"r-1","job":"j-1","kind":"run",
+            "repo":null,"gate":null,"step":null,"shard":null,"reason":"cpu",
+            "detail":format!("record {at}"),"position":1,"queue_depth":1,"busy_threads":0.0,
+            "threads":8,"mem_available":0,"mode":"default","waited_ms":null})
+    };
+    let finish = json!({"outcome":"passed","cause":"passed","exit_code":0,"signal":null,
+        "log":null,"run_dir":"/runs/r-1","run_dir_gone":false,"started_at":null,"ended_at":null,
+        "shards":[],"more_shards":0});
+    for args in [&["why", "r-1"][..], &["--json", "why", "r-1"]] {
+        let whole = scripted(args, |mut peer| {
+            peer.hello(None);
+            peer.expect(&json!({"type":"why","id":"r-1"}));
+            peer.send(
+                json!({"type":"why","id":"r-1","waits":[record(1), record(2)],
+                "finish":finish}),
+            );
+        });
+        assert_eq!(whole.status.code(), Some(0), "{whole:?}");
+
+        let fixture = Fixture::new();
+        let listener = fixture.listen();
+        let paged = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut peer = Peer::accept(&listener);
+                peer.hello(Some(json!({"why_pages":true})));
+                peer.expect(&json!({"type":"why_page","id":"r-1","limit":200}));
+                peer.send(json!({"type":"why_page","id":"r-1","waits":[record(1)],
+                    "finish":finish,"next":"1"}));
+                let mut peer = Peer::accept(&listener);
+                peer.hello(Some(json!({"why_pages":true})));
+                peer.expect(&json!({"type":"why_page","id":"r-1","after":"1","limit":200}));
+                peer.send(json!({"type":"why_page","id":"r-1","waits":[record(2)],"next":null}));
+            });
+            fixture.output(args)
+        });
+        assert_eq!(paged.status.code(), Some(0), "{paged:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&paged.stdout),
+            String::from_utf8_lossy(&whole.stdout)
+        );
+        assert!(String::from_utf8_lossy(&paged.stdout).contains("record 2"));
     }
 }

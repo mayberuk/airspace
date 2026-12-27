@@ -1019,3 +1019,77 @@ fn a_cancel_inside_the_calling_process_names_that_process() {
         format!("cancelled by aspc (pid {pid})")
     );
 }
+
+type Page = (Vec<WaitRecord>, Option<Finish>, Option<String>);
+
+fn why_page(engine: &mut Engine, id: &str, after: Option<&str>, limit: u32) -> Option<Page> {
+    let request = Request::WhyPage {
+        id: id.into(),
+        after: after.map(Into::into),
+        limit,
+    };
+    let Message::Response(Response::WhyPage {
+        waits,
+        finish,
+        next,
+        ..
+    }) = engine
+        .control(Message::Request(request), CallerKind::Local)
+        .ok()?
+    else {
+        return None;
+    };
+    Some((waits, finish.map(|finish| *finish), next))
+}
+
+#[test]
+fn why_pages_follow_one_another_and_carry_the_finish_once() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let hold = Request::HoldStarts {
+        for_ms: Some(60_000),
+        until: None,
+    };
+    engine
+        .control(Message::Request(hold), CallerKind::Local)
+        .unwrap();
+    let (id, _) = sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    engine
+        .control(
+            Message::Request(Request::ReleaseStarts {}),
+            CallerKind::Local,
+        )
+        .unwrap();
+    sim.tick(&mut engine, 1);
+    end(&sim, sim.spawner.running()[0], Some(0), None);
+    sim.tick(&mut engine, 1);
+
+    let (all, finish) = why(&mut engine, &id);
+    assert!(all.len() >= 2, "{all:?}");
+    let finish = finish.expect("a finished request");
+
+    let mut seen = Vec::new();
+    let mut finishes = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..all.len() {
+        let (waits, finish, next) =
+            why_page(&mut engine, &id.to_string(), after.as_deref(), 1).expect("a page");
+        assert_eq!(waits.len(), 1);
+        seen.extend(waits);
+        finishes.push(finish);
+        after = next;
+    }
+    assert_eq!(after, None);
+    assert_eq!(seen, all);
+    let mut expected = vec![None; all.len()];
+    expected[0] = Some(finish.clone());
+    assert_eq!(finishes, expected);
+
+    let whole = why_page(&mut engine, &id.to_string(), None, 200).expect("a page");
+    assert_eq!(whole, (all.clone(), Some(finish), None));
+    let past = why_page(&mut engine, &id.to_string(), Some("999"), 1).expect("a page");
+    assert_eq!(past, (Vec::new(), None, None));
+    assert!(why_page(&mut engine, &id.to_string(), Some("x"), 1).is_none());
+    assert!(why_page(&mut engine, "r-unknown", None, 1).is_none());
+}

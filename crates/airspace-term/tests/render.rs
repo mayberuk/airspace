@@ -809,7 +809,7 @@ fn report_lists_measured_totals_and_pads_hours_across_days() {
       2026-12-10  3.1s · cpu 1.9s · hold 1.2s
     slowest units
       project  unit  ./pkg  41s median · 2 runs
-    memory model  shadow · 2/7 days recorded · 1 paused · 3 waited · 1 stopped
+    memory model  shadow · 2 days recorded (7 needed) · 1 paused · 3 waited · 1 stopped
       11:00  r-abc  2.0G
     ");
     let ansi = render_report(&doc, Level::Ansi256);
@@ -940,4 +940,23 @@ fn queue_keeps_reason_and_unknown_shard_total_after_running_rows_disappear() {
         board.lines().nth(7),
         Some("  … g-a210  webapp      check                     wait mysql: pool setup")
     );
+}
+
+#[test]
+fn a_hold_on_all_starts_reads_as_paused_without_a_thread_count() {
+    let mut history = report_doc();
+    history.held_windows = vec![HeldWindow {
+        purpose: "starts".into(),
+        threads: 0,
+        from: "10:00".into(),
+        to: Some("11:00".into()),
+    }];
+    history.memory.days_recorded = 6;
+    let report = render_report(&history, Level::None);
+    assert!(
+        report.contains("\nheld windows  1\n  new starts paused  10:00 → 11:00\n"),
+        "{report}"
+    );
+    assert!(!report.contains("thr "), "{report}");
+    assert!(report.contains("6 days recorded (7 needed)"), "{report}");
 }

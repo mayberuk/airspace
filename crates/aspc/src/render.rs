@@ -492,8 +492,45 @@ pub fn queue(ctx: &Ctx) -> Done {
     Ok(ExitCode::Success)
 }
 
-pub fn why(ctx: &Ctx, id: String) -> Done {
-    let response = ctx.request(Request::Why { id })?;
+pub fn why(ctx: &Ctx, id: &str) -> Done {
+    let whole = || Request::Why { id: id.into() };
+    let page = |after| Request::WhyPage {
+        id: id.into(),
+        after,
+        limit: MAX_STATUS_PAGE,
+    };
+    let mut response = match local::backend(ctx)? {
+        local::Backend::Daemon(mut conn) => {
+            let request = if conn.server.why_pages {
+                page(None)
+            } else {
+                whole()
+            };
+            client::check(client::round_trip(&mut conn, request)?)?
+        }
+        local::Backend::Local(mut engine) => client::check(local::control(&mut engine, whole())?)?,
+    };
+    if let Response::WhyPage {
+        id,
+        mut waits,
+        finish,
+        mut next,
+    } = response
+    {
+        while let Some(after) = next {
+            let Response::WhyPage {
+                waits: more,
+                next: following,
+                ..
+            } = ctx.request(page(Some(after)))?
+            else {
+                return Err(unexpected("why"));
+            };
+            waits.extend(more);
+            next = following;
+        }
+        response = Response::Why { id, waits, finish };
+    }
     let Response::Why { waits, finish, .. } = &response else {
         return Err(unexpected("why"));
     };
