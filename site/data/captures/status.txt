@@ -1,13 +1,13 @@
 airspace · workstation · 32 threads · 60.5G · desk · advisory (configured advisory)
-cpu   6.0/32 busy · 20 idle · 0 kept
-mem   24.3G used · 36.1G available · 4.2G margin · memory model shadow · pressure open
-hold  4 threads for video-call until 2026-12-26T19:46:02.931432104Z · held by aspc (pid 275503) 6 s ago
+cpu   7.0/32 busy · 19 idle · 0 kept
+mem   28.1G used · 32.4G available · 4.2G margin · memory model shadow · pressure open
+hold  4 threads for video-call until 2026-12-27T07:10:59.799958009Z · held by aspc (pid 3233220) 6 s ago
 running 3
-  ▶ g-20261226T184602-0006 storefront e2e e2e 1/2 · 1 threads · 0.0G
-  ▶ g-20261226T184602-0006 storefront e2e e2e 2/2 · 1 threads · 0.0G
-  ▶ g-20261226T184602-0009 orders-api final integration 1/2 · 1 threads · 0.0G
+  ▶ g-20261227T061059-0006 storefront e2e e2e 1/2 · 1 threads · 0.0G
+  ▶ g-20261227T061059-0006 storefront e2e e2e 2/2 · 1 threads · 0.0G
+  ▶ g-20261227T061059-0009 orders-api final integration 1/2 · 1 threads · 0.0G
 queued 1
-  … 1 g-20261226T184602-0009 orders-api final integration shard 2 · since 2026-12-26T18:46:03.030981799Z · wait resource:database: database: need 1, 0 free
-serial lane /tmp/airspace-demo.YYeYZFfx/repos/orders-api · 1 entries
-  ■ unit checks/unit/invoice-numbers.sh  since 2026-12-26
+  … 1 g-20261227T061059-0009 orders-api final integration shard 2 · since 2026-12-27T06:10:59.889081428Z · wait resource:database: database: need 1, 0 free
+serial lane /tmp/airspace-demo.h46eAws0/repos/orders-api · 1 entries
+  ■ unit checks/unit/invoice-numbers.sh  since 2026-12-27
 versions  client 0.1.0 · daemon 0.1.0 · protocol 1

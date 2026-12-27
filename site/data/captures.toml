@@ -12,7 +12,7 @@ kind = "terminal"
 file = "captures/status"
 excerpt = "wait resource:database: database: need 1, 0 free"
 caption = "Demo data. The second orders-api integration shard is waiting for the database."
-alt = "Output of aspc status on a 32-thread host named workstation: 3 shards running, 4 threads held for video-call, 20 threads idle, and 1 orders-api integration shard waiting for the database."
+alt = "Output of aspc status on a 32-thread host named workstation: 3 shards running, 4 threads held for video-call, 19 threads idle, and 1 orders-api integration shard waiting for the database."
 
 [[capture]]
 id = "why"
@@ -38,4 +38,4 @@ file = "img/now-phone.webp"
 width = 780
 height = 1688
 caption = "Dashboard with demo data."
-alt = "The dashboard's Now page at phone width: the orders-api and storefront gates running, one orders-api shard waiting for the database, 19 of 32 threads free and 4 held for video-call."
+alt = "The dashboard's Now page at phone width: the orders-api and storefront gates running, one orders-api shard waiting for the database, 20 of 32 threads free and 4 held for video-call."
