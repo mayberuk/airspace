@@ -231,6 +231,12 @@ decision for this rule is listed below.
 | Dismissed proposals stay dismissed | `crates/airspace-engine/src/control.rs` | `a_report_proposal_stays_dismissed_after_a_restart`; `a_write_proposal_dismissed_after_its_client_was_cut_off_is_not_written_on_attach` (`crates/airspaced/tests/dismissed_proposal.rs`) | met |
 | Private socket, JSON lines | `crates/airspace-proto/src/framing.rs`, `crates/airspace-server/src/listen.rs` | `framing_bounds_each_line_and_preserves_the_next_message`; `framing_rejects_truncation_bad_utf8_and_non_objects`; `start_makes_the_directory_private_and_the_socket_owner_only` | met |
 | Profiles | `crates/airspace-sched/src/profiles.rs`, `crates/airspace-model/src/config.rs` | `hold_all_holds_every_new_start`; `a_profile_without_kept_cpus_pins_nothing` (`crates/airspace-sched/tests/profiles.rs`); `use_until_an_rfc3339_time_ends_at_that_instant` (`crates/aspc/tests/profile_cmd.rs`) | met |
+| Bootstrap install script (the shell test is one list of cases; the functions named check them) | `packaging/bootstrap.sh`, `packaging/make-bootstrap.sh` | `run_install`; `no_setup` (`packaging/tests/bootstrap.sh`) | met |
+| Setup | `crates/aspc/src/setup/` | `a_clean_machine_gets_every_check_and_step`; `without_a_terminal_the_plan_is_shown_and_the_exit_is_64`; `a_terminal_asks_each_question_in_order_and_plans_the_answers`; `anything_but_yes_at_the_end_changes_nothing`; `without_a_fence_the_new_version_only_waits_beside_the_running_one` (`crates/aspc/tests/setup.rs`) | met |
+| MCP server, read tools | `crates/aspc/src/mcp/` | `modern_discover_lists_schema_and_calls_status`; `legacy_initializes_and_uses_old_result_shapes` (`crates/aspc/tests/mcp.rs`) | met |
+| MCP server, submitting tools | `crates/aspc/src/mcp/submit.rs` | `without_the_flag_no_submitting_tool_is_listed_or_answers`; `with_the_flag_the_submitting_tools_follow_the_reading_ones_and_say_what_they_do`; `a_folder_outside_the_root_is_refused`; `killing_the_server_keeps_a_running_and_a_queued_job_for_the_next_one` (`crates/aspc/tests/mcp_submit.rs`) | met |
+| Agent connections | `crates/aspc/src/setup/agents.rs` | `each_found_agent_is_connected_as_answered_and_only_after_the_last_yes`; `yes_connects_no_agent_and_prints_how_to`; `another_codex_entry_is_left_and_the_replacing_command_is_printed`; `an_existing_cursor_file_is_never_written` (`crates/aspc/tests/setup_agents.rs`) | met |
+| Uninstall | `packaging/uninstall.sh` | `removes_owner`; `expect_uninstalled` (`packaging/tests/install-dry-run.sh`) | met |
 
 ## Doctor rows and the purge check
 
