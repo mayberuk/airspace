@@ -300,7 +300,6 @@ impl Fixture {
             let text = String::from_utf8_lossy(&seen).into_owned();
             if let Some((prompt, reply)) = next
                 && let Some(at) = text[answered..].find(prompt)
-                // A reply typed before the rest of the prompt arrives is echoed inside it.
                 && text.len() > answered + at + prompt.len()
             {
                 answered += at + prompt.len();

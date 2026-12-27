@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # Checks clean-machine.sh against a stub podman, which answers each step by its label.
-# Stub bodies are quoted so that they expand when the stub runs.
 # shellcheck disable=SC2016
 set -euo pipefail
 
