@@ -172,12 +172,12 @@ fn refuse_steps_outside(
     for step in decl.gate_steps(&name, &only).unwrap_or_default() {
         let dir = &decl.steps[&step].dir;
         let what = format!("{}, the folder of step {step},", dir.display());
-        // Where a missing folder or a dangling link will lead is not known yet.
-        let Ok(found) = repo.join(dir).canonicalize() else {
-            return Err(ToolFailure::Failed(format!(
-                "{what} does not exist; this server needs it to exist before the gate is submitted"
-            )));
-        };
+        // Where a folder that cannot be resolved yet will lead is not known.
+        let found = repo.join(dir).canonicalize().map_err(|error| {
+            ToolFailure::Failed(format!(
+                "{what} cannot be resolved before the gate is submitted: {error}"
+            ))
+        })?;
         if !found.starts_with(root) {
             return Err(outside(&what, root));
         }

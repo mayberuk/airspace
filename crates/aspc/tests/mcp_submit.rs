@@ -754,13 +754,62 @@ fn a_gate_with_a_step_whose_folder_does_not_exist_is_refused() {
         assert_eq!(
             server.failure("gate", &json!({"repo":"repo","steps":[step]})),
             format!(
-                "{dir}, the folder of step {step}, does not exist; \
-                 this server needs it to exist before the gate is submitted"
+                "{dir}, the folder of step {step}, cannot be resolved before the gate is \
+                 submitted: No such file or directory (os error 2)"
             )
         );
     }
     assert!(daemon.submissions.try_recv().is_err(), "a gate was sent");
     server.finish();
+}
+
+/// What a gate of one step in `dir` is refused with, before the daemon is sent anything.
+fn step_folder_refusal(fixture: &Fixture, dir: &str) -> String {
+    fs::write(
+        fixture.path("work/repo/airspace.toml"),
+        format!(
+            "version = 1\n[steps.unit]\nrun = 'true'\ndir = '{dir}'\n\
+             [gates]\ndefault = ['unit']\n"
+        ),
+    )
+    .unwrap();
+    let daemon = Scripted::new(fixture);
+    let mut server = fixture.server();
+    let said = server.failure("gate", &json!({"repo":"repo"}));
+    assert!(daemon.submissions.try_recv().is_err(), "a gate was sent");
+    server.finish();
+    said
+}
+
+#[test]
+fn a_gate_with_a_step_folder_that_is_a_link_loop_says_so() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.path("work/repo")).unwrap();
+    symlink("loop", fixture.path("work/repo/loop")).unwrap();
+    assert_eq!(
+        step_folder_refusal(&fixture, "loop"),
+        "loop, the folder of step unit, cannot be resolved before the gate is submitted: \
+         Too many levels of symbolic links (os error 40)"
+    );
+}
+
+#[test]
+fn a_gate_with_a_step_folder_that_may_not_be_entered_says_so() {
+    // Root may enter any folder.
+    if rustix::process::getuid().is_root() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let locked = fixture.path("work/repo/locked");
+    fs::create_dir_all(locked.join("inner")).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let said = step_folder_refusal(&fixture, "locked/inner");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        said,
+        "locked/inner, the folder of step unit, cannot be resolved before the gate is submitted: \
+         Permission denied (os error 13)"
+    );
 }
 
 #[test]
