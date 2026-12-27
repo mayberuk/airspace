@@ -98,11 +98,15 @@ do. Otherwise the switch waits for a fence program that pauses CI jobs, as the
 [contract](contract.md#install-layout-and-upgrade) describes.
 
 With `--yes`, give `--no-ci-fence` on a machine without CI runners. Without it and without a fence
-program, setup adds the new version, does not switch and exits 75. To switch later:
+program, setup adds the new version, does not switch and exits 75. To switch later on a machine
+without CI runners:
 
 ```sh
-aspc upgrade --when-safe
+aspc upgrade --when-safe --no-ci-fence
 ```
+
+If CI runners start jobs through airspace, install a fence program first and leave out
+`--no-ci-fence`. With neither, `upgrade` exits 64.
 
 ## Roll back
 

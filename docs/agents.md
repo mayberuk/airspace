@@ -90,7 +90,8 @@ codex mcp add airspace -- ~/.local/bin/aspc mcp
 For the submitting form, end the command with `mcp --allow-submit`. `codex mcp add` replaces an
 entry of the same name without asking, so run `codex mcp get airspace` first.
 
-The same entry in `~/.codex/config.toml`, with your own home folder in `command`:
+The entry for the submitting form in `~/.codex/config.toml`, with your own home folder in
+`command`. For the read-only form, use `args = ["mcp"]`.
 
 ```toml
 [mcp_servers.airspace]

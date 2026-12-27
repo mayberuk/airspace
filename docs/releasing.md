@@ -125,6 +125,9 @@ step uses a different commit, because `aspc import` refuses a second build of on
    `"$old/bundle/bin/aspc" upgrade --when-safe` before going on. A machine that runs no CI jobs
    needs `--no-ci-fence` on each `upgrade`.
 
+   `0.1.0-rc.1` counts as older than the baseline's `0.1.0`. So where setup asks whether to switch
+   to the release candidate, answer `y`: Enter declines.
+
    `"$old/bundle/bin/aspc" setup` installs the baseline too, with its questions. Once the release
    candidate is published, its `install.sh` asset may do the upgrade step: `sh install.sh` adds the
    new version and asks whether to switch. The baseline is not published, so its `install.sh` has

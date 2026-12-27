@@ -283,8 +283,22 @@ for code in $enum_codes; do
     fi
 done
 
-for document in docs/contract.md README.md plugin/skills/airspace-status/SKILL.md; do
-    code_spans "$document" >"$work/spans"
+# The install and agent guides also pass arguments to aspc without naming it: after "mcp", in an
+# MCP client's "args" list and after the install script's "sh -s --".
+implied_aspc() {
+    sed -e 's/^mcp /aspc mcp /' \
+        -e 's/^.*args"\{0,1\} *[=:] *\[ *"mcp"/aspc mcp/' \
+        -e 's/^.*| *sh -s -- /aspc setup /'
+}
+
+for document in docs/contract.md README.md plugin/skills/airspace-status/SKILL.md \
+    docs/install.md docs/agents.md; do
+    # The self-test's small trees have neither guide.
+    [ -f "$document" ] || continue
+    case $document in
+        docs/install.md | docs/agents.md) code_spans "$document" | implied_aspc >"$work/spans" ;;
+        *) code_spans "$document" >"$work/spans" ;;
+    esac
     while IFS= read -r span; do
         case $span in
             *aspc* | --*) check_span "$document" "$span" ;;
