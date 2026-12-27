@@ -80,6 +80,8 @@ new_case() {
   answer install 'airspace ran this job'
   answer old-version "$old"
   answer run 'ran in the container'
+  ends_with held 75
+  answer held-after "$old"
   answer new-version "$new"
   answer upgrade-after "$new"
   answer rollback-after "$old"
@@ -154,8 +156,8 @@ expect 'without podman it says why' 'clean-machine.sh: podman is needed' "$(<"$w
 new_case
 full
 expect 'a good run exits 0' 0 "$status"
-expect 'a good run reports each step' "$(printf 'ok %s\n' container user install run job upgrade \
-  rollback job-ends uninstall left)" "$(steps_of)"
+expect 'a good run reports each step' "$(printf 'ok %s\n' container user install run job held \
+  upgrade rollback job-ends uninstall left)" "$(steps_of)"
 expect_removed 'a good run'
 mapfile -d '' -t line <"$work/case/run"
 name=${line[7]}
@@ -198,6 +200,10 @@ install answer nothing install no
 old-version answer nothing install no
 run status 1 run yes
 job-runs status 1 job yes
+held status 0 held yes
+held status 1 held yes
+held-after status 1 held yes
+held-after answer $new held yes
 upgrade status 75 upgrade yes
 new-version answer $old upgrade yes
 upgrade-after status 1 upgrade yes
@@ -207,6 +213,7 @@ job-ends status 1 job-ends yes
 uninstall status 75 uninstall yes
 left answer /home/tester/.local/bin/aspc left yes
 left answer /run/user/1000/airspace/aspc.sock left yes
+left answer /run/user/1000/airspace-jobs.lock left yes
 CASES
 
 new_case

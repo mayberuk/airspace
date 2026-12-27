@@ -195,7 +195,8 @@ $one_line"
   exit "$failed"
 fi
 
-left='find /home/tester "$XDG_RUNTIME_DIR/airspace" -mindepth 1 ! -type d ! -path "/home/tester/work/*" 2>/dev/null | LC_ALL=C sort'
+left='{ find /home/tester -mindepth 1 ! -type d ! -path "/home/tester/work/*"
+  find "$XDG_RUNTIME_DIR" -mindepth 1 ! -type d -path "*/airspace*"; } 2>/dev/null | LC_ALL=C sort'
 in_box before "$left"
 before=$output
 
@@ -253,6 +254,18 @@ switched() {
     not_ok "$step" "current is $(last_line), or the long job ended"
   fi
 }
+
+# A switch without --no-ci-fence waits.
+in_box held "export ASSETS=/opt/assets/new
+$one_line"
+held_status=$status
+in_box held-after "[ \"\$(readlink .local/bin/aspc)\" = /home/tester/.local/lib/airspace/current/bin/aspc ] &&
+systemctl --user is-active --quiet airspace.service && $still_runs && $current"
+if [ "$held_status" -eq 75 ] && [ "$status" -eq 0 ] && [[ $(last_line) == "$old" ]]; then
+  ok held "exit 75, and the first version stays linked and running"
+else
+  not_ok held "exit $held_status, then $status: $(last_line)"
+fi
 
 in_box upgrade "export ASSETS=/opt/assets/new
 $one_line --no-ci-fence"

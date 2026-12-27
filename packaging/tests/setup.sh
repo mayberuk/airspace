@@ -365,6 +365,8 @@ expect 'a waiting switch exits 75' 75 "$status"
 kept 'waiting switch'
 
 config=$(<"$t/config/machine.toml")
+# A daemon in a service leaves this behind; the one here runs in none, so the test makes it.
+: >"$t/run/${unit%.service}-jobs.lock"
 run bash "$t/lib/current/uninstall.sh"
 expect 'uninstall exits 0' 0 "$status"
 if kill -0 "$daemon" 2>/dev/null; then
@@ -397,7 +399,19 @@ run bash "$root/packaging/uninstall.sh"
 expect 'uninstall beside another daemon exits 0' 0 "$status"
 [ -S "$t/run/airspace.sock" ] || fail "uninstall removed another daemon's socket"
 isolated "$debug/aspc" --no-local queue >/dev/null 2>&1 || fail 'the other daemon is cut off'
+# Without an aspc nothing can ask the daemon, which still listens.
+[ ! -e "$t/prefix/bin/aspc" ] || fail 'uninstall beside another daemon left aspc'
+run bash "$root/packaging/uninstall.sh"
+expect 'uninstall without aspc exits 0' 0 "$status"
+[ -S "$t/run/airspace.sock" ] || fail "uninstall without aspc removed a live socket"
+grep -qF 'as a process listens on it' "$t/err" || fail 'the kept socket is not reported'
 kill "$(<"$t/other.pid")"
+for ((try = 0; try < 100; try++)); do
+  kill -0 "$(<"$t/other.pid")" 2>/dev/null || break
+  sleep 0.1
+done
+run bash "$root/packaging/uninstall.sh"
+[ ! -e "$t/run/airspace.sock" ] || fail 'uninstall keeps a socket that nothing listens on'
 
 [ ! -s "$t/unexpected" ] || fail 'a stub got a call it does not expect'
 
