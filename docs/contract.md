@@ -56,7 +56,9 @@ authority until the note is resolved.
   it exits 75 and removes nothing, and a daemon it stopped is started again. With no daemon to ask,
   stored launch inputs count as queued work. `--stop-jobs` kills every job, drops queued requests and
   says how many. It reloads the user manager once, which acts on every service of the account: with
-  the holder installed, before stopping it, with `RefuseManualStop` lifted for that unit.
+  the holder installed, before stopping it, with `RefuseManualStop` lifted for that unit. It removes
+  the job holder's lock file in the runtime folder. It removes the daemon's socket only when nothing
+  accepts a connection on it: a socket the kernel lists a listener for, or may list one for, stays.
 - Environment read by `aspc`: `AIRSPACE_SOCKET`, `AIRSPACE_STATE_DIR`, `AIRSPACE_CONFIG`,
   `AIRSPACE_NO_ROUTE=1` (the hook rewrites nothing), `AIRSPACE_JOB_ID` (set inside every job; the
   hook rewrites nothing and `aspc run` executes directly, so nested work is never queued twice).
