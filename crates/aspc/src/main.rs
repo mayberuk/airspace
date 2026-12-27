@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use airspace_decl::{RepoDecl, SerialFile, load_repo};
+use airspace_decl::{RepoDecl, SerialFile, load_repo, names_gatedir};
 use airspace_engine::{Block, BlockState, EngineError, block_state};
 use airspace_host::{HostProbe as _, LinuxHost};
 use airspace_model::{
@@ -1461,9 +1461,13 @@ fn default_run_threads(available: u32) -> ThreadRange {
     }
 }
 
+fn names_gate_folder(command: &[String]) -> bool {
+    command.iter().any(|word| names_gatedir(word))
+}
+
 fn run(ctx: &Ctx, args: RunArgs) -> Done {
     // An instance can outlive a gate, so only a gate's own steps are given its folder.
-    if args.command.iter().any(|word| word.contains("{gatedir}")) {
+    if names_gate_folder(&args.command) {
         return Err(Failure::usage("{gatedir} is only available to gate steps"));
     }
     let threads = match &args.threads {
@@ -1994,6 +1998,15 @@ mod tests {
             Some("s-1")
         );
         assert_eq!(take_confirmed_parent(&mut parent, &confirmation), None);
+    }
+
+    #[test]
+    fn a_run_may_use_the_shell_variable_and_the_escaped_gate_folder() {
+        assert!(names_gate_folder(&["--out={gatedir}".to_owned()]));
+        assert!(!names_gate_folder(&[
+            "${gatedir}".to_owned(),
+            "{{gatedir}}".to_owned()
+        ]));
     }
 
     #[test]

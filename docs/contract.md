@@ -942,8 +942,9 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
 - Setup hooks run once per instance, before the first shard leasing it, with `{name}` set to the
   instance name; a pooled instance is reused by later shards of any gate of the same repo with the
   same gate environment (`--env`, `--env-file`) and caller variables, since its setup ran
-  with that environment. Its teardown gets those variables, except after a daemon restart,
-  which does not keep them. An idle
+  with that environment. Its teardown gets `HOME`, `PATH` and the caller's `client.pass_env`
+  variables as its setup had them, and not the rest of the gate environment. After a daemon
+  restart they come from secret memory, so without systemd's file store they are not kept. An idle
   instance set up under another environment is kept while `pool` has room for a new one. When it has
   none, such instances are torn down, longest idle first, until the new one fits; one being torn down
   this way does not count against `pool`. An instance is also torn down after `idle_teardown`

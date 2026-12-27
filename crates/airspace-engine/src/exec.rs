@@ -1194,6 +1194,11 @@ impl Engine {
         };
         if let Ok(dir) = serde_json::from_slice::<PathBuf>(&bytes) {
             remove_recorded_tmpdir(&dir);
+            let found = fs::symlink_metadata(&dir);
+            // The record is what lets a later start try again.
+            if !matches!(found, Err(error) if error.kind() == io::ErrorKind::NotFound) {
+                return;
+            }
         }
         if let Err(error) = fs::remove_file(&record) {
             eprintln!(

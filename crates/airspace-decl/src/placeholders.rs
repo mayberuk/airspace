@@ -122,6 +122,25 @@ pub fn render(template: &str, substitution: &Substitution) -> Result<String, Dec
     Ok(out)
 }
 
+/// Whether `text`, which need not be a valid template, has the `{gatedir}` placeholder. An
+/// escaped `{{gatedir}}` and the shell's `${gatedir}` are not it.
+pub fn names_gatedir(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find('{') {
+        let shell = rest[..at].ends_with('$');
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("{{") {
+            rest = after;
+            continue;
+        }
+        if !shell && rest.starts_with("{gatedir}") {
+            return true;
+        }
+        rest = &rest[1..];
+    }
+    false
+}
+
 /// One POSIX shell word for `text`: single-quoted, each embedded `'` written as `'\''`.
 pub fn shell_quote(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);
@@ -207,4 +226,30 @@ fn placeholder(text: &str) -> Option<Placeholder<'_>> {
             (!resource.is_empty()).then_some(Placeholder::PortBase(Some(resource)))?
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_gatedir;
+
+    #[test]
+    fn only_the_placeholder_names_the_gate_folder() {
+        for text in [
+            "{gatedir}",
+            "--out={gatedir}/x",
+            "{{{gatedir}}}",
+            "{ {gatedir}",
+        ] {
+            assert!(names_gatedir(text), "{text}");
+        }
+        for text in [
+            "${gatedir}",
+            "{{gatedir}}",
+            "${{gatedir}}",
+            "gatedir",
+            "{gatedirs}",
+        ] {
+            assert!(!names_gatedir(text), "{text}");
+        }
+    }
 }

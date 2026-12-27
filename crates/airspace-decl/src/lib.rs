@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use toml_edit::{Item, TableLike, Value};
 
 pub use machine_edit::set_machine_key;
-pub use placeholders::{Substitution, render, shell_quote};
+pub use placeholders::{Substitution, names_gatedir, render, shell_quote};
 pub use repo::{
     LintDecl, LintGate, REPO_FILE, RepoDecl, RepoDefaults, ResourceDecl, Shards, StepDecl,
     UnitPattern, load_repo, parse_repo,

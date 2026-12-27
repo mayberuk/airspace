@@ -456,15 +456,26 @@ impl Engine {
     }
 
     /// The rest of the setup environment is the gate's own, which a teardown does not get.
+    /// A passed variable keeps the value the setup saw, so both act on the same target.
     fn teardown_env(&self, instance: &str) -> BTreeMap<String, String> {
         let known = self.pools.gate_env(instance).filter(|env| !env.is_empty());
         let setup_env = known
             .cloned()
             .or_else(|| self.stored_setup_env(instance))
             .unwrap_or_default();
+        // The owner can be forgotten while its instance is live, and the machine's list can be
+        // older than the client's, so either one naming a variable is enough.
+        let listed = &self.deps.config.client.pass_env;
+        let owner = self
+            .setup_owner(instance)
+            .and_then(|request| self.requests.get(&request));
         setup_env
             .into_iter()
-            .filter(|(name, _)| matches!(name.as_str(), "HOME" | "PATH"))
+            .filter(|(name, _)| {
+                matches!(name.as_str(), "HOME" | "PATH")
+                    || listed.contains(name)
+                    || owner.is_some_and(|owner| owner.caller_env.contains_key(name))
+            })
             .collect()
     }
 
@@ -742,7 +753,7 @@ mod tests {
     use airspace_host::fake::{FakeSpawn, FakeSpawner};
     use airspace_host::{CgroupSupport, Channel, Controllers, ProtectedFile, Spawner as _};
     use airspace_model::{JobId, RequestId};
-    use airspace_proto::{Guard, Outcome};
+    use airspace_proto::{Guard, Outcome, RequestOptions};
     use airspace_store::ledger::RequestResult;
 
     use super::{Exports, SetupCapture};
@@ -881,6 +892,67 @@ mod tests {
             "\nairspace: log cut at 4KiB; the job keeps running and later output is dropped\n";
         let expected = format!("out\n{}{notice}", "x".repeat(4092));
         assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_teardown_gets_the_passed_variables_of_its_setup_also_after_a_restart() {
+        let declaration = "version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n";
+        for (restart, forgotten) in [(false, false), (true, false), (false, true)] {
+            let mut machine = "[resources]\nidle_teardown = '1ms'\n".to_owned();
+            if forgotten {
+                machine.push_str("[client]\npass_env = ['DOCKER_HOST']\n");
+            }
+            let mut world = World::new(&machine, declaration);
+            let caller_env = BTreeMap::from([
+                ("HOME".into(), "/homes/caller".into()),
+                ("DOCKER_HOST".into(), "tcp://caller.test:2375".into()),
+            ]);
+            let options = RequestOptions {
+                caller_env: caller_env.clone(),
+                ..RequestOptions::default()
+            };
+            let request = world.sim.gate(Guard::Off);
+            let id = world.engine.submit_gate_with(request, &options).unwrap();
+            world.pass(1);
+            world.succeed("make");
+            if restart {
+                world = world.restart();
+            }
+            world.succeed("unit");
+            if forgotten {
+                world.engine.jobs.retain(|_, job| job.spec.request != id);
+                world.engine.requests.remove(&id);
+            }
+            world.pass(1_000);
+            let spawns = world.sim.spawner.spawns();
+            let teardown = spawns.iter().find(|spawn| kind(&spawn.command) == "drop");
+            assert_eq!(
+                teardown.unwrap().env,
+                caller_env,
+                "restart: {restart}, forgotten: {forgotten}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gate_folder_record_stays_until_its_folder_is_gone() {
+        let declaration = "version = 1\n[steps.unit]\nrun = 'unit'\n[gates]\ndefault = ['unit']\n";
+        let mut world = World::new("", declaration);
+        let id = world.submit();
+        world.pass(1);
+        world.succeed("unit");
+        // Not a job temp folder, so it is left where it is.
+        let kept = world.sim.dir.path().join("kept");
+        std::fs::create_dir(&kept).unwrap();
+        let record = world.engine.run_dir(&id).join("gatedir.json");
+        std::fs::write(&record, serde_json::to_vec(&kept).unwrap()).unwrap();
+
+        world.engine.remove_gate_folder(&id);
+        assert!(record.exists());
+
+        std::fs::remove_dir(kept).unwrap();
+        world.engine.remove_gate_folder(&id);
+        assert!(!record.exists());
     }
 
     #[test]
