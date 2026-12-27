@@ -1,4 +1,4 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::{BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
@@ -27,7 +27,8 @@ pub(crate) const EXIT_INTERNAL: i32 = 70;
 /// from the child, and without this it could not be told from a failure to start `/bin/sh`.
 const REFUSED_BY_GROUP: i32 = 1 << 16;
 const GROUP_ARG: &str = "--group-fd=";
-const USAGE: &str = "usage: __shim [--group-fd=N] EXIT_FILE COMMAND | __shim --held | __shim --held-run CMD ARGS...";
+const USAGE: &str =
+    "usage: __shim [--group-fd=N] EXIT_FILE COMMAND | __shim --held | __shim --held-run";
 
 pub fn stop_marker(exit_file: &Path) -> PathBuf {
     exit_file.with_extension("stop")
@@ -47,19 +48,12 @@ where
     I: IntoIterator<Item = OsString>,
 {
     let mut args = args.into_iter().peekable();
-    if args.next_if(|arg| arg == HELD_ARG).is_some() {
+    if let Some(mode) = args.next_if(|arg| arg == HELD_ARG || arg == HELD_RUN_ARG) {
         if args.next().is_some() {
             eprintln!("{USAGE}");
             return EXIT_USAGE;
         }
-        return held_main(None);
-    }
-    if args.next_if(|arg| arg == HELD_RUN_ARG).is_some() {
-        let Some(program) = args.next() else {
-            eprintln!("{USAGE}");
-            return EXIT_USAGE;
-        };
-        return held_main(Some((program, args.collect())));
+        return held_main(mode == HELD_RUN_ARG);
     }
     let group = args
         .next_if(|arg| arg.as_bytes().starts_with(GROUP_ARG.as_bytes()))
@@ -100,13 +94,14 @@ pub(crate) fn run(
     group: Option<OwnedFd>,
     exit_file: &Path,
     mut sink: Option<Sink>,
-    program: Option<&OsStr>,
+    program: Option<&str>,
 ) -> i32 {
     // The command gets its own process group so a signal sent to the session's job groups
     // spares the shim, which must outlive the command to record how it ended.
     command.process_group(0);
-    if let Some(procs) = group {
-        place(&mut command, procs, REFUSED_BY_GROUP);
+    if group.is_some() || program.is_some() {
+        // Direct runs need fork/execvp's shell fallback for executable scripts without a shebang.
+        place(&mut command, group, REFUSED_BY_GROUP);
     }
     if let Some(Err(err)) = sink.as_mut().map(|sink| sink.connect(&mut command)) {
         let what = "cannot connect the command's input and output";
@@ -138,10 +133,7 @@ pub(crate) fn run(
                     exit_file,
                     sink,
                     code,
-                    format!(
-                        "cannot start \"{}\": {err}",
-                        program.to_string_lossy().escape_debug()
-                    ),
+                    format!("cannot start \"{}\": {err}", program.escape_debug()),
                 );
             }
             return not_started(exit_file, sink, "cannot start /bin/sh", &err, false);
@@ -207,19 +199,22 @@ pub(crate) fn inherited(number: RawFd) -> io::Result<OwnedFd> {
 }
 
 pub(crate) fn place_in_group(command: &mut Command, procs: OwnedFd) {
-    place(command, procs, 0);
+    place(command, Some(procs), 0);
 }
 
 /// Moves the child into the group before it becomes `command`. A refusal fails the spawn with the
 /// kernel's error number plus `mark`.
 #[allow(unsafe_code)]
-fn place(command: &mut Command, procs: OwnedFd, mark: i32) {
+fn place(command: &mut Command, procs: Option<OwnedFd>, mark: i32) {
     // SAFETY: the closure runs in the forked child before exec and makes one raw write to a
     // descriptor opened before the fork; it never allocates.
     unsafe {
-        command.pre_exec(move || match rustix::io::write(&procs, b"0") {
-            Ok(_) => Ok(()),
-            Err(err) => Err(io::Error::from_raw_os_error(err.raw_os_error() + mark)),
+        command.pre_exec(move || {
+            if let Some(procs) = &procs {
+                rustix::io::write(procs, b"0")
+                    .map_err(|err| io::Error::from_raw_os_error(err.raw_os_error() + mark))?;
+            }
+            Ok(())
         });
     }
 }

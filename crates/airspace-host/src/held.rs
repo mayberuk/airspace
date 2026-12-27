@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
@@ -141,13 +140,28 @@ pub(crate) fn encode_launch(
         .map_err(|err| HostError::InvalidRequest(format!("cannot describe the launch: {err}")))
 }
 
+pub(crate) fn encode_argv(argv: &[String]) -> Result<Vec<u8>, HostError> {
+    let run = argv
+        .split_first()
+        .ok_or_else(|| HostError::InvalidRequest("the run has no program".into()))?;
+    encode(&run).map_err(|err| {
+        HostError::InvalidRequest(format!("cannot describe the run's arguments: {err}"))
+    })
+}
+
 pub(crate) fn send_launch(
     control: &OwnedFd,
     frame: &[u8],
     descriptors: &[BorrowedFd<'_>],
+    argv: Option<&[u8]>,
 ) -> io::Result<()> {
     set_socket_timeout(control, Timeout::Send, Some(SEND_TIMEOUT))?;
-    send(control, frame, descriptors)
+    send(control, frame, descriptors)?;
+    // A separate frame keeps the launch record readable by older daemons.
+    if let Some(argv) = argv {
+        send(control, argv, &[])?;
+    }
+    Ok(())
 }
 
 pub(crate) fn send_release(control: &OwnedFd, not_after_boot_ms: Option<u64>) -> io::Result<()> {
@@ -232,17 +246,16 @@ fn receive_exactly(
     Ok(())
 }
 
-/// Body of `__shim --held`: reads a launch from the control socket, waits for its release and only
-/// then runs it.
-pub(crate) fn held_main(run: Option<(OsString, Vec<OsString>)>) -> i32 {
+pub(crate) fn held_main(direct: bool) -> i32 {
     let received = inherited(CONTROL_FD).and_then(|control| {
         let (json, descriptors) = receive(&control)?;
         // The parser's own message could quote a value of the environment.
         let record = serde_json::from_slice::<LaunchRecord>(&json)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "malformed launch record"))?;
-        Ok((control, record, descriptors))
+        let run = direct.then(|| receive_argv(&control)).transpose()?;
+        Ok((control, record, descriptors, run))
     });
-    let (control, record, descriptors) = match received {
+    let (control, record, descriptors, run) = match received {
         Ok(received) => received,
         Err(err) => {
             eprintln!("airspace shim: cannot read what to launch: {err}");
@@ -265,6 +278,12 @@ pub(crate) fn held_main(run: Option<(OsString, Vec<OsString>)>) -> i32 {
         return shim::unreleased(&record.exit_file);
     }
     launch(record, group.flatten(), sink, run)
+}
+
+fn receive_argv(control: &OwnedFd) -> io::Result<(String, Vec<String>)> {
+    let (json, _) = receive(control)?;
+    serde_json::from_slice(&json)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "malformed run arguments"))
 }
 
 /// Takes the control socket, so that it is closed before the command starts.
@@ -293,7 +312,7 @@ fn launch(
     record: LaunchRecord,
     group: Option<OwnedFd>,
     sink: Option<Sink>,
-    run: Option<(OsString, Vec<OsString>)>,
+    run: Option<(String, Vec<String>)>,
 ) -> i32 {
     let LaunchRecord {
         command,

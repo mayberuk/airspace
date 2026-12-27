@@ -20,7 +20,7 @@ use rustix::thread::CpuSet;
 
 use crate::LinuxHost;
 use crate::held::{
-    CONTROL_FD, CappedLog, HELD_ARG, HELD_RUN_ARG, HeldShim, LaunchRecord, borrow_all,
+    CONTROL_FD, CappedLog, HELD_ARG, HELD_RUN_ARG, HeldShim, LaunchRecord, borrow_all, encode_argv,
     encode_launch, send_launch, send_release,
 };
 use crate::shim::group_arg;
@@ -225,6 +225,7 @@ impl LinuxHost {
         };
         let descriptors = borrow_all(cgroup_procs.as_deref(), &extra);
         let launch = encode_launch(&record, descriptors.len())?;
+        let argv = argv.map(encode_argv).transpose()?;
         let (stdin, stdout, stderr) = if record.capture.is_some() || record.capped_log.is_some() {
             (Stdio::null(), Stdio::null(), Stdio::null())
         } else {
@@ -234,14 +235,13 @@ impl LinuxHost {
             control_sockets().map_err(|err| HostError::io("control socket", err))?;
 
         let mut command_line = Command::new(&self.shim.program);
-        command_line.args(&self.shim.args);
-        if let Some(argv) = argv {
-            // The run's argv travels outside the launch frame to preserve its historical bytes.
-            command_line.arg(HELD_RUN_ARG).args(argv);
-        } else {
-            command_line.arg(HELD_ARG);
-        }
         command_line
+            .args(&self.shim.args)
+            .arg(if argv.is_some() {
+                HELD_RUN_ARG
+            } else {
+                HELD_ARG
+            })
             .env_clear()
             .stdin(stdin)
             .stdout(stdout)
@@ -255,7 +255,7 @@ impl LinuxHost {
             Some(theirs),
         );
         let spawned = self.start_shim(command_line)?;
-        send_launch(&control, &launch, &descriptors)
+        send_launch(&control, &launch, &descriptors, argv.as_deref())
             .map_err(|err| HostError::io("control socket", err))?;
         let pid = spawned.pid;
         Ok(HeldShim::new(spawned, move |not_after_boot_ms| {
