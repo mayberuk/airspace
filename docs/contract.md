@@ -97,7 +97,7 @@ authority until the note is resolved.
   `enforcement: cgroup` within one recheck interval.
 
 ## aspc verbs
-Global flags on every verb: `--json`, `--socket <path>`. Durations use jiff's friendly format with
+Global flags: `--json`, `--socket <path>`. Durations use jiff's friendly format with
 units up to hours (`90s`, `10m`, `1h30m`, `250ms`); sizes accept `512MiB`, `4GiB`, `1.5GiB`, `4G`
 or a byte count, and refuse `KB`, `MB`, `GB` and `TB`. A TIME for `--until` is `HH:MM` (local time today, or tomorrow when already past) or an
 RFC 3339 timestamp.
@@ -141,6 +141,7 @@ running a command directly. The state directory stays unchanged. Local-only comm
 | import | `aspc import DIR` | Checks every checksum of the bundle in DIR and copies it into the install layout. Changes nothing that is active. See Install layout and upgrade. |
 | upgrade | `aspc upgrade --when-safe [--to COMMIT] [--no-ci-fence]` | Switches to an imported version (default: the one imported last) once no work can be lost. |
 | doctor | `aspc doctor` | Runs the checks listed under Doctor and exits 1 if any check fails. |
+| mcp | `aspc mcp` | Serves read-only Model Context Protocol tools over stdin and stdout. Requires the daemon for tool calls and refuses `--json` with exit 64. |
 | hook | `aspc hook pre-tool-use` | Claude Code PreToolUse hook body (see Plugin). |
 | version | `aspc version` | Client version, protocol version, and the daemon's when reachable. With `--json`, also reports `repro_env_guard` (`null` without a daemon). |
 | state purge-legacy | `aspc state purge-legacy --yes` | Permanently deletes the legacy log quarantine in the configured state directory and removes the environment values that older versions stored in the ledger files. A ledger file with a row it cannot decode stays as it is and is named. On a terminal it asks before acting when `--yes` is not given; without a terminal it then changes nothing and exits 64. It exits 69 with `daemon_owned` while a daemon owns the state directory. |
@@ -1181,9 +1182,58 @@ without them, remove `[client] pass_env`, `[logs] max_bytes`, `[pressure] resume
 `[dashboard] hosts`, `[route] extra`, `[route] skip` and `[memory] unstated_ceiling`, together with
 a table that is then empty.
 
+## MCP server
+
+`aspc mcp` speaks JSON-RPC over stdin and stdout. Send one JSON message per line,
+up to 1 MiB before the newline. The server runs up to 16 tool calls concurrently.
+Replies may arrive out of order. Only MCP messages go to stdout. Diagnostics go
+to stderr. Closing stdin exits 0 immediately. A `notifications/cancelled` message
+with the call's `requestId` suppresses its reply. Neither action sends a job
+cancellation to the daemon.
+
+For 2026-07-28, each request carries `io.modelcontextprotocol/protocolVersion`
+and `io.modelcontextprotocol/clientCapabilities` in `params._meta`. Use
+`server/discover` to get the supported versions, tools capability and instructions.
+Then use `tools/list` and `tools/call`. Results carry `resultType: "complete"`
+and `io.modelcontextprotocol/serverInfo` in `_meta`. Discovery and tool listing
+have `ttlMs: 3600000` and `cacheScope: "public"`.
+
+Older clients open with `initialize`. The server selects 2025-11-25,
+2025-06-18 or 2025-03-26 when requested, and 2025-11-25 otherwise.
+After initialization, use `ping`, `tools/list` and `tools/call` without
+per-request version metadata. Replies use the older result format.
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `status` | None | Daemon status with each list limited to 20 rows. |
+| `queue` | Optional `after` cursor and `limit` from 1 to 200 (default 50) | Daemon queue page, including its next cursor. |
+| `why` | `id` | The finish record if available, the last 20 waits, and the total number of waits. |
+| `result` | `id` and optional `wait_seconds` from 0 to 50 (default 0) | The current state, plus the outcome, exit code, reason if available, and timing when finished. Gate results include failed shards and may report how many more were omitted from the daemon reply. Reaching the wait limit returns the current state successfully. |
+| `log` | `id`, `step` (required for gates), optional `shard` (default 0), byte `offset`, and `max_bytes` from 1 to 65536 (default 16384) | Lossy UTF-8 text, byte offset, next byte offset, total bytes when known, and whether the read reached the end of the available log. Without an offset, it returns the tail, using up to 64 daemon log reads for a gate. A run with no output yet returns empty text and its state. |
+
+An `id` can be a request ID or an `mcp-` submission handle. All tools advertise
+read-only access and reject undeclared arguments. A successful call returns an
+object in `structuredContent` and the same JSON as a single text item. A tool
+failure returns `isError: true` and one plain text item. If the daemon is
+unreachable, the text says how to start it. An unknown request ID reports the
+24-hour retention period.
+
+Result, handle lookup and run-log reads use the daemon's attach API. An attachment
+can mark a finished gate's pending serial proposals handled. Following output
+can release a run that is ready and waiting for a client.
+
+| JSON-RPC code | Meaning |
+|---|---|
+| -32700 | Malformed JSON or a line over 1 MiB. Reading resumes at the next line. |
+| -32600 | Invalid request, including a batch, missing or null request ID, or duplicate active call ID. |
+| -32601 | Unknown method. |
+| -32602 | Invalid params, including an unknown tool, invalid arguments, missing modern client capabilities, or a request before version negotiation. |
+| -32022 | Unsupported per-request version. Error data contains `supported` and `requested`. |
+| -32000 | All 16 tool-call slots are busy. |
+
 ## Claude Code plugin
-- Location: `plugin/` in this repository, manifest `plugin/.claude-plugin/plugin.json` with name
-  `airspace`. The `tools` marketplace lists it by git source (`git-subdir`, path `plugin`).
+- Marketplace `airspace` is defined in this repository at `.claude-plugin/marketplace.json`.
+  It lists one plugin named `airspace` from `./plugin`, with manifest `plugin/.claude-plugin/plugin.json`.
 - Hook: `plugin/hooks/hooks.json` registers one `PreToolUse` hook, matcher `Bash`, command
   `${CLAUDE_PLUGIN_ROOT}/hooks/route.sh`, timeout 5 s. `route.sh` exits 0 silently when `aspc` is not
   on PATH, else execs `aspc hook pre-tool-use`.

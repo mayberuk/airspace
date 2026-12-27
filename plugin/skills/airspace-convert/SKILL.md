@@ -110,6 +110,10 @@ Run the gate several times, three at least, one proof at a time: start the next 
 previous has finished. Two proofs at once load the machine with each other's shards and a failure
 no longer says which run caused it.
 
+Waiting is normal. airspace starts a job when the machine has room, and records why it waits.
+Do not start the work again and do not cancel it because it is waiting. Ask why with its id,
+tell the person the reason, and go on with other work.
+
 ```sh
 aspc gate final --repo . --guard report --report /tmp/proof-1.json
 ```
@@ -141,9 +145,9 @@ and removes the entry only when every run passes.
 Finish by running the gate once more with the lane in place; it must pass. Report what changed:
 the files written, each unit moved to the lane and why, and anything left unfixed.
 
-## Never
+## Reporting and proof rules
 
-- Never file forge issues (GitLab or GitHub) or open a merge request for a flaky or serial test.
-  The reason, evidence and note in `airspace.serial.toml` and your final summary are the record.
-- Never change the profile, holds or gate limits to make a proof pass.
-- Never edit `airspace.serial.toml` by hand; `aspc serial` keeps its comments and format.
+- File an issue or open a merge or pull request for a flaky or serial test only when the person
+  asked for it. Otherwise, the lane entry and your final summary are the record.
+- Prove the gate without changing the profile, holds or gate limits to make it pass.
+- Use `aspc serial` to edit `airspace.serial.toml` so its comments and format are preserved.
