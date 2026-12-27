@@ -810,13 +810,13 @@ mod workspace {
         assert_eq!(
             manifest,
             toml::from_str::<Table>(
-                r#"
+                &r#"
 [workspace]
 resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "@VERSION@"
 edition = "2024"
 publish = false
 rust-version = "1.88"
@@ -845,6 +845,7 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"
 "#
+                .replace("@VERSION@", env!("CARGO_PKG_VERSION"))
             )
             .unwrap()
         );
@@ -921,7 +922,11 @@ use_try_shorthand = true
                 .iter()
                 .find(|package| package["name"].as_str() == Some(name))
                 .unwrap_or_else(|| panic!("{name} missing from Cargo.lock"));
-            assert_eq!(package["version"].as_str(), Some("0.1.0"), "{name}");
+            assert_eq!(
+                package["version"].as_str(),
+                Some(env!("CARGO_PKG_VERSION")),
+                "{name}"
+            );
             let dependencies: BTreeSet<_> = package["dependencies"]
                 .as_array()
                 .unwrap()
