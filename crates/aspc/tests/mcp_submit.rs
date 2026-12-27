@@ -668,6 +668,78 @@ fn a_folder_outside_the_root_is_refused() {
     server.finish();
 }
 
+/// A repository in the root with steps that start in it, beside it and outside the root.
+fn repo_with_links(fixture: &Fixture) {
+    for folder in ["work/repo", "work/shared"] {
+        fs::create_dir(fixture.path(folder)).unwrap();
+    }
+    symlink("../../work-other", fixture.path("work/repo/link")).unwrap();
+    symlink("../shared", fixture.path("work/repo/near")).unwrap();
+    fs::write(
+        fixture.path("work/repo/airspace.toml"),
+        "version = 1\n[defaults]\nguard = 'off'\n\
+         [steps.away]\nrun = 'true'\ndir = 'link'\n\
+         [steps.after]\nrun = 'true'\nneeds = ['away']\n\
+         [steps.below]\nrun = 'true'\ndir = 'link/missing'\n\
+         [steps.near]\nrun = 'pwd -P'\ndir = 'near'\n\
+         [steps.make]\nrun = '/bin/mkdir -p made'\n\
+         [steps.made]\nrun = 'true'\ndir = 'made'\nneeds = ['make']\n\
+         [gates]\ndefault = ['near', 'made', 'after', 'below']\nclean = ['near', 'made']\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_gate_with_a_step_that_would_start_outside_the_root_is_refused() {
+    let fixture = Fixture::new();
+    repo_with_links(&fixture);
+    let daemon = Scripted::new(&fixture);
+    let root = fixture.path("work").display().to_string();
+    let mut server = fixture.server();
+    for (arguments, step, dir) in [
+        (json!({"repo":"repo"}), "away", "link"),
+        (
+            json!({"repo":"repo","name":"default","steps":["after"]}),
+            "away",
+            "link",
+        ),
+        (
+            json!({"repo":"repo","steps":["near","below"]}),
+            "below",
+            "link/missing",
+        ),
+    ] {
+        assert_eq!(
+            server.failure("gate", &arguments),
+            format!(
+                "{dir}, the folder of step {step}, is outside {root}, \
+                 the folder this server may run jobs in"
+            ),
+            "{arguments}"
+        );
+    }
+    assert!(daemon.submissions.try_recv().is_err(), "a gate was sent");
+    server.finish();
+}
+
+#[test]
+fn a_gate_runs_when_only_steps_it_leaves_out_would_start_outside_the_root() {
+    let fixture = Fixture::real();
+    repo_with_links(&fixture);
+    let shared = fixture.path("work/shared").display().to_string();
+    let mut server = fixture.server();
+    for arguments in [
+        json!({"repo":"repo","steps":["near"]}),
+        json!({"repo":"repo","name":"clean"}),
+    ] {
+        let (handle, _) = server.submit("gate", &arguments);
+        assert_eq!(server.end(&handle), passed(), "{arguments}");
+        let log = server.answer("log", &json!({"id":handle,"step":"near"}));
+        assert_eq!(log["text"], format!("{shared}\n"));
+    }
+    server.finish();
+}
+
 #[test]
 fn a_named_root_may_differ_from_the_folder_the_server_starts_in() {
     let fixture = Fixture::real();

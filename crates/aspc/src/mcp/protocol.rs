@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{self, BufRead as _, Read as _, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -43,7 +43,7 @@ pub fn serve(session: Arc<Session>) -> Done {
         output: Mutex::new(output.into()),
         calls: Mutex::new(HashMap::new()),
     });
-    let mut input = BufReader::new(io::stdin().lock());
+    let mut input = io::stdin().lock();
     let mut initialized = false;
     let mut line = Vec::new();
     loop {

@@ -3,13 +3,14 @@ use std::fmt::Display;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::os::unix::process::CommandExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use airspace_decl::load_repo;
 use airspace_proto::{AcceptedState, Request, Response, check_reason};
 use serde_json::{Value, json};
 
@@ -50,11 +51,13 @@ pub fn gate(call: &Call) -> ReadResult {
         return Err(bad("a gate name cannot begin with -"));
     }
     let folder = job_folder(call, "repo")?;
+    let steps = strings(call, "steps");
+    refuse_steps_outside(&call.session.root, &folder, name, &steps)?;
     let mut flags: Vec<OsString> = ["--print-logs", "none", "--client", "mcp", "--repo"]
         .map(OsString::from)
         .into();
     flags.push(folder.clone().into());
-    for step in strings(call, "steps") {
+    for step in steps {
         flags.extend(flag("step", Some(step)));
     }
     for name in ["base", "label"] {
@@ -138,12 +141,47 @@ fn job_folder(call: &Call, field: &str) -> Result<PathBuf, ToolFailure> {
     let found = folder(&root.join(asked))
         .ok_or_else(|| ToolFailure::Failed(format!("{asked} is not a folder")))?;
     if !found.starts_with(root) {
-        return Err(ToolFailure::Failed(format!(
-            "{asked} is outside {}, the folder this server may run jobs in",
-            root.display()
-        )));
+        return Err(outside(asked, root));
     }
     Ok(found)
+}
+
+fn outside(what: &str, root: &Path) -> ToolFailure {
+    ToolFailure::Failed(format!(
+        "{what} is outside {}, the folder this server may run jobs in",
+        root.display()
+    ))
+}
+
+/// A step's `dir` is relative and holds no `..`, but a link in it can still lead out of the root.
+/// A declaration, gate or step that cannot be read is left to airspace, which refuses it in its
+/// own words.
+fn refuse_steps_outside(
+    root: &Path,
+    repo: &Path,
+    name: Option<&str>,
+    only: &[&str],
+) -> Result<(), ToolFailure> {
+    let Ok(Some(decl)) = load_repo(repo) else {
+        return Ok(());
+    };
+    let Ok(name) = crate::gate_name(name.map(str::to_owned), Some(&decl)) else {
+        return Ok(());
+    };
+    let only: Vec<_> = only.iter().map(|&step| step.to_owned()).collect();
+    for step in decl.gate_steps(&name, &only).unwrap_or_default() {
+        let dir = &decl.steps[&step].dir;
+        // An earlier step may still create the folder, so its nearest existing parent decides.
+        let found = repo
+            .join(dir)
+            .ancestors()
+            .find_map(|path| path.canonicalize().ok());
+        if found.is_none_or(|found| !found.starts_with(root)) {
+            let what = format!("{}, the folder of step {step},", dir.display());
+            return Err(outside(&what, root));
+        }
+    }
+    Ok(())
 }
 
 /// Submits through a client of its own, which outlives this server and rejoins a daemon that
