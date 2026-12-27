@@ -1,0 +1,72 @@
+{%- set meta = page or section or {"title": "Page not found — airspace", "description": "This address has no page on the airspace site. Go to the home page to find the guides and reference."} -%}
+{%- set image = config.base_url ~ "social.png" %}
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#F7FAF5" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#19221D" media="(prefers-color-scheme: dark)">
+<title>{{ meta.title }}</title>
+<meta name="description" content="{{ meta.description }}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="airspace">
+<meta property="og:title" content="{{ meta.title }}">
+<meta property="og:description" content="{{ meta.description }}">
+<meta property="og:image" content="{{ image }}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The airspace mark">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="{{ meta.title }}">
+<meta name="twitter:description" content="{{ meta.description }}">
+<meta name="twitter:image" content="{{ image }}">
+<link rel="icon" type="image/png" sizes="32x32" href="{{ config.base_url }}icons/airspace-32.png">
+<link rel="icon" type="image/svg+xml" href="{{ config.base_url }}icons/airspace-32.svg" media="(prefers-color-scheme: dark)">
+<link rel="icon" type="image/svg+xml" href="{{ config.base_url }}icons/airspace-32-light.svg" media="(prefers-color-scheme: light)">
+<link rel="describedby" type="text/plain" href="{{ config.base_url }}llms.txt">
+{%- if meta.permalink %}
+<link rel="canonical" href="{{ meta.permalink }}">
+<link rel="alternate" type="text/markdown" href="{{ meta.permalink }}index.md">
+<meta property="og:url" content="{{ meta.permalink }}">
+{%- if meta.extra.id == "home" %}
+{%- set home = load_data(path="data/home.json") %}
+{%- set application = {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "airspace",
+    "description": meta.description,
+    "url": meta.permalink,
+    "operatingSystem": "Linux",
+    "applicationCategory": "DeveloperApplication",
+    "license": "https://www.gnu.org/licenses/agpl-3.0.html",
+    "sameAs": config.extra.repo,
+    "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
+} %}
+<script type="application/ld+json">{{ application | json_encode | replace(from="</", to="<\\/") | safe }}</script>
+{#- The text is the rendered text, so that it matches what the page shows. #}
+{%- set questions = [] %}
+{%- for faq in home.faq %}
+{%- set name = faq.question | markdown(inline=true) | striptags | replace(from="&lt;", to="<") | replace(from="&gt;", to=">") | replace(from="&quot;", to='"') | replace(from="&#39;", to="'") | replace(from="&amp;", to="&") | trim %}
+{%- set answer = faq.answer | markdown | striptags | replace(from="&lt;", to="<") | replace(from="&gt;", to=">") | replace(from="&quot;", to='"') | replace(from="&#39;", to="'") | replace(from="&amp;", to="&") | trim %}
+{%- set_global questions = [...questions, {"@type": "Question", "name": name, "acceptedAnswer": {"@type": "Answer", "text": answer}}] %}
+{%- endfor %}
+{%- if questions %}
+<script type="application/ld+json">{{ {"@context": "https://schema.org", "@type": "FAQPage", "mainEntity": questions} | json_encode | replace(from="</", to="<\\/") | safe }}</script>
+{%- endif %}
+{%- else %}
+{%- set crumbs = [{"@type": "ListItem", "position": crumb.position, "name": crumb.name, "item": crumb.url} for crumb in site.crumbs[meta.extra.id]] %}
+<script type="application/ld+json">{{ {"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": crumbs} | json_encode | replace(from="</", to="<\\/") | safe }}</script>
+{%- endif %}
+{%- endif %}
+<link rel="preload" href="{{ config.base_url }}fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="{{ config.base_url }}fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{{ config.base_url }}css/tokens.css">
+<link rel="stylesheet" href="{{ config.base_url }}css/site.css">
+{%- if meta.permalink and meta.extra.id == "home" %}
+<link rel="stylesheet" href="{{ config.base_url }}css/home.css">
+<script src="{{ config.base_url }}js/scope.js" defer></script>
+{%- endif %}
+<script src="{{ config.base_url }}js/copy.js" defer></script>
+<style>
+@font-face { font-family: "Inter"; src: url("{{ config.base_url }}fonts/inter-latin.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; src: url("{{ config.base_url }}fonts/jetbrains-mono-latin.woff2") format("woff2"); font-weight: 100 800; font-display: swap; }
+</style>

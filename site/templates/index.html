@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block page_id %}{{ section.extra.id }}{% endblock %}
+{% block main_class %}home{% endblock %}
+{% block main %}
+{%- set home = load_data(path="data/home.json") %}
+<div class="hero wrap">
+<h1>{{ home.hero.title | markdown(inline=true) | safe }}</h1>
+<div class="pitch">
+<div class="lede">{{ home.hero.lede | markdown | safe }}</div>
+<div class="hero-action">{{ home.hero.action | markdown(inline=true) | safe }}</div>
+</div>
+{% include "partials/scope.html" %}
+</div>
+<div class="home-topics wrap">
+{% for part in home.sections %}{% include "partials/section.html" %}{% endfor %}
+</div>
+{% if home.faq %}
+<section id="questions" class="wrap">
+<div class="intro"><h2>Questions</h2></div>
+<div class="questions">
+{% for faq in home.faq %}<details>
+<summary>{{ faq.question | markdown(inline=true) | safe }}</summary>
+{{ faq.answer | markdown | safe }}
+</details>
+{% endfor %}</div>
+</section>
+{% endif %}
+{% endblock %}

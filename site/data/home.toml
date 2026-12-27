@@ -1,0 +1,17 @@
+[hero]
+title = "Run parallel coding agents without every test suite starting at once"
+lede = "airspace is a Linux scheduler that puts builds and tests on idle cores and says why jobs wait."
+action = "[Get started](page:get-started)"
+
+[[section]]
+id = "gates"
+title = "Split a slow test suite"
+body = "A test gate is a named set of checks. airspace can split its test files across idle threads. [Set up a test gate](page:gates#the-smallest-useful-file)."
+
+[[section]]
+id = "reasons"
+title = "See why a job waits"
+body = """
+`database: need 1, 0 free`
+
+[Read the full wait record](page:troubleshooting#wait-record-example)."""

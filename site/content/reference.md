@@ -1,0 +1,3 @@
+- [Commands, exit codes and files](page:contract) for the command line and `airspace.toml`.
+- [Machine settings](page:machine-config) for the keys and defaults in `machine.toml`.
+- [Dashboard](page:dashboard) for browser access on the host or from another device.

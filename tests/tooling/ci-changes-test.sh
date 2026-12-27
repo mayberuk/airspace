@@ -94,6 +94,9 @@ Cargo.lock|t t f f f f
 rust-toolchain.toml|t t f f f f
 rustfmt.toml|t t f f f f
 packaging/install.sh|t t f f f f
+packaging/icons/icon.svg|t t f f t f
+packaging/icons/icon.png|t t f f t f
+crates/airspace-web/assets/fonts/inter.woff2|t t f f t f
 plugin/skills/x/SKILL.md|f f t t f f
 .claude-plugin/marketplace.json|f f f t f f
 site/index.html|f f f f t f

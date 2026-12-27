@@ -1,0 +1,111 @@
+.queued { fill: var(--ground); stroke: var(--ink-3); stroke-width: 1; }
+.live { fill: var(--run); }
+.done { fill: var(--mark-pass); stroke: var(--mark-pass-edge); stroke-width: 1; stroke-dasharray: 4 2; }
+/* The running and passed greens are too close to tell apart as solid areas in the dark. */
+@media (prefers-color-scheme: dark) {
+  .done { fill: var(--idle); stroke: var(--pass); stroke-width: 1.5; }
+}
+.other { fill: var(--mark-other); }
+.other-dot { fill: var(--ink); }
+.idle { fill: var(--idle); stroke: var(--ink-3); stroke-width: 1; stroke-linejoin: round; }
+.memory { fill: none; stroke: var(--cushion); stroke-width: 7; }
+
+.hero { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.75rem; padding-block: 1.75rem clamp(3rem, 5vw, 4rem); }
+.hero h1 { font-size: var(--text-display); line-height: 1.06; letter-spacing: -.032em; }
+.pitch { min-width: 0; }
+.lede { font-size: var(--text-lead); line-height: 1.5; color: var(--ink-2); max-width: 34rem; }
+.hero-action { margin-top: 1.375rem; }
+
+.scope { margin: 0; min-width: 0; }
+.scope-art { display: block; width: 100%; height: auto; overflow: visible; }
+.scope text { font-family: var(--sans); fill: var(--ink); }
+.scope .gate-name { font-size: 9px; font-weight: 600; }
+.scope .gate-name tspan { font-weight: 400; fill: var(--ink-2); }
+.scope .state { font-size: 9px; }
+.scope .state-splitting { fill: var(--ink-3); opacity: 0; }
+.scope .state-running { fill: var(--run); }
+.scope .state-passed { fill: var(--pass); opacity: 0; }
+.track { fill: none; stroke: var(--ink-3); stroke-width: 1.25; stroke-dasharray: 1; }
+.scope .other { stroke: var(--mark-other); stroke-width: 1; }
+.arc-track { fill: none; stroke: var(--ink-3); stroke-width: 7; }
+.arc-track-inner { fill: none; stroke: var(--ground); stroke-width: 5; }
+.scope-art .memory { stroke-dasharray: 49 100; }
+.count { transform: translateY(-180px); }
+.count text { font-variant-numeric: tabular-nums; font-size: 30px; font-weight: 600; letter-spacing: -.02em; }
+.scope .unit { font-size: 12px; fill: var(--ink-3); }
+.shard, .ping { opacity: 0; }
+.shard { fill: var(--ground); stroke: var(--sage); stroke-width: 1.4; transform-box: view-box; transform-origin: 0 0; offset-rotate: auto -90deg; }
+.ping { fill: none; stroke: var(--pass); stroke-width: 1.5; transform-origin: 100px 100px; }
+.scope-art .queued, .scope-art .done { opacity: 0; }
+
+.legend { list-style: none; display: flex; flex-wrap: wrap; justify-content: center; gap: .375rem 1.25rem; margin: 1.25rem 0 0; padding: 0; color: var(--ink-2); font-size: var(--text-caption); line-height: 1.5; }
+.legend li { display: inline-flex; align-items: center; gap: .5rem; }
+.legend svg { width: .875rem; height: .875rem; overflow: visible; }
+.legend .only-moving { display: none; }
+.scope figcaption { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .25rem 1rem; margin-top: .625rem; color: var(--ink-3); font-size: var(--text-caption); }
+.pause { display: none; border-color: var(--ink-3); }
+
+@media (prefers-reduced-motion: no-preference) {
+  @supports (offset-path: path("M0 0L1 1")) {
+    :where(.can-animate) {
+      .legend .only-moving { display: inline-flex; }
+      .pause:not([hidden]) { display: inline-flex; align-items: center; justify-content: center; min-height: 2.75rem; min-width: 5.25rem; }
+      /* Start midway through the cycle, with all six shards running. */
+      .scope-art { --cycle: 12s linear -6s infinite; }
+      /* The names come from the drawing's own style element, which a more specific rule here would reset. */
+      .pair, .track, .shard, :where(.scope-art) :is(.queued, .live, .done) { animation: var(--cycle); }
+      .count { animation: count var(--cycle); animation-timing-function: steps(1, end); transform: none; }
+      .scope-art .memory { animation: memory var(--cycle); stroke-dasharray: 40 100; }
+      .state-splitting { animation: state-splitting var(--cycle); }
+      .state-running { animation: state-running var(--cycle); }
+      .state-passed { animation: state-passed var(--cycle); }
+      .ping { animation: ping var(--cycle); }
+    }
+    .scope.is-paused .scope-art * { animation-play-state: paused; }
+  }
+}
+@keyframes memory { 0%, 27%, 72%, 100% { stroke-dasharray: 40 100; } 47%, 55% { stroke-dasharray: 49 100; } }
+@keyframes state-splitting { 0%, 26% { opacity: 1; } 27%, 100% { opacity: 0; } }
+@keyframes state-running { 0%, 26% { opacity: 0; } 27%, 71% { opacity: 1; } 72%, 100% { opacity: 0; } }
+@keyframes state-passed { 0%, 71% { opacity: 0; } 72%, 100% { opacity: 1; } }
+@keyframes ping {
+  0%, 71.9% { transform: scale(1); opacity: 0; }
+  72% { transform: scale(1); opacity: .9; animation-timing-function: cubic-bezier(.2, .8, .2, 1); }
+  87%, 100% { transform: scale(1.14); opacity: 0; }
+}
+
+.home-topics { display: grid; gap: 2.5rem; padding-bottom: var(--section); }
+.home > section { padding-bottom: var(--section); }
+.intro { max-width: var(--measure); }
+.intro h2 { font-size: var(--text-section); line-height: 1.15; letter-spacing: -.022em; }
+.intro p { margin-top: 1rem; color: var(--ink-2); }
+.items { list-style: none; margin: 2rem 0 0; padding: 0; }
+.items p + p, .items p + .command, .items .command + p { margin-top: .875rem; }
+.items .command + .command { margin-top: .5rem; }
+.items .text { color: var(--ink-2); max-width: var(--measure); }
+.home .capture { margin-top: 2.5rem; }
+.home .capture-terminal { margin-top: 1rem; }
+.capture-terminal summary { width: fit-content; min-height: 2.75rem; padding-block: .625rem; font-size: var(--text-small); font-weight: 500; cursor: pointer; }
+.capture-terminal summary::marker { color: var(--sage); }
+.capture-terminal summary:hover { text-decoration: underline; text-decoration-color: var(--sage); }
+.capture-terminal[open] summary { margin-bottom: .5rem; }
+
+.questions { margin-top: 1.25rem; border-bottom: 1px solid var(--line); }
+.questions details { border-top: 1px solid var(--line); }
+.questions summary { min-height: 2.75rem; padding: .75rem .375rem; font-weight: 500; cursor: pointer; }
+.questions summary:hover { background: var(--raised); }
+.questions summary::marker { color: var(--sage); }
+.questions details[open] { padding-bottom: 1rem; }
+.questions p { margin-inline: 1.25rem .375rem; color: var(--ink-2); max-width: var(--measure); }
+
+@media (max-width: 29.99em) {
+  .scope .gate-name, .scope .state { font-size: 11px; }
+}
+
+@media (min-width: 60em) {
+  .home-topics { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 3.5rem; }
+  .hero { grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); grid-template-rows: auto 1fr; column-gap: 3.5rem; padding-top: 4rem; }
+  .scope { grid-column: 2; grid-row: 1 / span 2; margin-top: -.75rem; }
+  #questions { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); column-gap: 4rem; }
+  .questions { margin-top: 0; }
+}

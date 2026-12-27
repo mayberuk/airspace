@@ -1,0 +1,24 @@
+[dashboard]
+listen = "127.0.0.1:7498"
+
+[enforcement]
+mode = "advisory"
+conflicts = []
+
+[stop]
+grace = "1s"
+
+# The host's memory pressure comes from unrelated work, and a pause it caused would sit in the
+# captures next to the database wait they are about.
+[pressure]
+pause_some = "90%"
+urgent_full = "90%"
+stop_some = "90%"
+
+[profiles.desk]
+new_work = "start"
+
+[profiles.focus]
+keep_cpus = "0-3"
+max_threads = 6
+new_work = "hold-heavy"

@@ -1,0 +1,16 @@
+{
+  "root": true,
+  "extends": ["html-validate:recommended"],
+  "rules": {
+    "attr-case": "off",
+    "attr-delimiter": "off",
+    "attr-quotes": "off",
+    "attribute-boolean-style": "off",
+    "attribute-empty-style": "off",
+    "doctype-style": "off",
+    "element-case": "off",
+    "no-self-closing": "off",
+    "no-trailing-whitespace": "off",
+    "void-style": "off"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "airspace-site-htmlvalidate",
+  "private": true,
+  "devDependencies": {
+    "html-validate": "11.30.0"
+  }
+}

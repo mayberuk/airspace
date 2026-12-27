@@ -1,0 +1,26 @@
+version = 1
+
+[defaults]
+threads = 1
+timeout = "4m30s"
+
+[resources.database]
+capacity = 1
+
+[steps.typecheck]
+run = "sh checks/typecheck.sh"
+
+[steps.unit]
+run = "for unit in {units}; do sh \"$unit\" || exit 1; done"
+units = ["checks/unit/*.sh"]
+shards = 2
+
+[steps.integration]
+run = "for suite in {units}; do sh \"$suite\" || exit 1; done"
+units = ["checks/integration/*.sh"]
+shards = 2
+uses = ["database"]
+
+[gates]
+check = ["typecheck", "unit"]
+final = ["typecheck", "unit", "integration"]

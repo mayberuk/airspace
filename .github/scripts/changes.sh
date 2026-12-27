@@ -31,8 +31,13 @@ select_path() {
   case $1 in
     crates/*/AGENTS.md | crates/*/CLAUDE.md)
       docs=true ;;
+    crates/airspace-web/assets/fonts/*)
+      rust=true packaging=true site=true ;;
     crates/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | rustfmt.toml)
       rust=true packaging=true ;;
+    # The site copies these fonts and icons.
+    packaging/icons/*.svg | packaging/icons/*.png)
+      rust=true packaging=true site=true ;;
     # The web crate embeds the icons, and aspc's import test reads the packaging files.
     packaging/*)
       rust=true packaging=true ;;
