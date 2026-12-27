@@ -546,11 +546,10 @@ impl Engine {
     /// The finish rides on the first page, so that joined pages carry it once.
     pub(crate) fn why_page(
         &self,
-        id: String,
+        request: &RequestId,
         after: Option<&str>,
         limit: u32,
     ) -> Result<Response, EngineError> {
-        let request = RequestId(id.clone());
         let mut waits = self.why(request.clone())?;
         // Records are only ever appended, so a record's position is a stable cursor.
         let from = match after {
@@ -561,12 +560,12 @@ impl Engine {
         };
         let state = self
             .requests
-            .get(&request)
+            .get(request)
             .map_or(AcceptedState::Finished, |held| {
-                held.accepted(self.is_ready(&request))
+                held.accepted(self.is_ready(request))
             });
         let finish = match after {
-            None => self.finish_of(&request)?,
+            None => self.finish_of(request)?,
             Some(_) => None,
         };
         let carried = match &finish {
@@ -579,7 +578,7 @@ impl Engine {
         let next = (fits < rest.len()).then(|| (from + fits).to_string());
         rest.truncate(fits);
         Ok(Response::WhyPage {
-            id,
+            id: request.to_string(),
             state: Some(state),
             waits: rest,
             finish,

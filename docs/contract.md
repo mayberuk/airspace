@@ -434,9 +434,10 @@ the current attempt. A prior attempt with the same token could still be running.
   accepts replies from older daemons that omit the flag.
 - A daemon's hello also carries `"server":{"commit":"<40 hex>","state_dir":"/abs",
   "options":["caller_env","reason","follow","rejoin_ms","parent_job"],"status_pages":true,
-  "why_pages":true,"maintenance":true}`.
+  "why_pages":true,"why_tokens":true,"maintenance":true}`.
   `commit` is the build. A client sends an option only when `options` names it, `status_page` only
-  when `status_pages` is true, `why_page` only when `why_pages` is true, and relies on the maintenance
+  when `status_pages` is true, `why_page` only when `why_pages` is true, a submission token as its `id` only when `why_tokens`
+  is true, and relies on the maintenance
   block only when `maintenance` is true.
   Empty and false fields may be left out. The protocol stays 1.
 - Options travel beside a request, never inside it:
@@ -600,7 +601,9 @@ null on the last page. A page can end before `limit` so that it fits one message
 `{"type":"why_page","id","state":"queued|running|ready|finished","waits":[wait records],"finish","next"}`.
 It pages like `status_page`: pass `next` as the following `after`. `finish` comes on the first page
 only. `state` is what `accepted` would say at that moment, and reading it attaches nothing. Older
-daemons leave it out; those do not serve the log of a run either. `why` still answers in one
+daemons leave it out; those do not serve the log of a run either. A local caller can give a
+submission token as `id`. The reply then has the request's id, and nothing is attached or recorded.
+An id that names a request comes before a token. `why` still answers in one
 reply, and with `result_truncated` when that reply would be over 1 MiB.
 - `gate_detail`: `{"type":"gate_detail","id","repo","gate","label","client","state":"queued|running|finished",
   "outcome","submitted_at","started_at","finished_at","limit","seed",
@@ -1218,7 +1221,7 @@ per-request version metadata. Replies use the older result format.
 | `queue` | Optional `after` cursor and `limit` from 1 to 200 (default 50) | Daemon queue page, including its next cursor. |
 | `why` | `id` | The finish record if available, the last 20 waits, and the total number of waits. |
 | `result` | `id` and optional `wait_seconds` from 0 to 50 (default 0) | The current state, plus the outcome, exit code, reason if available, and timing when finished. Gate results include failed shards and may report how many more were omitted from the daemon reply. Reaching the wait limit returns the current state successfully. |
-| `log` | `id`, `step` (required for gates), optional `shard` (default 0; the shards of a gate count from 1), byte `offset`, and `max_bytes` from 1 to 65536 (default 16384) | Lossy UTF-8 `text`, `offset`, `next_offset`, `total_bytes`, the request's `state`, and `complete`, which is true when the request has finished and the read reached the end of the log. Without an offset, it returns the tail, using up to 64 daemon log reads. |
+| `log` | `id`, `step` (required for gates), optional `shard` (default 1; the shards of a gate count from 1), byte `offset`, and `max_bytes` from 1 to 65536 (default 16384) | Lossy UTF-8 `text`, `offset`, `next_offset`, `total_bytes`, the request's `state`, and `complete`, which is true when the request has finished and the read reached the end of the log. Without an offset, it returns the tail, using up to 64 daemon log reads. |
 
 An `id` can be a request ID or an `mcp-` submission handle. All tools advertise
 read-only access and reject undeclared arguments. A successful call returns an
@@ -1228,9 +1231,8 @@ unreachable, or takes over 3 seconds to answer a read, the text says how to star
 it. For an unknown request ID, the text names it and the 24-hour retention period.
 
 `result` takes the state and the finish record from the daemon's `why_page` reply.
-An `mcp-` handle is resolved with one attachment by submission token, with no
-input or output streams. The connection closes after it yields the request ID, and
-the tool reads by that ID on a new connection.
+`why_page` also takes an `mcp-` handle, so no read tool attaches to a request or
+changes how long it waits for its client.
 
 `log` uses the daemon's `log` request for gates and runs. The client opens no log
 file, so its own state directory does not matter, and it does not attach to the
@@ -1240,7 +1242,8 @@ from `next_offset`. A step or shard that is not there and a log that was removed
 each give a tool failure that says so.
 
 With an older daemon, `result` for a request that has not ended and `log` for a run
-fail with a text that says to restart or upgrade airspace. `log` for a gate then
+fail with a text that says to restart or upgrade airspace, and so does any read by
+an `mcp-` handle. `log` for a gate then
 leaves out `state`, and `complete` says only that the read reached the end of the log.
 
 | JSON-RPC code | Meaning |

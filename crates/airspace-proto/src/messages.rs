@@ -214,7 +214,7 @@ pub enum Request {
         limit: u32,
     },
     /// The wait records of one request that follow `after`, for a history too long for one
-    /// reply.
+    /// reply. A local caller can name the request by its submission token; the reply has its id.
     WhyPage {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -317,6 +317,7 @@ pub struct RequestFrame {
 
 /// The daemon's `server` object in `hello`; a daemon that sends none has every field unset.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ServerFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
@@ -330,6 +331,9 @@ pub struct ServerFacts {
     pub maintenance: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub why_pages: bool,
+    /// `why_page` also takes a submission token as its `id`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub why_tokens: bool,
 }
 
 impl ServerFacts {

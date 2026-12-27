@@ -103,7 +103,6 @@ pub fn queue(call: &Call) -> ReadResult {
 }
 
 pub fn why(call: &Call) -> ReadResult {
-    let id = resolve(call, None)?;
     let mut last = VecDeque::with_capacity(WAIT_RECORDS);
     let mut total = 0;
     let mut ended = None;
@@ -117,7 +116,7 @@ pub fn why(call: &Call) -> ReadResult {
         } = request(
             call,
             Request::WhyPage {
-                id: id.clone(),
+                id: id(call).into(),
                 after: after.clone(),
                 limit: MAX_STATUS_PAGE,
             },
@@ -144,6 +143,7 @@ pub fn why(call: &Call) -> ReadResult {
 }
 
 struct Progress {
+    id: String,
     /// `None` from a daemon that does not report it.
     state: Option<AcceptedState>,
     finish: Option<Box<Finish>>,
@@ -151,9 +151,9 @@ struct Progress {
 }
 
 /// `None` once `until` has passed.
-fn progress(call: &Call, id: &str, until: Option<Instant>) -> ReadResult<Option<Progress>> {
+fn progress(call: &Call, until: Option<Instant>) -> ReadResult<Option<Progress>> {
     let first_page = Request::WhyPage {
-        id: id.into(),
+        id: id(call).into(),
         after: None,
         limit: 1,
     };
@@ -162,31 +162,17 @@ fn progress(call: &Call, id: &str, until: Option<Instant>) -> ReadResult<Option<
     };
     match check(call, reply)? {
         Response::WhyPage {
+            id,
             state,
             waits,
             finish,
             ..
         } => Ok(Some(Progress {
+            gate: id.starts_with("g-") || waits.iter().any(|wait| wait.kind == JobKind::Shard),
+            id,
             state,
             finish,
-            gate: id.starts_with("g-") || waits.iter().any(|wait| wait.kind == JobKind::Shard),
         })),
-        _ => Err(retry()),
-    }
-}
-
-fn resolve(call: &Call, until: Option<Instant>) -> ReadResult<String> {
-    let id = id(call);
-    if !id.starts_with("mcp-") {
-        return Ok(id.into());
-    }
-    let attach = Request::AttachSubmission {
-        submission_token: id.into(),
-        fingerprint: None,
-    };
-    let reply = observe(call, attach, until)?.ok_or_else(|| out_of_reach(&call.session))?;
-    match check(call, reply)? {
-        Response::Accepted { id, .. } => Ok(id),
         _ => Err(retry()),
     }
 }
@@ -206,6 +192,10 @@ fn observe(call: &Call, request: Request, until: Option<Instant>) -> ReadResult<
     let Some(mut conn) = observation_connection(call, deadline)? else {
         return late();
     };
+    let by_handle = matches!(&request, Request::WhyPage { id, .. } if id.starts_with("mcp-"));
+    if by_handle && !conn.server.why_tokens {
+        return Err(too_old("find a request by its handle"));
+    }
     conn.send(&Message::Request(request)).map_err(|_| retry())?;
     while !cancelled(call) {
         if let Some(reply) = try_response(&mut conn)? {
@@ -276,26 +266,26 @@ fn number(field: &Value, default: u32) -> u32 {
 pub fn result(call: &Call) -> ReadResult {
     let wait = call.arguments["wait_seconds"].as_u64().unwrap_or(0);
     let deadline = (wait > 0).then(|| Instant::now() + Duration::from_secs(wait));
-    let id = resolve(call, deadline)?;
     let mut last = None;
     loop {
-        if let Some(progress) = progress(call, &id, deadline)? {
+        if let Some(progress) = progress(call, deadline)? {
             if let Some(finish) = progress.finish {
-                return Ok(finished_result(&id, progress.gate, &finish));
+                return Ok(finished_result(&progress.id, progress.gate, &finish));
             }
             let state = progress
                 .state
                 .ok_or_else(|| too_old("report the state of a request"))?;
-            last = Some(state);
+            last = Some((progress.id, state));
         }
         match deadline {
             Some(deadline)
-                if Instant::now() < deadline && last != Some(AcceptedState::Finished) =>
+                if Instant::now() < deadline
+                    && !matches!(last, Some((_, AcceptedState::Finished))) =>
             {
                 client::sleep(None, Some(deadline.min(Instant::now() + WAIT_STEP)));
             }
             _ => {
-                let state = last.ok_or_else(|| out_of_reach(&call.session))?;
+                let (id, state) = last.ok_or_else(|| out_of_reach(&call.session))?;
                 return Ok(json!({"id":id,"state":state}));
             }
         }
@@ -322,11 +312,10 @@ fn finished_result(id: &str, gate: bool, finish: &Finish) -> Value {
 }
 
 pub fn log(call: &Call) -> ReadResult {
-    let id = resolve(call, None)?;
     // Read before the log, so that the output of a request that had ended is all there.
-    let state = progress(call, &id, None)?.ok_or_else(retry)?.state;
+    let Progress { id, state, .. } = progress(call, None)?.ok_or_else(retry)?;
     let step = call.arguments["step"].as_str();
-    let shard = number(&call.arguments["shard"], 0);
+    let shard = number(&call.arguments["shard"], u32::from(step.is_some()));
     let limit = number(&call.arguments["max_bytes"], 16_384);
     let read = |offset| {
         let request = Request::Log {

@@ -404,6 +404,7 @@ fn hello_with_protocol_one_answers_the_protocol_range_version_and_pid() {
                 "options": ["caller_env", "reason", "follow", "rejoin_ms", "parent_job"],
                 "status_pages": true,
                 "why_pages": true,
+                "why_tokens": true,
                 "maintenance": true},
         })
     );

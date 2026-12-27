@@ -56,11 +56,11 @@ pub const TOOLS: [Tool; 5] = [
         definition: || {
             definition(
                 "log",
-                "Read output bytes. For a gate, give the step and the shard, counted from 1. A running run's log holds its output so far.",
+                "Read output bytes. For a gate, give the step, and the shard if it is not the first; shards count from 1. A running run's log holds its output so far.",
                 &json!({
                     "id":id(),
                     "step":{"type":"string","minLength":1},
-                    "shard":integer(0, u64::from(u32::MAX), 0),
+                    "shard":integer(0, u64::from(u32::MAX), 1),
                     "offset":{"type":"integer","minimum":0},
                     "max_bytes":integer(1, 65_536, 16_384),
                 }),

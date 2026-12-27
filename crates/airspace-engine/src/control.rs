@@ -222,7 +222,17 @@ impl Engine {
                 after,
                 limit,
             } => self.status_page(section, after.as_deref(), limit)?,
-            Request::WhyPage { id, after, limit } => self.why_page(id, after.as_deref(), limit)?,
+            Request::WhyPage { id, after, limit } => {
+                let mut id = RequestId(id);
+                if caller == CallerKind::Local
+                    && !self.requests.contains_key(&id)
+                    && !self.forgotten.contains_key(&id)
+                    && let Some(submitted) = self.submissions.get(id.as_str())
+                {
+                    id = submitted.clone();
+                }
+                self.why_page(&id, after.as_deref(), limit)?
+            }
             Request::Doctor {} => Response::Doctor(self.doctor_facts()),
             Request::DashboardToken { rotate } => {
                 let token = read_or_mint_token(

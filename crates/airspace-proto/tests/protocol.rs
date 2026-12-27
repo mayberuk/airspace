@@ -1315,6 +1315,7 @@ fn hello_carries_the_daemons_facts_only_when_it_has_some() {
         status_pages: true,
         maintenance: true,
         why_pages: true,
+        why_tokens: true,
     };
     let commit_only = ServerFacts {
         commit: Some("abc".into()),
@@ -1324,7 +1325,7 @@ fn hello_carries_the_daemons_facts_only_when_it_has_some() {
         (
             every,
             json!({"commit":"abc","state_dir":"/state","options":["follow"],
-                "status_pages":true,"maintenance":true,"why_pages":true}),
+                "status_pages":true,"maintenance":true,"why_pages":true,"why_tokens":true}),
         ),
         (commit_only, json!({"commit":"abc"})),
     ] {
