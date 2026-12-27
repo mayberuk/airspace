@@ -1248,6 +1248,13 @@ fail with a text that says to restart or upgrade airspace, and so does any read 
 an `mcp-` handle. `log` for a gate then
 leaves out `state`, and `complete` says only that the read reached the end of the log.
 
+Known limits of `log`:
+
+- With an older daemon, or when something cuts a log file short during a read, the
+  text can miss some bytes and `next_offset` can point past them.
+- A finished gate whose run folder was removed reads as an unknown request after
+  the daemon restarts.
+
 | JSON-RPC code | Meaning |
 |---|---|
 | -32700 | Malformed JSON or a line over 1 MiB. Reading resumes at the next line. |
