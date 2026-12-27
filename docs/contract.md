@@ -995,7 +995,8 @@ the plan:
 A step that fails ends setup, except `linger`, `claude`, `codex` and `cursor`. The message lists the steps done before it. Running
 setup again is safe: it plans only what is missing.
 
-A signal before the first change ends setup with `nothing was changed`. During a step, setup lets
+A signal before the first change ends setup with `nothing was changed`, and ends an agent program
+that setup is reading from, with what that started in its process group. During a step, setup lets
 the step end, stops before the next one and lists what was done. The switch keeps the rules of
 `aspc upgrade`.
 

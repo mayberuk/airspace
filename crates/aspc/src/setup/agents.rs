@@ -8,6 +8,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -119,6 +120,26 @@ pub fn ask(terminal: &mut impl Ask, seen: &Seen) -> Result<Chosen, Failure> {
     Ok(chosen)
 }
 
+/// The group of the agent program being waited for. In a group of its own, the program gets no
+/// Ctrl-C, so whoever ends setup on a signal has to end it.
+#[derive(Clone, Default)]
+pub struct Running(Arc<Mutex<Option<Pid>>>);
+
+impl Running {
+    /// Ends that group. No other program starts while the returned guard is held.
+    pub fn end(&self) -> MutexGuard<'_, Option<Pid>> {
+        let running = self.lock();
+        if let Some(group) = *running {
+            let _ = kill_process_group(group, Signal::KILL);
+        }
+        running
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Pid>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 pub struct Agents {
     claude: Option<PathBuf>,
     codex: Option<PathBuf>,
@@ -127,6 +148,7 @@ pub struct Agents {
     /// Absolute, because an agent started from a desktop may not have `~/.local/bin` on `PATH`.
     aspc: PathBuf,
     limit: Duration,
+    running: Running,
 }
 
 impl Agents {
@@ -151,6 +173,14 @@ impl Agents {
             cursor: cursor.then_some(folder),
             aspc: layout.bin.join("aspc"),
             limit: LIMIT,
+            running: Running::default(),
+        }
+    }
+
+    pub fn watched(self, running: &Running) -> Self {
+        Self {
+            running: running.clone(),
+            ..self
         }
     }
 
@@ -487,6 +517,8 @@ impl Agents {
         let program = program.ok_or_else(|| format!("{what}: the program is gone"))?;
         let not_run = |error: std::io::Error| format!("{what} did not run: {error}");
         let deadline = Instant::now() + self.limit;
+        // Held over the spawn, so that no program can start unseen.
+        let mut running = self.running.lock();
         // In a group of its own, so that the limit ends what it started too.
         let mut child = Command::new(program)
             .args(args)
@@ -496,19 +528,27 @@ impl Agents {
             .process_group(0)
             .spawn()
             .map_err(not_run)?;
+        *running = Some(Pid::from_child(&child));
+        drop(running);
         let stdout = child.stdout.take().map(drain);
         let stderr = child.stderr.take().map(drain);
         let status = loop {
+            // Held while the child may be reaped: after that its id can name another group.
+            let mut running = self.running.lock();
             let ended = child.try_wait().map_err(not_run)?;
             if ended.is_some() || Instant::now() >= deadline {
+                if ended.is_none() {
+                    // Not yet waited for, so the id still names this group.
+                    let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+                    let _ = child.wait();
+                }
+                *running = None;
                 break ended;
             }
+            drop(running);
             thread::sleep(Duration::from_millis(10));
         };
         let Some(status) = status else {
-            // Not yet waited for, so the id still names this group.
-            let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
-            let _ = child.wait();
             return Err(format!("{what} took over {} seconds", self.limit.as_secs()));
         };
         let until = Instant::now() + DRAIN;
@@ -607,6 +647,7 @@ mod tests {
             cursor: None,
             aspc: "/p/bin/aspc".into(),
             limit: Duration::from_secs(1),
+            running: Running::default(),
         }
     }
 
@@ -662,6 +703,42 @@ mod tests {
             assert!(detail.ends_with(by_hand), "{hangs}: {detail}");
             assert!(ended(folder.path()), "{hangs}");
         }
+    }
+
+    /// A signal ends the whole process, so it takes one of its own: this test again, as a child.
+    #[test]
+    fn a_signal_during_a_read_ends_the_program_before_setup_exits() {
+        const FOLDER: &str = "AIRSPACE_TEST_INTERRUPTED_READ";
+        if let Some(folder) = env_var(FOLDER) {
+            crate::interrupt::install(false).unwrap();
+            let watch = crate::setup::Watch::start();
+            let mut agents = hanging(Path::new(&folder), "'plugin list --json'");
+            agents.limit = LIMIT;
+            agents.watched(&watch.running).look();
+            watch.end();
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "setup::agents::tests::a_signal_during_a_read_ends_the_program_before_setup_exits",
+            ])
+            .env(FOLDER, folder.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !fs::read_to_string(folder.path().join("pid")).is_ok_and(|pid| pid.ends_with('\n')) {
+            assert!(Instant::now() < until, "the read did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        rustix::process::kill_process(Pid::from_child(&child), Signal::INT).unwrap();
+
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+        assert!(ended(folder.path()));
     }
 
     #[test]

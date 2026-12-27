@@ -20,7 +20,7 @@ use airspace_proto::ExitCode;
 use airspace_term::Role;
 use serde_json::json;
 
-use self::agents::Agents;
+use self::agents::{Agents, Running};
 use self::apply::{NOT_SWITCHED, State};
 use self::ask::Ask;
 use self::checks::{Check, Host, Installed};
@@ -44,7 +44,7 @@ pub fn setup(ctx: &Ctx, args: &SetupArgs) -> Done {
     }
     let layout = Layout::from_env(env_var);
     let watch = Watch::start();
-    let agreed = agree(ctx, args, &layout);
+    let agreed = agree(ctx, args, &layout, &watch.running);
     watch.end();
     // A signal can also end what setup waited for, such as a read from a terminal that is gone.
     if let Some(code) = apply::interrupted() {
@@ -71,12 +71,17 @@ pub fn setup(ctx: &Ctx, args: &SetupArgs) -> Done {
 
 /// Ends setup when a signal comes while it may be waiting for an answer: the handler only
 /// remembers the signal, and a read from the terminal goes on after it.
-struct Watch(Arc<Mutex<bool>>);
+struct Watch {
+    over: Arc<Mutex<bool>>,
+    running: Running,
+}
 
 impl Watch {
     fn start() -> Self {
         let over = Arc::new(Mutex::new(false));
         let watched = Arc::clone(&over);
+        let running = Running::default();
+        let reading = running.clone();
         thread::spawn(move || {
             loop {
                 {
@@ -86,6 +91,8 @@ impl Watch {
                         return;
                     }
                     if let Some(code) = apply::interrupted() {
+                        // Held until the exit too, so that no other program can start.
+                        let _ended = reading.end();
                         // The terminal shows `^C` on the line of the question.
                         let line = if io::stderr().is_terminal() { "\n" } else { "" };
                         print_err(format_args!("{line}aspc: {UNCHANGED}"));
@@ -95,11 +102,11 @@ impl Watch {
                 thread::sleep(Duration::from_millis(50));
             }
         });
-        Self(over)
+        Self { over, running }
     }
 
     fn end(self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        *self.over.lock().unwrap_or_else(PoisonError::into_inner) = true;
     }
 }
 
@@ -179,7 +186,12 @@ fn all_pass(checks: &[Check]) -> bool {
 }
 
 /// Checks, asks and shows every step. `None` when none is to be taken. Changes nothing.
-fn agree(ctx: &Ctx, args: &SetupArgs, layout: &Layout) -> Result<Option<Agreed>, Failure> {
+fn agree(
+    ctx: &Ctx,
+    args: &SetupArgs,
+    layout: &Layout,
+    running: &Running,
+) -> Result<Option<Agreed>, Failure> {
     let own = std::env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(|error| io_failure(Path::new("/proc/self/exe"), &error))?;
@@ -229,7 +241,8 @@ fn agree(ctx: &Ctx, args: &SetupArgs, layout: &Layout) -> Result<Option<Agreed>,
             agents: agents::Chosen::default(),
         },
     };
-    let (agent_steps, notes) = offer_agents(layout, terminal.as_mut(), args.yes, &mut answers)?;
+    let (agent_steps, notes) =
+        offer_agents(layout, running, terminal.as_mut(), args.yes, &mut answers)?;
     let shown = look.plan(&own, layout, &found, checks, &answers, &agent_steps)?;
     if ctx.json {
         ctx.print_json(&shown)?;
@@ -311,6 +324,7 @@ fn look_again(
 /// Without questions and without `--yes` nothing is taken, so no agent is run.
 fn offer_agents(
     layout: &Layout,
+    running: &Running,
     terminal: Option<&mut impl Ask>,
     yes: bool,
     answers: &mut Answers,
@@ -318,7 +332,7 @@ fn offer_agents(
     if terminal.is_none() && !yes {
         return Ok((Vec::new(), Vec::new()));
     }
-    let agents = Agents::find(layout);
+    let agents = Agents::find(layout).watched(running);
     let seen = agents.look();
     let chosen = match terminal {
         Some(terminal) => Some(agents::ask(terminal, &seen)?),
