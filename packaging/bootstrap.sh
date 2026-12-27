@@ -120,7 +120,11 @@ main() {
         esac
     done
     aspc=$dir/bundle/bin/aspc
-    [ -f "$aspc" ] && [ -x "$aspc" ] || fail 'the archive has no executable bundle/bin/aspc'
+    [ -f "$aspc" ] || fail 'the archive has no executable bundle/bin/aspc'
+    # A noexec mount makes -x false even when the executable mode is intact.
+    if [ ! -x "$aspc" ] && [ -z "$(find -L "$aspc" -perm /111 -print)" ]; then
+        fail 'the archive has no executable bundle/bin/aspc'
+    fi
 
     info 'running aspc setup'
     status=0

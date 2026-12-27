@@ -22,7 +22,7 @@ expect() {
 
 tools=$work/tools
 mkdir "$tools" "$work/tree" "$work/tree/licenses" "$work/tree/bundle" "$work/tree/bundle/bin"
-for tool in sh bash cat dirname grep mktemp mkdir mv rm sed; do
+for tool in sh bash cat dirname find grep mktemp mkdir mv rm sed; do
   ln -s "$(command -v "$tool")" "$tools/$tool"
 done
 tar_bin=$(command -v tar)
@@ -243,6 +243,15 @@ run_install() {
   status=0
   if [[ $mode == pipe ]]; then
     cat "$input" | isolated sh -s -- "$@" >"$folder/out" 2>"$folder/err" || status=$?
+  elif [[ $mode == noexec ]]; then
+    isolated unshare --user --map-root-user --mount sh -s -- "$input" "$@" \
+      >"$folder/out" 2>"$folder/err" <<'SH' || status=$?
+mount -n -t tmpfs -o noexec,nodev,nosuid tmpfs "$TMPDIR" || exit 99
+sh "$@" </dev/null
+status=$?
+[ -z "$(find "$TMPDIR" -mindepth 1 -print)" ] || exit 99
+exit "$status"
+SH
   else
     isolated sh "$input" "$@" >"$folder/out" 2>"$folder/err" || status=$?
   fi
@@ -355,6 +364,21 @@ for case_name in x86_64 amd64 aarch64 arm64 root normal-user-with-sudo piped new
   expect "$case_name diagnostic" "$expected_message" "$(<"$folder/err")"
   cmp -s "$work/expected-setup" "$folder/setup" || fail "$case_name changed the setup arguments"
 done
+
+new_case
+if command -v unshare >/dev/null && command -v mount >/dev/null &&
+  unshare --user --map-root-user --mount mount -n -t tmpfs -o noexec,nodev,nosuid tmpfs "$temp_parent" 2>/dev/null; then
+  for tool in unshare mount; do
+    ln -s "$(command -v "$tool")" "$folder/bin/$tool"
+  done
+  run_install "$generated" noexec "${args[@]}"
+  hint="install.sh: programs cannot run from $(<"$folder/unpack"); set TMPDIR to a folder that allows it"
+  grep -qxF "$hint" "$folder/err" || fail "noexec TMPDIR did not print its hint: $(<"$folder/err")"
+  expect 'noexec TMPDIR exit' 126 "$status"
+  no_setup 'noexec TMPDIR'
+else
+  printf '%s\n' 'bootstrap: SKIP noexec TMPDIR (cannot mount a private tmpfs)' >&2
+fi
 
 for case_name in temp-folder curl-failure wget-failure missing-download checksum gh-failure; do
   new_case
