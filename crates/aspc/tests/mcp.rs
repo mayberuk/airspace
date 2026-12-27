@@ -822,13 +822,13 @@ fn protocol_errors_leave_the_stream_usable() {
 }
 
 #[test]
-fn mcp_refuses_json_and_submit_options_as_usage() {
+fn mcp_refuses_json_as_usage() {
     let fixture = Fixture::new();
     for args in [
         &["--json", "mcp"][..],
         &["mcp", "--json"],
-        &["mcp", "--allow-submit"],
-        &["mcp", "--root", "."],
+        &["mcp", "--allow-submit", "--json"],
+        &["mcp", "--root", ".", "--json"],
     ] {
         let output = fixture.command(args).stdin(Stdio::null()).output().unwrap();
         assert_eq!(
@@ -887,6 +887,135 @@ fn queue_passes_through_cursor_limits_rows_and_next() {
     ] {
         server.call(1, "queue", args);
         assert_eq!(server.response(), ok(1, complete(content(rows.clone()))));
+    }
+    server.finish();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn a_read_the_daemon_refuses_gives_the_daemons_own_message() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let refused = [
+        (
+            "status",
+            json!({}),
+            vec![status_request()],
+            "internal",
+            "the ledger cannot be read",
+        ),
+        (
+            "queue",
+            json!({"after":"nowhere"}),
+            vec![json!({"type":"status_page","section":"queued","after":"nowhere","limit":50})],
+            "bad_request",
+            "after: no queued job nowhere",
+        ),
+        (
+            "why",
+            json!({"id":"r-1"}),
+            vec![why_request("r-1")],
+            "internal",
+            "the waits cannot be read",
+        ),
+        (
+            "result",
+            json!({"id":"r-1"}),
+            vec![first_page("r-1")],
+            "internal",
+            "the waits cannot be read",
+        ),
+        (
+            "log",
+            json!({"id":"r-1"}),
+            vec![first_page("r-1"), log_request("r-1", "", 0, 0, 16_384)],
+            "internal",
+            "the log cannot be read",
+        ),
+        (
+            "log",
+            json!({"id":"g-1","step":"test"}),
+            vec![first_page("g-1"), gate_chunk_request(0, 16_384, 1)],
+            "bad_request",
+            "the offset is past the log",
+        ),
+    ];
+    let script = refused.clone();
+    let daemon = thread::spawn(move || {
+        for (_, arguments, requests, code, message) in script {
+            let (last, before) = requests.split_last().unwrap();
+            for request in before {
+                let id = arguments["id"].as_str().unwrap();
+                Peer::expect(&listener, request).reply(&state_reply(id, "running"));
+            }
+            Peer::expect(&listener, last)
+                .reply(&json!({"type":"error","code":code,"message":message}));
+        }
+    });
+    let mut server = fixture.server();
+    for (tool, arguments, .., message) in refused {
+        server.call(1, tool, arguments);
+        assert_eq!(
+            server.response(),
+            ok(1, complete(failure(message))),
+            "{tool}"
+        );
+    }
+    server.finish();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn a_daemon_without_a_reads_request_is_not_sent_it_and_is_called_too_old() {
+    let reads = [
+        ("status", json!({}), "status_pages", "report its status"),
+        ("queue", json!({}), "status_pages", "list its queue"),
+        (
+            "why",
+            json!({"id":"r-1"}),
+            "why_pages",
+            "report on one request",
+        ),
+        (
+            "result",
+            json!({"id":"r-1","wait_seconds":5}),
+            "why_pages",
+            "report on one request",
+        ),
+        (
+            "log",
+            json!({"id":"r-1"}),
+            "why_pages",
+            "report on one request",
+        ),
+    ];
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let lacking = reads.clone().map(|(_, _, fact, _)| fact);
+    let daemon = thread::spawn(move || {
+        for fact in lacking {
+            let (stream, _) = listener.accept().unwrap();
+            let mut peer = Peer(BufReader::new(stream));
+            peer.request(&hello_request());
+            let mut hello = hello_reply();
+            hello["server"].as_object_mut().unwrap().remove(fact);
+            peer.reply(&hello);
+            peer.disconnected();
+        }
+    });
+    let mut server = fixture.server();
+    for (tool, arguments, _, what) in reads {
+        server.call(1, tool, arguments);
+        assert_eq!(
+            server.response(),
+            ok(
+                1,
+                complete(failure(&format!(
+                    "The running airspace is too old to {what}. Restart or upgrade airspace."
+                )))
+            ),
+            "{tool}"
+        );
     }
     server.finish();
     daemon.join().unwrap();

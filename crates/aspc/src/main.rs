@@ -17,6 +17,8 @@ mod render;
 mod report_cmd;
 mod repro_cmd;
 mod serial_cmd;
+#[cfg(target_os = "linux")]
+mod setup;
 mod top;
 #[cfg(target_os = "linux")]
 mod upgrade;
@@ -516,7 +518,7 @@ fn dispatch(ctx: &Ctx, command: Verb) -> Done {
         Verb::Status { line: true, .. } => render::status_line(ctx),
         Verb::Status { full, section, .. } => render::status(ctx, full, section),
         Verb::Queue => render::queue(ctx),
-        Verb::Mcp => mcp::serve(ctx),
+        Verb::Mcp(args) => mcp::serve(ctx, &args),
         Verb::Why { id } => render::why(ctx, &id),
         Verb::Check(args) => render::check(ctx, args.repo.as_deref()),
         Verb::Lint(args) => lint_cmd::lint(ctx, &args),
@@ -540,6 +542,7 @@ fn dispatch(ctx: &Ctx, command: Verb) -> Done {
         Verb::Report { days } => report_cmd::report(ctx, days),
         Verb::Repro(args) => repro_cmd::repro(ctx, args),
         Verb::Doctor => render::doctor(ctx),
+        Verb::Setup(args) => setup(ctx, &args),
         Verb::Import { dir } => import_cmd::import(ctx, &dir),
         Verb::Upgrade {
             to, no_ci_fence, ..
@@ -547,6 +550,16 @@ fn dispatch(ctx: &Ctx, command: Verb) -> Done {
         Verb::Version => render::version(ctx),
         Verb::Hook(HookCommand::PreToolUse) => Ok(ExitCode::Success),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn setup(ctx: &Ctx, args: &cli::SetupArgs) -> Done {
+    setup::setup(ctx, args)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn setup(_: &Ctx, _: &cli::SetupArgs) -> Done {
+    Err(Failure::usage("aspc setup needs Linux"))
 }
 
 #[cfg(not(target_os = "linux"))]

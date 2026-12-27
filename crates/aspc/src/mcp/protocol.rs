@@ -8,7 +8,7 @@ use std::thread;
 use airspace_proto::ExitCode;
 use serde_json::{Value, json};
 
-use super::{Call, Session, Tool, ToolFailure, read, tools};
+use super::{Call, Session, Tool, ToolFailure, tools};
 use crate::{Done, Failure, client::CLIENT_VERSION, output::print_err};
 
 const VERSIONS: [&str; 4] = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
@@ -16,10 +16,15 @@ const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const MAX_LINE: usize = 1 << 20;
 const MAX_CALLS: usize = 16;
-const INSTRUCTIONS: &str = "airspace is a scheduler that runs jobs when the machine has room. \
-    These tools only read scheduler status, the queue, waits, results and logs. \
-    Waiting is normal. airspace starts a job when the machine has room, and records why it waits. \
-    Do not start the work again and do not cancel it because it is waiting. \
+const READ_ONLY: &str = "this server only reads; start it with --allow-submit to let it run jobs";
+
+const PURPOSE: &str = "airspace is a scheduler that runs jobs when the machine has room.";
+const READS: &str = "These tools only read scheduler status, the queue, waits, results and logs.";
+const SUBMITS: &str = "These tools read scheduler status, the queue, waits, results and logs, \
+    and run and cancel jobs. Jobs run as the user, outside the agent's sandbox. \
+    run and gate return at once with a handle; result waits for the end.";
+const WAITING: &str = "Waiting is normal. airspace starts a job when the machine has room, and \
+    records why it waits. Do not start the work again and do not cancel it because it is waiting. \
     Ask why with its id, tell the person the reason, and go on with other work.";
 
 struct Server {
@@ -30,7 +35,8 @@ struct Server {
 
 pub fn serve(session: Arc<Session>) -> Done {
     // The CLI flushes its own stdout at exit even if a worker is still writing to this pipe.
-    let output = rustix::io::dup(io::stdout())
+    // Closed on exec, or a submitting child would hold the pipe open after the server has gone.
+    let output = rustix::io::fcntl_dupfd_cloexec(io::stdout(), 0)
         .map_err(|_| Failure::new(ExitCode::Internal, "cannot open MCP stdout"))?;
     let server = Arc::new(Server {
         session,
@@ -69,6 +75,19 @@ pub fn serve(session: Arc<Session>) -> Done {
 }
 
 impl Server {
+    fn offers(&self, tool: &Tool) -> bool {
+        self.session.allow_submit || !tool.submits
+    }
+
+    fn instructions(&self) -> String {
+        let tools = if self.session.allow_submit {
+            SUBMITS
+        } else {
+            READS
+        };
+        format!("{PURPOSE} {tools} {WAITING}")
+    }
+
     fn request(self: &Arc<Self>, request: &Value, initialized: &mut bool) {
         let method = request["method"].as_str();
         if request["jsonrpc"] != "2.0" || method.is_none() {
@@ -113,7 +132,7 @@ impl Server {
                 id,
                 json!({
                     "protocolVersion":version,"capabilities":{"tools":{}},
-                    "serverInfo":info(),"instructions":INSTRUCTIONS,
+                    "serverInfo":info(),"instructions":self.instructions(),
                 }),
                 false,
             )
@@ -129,11 +148,13 @@ impl Server {
     fn dispatch(self: &Arc<Self>, id: &Value, method: &str, params: &Value, modern: bool) {
         let mut value = match (method, modern) {
             ("server/discover", true) => json!({
-                "supportedVersions":VERSIONS,"capabilities":{"tools":{}},"instructions":INSTRUCTIONS,
+                "supportedVersions":VERSIONS,"capabilities":{"tools":{}},
+                "instructions":self.instructions(),
             }),
             ("tools/list", _) => {
                 let tools: Vec<_> = tools::TOOLS
                     .iter()
+                    .filter(|tool| self.offers(tool))
                     .map(|tool| (tool.definition)())
                     .collect();
                 json!({"tools":tools})
@@ -157,6 +178,10 @@ impl Server {
 
     fn call(self: &Arc<Self>, id: &Value, params: &Value, modern: bool) {
         let tool = tools::TOOLS.iter().find(|tool| params["name"] == tool.name);
+        if tool.is_some_and(|tool| !self.offers(tool)) {
+            self.reply(&error(id, -32602, READ_ONLY));
+            return;
+        }
         let arguments = params
             .get("arguments")
             .cloned()
@@ -210,10 +235,8 @@ impl Server {
                 }),
                 modern,
             ),
-            Err(ToolFailure(message)) if message == read::GATE_STEP_REQUIRED => {
-                error(id, -32602, &message)
-            }
-            Err(ToolFailure(message)) => result(
+            Err(ToolFailure::BadRequest(message)) => error(id, -32602, &message),
+            Err(ToolFailure::Failed(message)) => result(
                 id,
                 json!({
                     "content":[{"type":"text","text":message}],"isError":true,

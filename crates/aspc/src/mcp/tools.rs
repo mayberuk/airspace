@@ -1,12 +1,12 @@
 use serde_json::{Value, json};
 
-use super::{Tool, read};
+use super::{Tool, read, submit};
 
 /// Ids name folders, so a real one has at most 255 bytes. A longer one could fill the socket of a
 /// daemon that stopped reading, and that send has no deadline.
 const MAX_ID_LENGTH: u64 = 1024;
 
-pub const TOOLS: [Tool; 5] = [
+pub const TOOLS: [Tool; 8] = [
     Tool {
         name: "status",
         definition: || {
@@ -18,6 +18,7 @@ pub const TOOLS: [Tool; 5] = [
             )
         },
         call: read::status,
+        submits: false,
     },
     Tool {
         name: "queue",
@@ -30,6 +31,7 @@ pub const TOOLS: [Tool; 5] = [
             )
         },
         call: read::queue,
+        submits: false,
     },
     Tool {
         name: "why",
@@ -42,6 +44,7 @@ pub const TOOLS: [Tool; 5] = [
             )
         },
         call: read::why,
+        submits: false,
     },
     Tool {
         name: "result",
@@ -54,6 +57,7 @@ pub const TOOLS: [Tool; 5] = [
             )
         },
         call: read::result,
+        submits: false,
     },
     Tool {
         name: "log",
@@ -72,6 +76,55 @@ pub const TOOLS: [Tool; 5] = [
             )
         },
         call: read::log,
+        submits: false,
+    },
+    Tool {
+        name: "run",
+        definition: || {
+            submitting(
+                "run",
+                "Submit a program as a job and return its handle at once. argv is the program and its arguments; no shell reads them. The job runs as the user, outside the agent's sandbox. cwd is a folder in the server's root. threads is N or A..B, such as 4 or 2..8. mem is a size such as 8GiB; a job that goes above it can be stopped.",
+                &json!({
+                    "argv":{"type":"array","items":string(),"minItems":1},
+                    "cwd":string(),"threads":string(),"mem":string(),"label":string(),
+                }),
+                &["argv"],
+                true,
+            )
+        },
+        call: submit::run,
+        submits: true,
+    },
+    Tool {
+        name: "gate",
+        definition: || {
+            submitting(
+                "gate",
+                "Submit a gate that the airspace.toml of repo declares and return its handle at once. Its steps run as the user, outside the agent's sandbox. repo is a folder in the server's root. steps limits the gate to those steps and what they need. base also checks the test files changed since that revision.",
+                &json!({
+                    "repo":string(),"name":string(),"steps":{"type":"array","items":string()},
+                    "base":string(),"label":string(),
+                }),
+                &[],
+                true,
+            )
+        },
+        call: submit::gate,
+        submits: true,
+    },
+    Tool {
+        name: "cancel",
+        definition: || {
+            submitting(
+                "cancel",
+                "Cancel the request that a handle from run or gate names, and return its result. A running job is stopped.",
+                &json!({"handle":string(),"reason":string()}),
+                &["handle"],
+                false,
+            )
+        },
+        call: submit::cancel,
+        submits: true,
     },
 ];
 
@@ -83,6 +136,23 @@ fn definition(name: &str, description: &str, properties: &Value, required: &[&st
         },
         "annotations":{"readOnlyHint":true,"openWorldHint":false},
     })
+}
+
+fn submitting(
+    name: &str,
+    description: &str,
+    properties: &Value,
+    required: &[&str],
+    open_world: bool,
+) -> Value {
+    let mut definition = definition(name, description, properties, required);
+    definition["annotations"] =
+        json!({"readOnlyHint":false,"destructiveHint":true,"openWorldHint":open_world});
+    definition
+}
+
+fn string() -> Value {
+    json!({"type":"string"})
 }
 
 fn id() -> Value {
@@ -110,6 +180,10 @@ pub fn valid_arguments(tool: &Tool, arguments: &Value) -> bool {
                     let length = value.chars().count() as u64;
                     length >= field["minLength"].as_u64().unwrap_or(0)
                         && length <= field["maxLength"].as_u64().unwrap_or(u64::MAX)
+                }),
+                Some("array") => value.as_array().is_some_and(|items| {
+                    items.len() as u64 >= field["minItems"].as_u64().unwrap_or(0)
+                        && items.iter().all(Value::is_string)
                 }),
                 Some("integer") => value.as_u64().is_some_and(|value| {
                     value >= field["minimum"].as_u64().unwrap_or(0)

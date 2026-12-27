@@ -55,8 +55,8 @@ pub enum Command {
     },
     /// The ordered queue.
     Queue,
-    /// Serve read-only Model Context Protocol tools over standard input and output.
-    Mcp,
+    /// Serve Model Context Protocol tools over standard input and output.
+    Mcp(McpArgs),
     /// Every wait record of a request.
     Why {
         /// The id of the request
@@ -115,6 +115,8 @@ pub enum Command {
     Repro(ReproArgs),
     /// Check the host, the daemon and the configuration.
     Doctor,
+    /// Check this machine, ask how airspace should be set up and show every step.
+    Setup(SetupArgs),
     /// Verify a bundle and copy it into the versioned install; nothing active changes.
     Import {
         /// A folder made by packaging/bundle.sh.
@@ -151,6 +153,29 @@ pub enum StateCommand {
         #[arg(long, help = "Delete and clear without asking; this cannot be undone")]
         yes: bool,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct SetupArgs {
+    /// Take the default answers and ask nothing.
+    #[arg(long)]
+    pub yes: bool,
+    /// Show the checks and steps, and change nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Switch an existing install although no program pauses CI jobs.
+    #[arg(long)]
+    pub no_ci_fence: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Also offer the tools that submit and cancel jobs, which run as you.
+    #[arg(long)]
+    pub allow_submit: bool,
+    /// The folder those jobs may run in (default: the working directory)
+    #[arg(long, value_name = "DIR")]
+    pub root: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

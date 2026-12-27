@@ -5,8 +5,8 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use airspace_proto::{
-    AcceptedState, ExitCode, Finish, JobKind, MAX_STATUS_PAGE, Message, Request, Response,
-    StatusSection,
+    AcceptedState, ExitCode, Finish, JobKind, MAX_STATUS_PAGE, Message, Request, RequestOptions,
+    Response, ServerFacts, StatusSection,
 };
 use serde_json::{Value, json};
 
@@ -18,23 +18,36 @@ const WAIT_STEP: Duration = Duration::from_millis(200);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const WAIT_RECORDS: usize = 20;
 const MAX_LOG_REQUESTS: usize = 64;
-pub(super) const GATE_STEP_REQUIRED: &str = "Give the gate step to read its log.";
 
-type ReadResult<T = Value> = Result<T, ToolFailure>;
+pub(super) type ReadResult<T = Value> = Result<T, ToolFailure>;
 
-fn out_of_reach(session: &Session) -> ToolFailure {
-    ToolFailure(format!(
+pub(super) fn out_of_reach(session: &Session) -> ToolFailure {
+    ToolFailure::Failed(format!(
         "airspace is not running; {}",
         crate::how_to_start(&session.state_dir)
     ))
 }
 
 fn retry() -> ToolFailure {
-    ToolFailure("Check that airspace is running and try again.".into())
+    ToolFailure::Failed("Check that airspace is running and try again.".into())
+}
+
+/// For a reply that arrived and is not one that the request can have.
+fn unexpected() -> ToolFailure {
+    ToolFailure::Failed(
+        "airspace gave an answer that this server does not know. Restart or upgrade airspace."
+            .into(),
+    )
+}
+
+pub(super) fn unknown(id: &str) -> ToolFailure {
+    ToolFailure::Failed(format!(
+        "airspace has no request {id}; results are kept for 24 hours"
+    ))
 }
 
 fn too_old(what: &str) -> ToolFailure {
-    ToolFailure(format!(
+    ToolFailure::Failed(format!(
         "The running airspace is too old to {what}. Restart or upgrade airspace."
     ))
 }
@@ -44,27 +57,24 @@ fn connect(session: &Session) -> ReadResult<Conn> {
         Ok(Connect::Ready(conn)) => Ok(conn),
         Ok(Connect::Absent) => Err(out_of_reach(session)),
         Err(failure) if failure.code == ExitCode::DaemonUnreachable => Err(out_of_reach(session)),
-        Err(failure) if failure.code == ExitCode::VersionSkew => Err(ToolFailure(
+        Err(failure) if failure.code == ExitCode::VersionSkew => Err(ToolFailure::Failed(
             "Update airspace so the client and daemon versions match.".into(),
         )),
         Err(_) => Err(retry()),
     }
 }
 
-fn check(call: &Call, reply: Response) -> ReadResult<Response> {
-    match reply {
-        Response::Error { code, .. } if code == "unknown_id" => Err(ToolFailure(format!(
-            "airspace has no request {}; results are kept for 24 hours",
-            id(call)
-        ))),
-        Response::Error { .. } => Err(retry()),
-        reply => Ok(reply),
+fn check(asked: Option<&str>, reply: Response) -> ReadResult<Response> {
+    match (reply, asked) {
+        (Response::Error { code, .. }, Some(id)) if code == "unknown_id" => Err(unknown(id)),
+        (Response::Error { message, .. }, _) => Err(ToolFailure::Failed(message)),
+        (reply, _) => Ok(reply),
     }
 }
 
-fn request(call: &Call, request: Request) -> ReadResult<Response> {
+fn request(call: &Call, request: &Request) -> ReadResult<Response> {
     check(
-        call,
+        call.arguments["id"].as_str(),
         observe(call, request, None)?.ok_or_else(|| out_of_reach(&call.session))?,
     )
 }
@@ -72,22 +82,22 @@ fn request(call: &Call, request: Request) -> ReadResult<Response> {
 pub fn status(call: &Call) -> ReadResult {
     let reply = request(
         call,
-        Request::StatusPage {
+        &Request::StatusPage {
             section: None,
             after: None,
             limit: 20,
         },
     )?;
     match reply {
-        Response::Status(_) => serde_json::to_value(reply).map_err(|_| retry()),
-        _ => Err(retry()),
+        Response::Status(_) => serde_json::to_value(reply).map_err(|_| unexpected()),
+        _ => Err(unexpected()),
     }
 }
 
 pub fn queue(call: &Call) -> ReadResult {
     let reply = request(
         call,
-        Request::StatusPage {
+        &Request::StatusPage {
             section: Some(StatusSection::Queued),
             after: call.arguments["after"].as_str().map(str::to_owned),
             limit: number(&call.arguments["limit"], 50),
@@ -97,8 +107,8 @@ pub fn queue(call: &Call) -> ReadResult {
         Response::StatusPage {
             section: StatusSection::Queued,
             ..
-        } => serde_json::to_value(reply).map_err(|_| retry()),
-        _ => Err(retry()),
+        } => serde_json::to_value(reply).map_err(|_| unexpected()),
+        _ => Err(unexpected()),
     }
 }
 
@@ -115,14 +125,14 @@ pub fn why(call: &Call) -> ReadResult {
             ..
         } = request(
             call,
-            Request::WhyPage {
+            &Request::WhyPage {
                 id: id(call).into(),
                 after: after.clone(),
                 limit: MAX_STATUS_PAGE,
             },
         )?
         else {
-            return Err(retry());
+            return Err(unexpected());
         };
         ended = ended.or(finish);
         total += waits.len();
@@ -136,31 +146,48 @@ pub fn why(call: &Call) -> ReadResult {
             return Ok(json!({"finish":ended,"waits":last,"waits_total":total}));
         }
         if next == after {
-            return Err(retry());
+            return Err(unexpected());
         }
         after = next;
     }
 }
 
-struct Progress {
-    id: String,
+pub(super) struct Progress {
+    pub id: String,
     /// `None` from a daemon that does not report it.
-    state: Option<AcceptedState>,
-    finish: Option<Box<Finish>>,
+    pub state: Option<AcceptedState>,
+    pub finish: Option<Box<Finish>>,
     gate: bool,
 }
 
+impl Progress {
+    /// What `result` answers with.
+    pub fn answer(&self) -> ReadResult {
+        if let Some(finish) = &self.finish {
+            return Ok(finished_result(&self.id, self.gate, finish));
+        }
+        let state = self
+            .state
+            .ok_or_else(|| too_old("report the state of a request"))?;
+        Ok(json!({"id":self.id,"state":state}))
+    }
+}
+
 /// `None` once `until` has passed.
-fn progress(call: &Call, until: Option<Instant>) -> ReadResult<Option<Progress>> {
+pub(super) fn progress(
+    call: &Call,
+    asked: &str,
+    until: Option<Instant>,
+) -> ReadResult<Option<Progress>> {
     let first_page = Request::WhyPage {
-        id: id(call).into(),
+        id: asked.into(),
         after: None,
         limit: 1,
     };
-    let Some(reply) = observe(call, first_page, until)? else {
+    let Some(reply) = observe(call, &first_page, until)? else {
         return Ok(None);
     };
-    match check(call, reply)? {
+    match check(Some(asked), reply)? {
         Response::WhyPage {
             id,
             state,
@@ -173,15 +200,43 @@ fn progress(call: &Call, until: Option<Instant>) -> ReadResult<Option<Progress>>
             state,
             finish,
         })),
-        _ => Err(retry()),
+        _ => Err(unexpected()),
     }
 }
 
 /// Sends one request on a connection of its own. Answers `None` once `until` has passed, and fails
 /// when the daemon takes longer than a reply may take.
-fn observe(call: &Call, request: Request, until: Option<Instant>) -> ReadResult<Option<Response>> {
+pub(super) fn observe(
+    call: &Call,
+    request: &Request,
+    until: Option<Instant>,
+) -> ReadResult<Option<Response>> {
     let limit = Instant::now() + REPLY_TIMEOUT;
     let deadline = until.map_or(limit, |until| until.min(limit));
+    exchange(call, request, RequestOptions::default(), deadline, until)
+}
+
+/// Cancels a request. The daemon answers when it has ended, or `None` once `until` has passed.
+pub(super) fn cancel(
+    call: &Call,
+    id: String,
+    reason: String,
+    until: Instant,
+) -> ReadResult<Option<Response>> {
+    let options = RequestOptions {
+        reason: Some(reason),
+        ..RequestOptions::default()
+    };
+    exchange(call, &Request::Cancel { id }, options, until, Some(until))
+}
+
+fn exchange(
+    call: &Call,
+    request: &Request,
+    mut options: RequestOptions,
+    deadline: Instant,
+    until: Option<Instant>,
+) -> ReadResult<Option<Response>> {
     let late = || {
         if until == Some(deadline) {
             Ok(None)
@@ -192,11 +247,13 @@ fn observe(call: &Call, request: Request, until: Option<Instant>) -> ReadResult<
     let Some(mut conn) = observation_connection(call, deadline)? else {
         return late();
     };
-    let by_handle = matches!(&request, Request::WhyPage { id, .. } if id.starts_with("mcp-"));
-    if by_handle && !conn.server.why_tokens {
-        return Err(too_old("find a request by its handle"));
+    if let Some(what) = lacking(&conn.server, request) {
+        return Err(too_old(what));
     }
-    conn.send(&Message::Request(request)).map_err(|_| retry())?;
+    if !conn.supports("reason") {
+        options.reason = None;
+    }
+    conn.send_request(request, &options).map_err(|_| retry())?;
     while !cancelled(call) {
         if let Some(reply) = try_response(&mut conn)? {
             return Ok(Some(reply));
@@ -214,6 +271,21 @@ fn observe(call: &Call, request: Request, until: Option<Instant>) -> ReadResult<
         rustix::event::poll(&mut socket, Some(&timeout)).map_err(|_| retry())?;
     }
     Err(retry())
+}
+
+/// What a daemon with these facts cannot do for `request`, which it might not even parse.
+fn lacking(server: &ServerFacts, request: &Request) -> Option<&'static str> {
+    match request {
+        Request::StatusPage { section: None, .. } if !server.status_pages => {
+            Some("report its status")
+        }
+        Request::StatusPage { .. } if !server.status_pages => Some("list its queue"),
+        Request::WhyPage { .. } if !server.why_pages => Some("report on one request"),
+        Request::WhyPage { id, .. } if id.starts_with("mcp-") && !server.why_tokens => {
+            Some("find a request by its handle")
+        }
+        _ => None,
+    }
 }
 
 fn observation_connection(call: &Call, deadline: Instant) -> ReadResult<Option<Conn>> {
@@ -245,6 +317,8 @@ fn try_response(conn: &mut Conn) -> ReadResult<Option<Response>> {
     match conn.try_recv() {
         Ok(Some(Message::Response(reply))) => Ok(Some(reply)),
         Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
+        Ok(Some(_)) => Err(unexpected()),
+        Err(error) if error.kind() == ErrorKind::InvalidData => Err(unexpected()),
         _ => Err(retry()),
     }
 }
@@ -268,25 +342,24 @@ pub fn result(call: &Call) -> ReadResult {
     let deadline = (wait > 0).then(|| Instant::now() + Duration::from_secs(wait));
     let mut last = None;
     loop {
-        if let Some(progress) = progress(call, deadline)? {
-            if let Some(finish) = progress.finish {
-                return Ok(finished_result(&progress.id, progress.gate, &finish));
+        if let Some(progress) = progress(call, id(call), deadline)? {
+            let answer = progress.answer()?;
+            if progress.finish.is_some() {
+                return Ok(answer);
             }
-            let state = progress
-                .state
-                .ok_or_else(|| too_old("report the state of a request"))?;
-            last = Some((progress.id, state));
+            last = Some((answer, progress.state));
         }
         match deadline {
             Some(deadline)
                 if Instant::now() < deadline
-                    && !matches!(last, Some((_, AcceptedState::Finished))) =>
+                    && !matches!(last, Some((_, Some(AcceptedState::Finished)))) =>
             {
                 client::sleep(None, Some(deadline.min(Instant::now() + WAIT_STEP)));
             }
             _ => {
-                let (id, state) = last.ok_or_else(|| out_of_reach(&call.session))?;
-                return Ok(json!({"id":id,"state":state}));
+                return last
+                    .map(|(answer, _)| answer)
+                    .ok_or_else(|| out_of_reach(&call.session));
             }
         }
     }
@@ -313,7 +386,7 @@ fn finished_result(id: &str, gate: bool, finish: &Finish) -> Value {
 
 pub fn log(call: &Call) -> ReadResult {
     // Read before the log, so that the output of a request that had ended is all there.
-    let Progress { id, state, .. } = progress(call, None)?.ok_or_else(retry)?;
+    let Progress { id, state, .. } = progress(call, id(call), None)?.ok_or_else(retry)?;
     let step = call.arguments["step"].as_str();
     let shard = number(&call.arguments["shard"], u32::from(step.is_some()));
     let limit = number(&call.arguments["max_bytes"], 16_384);
@@ -325,18 +398,19 @@ pub fn log(call: &Call) -> ReadResult {
             offset,
             max_bytes: limit,
         };
-        match observe(call, request, None)?.ok_or_else(retry)? {
+        match observe(call, &request, None)?.ok_or_else(retry)? {
             Response::Log(chunk) => Ok(chunk),
             Response::Error { code, message } => Err(match code.as_str() {
                 "unknown_id" if state.is_none() => too_old("read this log"),
-                "unknown_id" => ToolFailure(format!(
+                "unknown_id" => ToolFailure::Failed(format!(
                     "airspace does not keep the log of {id} any more; results are kept for 24 hours"
                 )),
-                "unknown_shard" | "log_gone" => ToolFailure(message),
-                "bad_request" if step.is_none() => ToolFailure(GATE_STEP_REQUIRED.into()),
-                _ => retry(),
+                "bad_request" if step.is_none() => {
+                    ToolFailure::BadRequest("Give the gate step to read its log.".into())
+                }
+                _ => ToolFailure::Failed(message),
             }),
-            _ => Err(retry()),
+            _ => Err(unexpected()),
         }
     };
     let offset = call.arguments["offset"].as_u64();
