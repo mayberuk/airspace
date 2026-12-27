@@ -280,30 +280,28 @@ class WholeSite(unittest.TestCase):
                 words = [word for word in re.split(r"[\s/]+", re.sub(r"<[^>]*>", "", code)) if "-" in word]
                 self.assertEqual(kept, words, page)
                 checked.update(words)
-        self.assertLessEqual({"--enable", "--no-ci-fence"}, checked)
+        self.assertLessEqual({"--allow-submit", "--no-ci-fence"}, checked)
 
     def test_command_reaches_page_and_copy(self):
         command = "aspc run --mem 8GiB -- cargo build"
         self.assertIn(command, "".join(self.parse("get-started/index.html").text))
         self.assertIn(f"```sh\n{command}\n```", (self.out / "get-started/index.md").read_text())
 
-    def test_first_install_uses_source_while_the_release_installer_is_planned(self):
+    def test_first_install_uses_the_release_installer(self):
+        url = "https://github.com/mayberuk/airspace/releases/latest/download/install.sh"
         for suffix in ("html", "md"):
             with self.subTest(suffix):
                 if suffix == "html":
                     start = "".join(self.parse("get-started/index.html").text)
-                    home = "".join(self.parse("index.html").text)
                 else:
                     start = (self.out / "get-started/index.md").read_text()
-                    home = (self.out / "index.md").read_text()
-                self.assertNotIn("curl -fsSL", start + home)
-                self.assertNotIn("aspc setup", start)
-                self.assertNotIn("signed-in GitHub CLI", start)
-                steps = ("Requirements", "Download the source", "Inspect the scripts",
-                         "Verify the source (optional)", "Build and install")
+                self.assertIn(f"curl -fsSLO {url}", start)
+                self.assertIn(f"curl -fsSL {url} | sh", start)
+                steps = ("Requirements", "Download the installer", "Inspect the script",
+                         "Run the installer", "One-line install")
                 offsets = [start.index(heading) for heading in steps]
                 self.assertEqual(offsets, sorted(offsets))
-                self.assertIn("packaging/install.sh --enable", start)
+                self.assertNotIn("Download the source", start)
 
     def test_memory_explanation_reaches_get_started_and_its_markdown_copy(self):
         explanation = (REPO / "site/content/shared/memory-limits.md").read_text()

@@ -1,7 +1,5 @@
 # Install airspace
 
-The one-line command works from the first release on.
-
 airspace runs builds and tests on the capacity your machine has to spare, and records why each one
 waits. It runs as your own user, as two systemd user units.
 

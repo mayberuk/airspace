@@ -241,87 +241,87 @@ status = "available"
 
 [[command]]
 id = "install"
-run = "curl -fsSL {base_url}install.sh | sh"
-status = "planned"
+run = "curl -fsSL https://github.com/mayberuk/airspace/releases/latest/download/install.sh | sh"
+status = "available"
 
 [[command]]
 id = "install-download"
 run = "curl -fsSLO https://github.com/mayberuk/airspace/releases/latest/download/install.sh"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "install-verify"
 run = "gh release verify-asset install.sh --repo mayberuk/airspace"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "install-run"
 run = "sh install.sh"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "setup"
 run = "aspc setup"
 verb = "setup"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "setup-dry-run"
 run = "aspc setup --dry-run"
 verb = "setup"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "setup-yes"
 run = "aspc setup --yes"
 verb = "setup"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "setup-no-ci"
 run = "aspc setup --no-ci-fence"
 verb = "setup"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "mcp"
 run = "aspc mcp"
 verb = "mcp"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "mcp-submit"
 run = "aspc mcp --allow-submit"
 verb = "mcp"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "mcp-root"
 run = "aspc mcp --root DIR"
 verb = "mcp"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "claude-mcp"
 run = "claude mcp add airspace -- aspc mcp"
 verb = "mcp"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "codex-mcp"
 run = "codex mcp add airspace -- aspc mcp"
 verb = "mcp"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "claude-marketplace"
 run = "claude plugin marketplace add mayberuk/airspace"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "claude-plugin"
 run = "claude plugin install airspace@airspace"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "run-any"
@@ -377,19 +377,19 @@ status = "available"
 [[command]]
 id = "install-read"
 run = "less install.sh"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "claude-mcp-submit"
 run = "claude mcp add airspace -- aspc mcp --allow-submit"
 verb = "mcp"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "codex-mcp-submit"
 run = "codex mcp add airspace -- aspc mcp --allow-submit"
 verb = "mcp"
-status = "planned"
+status = "available"
 
 [[command]]
 id = "limit-gate"

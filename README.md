@@ -6,6 +6,7 @@ airspace is a Linux scheduler that runs builds and tests on the capacity your ma
 and records why each one waits.
 
 [![CI](https://github.com/mayberuk/airspace/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mayberuk/airspace/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/mayberuk/airspace)](https://github.com/mayberuk/airspace/releases/latest)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)
 
 ## The problem
@@ -26,7 +27,17 @@ and `~/.local/bin` on your `PATH`.
 
 ## Quickstart
 
-There is no release yet, so install from source. Run this as your own user, without `sudo`:
+Run this as your own user, without `sudo`:
+
+```sh
+curl -fsSL https://github.com/mayberuk/airspace/releases/latest/download/install.sh | sh
+```
+
+The script downloads the latest release, checks its checksum and starts `aspc setup`, which shows
+every step and changes nothing until you answer `y`. [docs/install.md](docs/install.md) covers
+checking the script first, updating and removing.
+
+To install from source instead:
 
 ```sh
 git clone https://github.com/mayberuk/airspace

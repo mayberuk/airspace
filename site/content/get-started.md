@@ -147,11 +147,13 @@ In a project that declares no gate named `tests`, this runs as a single step, wi
 
 ## Update
 
-Follow the repository's [import and upgrade steps](https://github.com/mayberuk/airspace#import). Import copies a new version into place. The upgrade switches to it when the running and queued work can be preserved.
+@if-available(install)
 
-On a machine that runs no CI (continuous integration) jobs, pass:
+If you installed from a release, run the [one-line install](#one-line-install) again. Setup adds the new version beside the old one and asks whether to switch.
 
-@cmd(upgrade-no-ci)
+@endif
+
+If you installed from source, follow the repository's [import and upgrade steps](https://github.com/mayberuk/airspace#import) and run the command the installer prints. Import copies a new version into place. The upgrade switches to it when the running and queued work can be preserved. On a machine that runs no CI (continuous integration) jobs, add `--no-ci-fence` to that command.
 
 ## Remove
 
