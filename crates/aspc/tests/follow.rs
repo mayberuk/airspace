@@ -1284,6 +1284,50 @@ fn a_commands_own_125_through_127_have_no_airspace_reason() {
 }
 
 #[test]
+fn a_closed_stderr_pipe_preserves_the_run_attach_and_gate_exit_statuses() {
+    let gate_accepted = json!({"type": "accepted", "id": "g-1", "state": "running"});
+    let mut interrupted = finished("error", 70);
+    interrupted["reason"] = json!("launch inputs were lost");
+    for (args, accepted, result, expected) in [
+        (&RUN[..], run_accepted(), finished("failed", 23), 23),
+        (BY_ID, run_accepted(), interrupted, 70),
+        (REPORTED_GATE, gate_accepted, gate_finished("failed", 1), 1),
+    ] {
+        let fixture = Fixture::new();
+        let mut child = fixture
+            .command(args)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take().unwrap());
+        let (mut peer, _) = fixture.request();
+        peer.send(&accepted);
+        peer.send(&result);
+        assert_eq!(child.wait().unwrap().code(), Some(expected), "{args:?}");
+    }
+}
+
+#[test]
+fn a_run_error_at_70_has_an_internal_reason_but_a_command_status_at_70_has_none() {
+    for args in [REPORTED_RUN, BY_ID] {
+        for (outcome, closing) in [
+            ("error", "aspc: r-1 exited 70 (internal)"),
+            ("failed", "aspc: r-1 exited 70"),
+        ] {
+            let fixture = Fixture::new();
+            let mut aspc = fixture.launch(args);
+            let (mut peer, _) = fixture.request();
+            peer.send(&run_accepted());
+            peer.send(&finished(outcome, 70));
+            assert_eq!(aspc.exit(), 70, "{}", aspc.stderr());
+            let stderr = aspc.stderr();
+            assert_eq!(stderr.lines().last(), Some(closing), "{stderr}");
+            assert_eq!(stderr.contains("ERROR_CODE=internal"), outcome == "error");
+        }
+    }
+}
+
+#[test]
 fn a_report_write_failure_supplies_the_closing_reason() {
     for args in [REPORTED_RUN, BY_ID] {
         let fixture = Fixture::new();

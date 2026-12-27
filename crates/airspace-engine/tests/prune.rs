@@ -12,7 +12,9 @@ use airspace_engine::{Engine, EngineDeps, EngineError};
 use airspace_host::fake::{FakeClock, FakeSpawner};
 use airspace_host::{Channel, Clock};
 use airspace_model::RequestId;
-use airspace_proto::{Guard, Outcome, PendingProposal, Request, Response};
+use airspace_proto::{Guard, Message, Outcome, PendingProposal, Request, Response};
+use airspace_store::LedgerRecord;
+use jiff::Timestamp;
 use sim_support::{Sim, control, outcome};
 
 const SECOND: u64 = 1_000;
@@ -373,11 +375,22 @@ fn gate_with_a_proposal(sim: &Sim, engine: &mut Engine, guard: Guard) -> Request
         fs::write(sim.repo.join(unit), "").unwrap();
     }
     let id = engine.submit_gate(sim.gate(guard)).unwrap();
-    for code in [1, 0, 0] {
-        sim.tick(engine, 1);
-        let done = sim.spawner.spawns().len() - sim.spawner.running().len();
-        sim.finish(sim.spawner.spawns()[done].pid, code);
-    }
+    let before = sim.spawner.spawns().len();
+    sim.tick(engine, 1);
+    let spawns = sim.spawner.spawns();
+    let [first, second] = &spawns[before..] else {
+        panic!("expected two parallel shards");
+    };
+    let (failed, passed) = if first.command.contains("one.case") {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    sim.finish(failed.pid, 1);
+    sim.tick(engine, 1);
+    sim.finish(passed.pid, 0);
+    sim.tick(engine, 1);
+    sim.finish(sim.spawner.spawns().last().unwrap().pid, 0);
     sim.tick(engine, 1);
     id
 }
@@ -422,6 +435,51 @@ fn a_dismissed_proposal_stays_dismissed_after_its_gate_is_pruned() {
         assert_eq!(pending(&sim, &mut engine), []);
         assert!(!folder(&sim, &id).exists());
     }
+}
+
+#[test]
+fn dismissing_a_proposal_clears_retained_unclaimed_write_results() {
+    let sim = Sim::new("[sampler]\nrotate_bytes = '1KiB'\n", None);
+    let mut engine = sim.open();
+    let report = gate_with_a_proposal(&sim, &mut engine, Guard::Report);
+    sim.tick(&mut engine, 7 * DAY);
+    let to_attach = gate_with_a_proposal(&sim, &mut engine, Guard::Write);
+    gate_with_a_proposal(&sim, &mut engine, Guard::Write);
+    let listed = pending(&sim, &mut engine);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].gate, report.as_str());
+    dismiss(&sim, &mut engine);
+    for _ in 0..160 {
+        engine
+            .ledger_mut()
+            .append(&LedgerRecord::DaemonStarted {
+                ts: Timestamp::try_from(sim.clock.wall()).unwrap(),
+                pid: std::process::id(),
+            })
+            .unwrap();
+    }
+    sim.tick(&mut engine, HOUR);
+    assert!(!folder(&sim, &report).exists());
+    assert!(
+        !sim.rows("ledger.jsonl")
+            .iter()
+            .any(|row| row["rec"]["type"] == "proposal_pending")
+    );
+
+    drop(engine);
+    let mut engine = sim.open();
+    let events = engine.attach(to_attach, None).unwrap();
+    let proposals = events.try_iter().find_map(|event| match event {
+        Message::Response(Response::GateFinished { result, .. }) => Some(result.serial_proposals),
+        _ => None,
+    });
+    assert_eq!(proposals, Some(vec![]));
+    sim.tick(&mut engine, DAY);
+    assert_eq!(pending(&sim, &mut engine), []);
+    let fresh = gate_with_a_proposal(&sim, &mut engine, Guard::Report);
+    let listed = pending(&sim, &mut engine);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].gate, fresh.as_str());
 }
 
 #[test]

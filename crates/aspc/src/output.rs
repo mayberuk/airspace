@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::{self, ErrorKind, Write as _};
 
 use airspace_proto::ExitCode;
@@ -23,4 +24,8 @@ fn write_out(text: &str) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{text}")?;
     stdout.flush()
+}
+
+pub fn print_err(args: fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "{args}");
 }

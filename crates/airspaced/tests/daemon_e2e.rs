@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::ops::Index;
-use std::os::unix::fs::{MetadataExt as _, symlink};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -438,18 +438,16 @@ impl Fixture {
     }
 
     fn daemon(&self) -> Daemon {
+        self.start_daemon(self.command(Path::new(env!("CARGO_BIN_EXE_airspaced")), &[]))
+    }
+
+    fn start_daemon(&self, mut command: Command) -> Daemon {
         let log = OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.path("daemon.log"))
             .unwrap();
-        let mut daemon = Daemon(
-            self.command(Path::new(env!("CARGO_BIN_EXE_airspaced")), &[])
-                .stdout(Stdio::null())
-                .stderr(log)
-                .spawn()
-                .unwrap(),
-        );
+        let mut daemon = Daemon(command.stdout(Stdio::null()).stderr(log).spawn().unwrap());
         let started = Instant::now();
         while UnixStream::connect(self.socket()).is_err() {
             assert!(
@@ -778,6 +776,55 @@ fn run_and_attach_distinguish_launch_errors_from_command_statuses() {
             assert!(result["reason"].is_null(), "{result:?}");
         }
     }
+}
+
+#[test]
+fn an_executable_with_a_missing_interpreter_is_a_launch_error() {
+    let fixture = Fixture::new();
+    let path = fixture.repo().join("bad-interpreter");
+    fs::write(&path, "#!/no-such-airspace-interpreter\nexit 0\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = fixture.command(Path::new(env!("CARGO_BIN_EXE_airspaced")), &[]);
+    command
+        .current_dir(&fixture.dir)
+        .env("AIRSPACE_STATE_DIR", "state");
+    let _daemon = fixture.start_daemon(command);
+    let report = fixture.path("run.json");
+    let run = fixture.aspc(&[
+        "run",
+        "--id",
+        "missing-interpreter",
+        "--report",
+        report.to_str().unwrap(),
+        "--",
+        "./bad-interpreter",
+    ]);
+    let attached = fixture.aspc(&["attach", "missing-interpreter"]);
+    for output in [run, attached] {
+        let stderr = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(127), "{stderr}");
+        assert_eq!(error_codes(&output), ["not_found"], "{stderr}");
+        assert_eq!(
+            stderr.lines().last(),
+            Some("aspc: missing-interpreter exited 127 (not_found)"),
+            "{stderr}"
+        );
+    }
+    let result = fixture.report("run.json");
+    assert_eq!(result["outcome"].text(), "error");
+    assert!(
+        result["reason"].text().contains("./bad-interpreter"),
+        "{result:?}"
+    );
+    let why = fixture.aspc(&["--json", "why", "missing-interpreter"]);
+    assert_eq!(why.status.code(), Some(0), "{}", stderr_of(&why));
+    let why = json(&stdout_of(&why));
+    assert!(
+        why["finish"]["cause"]
+            .text()
+            .starts_with("refused before it started: cannot start \"./bad-interpreter\""),
+        "{why:?}"
+    );
 }
 
 #[test]

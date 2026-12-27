@@ -199,7 +199,7 @@ pub struct RunArgs {
     /// Use this id for the request instead of a generated one
     #[arg(long, value_name = "ID")]
     pub id: Option<String>,
-    /// Keep this job from being stopped for host memory pressure
+    /// Exclude CMD when airspace picks a job to stop for memory pressure in enforce mode
     #[arg(long)]
     pub no_preempt: bool,
     /// Exit 69 instead of running CMD directly when no daemon answers.

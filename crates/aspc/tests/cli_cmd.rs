@@ -716,7 +716,9 @@ fn run_help_describes_memory_pressure() {
     let help = stdout(&output);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
-        help.contains("Keep this job from being stopped for host memory pressure"),
+        help.contains(
+            "Exclude CMD when airspace picks a job to stop for memory pressure in enforce mode"
+        ),
         "{help}"
     );
 }

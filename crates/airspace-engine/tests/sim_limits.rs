@@ -105,6 +105,7 @@ fn kill_command(sim: &Sim, pid: u32) {
             signal: Some(Signal::KILL.as_raw()),
             ended_at: sim_support::EPOCH.parse().unwrap(),
             max_rss_kib: 128,
+            launch_error: None,
             not_launched: false,
             output_lost: false,
         }

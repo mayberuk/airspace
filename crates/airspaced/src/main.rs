@@ -194,12 +194,10 @@ fn run(flags: Flags, passed: Vec<(String, OwnedFd)>) -> Result<(), Failure> {
         in_process: false,
         zone: TimeZone::system(),
     };
-    let engine = open_engine(deps, passed)
-        .map_err(|error| match error {
-            EngineError::DeclInvalid(message) => Failure::new(EXIT_CONFIG, message),
-            error => internal(&error),
-        })?
-        .with_run_program_checks();
+    let engine = open_engine(deps, passed).map_err(|error| match error {
+        EngineError::DeclInvalid(message) => Failure::new(EXIT_CONFIG, message),
+        error => internal(&error),
+    })?;
     let running = start(server, engine).map_err(|error| internal(&error))?;
     notify_ready();
     if dashboard.enabled {

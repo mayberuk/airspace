@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::{BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
@@ -15,7 +15,7 @@ use rustix::io::FdFlags;
 
 use crate::LinuxHost;
 use crate::capture::Sink;
-use crate::held::{HELD_ARG, held_main};
+use crate::held::{HELD_ARG, HELD_RUN_ARG, held_main};
 use crate::procfs::ProcFs;
 use crate::traits::{ExitRecord, Signal, Spawner as _};
 
@@ -27,7 +27,7 @@ pub(crate) const EXIT_INTERNAL: i32 = 70;
 /// from the child, and without this it could not be told from a failure to start `/bin/sh`.
 const REFUSED_BY_GROUP: i32 = 1 << 16;
 const GROUP_ARG: &str = "--group-fd=";
-const USAGE: &str = "usage: __shim [--group-fd=N] EXIT_FILE COMMAND | __shim --held";
+const USAGE: &str = "usage: __shim [--group-fd=N] EXIT_FILE COMMAND | __shim --held | __shim --held-run CMD ARGS...";
 
 pub fn stop_marker(exit_file: &Path) -> PathBuf {
     exit_file.with_extension("stop")
@@ -52,7 +52,14 @@ where
             eprintln!("{USAGE}");
             return EXIT_USAGE;
         }
-        return held_main();
+        return held_main(None);
+    }
+    if args.next_if(|arg| arg == HELD_RUN_ARG).is_some() {
+        let Some(program) = args.next() else {
+            eprintln!("{USAGE}");
+            return EXIT_USAGE;
+        };
+        return held_main(Some((program, args.collect())));
     }
     let group = args
         .next_if(|arg| arg.as_bytes().starts_with(GROUP_ARG.as_bytes()))
@@ -84,39 +91,60 @@ where
     };
     let mut shell = Command::new("/bin/sh");
     shell.arg("-c").arg(&command);
-    run(shell, group, &exit_file, None)
+    run(shell, group, &exit_file, None, None)
 }
 
-/// Runs `shell` to its end and writes its [`ExitRecord`], keeping its output if there is a `sink`.
+/// Runs the command to its end and writes its [`ExitRecord`], keeping its output if there is a `sink`.
 pub(crate) fn run(
-    mut shell: Command,
+    mut command: Command,
     group: Option<OwnedFd>,
     exit_file: &Path,
     mut sink: Option<Sink>,
+    program: Option<&OsStr>,
 ) -> i32 {
     // The command gets its own process group so a signal sent to the session's job groups
     // spares the shim, which must outlive the command to record how it ended.
-    shell.process_group(0);
+    command.process_group(0);
     if let Some(procs) = group {
-        place(&mut shell, procs, REFUSED_BY_GROUP);
+        place(&mut command, procs, REFUSED_BY_GROUP);
     }
-    if let Some(Err(err)) = sink.as_mut().map(|sink| sink.connect(&mut shell)) {
+    if let Some(Err(err)) = sink.as_mut().map(|sink| sink.connect(&mut command)) {
         let what = "cannot connect the command's input and output";
-        return not_started(exit_file, sink, what, &err);
+        return not_started(exit_file, sink, what, &err, program.is_some());
     }
-    let spawned = shell.spawn();
+    let spawned = command.spawn();
     // Holds the shim's last copy of the group's descriptor and of the command's ends of the pipes.
-    drop(shell);
+    drop(command);
     let mut child = match spawned {
         Ok(child) => child,
         Err(err) => {
             let refusal = err.raw_os_error().unwrap_or_default() - REFUSED_BY_GROUP;
             if refusal > 0 {
                 let err = io::Error::from_raw_os_error(refusal);
-                let what = "cannot start /bin/sh in the command's group";
+                let what = if program.is_some() {
+                    "cannot start the command in its group"
+                } else {
+                    "cannot start /bin/sh in the command's group"
+                };
                 return not_launched(exit_file, sink, what, &err);
             }
-            return not_started(exit_file, sink, "cannot start /bin/sh", &err);
+            if let Some(program) = program {
+                let code = match err.kind() {
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => 127,
+                    io::ErrorKind::PermissionDenied => 126,
+                    _ => EXIT_SPAWN_FAILED,
+                };
+                return launch_failed(
+                    exit_file,
+                    sink,
+                    code,
+                    format!(
+                        "cannot start \"{}\": {err}",
+                        program.to_string_lossy().escape_debug()
+                    ),
+                );
+            }
+            return not_started(exit_file, sink, "cannot start /bin/sh", &err, false);
         }
     };
 
@@ -157,6 +185,7 @@ pub(crate) fn run(
         },
         ended_at: Timestamp::now(),
         max_rss_kib,
+        launch_error: None,
         not_launched: false,
         output_lost,
     };
@@ -200,7 +229,11 @@ pub(crate) fn not_started(
     sink: Option<Sink>,
     what: &str,
     err: &io::Error,
+    run: bool,
 ) -> i32 {
+    if run {
+        return launch_failed(exit_file, sink, EXIT_SPAWN_FAILED, format!("{what}: {err}"));
+    }
     let output_lost = report(sink, what, err);
     let record = ExitRecord {
         exit_code: Some(EXIT_SPAWN_FAILED),
@@ -209,6 +242,17 @@ pub(crate) fn not_started(
         ..never_ran()
     };
     finish(exit_file, &record, EXIT_SPAWN_FAILED)
+}
+
+fn launch_failed(exit_file: &Path, sink: Option<Sink>, code: i32, reason: String) -> i32 {
+    let record = ExitRecord {
+        exit_code: Some(code),
+        launch_error: Some(reason),
+        not_launched: false,
+        output_lost: sink.is_some_and(|sink| sink.finish(false)),
+        ..never_ran()
+    };
+    finish(exit_file, &record, code)
 }
 
 fn not_launched(exit_file: &Path, sink: Option<Sink>, what: &str, err: &io::Error) -> i32 {
@@ -232,6 +276,7 @@ fn never_ran() -> ExitRecord {
         signal: None,
         ended_at: Timestamp::now(),
         max_rss_kib: 0,
+        launch_error: None,
         not_launched: true,
         output_lost: false,
     }

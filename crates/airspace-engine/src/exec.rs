@@ -2,15 +2,14 @@ mod hooks;
 pub(crate) mod relay;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::fd::OwnedFd;
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt as _, OpenOptionsExt, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use airspace_decl::{render, shell_quote};
@@ -26,14 +25,13 @@ use airspace_memory::{
 use airspace_model::{
     JobId, JobKind, JobSpec, MemoryMode, RequestId, class_key_for, fingerprint, format_size,
 };
-use airspace_proto::{EnforcementState, ExitCode, Outcome, ShardState};
+use airspace_proto::{EnforcementState, Outcome, ShardState};
 use airspace_provision::{Acquire, Hook};
 use airspace_sched::{Candidate, Grant, Holder, Lease, ResourceKey, ResourceKind, ResourceUse};
 use airspace_store::ledger::JobGroup;
 use airspace_store::{JobStartToken, LedgerRecord, RequestResult};
 use jiff::Timestamp;
 use rustix::event::{Timespec, poll};
-use rustix::fs::{Access, access};
 use rustix::rand::{GetRandomFlags, getrandom};
 use serde::{Deserialize, Serialize};
 
@@ -74,17 +72,6 @@ const OUTPUT_CHECK: Duration = Duration::from_millis(20);
 /// Swap for a job under the ceiling. With none, its memory cannot be swapped out and the pressure
 /// lands on everything else.
 const CEILING_SWAP: u64 = 8 << 30;
-static SHELL_PATH: LazyLock<Option<OsString>> = LazyLock::new(|| {
-    let output = Command::new("/bin/sh")
-        .args(["-c", "printf %s \"$PATH\""])
-        .env_clear()
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| OsString::from_vec(output.stdout))
-});
 
 pub(crate) struct Job {
     pub(crate) spec: JobSpec,
@@ -310,6 +297,10 @@ impl Spawner for RecordedExits {
 
     fn hold(&self, request: HeldRequest) -> Result<HeldShim, HostError> {
         self.0.hold(request)
+    }
+
+    fn hold_run(&self, request: HeldRequest, argv: &[String]) -> Result<HeldShim, HostError> {
+        self.0.hold_run(request, argv)
     }
 
     fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
@@ -668,18 +659,6 @@ impl Engine {
     }
 
     fn launch_job(&mut self, id: &JobId) -> Result<(), EngineError> {
-        let spec = &self.jobs[id].spec;
-        if self.check_run_programs
-            && spec.kind == JobKind::Run
-            && let Err((code, reason)) = check_run_program(spec)
-        {
-            return self.finish_process_inner(
-                id,
-                None,
-                Some((Outcome::Error, code.code(), reason)),
-                true,
-            );
-        }
         match self
             .prepare_launch(id)
             .and_then(|launch| self.spawn_job(id, launch))
@@ -1084,11 +1063,17 @@ impl Engine {
                 "the job group is not ready any more".into(),
             ));
         }
-        let held = self.deps.spawner.hold(HeldRequest {
+        let request = HeldRequest {
             spawn,
             capture,
             extra: Vec::new(),
-        });
+        };
+        let spec = &self.jobs[id].spec;
+        let held = if spec.kind == JobKind::Run {
+            self.deps.spawner.hold_run(request, &spec.argv)
+        } else {
+            self.deps.spawner.hold(request)
+        };
         let held = match held {
             Ok(held) => held,
             Err(error) if leaf.is_some() && error.is_group_refusal() => {
@@ -1321,70 +1306,6 @@ fn argv_command(argv: &[String]) -> String {
             .collect::<Vec<_>>()
             .join(" ")
     )
-}
-
-fn check_run_program(spec: &JobSpec) -> Result<(), (ExitCode, String)> {
-    let cwd = &spec.cwd;
-    let check_cwd = || -> io::Result<()> {
-        if !fs::metadata(cwd)?.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
-        Ok(access(cwd, Access::EXEC_OK)?)
-    };
-    check_cwd().map_err(|error| {
-        (
-            ExitCode::SpawnFailed,
-            format!("cannot enter {}: {error}", cwd.display()),
-        )
-    })?;
-    let program = spec
-        .argv
-        .first()
-        .ok_or_else(|| (ExitCode::NotFound, "no command to start".into()))?;
-    let checked = if program.contains('/') {
-        check_executable(&cwd.join(program))
-    } else {
-        let path = spec
-            .env
-            .get("PATH")
-            .map(OsStr::new)
-            .or_else(|| SHELL_PATH.as_deref());
-        path.map_or(Ok(()), |path| find_executable(cwd, path, program))
-    };
-    checked.map_err(|error| {
-        let code = match error.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => ExitCode::NotFound,
-            io::ErrorKind::PermissionDenied => ExitCode::NotExecutable,
-            _ => ExitCode::SpawnFailed,
-        };
-        (code, format!("cannot start {program:?}: {error}"))
-    })
-}
-
-fn find_executable(cwd: &Path, path: &OsStr, program: &str) -> io::Result<()> {
-    let mut failure = None;
-    for dir in std::env::split_paths(path) {
-        match check_executable(&cwd.join(dir).join(program)) {
-            Ok(()) => return Ok(()),
-            Err(error)
-                if !matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                failure.get_or_insert(error);
-            }
-            Err(_) => (),
-        }
-    }
-    Err(failure.unwrap_or_else(|| io::ErrorKind::NotFound.into()))
-}
-
-fn check_executable(path: &Path) -> io::Result<()> {
-    if !fs::metadata(path)?.is_file() {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    Ok(access(path, Access::EXEC_OK)?)
 }
 
 fn job_command(
@@ -2216,16 +2137,6 @@ impl Engine {
         exit: Option<&ExitRecord>,
         failure: Option<(Outcome, i32, String)>,
     ) -> Result<(), EngineError> {
-        self.finish_process_inner(id, exit, failure, false)
-    }
-
-    fn finish_process_inner(
-        &mut self,
-        id: &JobId,
-        exit: Option<&ExitRecord>,
-        failure: Option<(Outcome, i32, String)>,
-        record_failure_reason: bool,
-    ) -> Result<(), EngineError> {
         let leaf = self.jobs[id]
             .running
             .as_ref()
@@ -2257,7 +2168,9 @@ impl Engine {
                 );
                 reason.as_deref().filter(|r| {
                     job.shard.is_some() && cut_short
-                        || record_failure_reason && outcome == Outcome::Error
+                        || job.spec.kind == JobKind::Run
+                            && outcome == Outcome::Error
+                            && exit.is_some_and(|exit| exit.launch_error.is_some())
                         || inputs_lost(r)
                         || r.starts_with(LIMIT_REASON)
                         || r.starts_with(LOST_REASON)
@@ -2317,6 +2230,7 @@ impl Engine {
         }
         if exit.is_some()
             && stop.is_none()
+            && outcome != Outcome::Error
             && !matches!(shard_outcome, ShardOutcome::Interrupted { .. })
         {
             self.learn_job(&job, duration, peak)?;
@@ -2488,6 +2402,16 @@ impl Engine {
             .exit_code
             .or_else(|| exit.signal.map(|signal| 128_i32.saturating_add(signal)))
             .unwrap_or(70);
+        if let Some(reason) = &exit.launch_error
+            && job.spec.kind == JobKind::Run
+        {
+            return (
+                Outcome::Error,
+                code,
+                ShardOutcome::Failed(code),
+                Some(reason.clone()),
+            );
+        }
         if code == 0 {
             (Outcome::Passed, 0, ShardOutcome::Passed, None)
         } else {

@@ -207,7 +207,7 @@ impl RequestState {
         }
     }
 
-    fn writes_serial(&self) -> bool {
+    pub(crate) fn writes_serial(&self) -> bool {
         matches!(
             self.request,
             Request::SubmitGate {

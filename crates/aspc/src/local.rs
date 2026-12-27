@@ -194,10 +194,10 @@ pub fn backend(ctx: &Ctx) -> Result<Backend, Failure> {
             Ok(engine) => return Ok(Backend::Local(Box::new(engine))),
             Err(EngineError::EngineBusy) => {
                 if !announced {
-                    eprintln!(
+                    crate::output::print_err(format_args!(
                         "aspc: waiting for engine_busy — another in-process engine holds {}",
                         paths.state_dir.display()
-                    );
+                    ));
                     announced = true;
                 }
                 std::thread::sleep(BUSY_RETRY);

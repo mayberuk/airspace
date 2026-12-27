@@ -382,6 +382,7 @@ fn exit_record(output_lost: bool) -> ExitRecord {
         signal: None,
         ended_at: sim_support::EPOCH.parse().unwrap(),
         max_rss_kib: 1,
+        launch_error: None,
         not_launched: false,
         output_lost,
     }

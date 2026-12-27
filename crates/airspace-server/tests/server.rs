@@ -235,6 +235,7 @@ impl Fixture {
                 signal: None,
                 ended_at: Timestamp::try_from(self.clock.wall()).unwrap(),
                 max_rss_kib: 128,
+                launch_error: None,
                 not_launched: false,
                 output_lost: false,
             },

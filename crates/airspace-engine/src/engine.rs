@@ -28,7 +28,6 @@ use crate::{EngineDeps, EngineError};
 
 pub struct Engine {
     pub(crate) deps: EngineDeps,
-    pub(crate) check_run_programs: bool,
     pub(crate) facts: HostFacts,
     pub(crate) boot_id: String,
     pub(crate) ledger: Ledger,
@@ -215,7 +214,6 @@ impl Engine {
             scheduler: Scheduler::new(scheduler_config(&deps.config), facts.clone()),
             pools: Pools::new(deps.config.resources.idle_teardown),
             deps,
-            check_run_programs: false,
             facts,
             boot_id,
             time,
@@ -261,12 +259,6 @@ impl Engine {
             pid: std::process::id(),
         })?;
         Ok(engine)
-    }
-
-    #[must_use]
-    pub fn with_run_program_checks(mut self) -> Self {
-        self.check_run_programs = true;
-        self
     }
 
     /// Counts malformed wait log rows and the incomplete active tail skipped at startup.

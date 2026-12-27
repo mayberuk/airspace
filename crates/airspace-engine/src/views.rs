@@ -1666,10 +1666,14 @@ fn cause(end: &Ending<'_>) -> String {
         Outcome::Failed if reason == Some(TIMEOUT) => return TIME_LIMIT.into(),
         _ => {}
     }
-    if let Some(reason) = reason.filter(|_| !end.started) {
+    let launch_failed = end.outcome == Outcome::Error
+        && end
+            .exit_code
+            .is_some_and(|code| (125..=127).contains(&code));
+    if let Some(reason) = reason.filter(|_| !end.started || launch_failed) {
         return format!("refused before it started: {reason}");
     }
-    if end.unlaunched {
+    if end.unlaunched || launch_failed {
         return "refused before it started: it could not be launched, and the record does not \
                 hold the error"
             .into();

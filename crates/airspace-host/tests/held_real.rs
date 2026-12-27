@@ -883,6 +883,7 @@ fn a_fake_held_command_fills_its_slot_only_when_it_ends_well() {
             signal: None,
             ended_at: "2026-12-11T00:00:00Z".parse().unwrap(),
             max_rss_kib: 1,
+            launch_error: None,
             not_launched: false,
             output_lost: false,
         };
@@ -980,6 +981,7 @@ fn a_fake_held_job_runs_only_once_released() {
         signal: None,
         ended_at: "2026-01-02T03:04:05Z".parse().unwrap(),
         max_rss_kib: 1,
+        launch_error: None,
         not_launched: false,
         output_lost: false,
     };

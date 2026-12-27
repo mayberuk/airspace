@@ -937,6 +937,7 @@ fn end_unreleased(sim: &Sim, pid: u32) {
         signal: None,
         ended_at: Timestamp::UNIX_EPOCH,
         max_rss_kib: 0,
+        launch_error: None,
         not_launched: true,
         output_lost: false,
     };
@@ -1368,6 +1369,7 @@ fn end_killed(sim: &Sim, pid: u32) {
         signal: Some(Signal::KILL.as_raw()),
         ended_at: Timestamp::try_from(sim.clock.wall()).unwrap(),
         max_rss_kib: 0,
+        launch_error: None,
         not_launched: false,
         output_lost: false,
     };
@@ -1621,6 +1623,7 @@ fn kill_from_outside(sim: &Sim, engine: &mut Engine) {
         signal: Some(Signal::KILL.as_raw()),
         ended_at: Timestamp::try_from(sim.clock.wall()).unwrap(),
         max_rss_kib: 128,
+        launch_error: None,
         not_launched: false,
         output_lost: false,
     };

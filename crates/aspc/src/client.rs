@@ -19,6 +19,7 @@ use rustix::net::{
 };
 
 use crate::Failure;
+use crate::output::print_err;
 
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -312,10 +313,10 @@ fn skew(message: &str) -> Failure {
 impl Conn {
     pub fn warn_version(&self) {
         if self.server_version != CLIENT_VERSION {
-            eprintln!(
+            print_err(format_args!(
                 "aspc: daemon version {} differs from client version {CLIENT_VERSION}",
                 self.server_version
-            );
+            ));
         }
     }
 

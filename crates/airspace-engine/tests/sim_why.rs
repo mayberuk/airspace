@@ -38,6 +38,7 @@ fn end(sim: &Sim, pid: u32, exit_code: Option<i32>, signal: Option<i32>) {
             signal,
             ended_at: sim_support::EPOCH.parse().unwrap(),
             max_rss_kib: 128,
+            launch_error: None,
             not_launched: false,
             output_lost: false,
         }

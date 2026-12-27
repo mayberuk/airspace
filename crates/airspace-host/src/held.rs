@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
@@ -26,6 +27,7 @@ use crate::spawn::cpu_set_for;
 use crate::traits::{Capture, HeldRequest, HostError, JobStdio, Spawned};
 
 pub(crate) const HELD_ARG: &str = "--held";
+pub(crate) const HELD_RUN_ARG: &str = "--held-run";
 pub(crate) const CONTROL_FD: RawFd = 3;
 /// The kernel's limit for one message.
 const MAX_DESCRIPTORS: usize = 253;
@@ -232,7 +234,7 @@ fn receive_exactly(
 
 /// Body of `__shim --held`: reads a launch from the control socket, waits for its release and only
 /// then runs it.
-pub(crate) fn held_main() -> i32 {
+pub(crate) fn held_main(run: Option<(OsString, Vec<OsString>)>) -> i32 {
     let received = inherited(CONTROL_FD).and_then(|control| {
         let (json, descriptors) = receive(&control)?;
         // The parser's own message could quote a value of the environment.
@@ -262,7 +264,7 @@ pub(crate) fn held_main() -> i32 {
         drop(sink);
         return shim::unreleased(&record.exit_file);
     }
-    launch(record, group.flatten(), sink)
+    launch(record, group.flatten(), sink, run)
 }
 
 /// Takes the control socket, so that it is closed before the command starts.
@@ -287,30 +289,63 @@ fn boot_ms() -> u64 {
     seconds * 1000 + nanos / 1_000_000
 }
 
-fn launch(record: LaunchRecord, group: Option<OwnedFd>, sink: Option<Sink>) -> i32 {
+fn launch(
+    record: LaunchRecord,
+    group: Option<OwnedFd>,
+    sink: Option<Sink>,
+    run: Option<(OsString, Vec<OsString>)>,
+) -> i32 {
     let LaunchRecord {
         command,
         cwd,
         env,
-        exit_file,
+        mut exit_file,
         affinity,
         ..
     } = record;
     if let Err(err) = affinity.as_ref().map_or(Ok(()), pin) {
-        return shim::not_started(&exit_file, sink, "cannot use the job's CPUs", &err);
+        return shim::not_started(
+            &exit_file,
+            sink,
+            "cannot use the job's CPUs",
+            &err,
+            run.is_some(),
+        );
     }
-    if let Err(err) = rustix::fs::access(&cwd, Access::EXEC_OK) {
+    let cwd_check = if run.is_some() {
+        if !exit_file.is_absolute() {
+            match std::path::absolute(&exit_file) {
+                Ok(path) => exit_file = path,
+                Err(err) => {
+                    return shim::not_started(
+                        &exit_file,
+                        sink,
+                        "cannot locate the exit record",
+                        &err,
+                        true,
+                    );
+                }
+            }
+        }
+        std::env::set_current_dir(&cwd)
+    } else {
+        rustix::fs::access(&cwd, Access::EXEC_OK).map_err(io::Error::from)
+    };
+    if let Err(err) = cwd_check {
         let what = format!("cannot enter {}", cwd.display());
-        return shim::not_started(&exit_file, sink, &what, &err.into());
+        return shim::not_started(&exit_file, sink, &what, &err, run.is_some());
     }
-    let mut shell = Command::new("/bin/sh");
-    shell
-        .arg("-c")
-        .arg(command)
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env);
-    shim::run(shell, group, &exit_file, sink)
+    let (mut child, program) = if let Some((program, args)) = run {
+        let mut child = Command::new(&program);
+        child.args(args);
+        (child, Some(program))
+    } else {
+        let mut shell = Command::new("/bin/sh");
+        shell.arg("-c").arg(command).current_dir(cwd);
+        (shell, None)
+    };
+    child.env_clear().envs(env);
+    shim::run(child, group, &exit_file, sink, program.as_deref())
 }
 
 fn pin(cpus: &CpuList) -> io::Result<()> {

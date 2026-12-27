@@ -272,6 +272,7 @@ fn a_shard_ended_by_a_signal_is_not_run_again() {
             signal: Some(9),
             ended_at: sim_support::EPOCH.parse().unwrap(),
             max_rss_kib: 128,
+            launch_error: None,
             not_launched: false,
             output_lost: false,
         }
@@ -803,6 +804,7 @@ fn a_part_stopped_for_memory_runs_again_after_a_restart() {
             signal: Some(signal.as_raw()),
             ended_at: sim_support::EPOCH.parse().unwrap(),
             max_rss_kib: 128,
+            launch_error: None,
             not_launched: false,
             output_lost: false,
         }

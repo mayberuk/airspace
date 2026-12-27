@@ -84,6 +84,9 @@ pub trait Spawner: Send + Sync {
             "this spawner cannot hold a launch".into(),
         ))
     }
+    fn hold_run(&self, request: HeldRequest, _argv: &[String]) -> Result<HeldShim, HostError> {
+        self.hold(request)
+    }
     /// Signals every process group of session `sid` except the leader's own, so the shim that
     /// leads the session survives to record how its command ended. Returns the groups signalled.
     fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError>;
@@ -138,6 +141,8 @@ pub struct ExitRecord {
     pub signal: Option<i32>,
     pub ended_at: Timestamp,
     pub max_rss_kib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_error: Option<String>,
     /// The command could not enter its group or was never released, so nothing of it ran and it can
     /// be started again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

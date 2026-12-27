@@ -51,7 +51,7 @@ use clap::error::ErrorKind;
 use jiff::Timestamp;
 use serde::Serialize;
 
-use output::{print_following, print_out};
+use output::{print_err, print_following, print_out};
 
 use crate::cli::{Cli, Command as Verb, GateArgs, GuardArg, HookCommand, PrintLogs, RunArgs};
 use crate::client::{Conn, Connect, Recovery};
@@ -127,11 +127,11 @@ enum GateClosing {
 impl GateClosing {
     fn say(&self, status: i32) {
         match self {
-            Self::Full(line) => eprintln!("{line} · exit {status}"),
-            Self::Abbreviated(record) => eprintln!(
+            Self::Full(line) => print_err(format_args!("{line} · exit {status}")),
+            Self::Abbreviated(record) => print_err(format_args!(
                 "aspc: gate {} result abbreviated, exit {status}. See request_finished in {}",
                 record.id, record.path,
-            ),
+            )),
         }
     }
 }
@@ -200,10 +200,10 @@ impl Ctx {
 
     fn tell_of_upgrade(&self, goal: &str) {
         if !self.told_of_upgrade.replace(true) {
-            eprintln!(
+            print_err(format_args!(
                 "aspc: airspace is being upgraded; waiting up to {} to {goal}",
                 wait_text(self.upgrade_limit())
-            );
+            ));
         }
     }
 
@@ -251,12 +251,12 @@ impl Ctx {
                 self.tell_of_upgrade(goal);
             } else if !told {
                 told = true;
-                eprintln!(
+                print_err(format_args!(
                     "aspc: no daemon at {}, but one owns {}; waiting up to {} for it",
                     self.socket.display(),
                     self.paths.state_dir.display(),
                     wait_text(limit)
-                );
+                ));
             }
             nap(left.min(SUBMIT_AGAIN))?;
         }
@@ -291,10 +291,10 @@ impl Ctx {
             Backend::Local(mut engine) => {
                 let response = client::check(local::control(&mut engine, request)?)?;
                 if write {
-                    eprintln!(
+                    print_err(format_args!(
                         "aspc: no daemon; applied in-process to {}",
                         self.paths.state_dir.display()
-                    );
+                    ));
                 }
                 Ok((response, None))
             }
@@ -437,12 +437,12 @@ fn conclude(ctx: &Ctx, result: Done, closes: bool, submitting: bool) -> ! {
         let code = ExitCode::Command(128 + signal.as_raw());
         match &result {
             Ok(ExitCode::Cancelled) => {
-                eprintln!("ERROR_CODE=cancelled");
+                print_err(format_args!("ERROR_CODE=cancelled"));
                 end(code, Some(ExitCode::Cancelled));
             }
             Err(failure) if failure.code == ExitCode::Cancelled => {
                 if submitting {
-                    eprintln!("ERROR_CODE=not_submitted");
+                    print_err(format_args!("ERROR_CODE=not_submitted"));
                 }
                 end(code, None);
             }
@@ -475,18 +475,18 @@ fn say_closing(closing: &Closing, status: i32, why: Option<ExitCode>) {
             .and_then(ExitCode::slug)
     };
     let why = why.map_or_else(String::new, |why| format!(" ({why})"));
-    eprintln!("aspc: {id} exited {status}{why}");
+    print_err(format_args!("aspc: {id} exited {status}{why}"));
 }
 
 fn say_error_code(code: ExitCode) {
     if let Some(slug) = code.slug() {
-        eprintln!("ERROR_CODE={slug}");
+        print_err(format_args!("ERROR_CODE={slug}"));
     }
 }
 
 fn say_failure(failure: &Failure) {
     if !failure.message.is_empty() {
-        eprintln!("aspc: {}", failure.message);
+        print_err(format_args!("aspc: {}", failure.message));
     }
     say_error_code(failure.code);
 }
@@ -823,7 +823,7 @@ impl Stream<'_> {
                     }
                 };
                 let name = id.unwrap_or("submission");
-                eprintln!("aspc: {name} lost the daemon; reattaching");
+                print_err(format_args!("aspc: {name} lost the daemon; reattaching"));
                 let awaiting_log = follower
                     .as_ref()
                     .is_some_and(|follower| !follower.has_log());
@@ -845,7 +845,7 @@ impl Stream<'_> {
                     },
                 )?;
                 if !matches!(&reply, Message::Response(Response::Error { .. })) {
-                    eprintln!("aspc: {name} reattached");
+                    print_err(format_args!("aspc: {name} reattached"));
                 }
                 Ok(Some(reply))
             }
@@ -1050,7 +1050,7 @@ fn follow(
                     print_following(&json_line(&event).map_err(unconfirmed)?);
                 }
                 if let Some(line) = render_progress(&event, ctx.err_level) {
-                    eprintln!("{line}");
+                    print_err(format_args!("{line}"));
                 }
             }
         }
@@ -1078,13 +1078,13 @@ fn announce_seeds(stream: &mut Stream<'_>, id: &str, runs: u32, seed: Option<u64
         let seeds: Vec<String> = (0..runs)
             .map(|run| base.wrapping_add(u64::from(run)).to_string())
             .collect();
-        eprintln!("aspc: prove {id} seeds {}", seeds.join(", "));
+        print_err(format_args!("aspc: prove {id} seeds {}", seeds.join(", ")));
     }
 }
 
 fn finish_run(result: &RunResult, report: Option<&Path>) -> Done {
     if let Some(reason) = &result.reason {
-        eprintln!("aspc: {reason}");
+        print_err(format_args!("aspc: {reason}"));
     }
     if let Some(path) = report {
         write_report(path, result)?;
@@ -1107,7 +1107,7 @@ pub fn run_exit(outcome: Outcome, exit_code: i32) -> ExitCode {
             125 => ExitCode::SpawnFailed,
             126 => ExitCode::NotExecutable,
             127 => ExitCode::NotFound,
-            0 if outcome == Outcome::Error => ExitCode::Internal,
+            0 | 70 if outcome == Outcome::Error => ExitCode::Internal,
             code => ExitCode::Command(code),
         },
     }
@@ -1127,13 +1127,13 @@ fn finish_gate(
     if write && !result.serial_written && !result.serial_proposals.is_empty() {
         let added = append_proposals(&result)?;
         result.serial_written = true;
-        eprintln!(
+        print_err(format_args!(
             "aspc: gate {} {added} serial proposal(s) written to {}",
             result.id,
             Path::new(&result.repo)
                 .join(airspace_decl::SERIAL_FILE)
                 .display()
-        );
+        ));
     }
     for step in &result.steps {
         for guard in &step.guard {
@@ -1141,24 +1141,27 @@ fn finish_gate(
                 .serial_proposals
                 .iter()
                 .any(|item| item.step == step.step && item.unit == guard.unit);
-            eprintln!(
+            print_err(format_args!(
                 "{}",
                 render_guard(&result.id, guard, proposed, ctx.err_level)
-            );
+            ));
         }
         for skip in &step.guard_skips {
-            eprintln!("{}", render_guard_skip(&step.step, skip, ctx.err_level));
+            print_err(format_args!(
+                "{}",
+                render_guard_skip(&step.step, skip, ctx.err_level)
+            ));
         }
     }
     if !result.serial_written {
         for proposal in &result.serial_proposals {
-            eprintln!(
+            print_err(format_args!(
                 "aspc: gate {} proposes {} {} for the serial lane. To accept it:\n  {}",
                 result.id,
                 proposal.step,
                 proposal.unit,
                 accept_command(&result.repo, proposal)
-            );
+            ));
         }
     }
     if let Some(missing) = result
@@ -1166,17 +1169,17 @@ fn finish_gate(
         .iter()
         .find(|item| item.kind == "environment")
     {
-        eprintln!("aspc: {}", missing.detail);
+        print_err(format_args!("aspc: {}", missing.detail));
     }
     for stopped in result
         .resource_interruptions
         .iter()
         .filter(|item| item.detail.starts_with("memory_cap:"))
     {
-        eprintln!(
+        print_err(format_args!(
             "aspc: gate {} {} shard {}: {}",
             result.id, stopped.step, stopped.shard, stopped.detail
-        );
+        ));
     }
     print_logs(&result, options.print_logs);
     let code = gate_exit(&result, options.prove.is_some());
@@ -1589,7 +1592,9 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
             ctx.connect()?;
         }
         if mem_bytes.is_some() {
-            eprintln!("aspc: nested in an airspace job, so --mem sets no limit of its own");
+            print_err(format_args!(
+                "aspc: nested in an airspace job, so --mem sets no limit of its own"
+            ));
         }
         return run_direct(ctx, &args.command, args.report.as_deref(), direct_id());
     }
@@ -1611,11 +1616,11 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
             } else {
                 ""
             };
-            eprintln!(
+            print_err(format_args!(
                 "aspc: no daemon at {} ({}); running the command directly, unmanaged{unlimited}",
                 ctx.socket.display(),
                 how_to_start(&ctx.paths.state_dir)
-            );
+            ));
             let id = direct_id();
             ctx.closing.borrow_mut().id = Some(id.clone());
             return run_direct(ctx, &args.command, args.report.as_deref(), id);
@@ -1819,14 +1824,14 @@ fn follow_daemon(ctx: &Ctx, conn: Conn, request: &Request, options: &Follow, std
         && error.code == ExitCode::OutcomeUnknown
         && let Some(token) = token
     {
-        eprintln!("SUBMISSION_TOKEN={token}");
+        print_err(format_args!("SUBMISSION_TOKEN={token}"));
         if let Some(path) = &options.report {
             let unknown = serde_json::json!({
                 "type": "outcome_unknown", "proto": PROTOCOL,
                 "submission_token": token, "exit_code": ExitCode::OutcomeUnknown.code(),
             });
             if let Err(error) = write_report(path, &unknown) {
-                eprintln!("aspc: {}", error.message);
+                print_err(format_args!("aspc: {}", error.message));
             }
         }
     }
@@ -1919,9 +1924,9 @@ fn follow_once(
 
 fn warn_nested(nested_in: &mut Option<String>, message: &Message) {
     if let Some(job) = take_confirmed_parent(nested_in, message) {
-        eprintln!(
+        print_err(format_args!(
             "aspc: this gate runs inside job {job}, which keeps its own threads until the gate ends"
-        );
+        ));
     }
 }
 
@@ -1960,10 +1965,10 @@ fn caller_options(ctx: &Ctx, supports: impl Fn(&str) -> bool, request: &Request)
     // A broken machine config must not stop a submission that needed nothing else from it.
     let passed = ctx.config().map_or_else(
         |failure| {
-            eprintln!(
+            print_err(format_args!(
                 "aspc: client.pass_env cannot be read, so only HOME and PATH are sent: {}",
                 failure.message
-            );
+            ));
             Vec::new()
         },
         |config| config.client.pass_env,
@@ -1977,7 +1982,9 @@ fn caller_options(ctx: &Ctx, supports: impl Fn(&str) -> bool, request: &Request)
             Some(Ok(value)) => {
                 options.caller_env.insert(name.into(), value);
             }
-            Some(Err(_)) => eprintln!("aspc: {name} is not UTF-8, so it is not sent to the daemon"),
+            Some(Err(_)) => print_err(format_args!(
+                "aspc: {name} is not UTF-8, so it is not sent to the daemon"
+            )),
             None => {}
         }
     }

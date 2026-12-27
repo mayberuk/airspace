@@ -18,7 +18,7 @@ use airspace_proto::{
 };
 use airspace_store::history::summarise_before;
 use airspace_store::ledger::{APPLIED, CallerInfo};
-use airspace_store::{LedgerRecord, read_or_mint_token, token_path};
+use airspace_store::{LedgerRecord, RequestResult, read_or_mint_token, token_path};
 use jiff::Timestamp;
 
 use crate::engine::add_ms;
@@ -682,6 +682,19 @@ impl Engine {
     pub(crate) fn forget_proposal(&mut self, repo: &str, step: &str, unit: &str) {
         if let Some(items) = self.proposals.get_mut(repo) {
             items.retain(|item| item.step != step || item.unit != unit);
+        }
+        for request in self
+            .requests
+            .values_mut()
+            .filter(|request| request.writes_serial())
+        {
+            if let Some(RequestResult::Gate(gate)) = &mut request.result
+                && gate.repo == repo
+                && !gate.serial_written
+            {
+                gate.serial_proposals
+                    .retain(|item| item.step != step || item.unit != unit);
+            }
         }
     }
 

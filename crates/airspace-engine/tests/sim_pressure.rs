@@ -255,6 +255,7 @@ fn cgroup_pressure_kills_one_rerunnable_shard_and_requeues_it() {
             signal: Some(Signal::KILL.as_raw()),
             ended_at: sim_support::EPOCH.parse().unwrap(),
             max_rss_kib: 128,
+            launch_error: None,
             not_launched: false,
             output_lost: false,
         }

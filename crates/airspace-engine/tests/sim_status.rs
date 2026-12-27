@@ -191,6 +191,7 @@ fn a_running_page_continues_after_a_row_that_went_back_to_the_queue() {
         signal: None,
         ended_at: sim_support::EPOCH.parse().unwrap(),
         max_rss_kib: 0,
+        launch_error: None,
         not_launched: true,
         output_lost: false,
     };

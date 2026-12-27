@@ -15,6 +15,7 @@ use rustix::termios::tcgetpgrp;
 
 use crate::Failure;
 use crate::client::Conn;
+use crate::output::print_err;
 
 /// The longest wait between looks at the log, for a mount namespace where the watch fails.
 const BACKSTOP: Duration = Duration::from_millis(250);
@@ -147,7 +148,7 @@ impl Follower {
 
     pub fn incomplete(&mut self, detail: &str) {
         if !std::mem::replace(&mut self.warned, true) {
-            eprintln!("aspc: the output log is incomplete: {detail}");
+            print_err(format_args!("aspc: the output log is incomplete: {detail}"));
         }
     }
 

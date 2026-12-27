@@ -605,6 +605,7 @@ struct Sorting<'a> {
     holds: HashMap<String, usize>,
     instances: HashMap<String, usize>,
     proposals: HashMap<(PathBuf, String, String), Vec<Pending>>,
+    retained_proposals: HashSet<(PathBuf, String, String)>,
     controls: HashMap<(String, String), usize>,
 }
 
@@ -619,6 +620,7 @@ impl<'a> Sorting<'a> {
             holds: HashMap::new(),
             instances: HashMap::new(),
             proposals: HashMap::new(),
+            retained_proposals: HashSet::new(),
             controls: HashMap::new(),
         }
     }
@@ -654,6 +656,35 @@ impl<'a> Sorting<'a> {
         }
     }
 
+    fn finished(&mut self, result: &RequestResult) -> Fate {
+        match result {
+            RequestResult::Gate(gate) => {
+                let id = RequestId(gate.id.clone());
+                match self.standing(&id) {
+                    Standing::Held => {
+                        if !gate.serial_written && self.engine.requests[&id].writes_serial() {
+                            self.retained_proposals
+                                .extend(gate.serial_proposals.iter().map(|proposal| {
+                                    (
+                                        PathBuf::from(&gate.repo),
+                                        proposal.step.clone(),
+                                        proposal.unit.clone(),
+                                    )
+                                }));
+                        }
+                        Fate::Keep
+                    }
+                    Standing::Forgotten => Fate::Slim,
+                    Standing::Gone => Fate::Drop,
+                }
+            }
+            RequestResult::Run(run) => match self.standing(&RequestId(run.id.clone())) {
+                Standing::Held | Standing::Forgotten => Fate::Keep,
+                Standing::Gone => Fate::Drop,
+            },
+        }
+    }
+
     /// Every kind is named, so that a new one has to be given a place here.
     fn add(&mut self, record: &LedgerRecord) {
         let at = self.fates.len();
@@ -662,17 +693,7 @@ impl<'a> Sorting<'a> {
                 Standing::Held | Standing::Forgotten => Fate::Keep,
                 Standing::Gone => Fate::Drop,
             },
-            LedgerRecord::RequestFinished { result, .. } => {
-                let (id, slim) = match result {
-                    RequestResult::Gate(gate) => (&gate.id, Fate::Slim),
-                    RequestResult::Run(run) => (&run.id, Fate::Keep),
-                };
-                match self.standing(&RequestId(id.clone())) {
-                    Standing::Held => Fate::Keep,
-                    Standing::Forgotten => slim,
-                    Standing::Gone => Fate::Drop,
-                }
-            }
+            LedgerRecord::RequestFinished { result, .. } => self.finished(result),
             LedgerRecord::JobQueued { job, .. } => {
                 let fate = self.if_held(&job.request);
                 if matches!(fate, Fate::Keep) {
@@ -739,7 +760,12 @@ impl<'a> Sorting<'a> {
             } => {
                 let key = (repo.clone(), step.clone(), unit.clone());
                 let pending = self.proposals.remove(&key).unwrap_or_default();
-                self.resolve(&pending)
+                let fate = self.resolve(&pending);
+                if self.retained_proposals.remove(&key) {
+                    Fate::Keep
+                } else {
+                    fate
+                }
             }
             LedgerRecord::Control {
                 op, target, result, ..

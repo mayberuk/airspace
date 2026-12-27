@@ -748,6 +748,7 @@ impl Drop for FakeControl {
                     signal: None,
                     ended_at: Timestamp::UNIX_EPOCH,
                     max_rss_kib: 0,
+                    launch_error: None,
                     not_launched: true,
                     output_lost: false,
                 },

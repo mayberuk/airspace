@@ -20,8 +20,8 @@ use rustix::thread::CpuSet;
 
 use crate::LinuxHost;
 use crate::held::{
-    CONTROL_FD, CappedLog, HELD_ARG, HeldShim, LaunchRecord, borrow_all, encode_launch,
-    send_launch, send_release,
+    CONTROL_FD, CappedLog, HELD_ARG, HELD_RUN_ARG, HeldShim, LaunchRecord, borrow_all,
+    encode_launch, send_launch, send_release,
 };
 use crate::shim::group_arg;
 use crate::traits::{
@@ -129,6 +129,60 @@ impl Spawner for LinuxHost {
     }
 
     fn hold(&self, request: HeldRequest) -> Result<HeldShim, HostError> {
+        self.hold_inner(request, None)
+    }
+
+    fn hold_run(&self, request: HeldRequest, argv: &[String]) -> Result<HeldShim, HostError> {
+        self.hold_inner(request, Some(argv))
+    }
+
+    fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
+        if sid == 0 {
+            return Err(HostError::InvalidRequest("session id 0".into()));
+        }
+        let groups: BTreeSet<u32> = self
+            .procfs
+            .session_members(sid)?
+            .into_iter()
+            .map(|(_, stat)| stat.pgrp)
+            .filter(|&pgrp| pgrp != sid && pgrp != 0)
+            .collect();
+        let mut signalled = 0;
+        for pgrp in groups {
+            let Some(pid) = i32::try_from(pgrp).ok().and_then(Pid::from_raw) else {
+                continue;
+            };
+            match rustix::process::kill_process_group(pid, signal) {
+                Ok(()) => signalled += 1,
+                Err(rustix::io::Errno::SRCH) => {}
+                Err(err) => {
+                    return Err(HostError::InvalidRequest(format!(
+                        "signal process group {pgrp}: {err}"
+                    )));
+                }
+            }
+        }
+        Ok(signalled)
+    }
+
+    fn read_exit(&self, exit_file: &Path) -> Result<Option<ExitRecord>, HostError> {
+        self.reap();
+        match fs::read(exit_file) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|err| HostError::parse(exit_file, err.to_string())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(HostError::io(exit_file, err)),
+        }
+    }
+}
+
+impl LinuxHost {
+    fn hold_inner(
+        &self,
+        request: HeldRequest,
+        argv: Option<&[String]>,
+    ) -> Result<HeldShim, HostError> {
         self.reap();
         let HeldRequest {
             spawn,
@@ -180,9 +234,14 @@ impl Spawner for LinuxHost {
             control_sockets().map_err(|err| HostError::io("control socket", err))?;
 
         let mut command_line = Command::new(&self.shim.program);
+        command_line.args(&self.shim.args);
+        if let Some(argv) = argv {
+            // The run's argv travels outside the launch frame to preserve its historical bytes.
+            command_line.arg(HELD_RUN_ARG).args(argv);
+        } else {
+            command_line.arg(HELD_ARG);
+        }
         command_line
-            .args(&self.shim.args)
-            .arg(HELD_ARG)
             .env_clear()
             .stdin(stdin)
             .stdout(stdout)
@@ -205,48 +264,6 @@ impl Spawner for LinuxHost {
         }))
     }
 
-    fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
-        if sid == 0 {
-            return Err(HostError::InvalidRequest("session id 0".into()));
-        }
-        let groups: BTreeSet<u32> = self
-            .procfs
-            .session_members(sid)?
-            .into_iter()
-            .map(|(_, stat)| stat.pgrp)
-            .filter(|&pgrp| pgrp != sid && pgrp != 0)
-            .collect();
-        let mut signalled = 0;
-        for pgrp in groups {
-            let Some(pid) = i32::try_from(pgrp).ok().and_then(Pid::from_raw) else {
-                continue;
-            };
-            match rustix::process::kill_process_group(pid, signal) {
-                Ok(()) => signalled += 1,
-                Err(rustix::io::Errno::SRCH) => {}
-                Err(err) => {
-                    return Err(HostError::InvalidRequest(format!(
-                        "signal process group {pgrp}: {err}"
-                    )));
-                }
-            }
-        }
-        Ok(signalled)
-    }
-
-    fn read_exit(&self, exit_file: &Path) -> Result<Option<ExitRecord>, HostError> {
-        self.reap();
-        match fs::read(exit_file) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|err| HostError::parse(exit_file, err.to_string())),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(HostError::io(exit_file, err)),
-        }
-    }
-}
-
-impl LinuxHost {
     /// Takes the command so that its descriptors are closed here as soon as the shim has them.
     fn start_shim(&self, mut command_line: Command) -> Result<Spawned, HostError> {
         let child = command_line
