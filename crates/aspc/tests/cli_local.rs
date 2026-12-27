@@ -263,7 +263,8 @@ fn fail_fast_gate_that_starts_at_once_runs_in_process() {
     let give_up = Instant::now() + Duration::from_secs(60);
     let output = loop {
         let output = env.aspc(&["gate", "--fail-fast"]);
-        if output.status.code() != Some(75) || Instant::now() >= give_up {
+        let busy = output.status.code() == Some(75) && error_codes(&output) == ["queued"];
+        if !busy || Instant::now() >= give_up {
             break output;
         }
         std::thread::sleep(Duration::from_millis(200));

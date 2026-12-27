@@ -168,7 +168,11 @@ struct Peer {
 impl Peer {
     fn try_line(&mut self) -> Option<Value> {
         let mut line = String::new();
-        self.reader.read_line(&mut line).unwrap();
+        // A client that hangs up with a reply unread resets the connection instead of ending it.
+        match self.reader.read_line(&mut line) {
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => return None,
+            read => read.unwrap(),
+        };
         (!line.is_empty()).then(|| serde_json::from_str(&line).unwrap())
     }
 
