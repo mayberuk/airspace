@@ -26,7 +26,7 @@ use self::ask::Ask;
 use self::checks::{Check, Host, Installed};
 use self::plan::{Answers, Bundle, Change, Machine, Plan, Release, Step, StepId, Switch, word};
 use crate::cli::SetupArgs;
-use crate::layout::{Layout, MANIFEST_FILE, Manifest, io_failure, read_manifest};
+use crate::layout::{Layout, MANIFEST_FILE, Manifest, Version, io_failure, read_manifest};
 use crate::output::{print_err, print_following, print_out};
 use crate::upgrade::fence;
 use crate::{Ctx, Done, Failure, env_var, local, render};
@@ -127,8 +127,12 @@ struct Look {
 
 impl Look {
     fn take(own: &Path, layout: &Layout) -> Result<Self, Failure> {
-        let installed = checks::installed(layout);
+        let mut installed = checks::installed(layout);
         let (bundle, manifest) = find_bundle(own, layout, &installed)?.unzip();
+        if installed == Installed::Nothing {
+            let dir = bundle.as_ref().map(|bundle| bundle.dir.as_path());
+            installed = checks::unaccounted_unit(layout, dir).unwrap_or(installed);
+        }
         Ok(Self {
             installed,
             bundle,
@@ -316,6 +320,20 @@ fn look_again(
     // Only what was shown was agreed to.
     if plan.steps.iter().any(|step| !shown.steps.contains(step)) {
         return Err(changed());
+    }
+    // An import checks the release before it writes anything, but the limit is written before it.
+    if plan.steps.iter().any(|step| step.id == StepId::Limit)
+        && let Some(bundle) = &now.bundle
+        && let Some(manifest) = now.manifest
+    {
+        let release = Version {
+            name: bundle.release.commit.clone(),
+            dir: bundle.dir.clone(),
+            manifest,
+        };
+        release.verify().map_err(|failure| {
+            Failure::new(failure.code, format!("{}\n{UNCHANGED}", failure.message))
+        })?;
     }
     Ok((plan, now.bundle))
 }

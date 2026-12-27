@@ -880,7 +880,7 @@ installed.
 | `user-manager` | `systemctl --user show -p ControlGroup --value` answers a path within 5 s. |
 | `cgroup` | cgroup v2 is mounted and the user manager's group has the `cpu` and `memory` controllers. |
 | `path` | `~/.local/bin` is on `PATH`. Not required: setup prints the line to add and edits no shell file. |
-| `install` | What is there is nothing, a version and commit, or an older install without version folders. Files that setup does not know fail. |
+| `install` | What is there is nothing, a version and commit, or an older install without version folders. Files that setup does not know fail. So does a service unit where nothing is installed, when it is running, or is neither the release's nor that of an imported version, as a failed first install leaves it. |
 
 All checks are shown, each with its fix when it fails. When a required one fails, setup exits 1
 with `nothing was changed`.
@@ -923,13 +923,13 @@ from a desktop may not have that folder on `PATH`. Read only is `mcp`, and submi
 | Agent | Read before asking | Connected by | Left as it is |
 |---|---|---|---|
 | Claude Code | `claude plugin list --json` | `claude plugin marketplace add mayberuk/airspace --json`, then `claude plugin install airspace@airspace --json`. Each succeeds with `"outcome":"ok"` on its last line. | `airspace@airspace` is installed, or another enabled plugin is named airspace, because two hooks would both rewrite commands. Setup names it. |
-| Codex | `codex mcp get airspace --json`, where exit 1 means no entry | `codex mcp add airspace -- COMMAND ARGS` | An entry named airspace exists. A different one is shown, with the command that replaces it, because `codex mcp add` overwrites without asking. |
+| Codex | `codex mcp get airspace --json`, where exit 1 means no entry | `codex mcp add airspace -- COMMAND ARGS` | An entry named airspace exists. Of a different one setup says only that it differs, with the command that replaces it, because `codex mcp add` overwrites without asking. |
 | Cursor | `~/.cursor/mcp.json` | Creating that file, mode 0600, with `mcpServers.airspace` | The file exists, or `~/.cursor` is a link. Setup prints what to add and writes nothing. |
 
 The programs get `/dev/null` as stdin and 60 seconds, after which setup ends them and what they
 started in their process group. Their output can hold other servers' settings, so it is not shown:
-a failure shows the last line, with the command to run by hand. Of another entry only its command
-and arguments are shown.
+a failure shows the last line, with the command to run by hand. Nothing of another entry is shown,
+neither its command and arguments nor its environment or URL, because they can hold credentials.
 
 With `--yes`, `--dry-run`, `--json` or no terminal, the plan has no agent step. With `--yes`, setup
 runs the reads and says for each agent found how to connect it by hand, or why it is left. These
@@ -970,7 +970,9 @@ release's manifest or a step is no longer what the plan showed, it exits 1 with
 `the install changed while you were deciding; run setup again`. The steps are taken in the order of
 the plan:
 
-- `limit` sets `profiles.desk.max_threads` as `aspc config set` does.
+- `limit` sets `profiles.desk.max_threads` as `aspc config set` does. It comes before the import,
+  so setup first checks the release's checksums, and exits 65 with nothing changed when one does
+  not match.
 - `install` runs the release's `install.sh --enable`, or `install.sh --no-start` when starting was
   declined. When it fails, no link to the new version is left, unless only its last command,
   `systemctl --user enable`, failed: airspace then stays installed and running, and setup says that

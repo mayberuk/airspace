@@ -271,11 +271,7 @@ impl Agents {
             Has::Entry(Some(entry)) if *entry == self.server(agent, mode) => {
                 format!("{name} is connected already.")
             }
-            Has::Entry(entry) => {
-                let shown = entry.as_ref().map_or_else(
-                    || "one that runs no command".to_owned(),
-                    |entry| plain(&words(entry)),
-                );
+            Has::Entry(_) => {
                 let change = if agent == Agent::Codex {
                     format!(
                         "to replace it, run:\n  {}",
@@ -288,9 +284,10 @@ impl Agents {
                         self.cursor_entry(mode)
                     )
                 };
+                // The entry's arguments, environment or URL can hold credentials.
                 format!(
-                    "{name} has another airspace entry, which setup leaves as it is: {shown}\n\
-                     {change}"
+                    "{name} has another airspace entry, which differs from setup's and which \
+                     setup leaves as it is.\n{change}"
                 )
             }
             Has::NoWrite { file_exists: true } => format!(

@@ -14,6 +14,7 @@ use serde::Serialize;
 use super::plan::Release;
 use crate::env_var;
 use crate::layout::Layout;
+use crate::upgrade::service::{Service as _, Systemd};
 
 const MANAGER_LIMIT: Duration = Duration::from_secs(5);
 const PATH_LINE: &str = "export PATH=\"$HOME/.local/bin:$PATH\"";
@@ -35,6 +36,11 @@ pub enum Installed {
     Plain,
     /// The first thing found that no install of airspace leaves behind.
     Unknown(PathBuf),
+    /// A service unit, where nothing is installed, that installing would replace or restart.
+    Unit {
+        path: PathBuf,
+        running: bool,
+    },
 }
 
 /// Judged the way `install.sh` and the upgrade judge it, but without writing, which
@@ -75,6 +81,40 @@ pub fn installed(layout: &Layout) -> Installed {
         }),
         _ => Installed::Unknown(current),
     }
+}
+
+/// A first install that fails or is interrupted leaves its unit behind, stopped, beside the version
+/// it imported. Any other unit is not ours to replace: `install.sh` would overwrite and restart it.
+pub fn unaccounted_unit(layout: &Layout, bundle: Option<&Path>) -> Option<Installed> {
+    let path = layout.units.join(&layout.unit);
+    let data = path.symlink_metadata().ok()?;
+    let systemd = Systemd {
+        mount: "/sys/fs/cgroup".into(),
+    };
+    // A state that cannot be read counts as running.
+    let running = !matches!(
+        systemd.show(&layout.unit, "ActiveState").as_deref(),
+        Ok("inactive" | "failed")
+    );
+    let ours = data.is_file() && {
+        let text = fs::read(&path).ok();
+        let imported = fs::read_dir(&layout.lib)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some(entry.ok()?.path()));
+        bundle
+            .map(Path::to_owned)
+            .into_iter()
+            .chain(imported)
+            .any(|release| {
+                // As `install.sh` writes it under another unit name.
+                fs::read_to_string(release.join("units/airspace.service")).is_ok_and(|unit| {
+                    let unit = unit.replace("airspace-jobs.service", &layout.holder_unit());
+                    text.as_deref() == Some(unit.as_bytes())
+                })
+            })
+    };
+    (running || !ours).then_some(Installed::Unit { path, running })
 }
 
 /// What the checks are judged from.
@@ -296,6 +336,25 @@ fn install(installed: &Installed) -> Check {
             format!("setup does not know this file: {}", path.display()),
             "move it away, then run setup again",
         ),
+        Installed::Unit { path, running } => {
+            let unit = path.file_name().unwrap_or_default().to_string_lossy();
+            let why = if *running {
+                "is running"
+            } else {
+                "differs from the one in this release"
+            };
+            fail(
+                "install",
+                format!(
+                    "airspace is not installed, but the service unit {} {why}",
+                    path.display()
+                ),
+                format!(
+                    "if it may be replaced, run: systemctl --user stop {unit}; move the file \
+                     away, then run setup again"
+                ),
+            )
+        }
     }
 }
 

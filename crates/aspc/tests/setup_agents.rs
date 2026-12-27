@@ -530,27 +530,12 @@ fn an_agent_that_is_connected_is_left_alone() {
 
 #[test]
 fn another_codex_entry_is_left_and_the_replacing_command_is_printed() {
-    for (entry, submit, reply, shown) in [
-        (
-            ("/other/aspc", &["mcp"][..]),
-            false,
-            "1\n",
-            "/other/aspc mcp",
-        ),
-        (("", &["mcp"]), true, "2\n", "ASPC mcp"),
-        (
-            ("", &["mcp", "--allow-submit"]),
-            false,
-            "1\n",
-            "ASPC mcp --allow-submit",
-        ),
-        (("url", &[]), false, "1\n", "one that runs no command"),
-        (
-            ("/other/aspc", &["a\u{1b}b"]),
-            false,
-            "1\n",
-            "/other/aspc 'a\u{fffd}b'",
-        ),
+    for (entry, submit, reply) in [
+        (("/other/aspc", &["mcp"][..]), false, "1\n"),
+        (("", &["mcp"]), true, "2\n"),
+        (("", &["mcp", "--allow-submit"]), false, "1\n"),
+        (("url", &[]), false, "1\n"),
+        (("/other/aspc", &["--token", SECRET]), false, "1\n"),
     ] {
         let fixture = Fixture::new();
         let aspc = fixture.aspc();
@@ -567,11 +552,11 @@ fn another_codex_entry_is_left_and_the_replacing_command_is_printed() {
 
         assert_eq!(code, 0, "{stdout}{seen}");
         let note = format!(
-            "Codex has another airspace entry, which setup leaves as it is: {}\n\
-             to replace it, run:\n  codex mcp add airspace -- {aspc} mcp{flag}\n",
-            shown.replace("ASPC", &aspc)
+            "Codex has another airspace entry, which differs from setup's and which setup \
+             leaves as it is.\nto replace it, run:\n  codex mcp add airspace -- {aspc} mcp{flag}\n"
         );
         assert!(stdout.ends_with(&note), "{stdout}");
+        assert!(!stdout.contains("/other/aspc"), "{stdout}");
         assert!(
             !format!("{stdout}{seen}").contains(SECRET),
             "{stdout}{seen}"
@@ -597,10 +582,7 @@ fn an_existing_cursor_file_is_never_written() {
             "",
             "because it exists. Add this under \"mcpServers\" in it:",
         ),
-        (
-            differs,
-            "leaves as it is: /other/aspc mcp\nto change it, make the entry",
-        ),
+        (differs, "leaves as it is.\nto change it, make the entry"),
     ] {
         let fixture = Fixture::new();
         fixture.cursor_settings(before);
@@ -811,4 +793,29 @@ fn what_appears_while_the_person_decides_is_not_overwritten() {
         stdout.contains("cursor Cursor: setup does not write"),
         "{stdout}"
     );
+}
+
+#[test]
+fn yes_never_prints_what_another_entry_runs() {
+    let fixture = Fixture::new();
+    fixture.codex(
+        &Fixture::codex_entry("/other/aspc", &["--token", SECRET]),
+        ADDED,
+    );
+    let other = json!({"mcpServers":{"airspace":{"command":"/other/aspc",
+        "args":["--token", SECRET],"url":SECRET}}});
+    fixture.cursor_settings(&other.to_string());
+
+    let (code, stdout, stderr) = fixture.run(&["--yes", "--dry-run"]);
+
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let said = format!("{stdout}{stderr}");
+    for name in ["Codex", "Cursor"] {
+        assert!(
+            said.contains(&format!("{name} has another airspace entry")),
+            "{said}"
+        );
+    }
+    assert!(!said.contains(SECRET), "{said}");
+    assert!(!said.contains("/other/aspc"), "{said}");
 }

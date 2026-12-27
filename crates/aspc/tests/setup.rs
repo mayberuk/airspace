@@ -2888,3 +2888,84 @@ fn next_commands_are_whole_paths_when_the_folder_is_not_on_path() {
         "{next}"
     );
 }
+
+#[test]
+fn a_service_unit_setup_cannot_account_for_is_left_alone() {
+    for (case, why) in [
+        ("another unit", "differs from the one in this release"),
+        ("a running unit", "is running"),
+    ] {
+        let fixture = clean();
+        let unit = fixture.path("units").join(UNIT);
+        fs::create_dir_all(fixture.path("units")).unwrap();
+        if case == "another unit" {
+            fs::write(&unit, "[Service]\nExecStart=/opt/other\n").unwrap();
+        } else {
+            fs::copy(fixture.path("dist/bundle/units").join(UNIT), &unit).unwrap();
+            symlink("daemon.sock", fixture.run_file(SOCKET)).unwrap();
+        }
+        let before = fixture.snapshot();
+
+        let (code, stdout, stderr) = fixture.apply(&fixture.bundled(), &["--yes"]);
+
+        assert_eq!(code, Some(1), "{case}: {stdout}{stderr}");
+        assert!(
+            stdout.contains(&format!("{} {why}", unit.display())),
+            "{case}: {stdout}"
+        );
+        assert_eq!(stderr, "aspc: nothing was changed\n", "{case}");
+        assert_eq!(fixture.snapshot(), before, "{case}");
+        assert_eq!(fixture.changes(), [""; 0], "{case}");
+    }
+}
+
+#[test]
+fn a_unit_that_an_earlier_first_install_left_does_not_stop_setup() {
+    for left in ["dist/bundle/units", "lib/older"] {
+        let fixture = clean();
+        fs::create_dir_all(fixture.path("units")).unwrap();
+        let unit = fixture.path("units").join(UNIT);
+        if left == "lib/older" {
+            fixture.release(&format!("lib/{OLD}"), OLD, "0.0.9");
+            let imported = fixture.path(&format!("lib/{OLD}/units")).join(UNIT);
+            fs::write(&imported, "[Service]\nExecStart=/older\n").unwrap();
+            fs::copy(imported, &unit).unwrap();
+        } else {
+            fs::copy(fixture.path(left).join(UNIT), &unit).unwrap();
+        }
+
+        let (code, stdout, stderr) = fixture.apply(&fixture.bundled(), &["--yes"]);
+
+        assert_eq!(code, Some(0), "{left}: {stdout}{stderr}");
+        assert_eq!(fixture.links(), fixture.links_to(NEW), "{left}");
+    }
+}
+
+#[test]
+fn a_damaged_release_stops_setup_before_the_limit_is_written() {
+    let fixture = clean();
+    fs::write(fixture.path("dist/bundle/bin/airspaced"), "changed\n").unwrap();
+
+    let (code, stdout, seen) = fixture.talk(
+        &[],
+        &[
+            ("Choice [1]:", "2\n"),
+            (START, "\n"),
+            (LINGER, "\n"),
+            (AGREE, "y\n"),
+        ],
+        |_, _| {},
+    );
+
+    assert_eq!(code, 65, "{stdout}{seen}");
+    assert!(
+        seen.contains(&format!(
+            "aspc: {} is missing or does not match its checksum\nnothing was changed\n",
+            fixture.text("dist/bundle/bin/airspaced")
+        )),
+        "{seen}"
+    );
+    // With one thread there is no smaller limit, and then no limit is planned at all.
+    assert!(!fixture.path("machine.toml").exists());
+    assert_eq!(fixture.changes(), [""; 0]);
+}
