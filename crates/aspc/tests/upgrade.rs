@@ -124,6 +124,7 @@ struct State {
     panic_on_reload: bool,
     /// Fails the next reload only.
     refuse_reload: bool,
+    after_reload: Option<Hook>,
     /// Runs this file at the next start in place of the installed one.
     start_instead: Option<PathBuf>,
     log: Vec<String>,
@@ -774,6 +775,11 @@ impl Machine {
         killed
     }
 
+    fn kill_upgrade(&self) {
+        self.state().dead = true;
+        resume_unwind(Box::new(Killed));
+    }
+
     /// The version whose program the daemon runs, by its folder's name.
     fn running_version(&self) -> String {
         let state = self.state();
@@ -995,6 +1001,10 @@ impl Service for Scripted<'_> {
                 return Err("the reload was refused".into());
             }
             machine.reload();
+            let after_reload = machine.state().after_reload.take();
+            if let Some(hook) = after_reload {
+                hook(machine);
+            }
             Ok(())
         })
     }
@@ -2438,23 +2448,108 @@ fn a_first_switch_killed_at_any_moment_is_ended_by_the_next_one() {
 }
 
 #[test]
-fn recovery_restarts_the_new_version_with_jobs_in_its_holder() {
+fn recovery_preserves_holder_jobs_started_by_a_reboot_before_start() {
+    for recorded in [true, false] {
+        let machine = Machine::legacy();
+        machine.import(A, "");
+        if recorded {
+            machine.on_step(Step::Replace, true, Machine::kill_upgrade);
+        } else {
+            machine.state().after_reload = Some(Box::new(Machine::kill_upgrade));
+        }
+        assert!(machine.upgrade_until_killed(None));
+        let saved = upgrade::journal::read(&machine.path("state"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((saved.step, saved.done), (Step::Replace, recorded));
+
+        write(&machine.path("proc/sys/kernel/random/boot_id"), "boot-2\n");
+        fs::remove_file(machine.path("state/maintenance.json")).unwrap();
+        machine.boot();
+        assert_eq!(machine.running_version(), A);
+        let job = stop_with_holder_job(&machine);
+
+        assert_code(&machine.upgrade(), 0);
+        assert_holder_job_survived(&machine, job);
+    }
+}
+
+#[test]
+fn recovery_reinstalls_the_target_after_a_restore_left_the_start_record() {
+    let machine = Machine::versioned();
+    machine.import_with(B, "", 2);
+    machine.on_step(Step::Start, false, Machine::kill_upgrade);
+    assert!(machine.upgrade_until_killed(None));
+
+    let old = machine.layout.version(A).unwrap();
+    machine.layout.restore_unit(&old).unwrap();
+    machine.layout.activate(A, None).unwrap();
+    fs::remove_file(machine.path("state/maintenance.json")).unwrap();
+    machine.boot();
+    assert_eq!(machine.running_version(), A);
+    let job = stop_with_holder_job(&machine);
+
+    let ended = machine.upgrade();
+    assert_code(&ended, 70);
+    assert!(message(&ended).contains("4321 (make)"), "{ended:?}");
+    assert_eq!(machine.state().log, Vec::<String>::new());
+    assert_eq!(machine.state().holder_group, [job]);
+    assert_eq!(machine.layout.current().unwrap().unwrap().name, A);
+
+    {
+        let mut state = machine.state();
+        state.holder_group.clear();
+        state.running.clear();
+    }
+    assert_code(&machine.upgrade(), 0);
+    machine.assert_settled(B);
+}
+
+#[test]
+fn a_second_recovery_preserves_holder_jobs_if_the_first_is_killed_during_reload() {
     let machine = Machine::legacy();
     machine.import(A, "");
-    machine.on_step(Step::Open, false, |machine| {
-        machine.state().dead = true;
-        resume_unwind(Box::new(Killed));
-    });
+    machine.on_step(Step::Open, false, Machine::kill_upgrade);
     assert!(machine.upgrade_until_killed(None));
     assert_eq!(machine.running_version(), A);
 
     machine.clock.advance(Duration::from_millis(MAX_BLOCK_MS));
+    let job = stop_with_holder_job(&machine);
+    machine.state().after_reload = Some(Box::new(Machine::kill_upgrade));
+    assert!(machine.upgrade_until_killed(None));
+
+    assert_code(&machine.upgrade(), 0);
+    assert_holder_job_survived(&machine, job);
+}
+
+#[test]
+fn a_second_recovery_accepts_jobs_that_ended_after_the_first_block_expired() {
+    let machine = Machine::versioned();
+    machine.import(B, "");
+    machine.submit("run@1", 1, MINUTE);
+    machine.on_step(Step::Open, false, Machine::kill_upgrade);
+    assert!(machine.upgrade_until_killed(None));
+    assert_eq!(machine.running_version(), B);
+
+    machine.clock.advance(Duration::from_millis(MAX_BLOCK_MS));
+    machine.lose_running_jobs();
+    machine.stop().unwrap();
+    machine.state().after_reload = Some(Box::new(Machine::kill_upgrade));
+    assert!(machine.upgrade_until_killed(None));
+
+    assert_code(&machine.upgrade(), 0);
+    machine.assert_settled(B);
+}
+
+fn stop_with_holder_job(machine: &Machine) -> (u32, String) {
     machine.submit("run@1", 1, MINUTE);
     let job = (4_321, "make".to_owned());
     machine.state().leave_on_stop.push(job.clone());
     machine.stop().unwrap();
+    job
+}
 
-    assert_code(&machine.upgrade(), 0);
+fn assert_holder_job_survived(machine: &Machine, job: (u32, String)) {
     machine.assert_settled(A);
     let state = machine.state();
     assert_eq!(state.holder_group, [job]);

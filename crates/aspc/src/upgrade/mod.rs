@@ -341,6 +341,12 @@ impl<'a> Switch<'a> {
         }
     }
 
+    fn record_forward(&mut self, step: Step, done: bool) {
+        if (step, done) >= (self.journal.step, self.journal.done) {
+            self.record_or_note(step, done);
+        }
+    }
+
     fn run(&mut self) -> Result<String, Failure> {
         match self.prepare() {
             Ok(()) => self.switch(),
@@ -841,7 +847,7 @@ impl<'a> Switch<'a> {
 
     /// Moves the files and links and starts the new version from them.
     fn replace(&mut self) -> Result<String, Failure> {
-        self.record_or_note(Step::Replace, false);
+        self.record_forward(Step::Replace, false);
         let to = self.to.clone();
         let layout = self.world.layout;
         let previous = if to.name == self.from.name {
@@ -864,14 +870,10 @@ impl<'a> Switch<'a> {
         if let Err((step, why)) = replaced {
             return Err(self.go_back(&format!("{step} {} failed", to.name), &why));
         }
-        self.record_or_note(Step::Replace, true);
-        self.start_and_judge()
-    }
-
-    fn start_and_judge(&mut self) -> Result<String, Failure> {
-        self.record_or_note(Step::Start, false);
-        self.start(&self.to);
-        self.record_or_note(Step::Start, true);
+        self.record_forward(Step::Replace, true);
+        self.record_forward(Step::Start, false);
+        self.start(&to);
+        self.record_forward(Step::Start, true);
         self.judge()
     }
 
@@ -926,17 +928,17 @@ impl<'a> Switch<'a> {
 
     /// Opens the new version if it is healthy, and goes back if it is not.
     fn judge(&mut self) -> Result<String, Failure> {
-        self.record_or_note(Step::Health, false);
+        self.record_forward(Step::Health, false);
         let to = self.to.clone();
         if let Err(why) = self.wait_healthy(false, self.old_pid()) {
             let failed = format!("{} failed its health check", to.name);
             return Err(self.go_back(&failed, &why));
         }
-        self.record_or_note(Step::Health, true);
+        self.record_forward(Step::Health, true);
         for why in self.fences.not_idle(self.world.timer.wall()) {
             self.note(&format!("{} is serving, although {why}", to.name));
         }
-        self.record_or_note(Step::Open, false);
+        self.record_forward(Step::Open, false);
         self.close(&to);
         Ok(format!("switched from {} to {}", self.from.name, to.name))
     }
@@ -1033,6 +1035,20 @@ impl<'a> Switch<'a> {
                 })
     }
 
+    fn replacement_may_have_run(&self) -> bool {
+        let step = self.journal.step;
+        let rebooted = self
+            .world
+            .processes
+            .boot_id()
+            .is_some_and(|boot_id| boot_id != self.journal.boot_id);
+        // A reboot can launch the installed target before the completion record was written.
+        let launchable =
+            step > Step::Replace || (step == Step::Replace && (self.journal.done || rebooted));
+        // An interrupted recovery can have put the old files back under a later journal step.
+        launchable && self.world.layout.has_daemon_files(&self.to)
+    }
+
     /// Ends what an earlier command left, going by what runs now. Returns why the new version was
     /// taken back, if it was.
     fn recover(&mut self) -> Result<Option<Failure>, Failure> {
@@ -1055,6 +1071,7 @@ impl<'a> Switch<'a> {
             Some(pid) if self.old_pid() != Some(pid) && self.runs(&self.to, pid) => self.judge(),
             Some(_) => {
                 if self.journal.step >= Step::Replace {
+                    self.record(Step::Replace, false)?;
                     self.restore()
                         .map_err(|why| Failure::new(ExitCode::Internal, why))?;
                 }
@@ -1062,22 +1079,20 @@ impl<'a> Switch<'a> {
                 return Ok(None);
             }
             None => {
-                let may_have_started = self.journal.step >= Step::Start;
-                if !may_have_started
-                    && !self.journal.safe
+                if !self.journal.safe
+                    && !self.replacement_may_have_run()
                     && let Some(left) = self.wait_empty(&self.groups(&self.from))
                 {
                     return Err(self.give_up(&left));
                 }
+                // The renewed block would make a discarded job snapshot look current again.
+                if let Err(failure) = journal::write(self.world.state_dir, &self.journal) {
+                    self.note(&failure.message);
+                }
                 if let Err(why) = self.write_block() {
                     self.note(&why);
                 }
-                if may_have_started {
-                    // Recording Replace again would make the next recovery wait for the target's jobs.
-                    self.start_and_judge()
-                } else {
-                    self.replace()
-                }
+                self.replace()
             }
         };
         match result {
