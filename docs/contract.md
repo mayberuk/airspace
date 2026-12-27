@@ -896,15 +896,44 @@ is asked only when it applies, in this order. Enter takes the default.
 | Keep airspace running after you log out? | Default yes: lingering, which agents and jobs over SSH need. Not asked when lingering is on. |
 | Switch from A to B now? | Asked for an install of another commit. Default yes, or no when the release has a lower version. No keeps the installed version and only adds the new one beside it. |
 | Do CI runners on this machine start jobs through airspace? | Asked after a yes to the switch, unless a fence program exists or `--no-ci-fence` is given. `No` plans the switch with `--no-ci-fence`. `Yes` or `I am not sure` (default) leaves the switch waiting for a program that pauses CI jobs (see Install layout and upgrade). |
+| Connect Claude Code? Its plugin sends heavy builds and tests through airspace. | Default yes. Asked when `claude` is found and has no plugin named airspace (see Agents). |
+| Connect NAME? | Asked for Codex, then Cursor. `1` read only (default), `2` may also start and cancel its own jobs, `3` no. Choice 2 says: `Those jobs run as you, outside the agent's sandbox, and the agent may not ask you first.` |
 | Make these changes? | Asked last, below the plan, when it has a step. Default no. Only `y` or `yes` goes on; no says `nothing was changed` and exits 0. |
 
 Three unusable answers to one question, or the end of input, exit 64 with
 `no usable answer; nothing was changed`.
 
 `--yes`, `--dry-run`, `--json` and a missing terminal ask nothing. The plan then keeps the present
-limit, starts airspace and keeps it running after logout. Only `--yes` then goes on. It switches an existing install only when
+limit, starts airspace and keeps it running after logout, and connects no agent. Only `--yes` then goes on. It switches an existing install only when
 a fence program exists or `--no-ci-fence` is given, and never to a lower version; setup then names
 `aspc upgrade --when-safe --to COMMIT` as the way to go back.
+
+### Agents
+
+An agent is found when `claude` or `codex` is in a folder of `PATH`, and Cursor when `cursor-agent`
+is, or `~/.cursor` is a folder. Relative `PATH` entries are not searched. One that is not found is
+not mentioned.
+
+Setup registers the server as `~/.local/bin/aspc` by its absolute path, because an agent started
+from a desktop may not have that folder on `PATH`. Read only is `mcp`, and submitting is
+`mcp --allow-submit`. For Cursor the arguments end with `--root ${workspaceFolder}`. Codex gets no
+`--root`, so jobs may run in the folder Codex starts the server in.
+
+| Agent | Read before asking | Connected by | Left as it is |
+|---|---|---|---|
+| Claude Code | `claude plugin list --json` | `claude plugin marketplace add mayberuk/airspace --json`, then `claude plugin install airspace@airspace --json`. Each succeeds with `"outcome":"ok"` on its last line. | `airspace@airspace` is installed, or another enabled plugin is named airspace, because two hooks would both rewrite commands. Setup names it. |
+| Codex | `codex mcp get airspace --json`, where exit 1 means no entry | `codex mcp add airspace -- COMMAND ARGS` | An entry named airspace exists. A different one is shown, with the command that replaces it, because `codex mcp add` overwrites without asking. |
+| Cursor | `~/.cursor/mcp.json` | Creating that file, mode 0600, with `mcpServers.airspace` | The file exists, or `~/.cursor` is a link. Setup prints what to add and writes nothing. |
+
+The programs get `/dev/null` as stdin and 60 seconds, after which setup ends them and what they
+started in their process group. Their output can hold other servers' settings, so it is not shown:
+a failure shows the last line, with the command to run by hand. Of another entry only its command
+and arguments are shown.
+
+With `--yes`, `--dry-run`, `--json` or no terminal, the plan has no agent step. With `--yes`, setup
+runs the reads and says for each agent found how to connect it by hand, or why it is left. These
+lines follow the plan, on stderr with `--json`. Without `--yes`, when nothing can be asked, no agent
+program is run.
 
 ### Plan
 
@@ -930,9 +959,8 @@ failed. `waits_for` is null, or says in words what the step still needs.
 | `start` | An existing install does not answer. |
 | `licenses` | The release has license files, and the install's `licenses/<commit>/` holds none. |
 | `linger` | Lingering is off. |
+| `claude`, `codex`, `cursor` | The person chose to connect that agent, and it is not left as it is (see Agents). |
 | `doctor`, `first-job` | There is another step that waits for nothing, and airspace will be running. |
-
-The ids `claude`, `codex` and `cursor` are reserved; this build plans no step for them.
 
 ### Steps
 
@@ -958,10 +986,13 @@ the plan:
   without the folder gives a warning.
 - `linger` runs `loginctl enable-linger` and says how to undo it. When that is refused, setup says
   what an administrator can run and goes on.
+- `claude`, `codex` and `cursor` read the agent's state again, then connect it as under Agents. A
+  step is skipped when the agent is connected by then or has something else under the name, which
+  stays. A step that fails undoes nothing and leaves the exit code unchanged.
 - `doctor` runs `aspc doctor`. A check that fails is named, and the first job is not run.
 - `first-job` runs a small command through airspace and shows its output.
 
-A step that fails ends setup, except `linger`. The message lists the steps done before it. Running
+A step that fails ends setup, except `linger`, `claude`, `codex` and `cursor`. The message lists the steps done before it. Running
 setup again is safe: it plans only what is missing.
 
 A signal before the first change ends setup with `nothing was changed`. During a step, setup lets
@@ -985,7 +1016,7 @@ of other commands goes to stderr.
 | Exit | Meaning |
 |---|---|
 | 0 | Done, nothing to do, declined, or `--dry-run`. Also when the person said that CI jobs may use airspace, so that the switch waits. |
-| 1 | A required check failed, the program is not part of a release and nothing is installed, the release's `install.sh --dry-run` failed, the install changed since the plan, or a step other than `switch` failed. |
+| 1 | A required check failed, the program is not part of a release and nothing is installed, the release's `install.sh --dry-run` failed, the install changed since the plan, or a step that ends setup, other than `switch`, failed. |
 | 64 | Usage error, run inside a job, no terminal and no `--yes`, no usable answer, or an unsafe fence program. Nothing was changed. |
 | 65 | The release or the installed version is damaged. Nothing was changed. |
 | 75 | `--yes` added the new version and did not switch to it, because there is no fence program and no `--no-ci-fence`. |

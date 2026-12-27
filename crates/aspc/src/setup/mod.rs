@@ -1,5 +1,6 @@
 //! `aspc setup`: checks the machine, asks what to do, shows every step and then takes them.
 
+mod agents;
 mod apply;
 mod ask;
 mod checks;
@@ -19,10 +20,11 @@ use airspace_proto::ExitCode;
 use airspace_term::Role;
 use serde_json::json;
 
+use self::agents::Agents;
 use self::apply::{NOT_SWITCHED, State};
 use self::ask::Ask;
 use self::checks::{Check, Host, Installed};
-use self::plan::{Answers, Bundle, Change, Machine, Plan, Release, StepId, Switch, word};
+use self::plan::{Answers, Bundle, Change, Machine, Plan, Release, Step, StepId, Switch, word};
 use crate::cli::SetupArgs;
 use crate::layout::{Layout, MANIFEST_FILE, Manifest, io_failure, read_manifest};
 use crate::output::{print_err, print_following, print_out};
@@ -139,6 +141,7 @@ impl Look {
         found: &Found,
         checks: Vec<Check>,
         answers: &Answers,
+        agent_steps: &[Step],
     ) -> Result<Plan, Failure> {
         let bundle = self.bundle.as_ref();
         let install_commands = match bundle {
@@ -164,6 +167,7 @@ impl Look {
             own,
             upgrader: &upgrader(layout, &self.installed, bundle)?,
             install_commands,
+            agent_steps: agent_steps.to_vec(),
             user: &user_name(),
         };
         Ok(plan::build(&machine, checks, answers))
@@ -211,7 +215,7 @@ fn agree(ctx: &Ctx, args: &SetupArgs, layout: &Layout) -> Result<Option<Agreed>,
     } else {
         ask::tty()
     };
-    let answers = match &mut terminal {
+    let mut answers = match &mut terminal {
         Some(terminal) => found.ask(terminal, &look.installed, bundle, fenced, args.no_ci_fence)?,
         None => Answers {
             max_threads: None,
@@ -222,13 +226,18 @@ fn agree(ctx: &Ctx, args: &SetupArgs, layout: &Layout) -> Result<Option<Agreed>,
             } else {
                 Switch::NotNeeded
             },
+            agents: agents::Chosen::default(),
         },
     };
-    let shown = look.plan(&own, layout, &found, checks, &answers)?;
+    let (agent_steps, notes) = offer_agents(layout, terminal.as_mut(), args.yes, &mut answers)?;
+    let shown = look.plan(&own, layout, &found, checks, &answers, &agent_steps)?;
     if ctx.json {
         ctx.print_json(&shown)?;
     } else {
         show_steps(&shown, &layout.fence_dir)?;
+    }
+    for note in &notes {
+        say_beside_the_plan(ctx, note)?;
     }
     if older && terminal.is_none() && answers.switch == Switch::Declined {
         say_how_to_go_back(ctx, shown.to.as_ref())?;
@@ -257,9 +266,28 @@ fn agree(ctx: &Ctx, args: &SetupArgs, layout: &Layout) -> Result<Option<Agreed>,
         ));
     }
 
-    // Another install, or another setup, can have run while the person was reading.
+    let (plan, bundle) = look_again(ctx, &own, layout, &look, &shown, &answers, &agent_steps)?;
+    Ok(Some(Agreed {
+        plan,
+        answers,
+        bundle,
+        asked,
+    }))
+}
+
+/// Plans once more right before the first change, because another install, or another setup, can
+/// have run while the person was reading.
+fn look_again(
+    ctx: &Ctx,
+    own: &Path,
+    layout: &Layout,
+    look: &Look,
+    shown: &Plan,
+    answers: &Answers,
+    agent_steps: &[Step],
+) -> Result<(Plan, Option<Bundle>), Failure> {
     let changed = || Failure::new(REFUSED, CHANGED);
-    let now = Look::take(&own, layout).map_err(|_| changed())?;
+    let now = Look::take(own, layout).map_err(|_| changed())?;
     if now.installed != look.installed || now.manifest != look.manifest {
         return Err(changed());
     }
@@ -270,17 +298,34 @@ fn agree(ctx: &Ctx, args: &SetupArgs, layout: &Layout) -> Result<Option<Agreed>,
         }
         return Err(Failure::new(REFUSED, UNCHANGED));
     }
-    let plan = now.plan(&own, layout, &Found::look(ctx)?, checks, &answers)?;
+    let found = Found::look(ctx)?;
+    let plan = now.plan(own, layout, &found, checks, answers, agent_steps)?;
     // Only what was shown was agreed to.
     if plan.steps.iter().any(|step| !shown.steps.contains(step)) {
         return Err(changed());
     }
-    Ok(Some(Agreed {
-        plan,
-        answers,
-        bundle: now.bundle,
-        asked,
-    }))
+    Ok((plan, now.bundle))
+}
+
+/// Asks about the agents that are there, and gives the steps and what else to say about them.
+/// Without questions and without `--yes` nothing is taken, so no agent is run.
+fn offer_agents(
+    layout: &Layout,
+    terminal: Option<&mut impl Ask>,
+    yes: bool,
+    answers: &mut Answers,
+) -> Result<(Vec<Step>, Vec<String>), Failure> {
+    if terminal.is_none() && !yes {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let agents = Agents::find(layout);
+    let seen = agents.look();
+    let chosen = match terminal {
+        Some(terminal) => Some(agents::ask(terminal, &seen)?),
+        None => None,
+    };
+    answers.agents = chosen.unwrap_or_default();
+    Ok(agents.plan(&seen, chosen))
 }
 
 /// Says how a step ended. A lost reader must not end setup half-way.
@@ -297,7 +342,17 @@ fn report(ctx: &Ctx, step: StepId, state: State, detail: &str) {
     };
     let name = json!(step);
     let name = name.as_str().unwrap_or_default();
+    // The commands to run by hand keep their own lines; a check line would swallow the breaks.
+    let (detail, more) = match step {
+        StepId::Claude | StepId::Codex | StepId::Cursor => detail
+            .split_once('\n')
+            .map_or((detail, None), |(first, more)| (first, Some(more))),
+        _ => (detail, None),
+    };
     print_following(&render::check_line(ctx.out_level, role, name, detail));
+    if let Some(more) = more {
+        print_following(more);
+    }
 }
 
 fn finish(ctx: &Ctx, layout: &Layout, plan: &Plan, result: Done) -> Done {
@@ -540,6 +595,7 @@ impl Found {
             start,
             linger,
             switch,
+            agents: agents::Chosen::default(),
         })
     }
 

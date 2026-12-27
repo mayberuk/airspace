@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use airspace_decl::shell_quote;
 use serde::Serialize;
 
+use super::agents::Chosen;
 use super::checks::{Check, Installed};
 
 pub const FIRST_JOB_LABEL: &str = "first job";
@@ -25,8 +26,6 @@ pub struct Bundle {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-// The agent ids are part of the JSON format, and nothing plans those steps yet.
-#[allow(dead_code)]
 pub enum StepId {
     Limit,
     Install,
@@ -66,6 +65,7 @@ pub struct Answers {
     pub start: bool,
     pub linger: bool,
     pub switch: Switch,
+    pub agents: Chosen,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -177,6 +177,8 @@ pub struct Machine<'a> {
     pub upgrader: &'a Path,
     /// What `install.sh --dry-run` says it would run.
     pub install_commands: Vec<String>,
+    /// The agents to connect.
+    pub agent_steps: Vec<Step>,
     /// Who the lingering setting belongs to, as `loginctl` takes it.
     pub user: &'a str,
 }
@@ -304,6 +306,7 @@ pub fn build(machine: &Machine<'_>, checks: Vec<Check>, answers: &Answers) -> Pl
             vec!["loginctl enable-linger".to_owned()],
         ));
     }
+    steps.extend(machine.agent_steps.iter().cloned());
     let switches =
         change == Change::Update && matches!(answers.switch, Switch::Fenced | Switch::Unfenced);
     let runs = machine.running || start || switches || (change == Change::Install && answers.start);
@@ -368,6 +371,7 @@ mod tests {
             own: Path::new("/b/bin/aspc"),
             upgrader: Path::new("/bin/aspc"),
             install_commands: Vec::new(),
+            agent_steps: Vec::new(),
             user: "alice",
         };
         let answers = Answers {
@@ -375,6 +379,7 @@ mod tests {
             start,
             linger: true,
             switch,
+            agents: [None; 3],
         };
         build(&machine, Vec::new(), &answers).steps
     }

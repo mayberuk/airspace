@@ -18,6 +18,7 @@ use airspace_term::Role;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::agents::{Agent, Agents, Mode};
 use super::plan::{Answers, Bundle, FIRST_JOB, FIRST_JOB_LABEL, Plan, Step, StepId, Switch, word};
 use super::{CHANGED, REFUSED, enabled, licenses_folder, licenses_kept, user_name};
 use crate::layout::{Layout, copy_file, publish, sync_dir};
@@ -157,15 +158,21 @@ impl Work<'_> {
             StepId::Linger => Ok(linger()),
             StepId::Doctor => self.doctor(),
             StepId::FirstJob => self.first_job(),
-            StepId::Claude | StepId::Codex | StepId::Cursor => {
-                Err(failed("this build cannot connect agents"))
-            }
+            StepId::Claude => Ok(self.connect(Agent::Claude)),
+            StepId::Codex => Ok(self.connect(Agent::Codex)),
+            StepId::Cursor => Ok(self.connect(Agent::Cursor)),
         }
     }
 
     fn bundle(&self) -> Result<&Bundle, Failure> {
         self.bundle
             .ok_or_else(|| failed("there is no release to install from"))
+    }
+
+    /// A failure here ends neither setup nor its success: the person can connect the agent later.
+    fn connect(&self, agent: Agent) -> Ended {
+        let mode = self.answers.agents[agent as usize].unwrap_or(Mode::Read);
+        Agents::find(&self.layout).connect(agent, mode)
     }
 
     fn limit(&self) -> Outcome {
@@ -434,7 +441,7 @@ fn each_line(stream: Option<impl Read>, mut act: impl FnMut(&str)) {
     }
 }
 
-fn ending(status: ExitStatus) -> String {
+pub fn ending(status: ExitStatus) -> String {
     status
         .code()
         .map_or_else(|| status.to_string(), |code| format!("exit {code}"))

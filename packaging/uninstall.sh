@@ -193,6 +193,14 @@ soft systemctl --user reset-failed "$unit"
 run systemctl --user clean --what=fdstore "$unit" ||
   echo "uninstall.sh: systemd may keep stored launch inputs until logout" >&2
 
+# The daemon leaves its socket behind when it stops. One that still answers belongs to a daemon
+# that this unit does not run.
+socket=${AIRSPACE_SOCKET:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/airspace/aspc.sock}
+if [ -S "$socket" ] &&
+  { [ "$dry_run" -eq 1 ] || ! "$bindir/aspc" --no-local queue >/dev/null 2>&1; }; then
+  run rm -f -- "$socket"
+fi
+
 # The owner file keeps local commands out of the folder, and no daemon is left to serve it.
 run rm -f -- "$state_dir/daemon.json"
 run rm -f -- "$bindir/aspc" "$bindir/airspaced" "$unitdir/$unit" "${holder_file[@]}"
