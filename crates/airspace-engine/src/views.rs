@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 
 use airspace_gate::{Program, ShardKind};
@@ -17,6 +17,8 @@ use airspace_proto::{
 };
 use airspace_store::{LedgerRecord, RequestResult};
 use jiff::Timestamp;
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
 
 use crate::control::{STARTS_TARGET, profile_source};
 use crate::engine::{count, elapsed};
@@ -1014,11 +1016,19 @@ impl Engine {
         if chunk.path.is_empty() {
             return Ok(chunk);
         }
-        let mut file = File::open(&chunk.path).map_err(|error| match error.kind() {
-            ErrorKind::NotFound => EngineError::LogGone(id.clone()),
-            _ => error.into(),
-        })?;
-        let size = file.metadata()?.len();
+        // The job can put anything in place of its log, and this thread also schedules.
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let gone = || EngineError::LogGone(id.clone());
+        let mut file = match rustix::fs::open(&chunk.path, flags, Mode::empty()) {
+            Ok(file) => File::from(file),
+            Err(Errno::NOENT | Errno::LOOP | Errno::NXIO) => return Err(gone()),
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(gone());
+        }
+        let size = metadata.len();
         let wanted = u64::from(max_bytes).min(size.saturating_sub(offset));
         file.seek(SeekFrom::Start(offset.min(size)))?;
         let mut buffer = Vec::new();

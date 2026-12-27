@@ -224,9 +224,11 @@ impl Engine {
             } => self.status_page(section, after.as_deref(), limit)?,
             Request::WhyPage { id, after, limit } => {
                 let mut id = RequestId(id);
+                // A run can be given an id that reads as the handle of another request.
+                let named = !id.as_str().starts_with("mcp-")
+                    && (self.requests.contains_key(&id) || self.forgotten.contains_key(&id));
                 if caller == CallerKind::Local
-                    && !self.requests.contains_key(&id)
-                    && !self.forgotten.contains_key(&id)
+                    && !named
                     && let Some(submitted) = self.submissions.get(id.as_str())
                 {
                     id = submitted.clone();

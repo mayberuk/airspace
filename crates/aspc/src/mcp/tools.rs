@@ -2,6 +2,10 @@ use serde_json::{Value, json};
 
 use super::{Tool, read};
 
+/// Ids name folders, so a real one has at most 255 bytes. A longer one could fill the socket of a
+/// daemon that stopped reading, and that send has no deadline.
+const MAX_ID_LENGTH: u64 = 1024;
+
 pub const TOOLS: [Tool; 5] = [
     Tool {
         name: "status",
@@ -82,7 +86,7 @@ fn definition(name: &str, description: &str, properties: &Value, required: &[&st
 }
 
 fn id() -> Value {
-    json!({"type":"string","minLength":1})
+    json!({"type":"string","minLength":1,"maxLength":MAX_ID_LENGTH})
 }
 
 fn integer(minimum: u64, maximum: u64, default: u64) -> Value {
@@ -103,7 +107,9 @@ pub fn valid_arguments(tool: &Tool, arguments: &Value) -> bool {
             let field = &schema["properties"][name];
             match field["type"].as_str() {
                 Some("string") => value.as_str().is_some_and(|value| {
-                    field["minLength"].as_u64().is_none() || !value.is_empty()
+                    let length = value.chars().count() as u64;
+                    length >= field["minLength"].as_u64().unwrap_or(0)
+                        && length <= field["maxLength"].as_u64().unwrap_or(u64::MAX)
                 }),
                 Some("integer") => value.as_u64().is_some_and(|value| {
                     value >= field["minimum"].as_u64().unwrap_or(0)

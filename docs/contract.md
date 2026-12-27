@@ -603,7 +603,7 @@ It pages like `status_page`: pass `next` as the following `after`. `finish` come
 only. `state` is what `accepted` would say at that moment, and reading it attaches nothing. Older
 daemons leave it out; those do not serve the log of a run either. A local caller can give a
 submission token as `id`. The reply then has the request's id, and nothing is attached or recorded.
-An id that names a request comes before a token. `why` still answers in one
+An id that names a request comes before a token, but text that starts with `mcp-` is a token first. `why` still answers in one
 reply, and with `result_truncated` when that reply would be over 1 MiB.
 - `gate_detail`: `{"type":"gate_detail","id","repo","gate","label","client","state":"queued|running|finished",
   "outcome","submitted_at","started_at","finished_at","limit","seed",
@@ -622,7 +622,8 @@ reply, and with `result_truncated` when that reply would be over 1 MiB.
   replaced bytes make the length of `data` differ from that. A run or shard that has not been
   launched, or ended before its launch, has an empty `path` and `data`, `size_bytes` 0 and `eof`
   true. A step or shard that the gate does not have, or any step of a run, is `unknown_shard`; the
-  message says which. A log whose file was removed is `log_gone`. A gate with an empty `step` is
+  message says which. A log whose file was removed, or replaced by
+  something other than a regular file, is `log_gone`. A gate with an empty `step` is
   `bad_request`.
 - `history` (also what `aspc report --json` prints):
   `{"type":"history","from","to","days","gates":{"count","wall_ms","one_at_a_time_ms"},
@@ -1223,7 +1224,8 @@ per-request version metadata. Replies use the older result format.
 | `result` | `id` and optional `wait_seconds` from 0 to 50 (default 0) | The current state, plus the outcome, exit code, reason if available, and timing when finished. Gate results include failed shards and may report how many more were omitted from the daemon reply. Reaching the wait limit returns the current state successfully. |
 | `log` | `id`, `step` (required for gates), optional `shard` (default 1; the shards of a gate count from 1), byte `offset`, and `max_bytes` from 1 to 65536 (default 16384) | Lossy UTF-8 `text`, `offset`, `next_offset`, `total_bytes`, the request's `state`, and `complete`, which is true when the request has finished and the read reached the end of the log. Without an offset, it returns the tail, using up to 64 daemon log reads. |
 
-An `id` can be a request ID or an `mcp-` submission handle. All tools advertise
+An `id` can be a request ID or an `mcp-` submission handle, from 1 to 1024
+characters. All tools advertise
 read-only access and reject undeclared arguments. A successful call returns an
 object in `structuredContent` and the same JSON as a single text item. A tool
 failure returns `isError: true` and one plain text item. If the daemon is

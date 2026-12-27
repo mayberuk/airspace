@@ -1010,3 +1010,77 @@ fn a_gate_tells_a_shard_without_a_log_from_one_it_does_not_have() {
     sim.tick(&mut engine, 1);
     has_no_log(&mut engine);
 }
+
+#[test]
+fn a_log_replaced_by_a_link_a_pipe_or_a_folder_reads_as_removed() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let (id, _events) = sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    let job = engine.status().running[0].job.clone();
+    let path = sim.state.join(format!("runs/{id}/{job}.log"));
+    let other = sim.dir.path().join("other");
+    fs::write(&other, "private").unwrap();
+    // Holds the pipe open for writing, so that a blocking open or read cannot hang this test.
+    let pipe = sim.dir.path().join("pipe");
+    let mode = rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR;
+    rustix::fs::mkfifoat(rustix::fs::CWD, &pipe, mode).unwrap();
+    let _writer = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&pipe)
+        .unwrap();
+
+    let replace: [&dyn Fn(); 3] = [
+        &|| std::os::unix::fs::symlink(&other, &path).unwrap(),
+        &|| fs::rename(&pipe, &path).unwrap(),
+        &|| fs::create_dir(&path).unwrap(),
+    ];
+    for put in replace {
+        fs::remove_file(&path).unwrap();
+        put();
+        let refused = log_reply(&mut engine, (&id, "", 0), 0, CallerKind::Local).unwrap_err();
+        assert_eq!(refused.0, "log_gone");
+    }
+}
+
+#[test]
+fn a_handle_names_the_request_submitted_with_it_and_not_a_run_with_that_id() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let mut submit = |given: Option<&str>, token: Option<&str>| {
+        let mut request = sim.run(1, 1, false, true);
+        let Request::SubmitRun {
+            id,
+            submission_token,
+            ..
+        } = &mut request
+        else {
+            unreachable!()
+        };
+        *id = given.map(Into::into);
+        *submission_token = token.map(Into::into);
+        engine.submit_run(request, sim.stdio()).unwrap()
+    };
+    let submitted = submit(None, Some("mcp-same"));
+    submit(Some("mcp-same"), None);
+    submit(Some("mcp-alone"), None);
+    submit(Some("r-given"), None);
+    submit(None, Some("r-given"));
+
+    for (asked, answered) in [
+        ("mcp-same", submitted.as_str()),
+        ("mcp-alone", "mcp-alone"),
+        ("r-given", "r-given"),
+    ] {
+        let page = Request::WhyPage {
+            id: asked.into(),
+            after: None,
+            limit: 1,
+        };
+        let Response::WhyPage { id, .. } = control(&mut engine, page) else {
+            panic!("expected a page")
+        };
+        assert_eq!(id, answered, "{asked}");
+    }
+}

@@ -169,7 +169,7 @@ fn expect_error(response: &Value, id: &Value, code: i64) {
 }
 
 fn expected_tools() -> Vec<(&'static str, Value, Value)> {
-    let id = json!({"type":"string","minLength":1});
+    let id = json!({"type":"string","minLength":1,"maxLength":1024});
     vec![
         ("status", json!({}), json!([])),
         (
@@ -1776,4 +1776,29 @@ fn reading_a_queued_fail_fast_run_by_its_handle_does_not_cancel_it() {
         )
     );
     server.finish();
+}
+
+#[test]
+fn an_id_over_1024_characters_is_refused_before_the_daemon_is_asked() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let longest = "é".repeat(1024);
+    let request = first_page(&longest);
+    let daemon = thread::spawn(move || {
+        Peer::expect(&listener, &request).reply(&state_reply("r-1", "queued"));
+        listener
+    });
+    let mut server = fixture.server();
+    assert_eq!(
+        server.read("result", json!({"id":longest}))["state"],
+        "queued"
+    );
+    for tool in ["why", "result", "log"] {
+        for length in [1025, 512 * 1024] {
+            server.call(2, tool, json!({"id":"x".repeat(length)}));
+            expect_error(&server.response(), &json!(2), -32602);
+        }
+    }
+    server.finish();
+    assert_no_connection(&daemon.join().unwrap());
 }
