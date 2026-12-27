@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead as _, BufReader, IoSlice, Read as _, Write as _};
+use std::io::{self, BufRead as _, BufReader, IoSlice, Read as _, Write as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -146,9 +146,13 @@ impl Peer {
     }
 
     fn send(&mut self, value: &Value) {
+        self.try_send(value).unwrap();
+    }
+
+    fn try_send(&mut self, value: &Value) -> io::Result<()> {
         let mut line = serde_json::to_vec(value).unwrap();
         line.push(b'\n');
-        self.stream.write_all(&line).unwrap();
+        self.stream.write_all(&line)
     }
 
     fn accepted(&mut self) {
@@ -422,7 +426,13 @@ fn files_that_change_across_a_rejoin_exit_72_without_printing_them() {
         let (mut peer, _) = fixture.request();
         peer.accepted();
         peer.output(&other, None);
-        peer.finished("passed", 0);
+        if let Err(error) = peer.try_send(&finished("passed", 0)) {
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe,
+                "{changed}: {error}"
+            );
+        }
         assert_eq!(aspc.exit(), 72, "{changed}");
         assert_eq!(aspc.stdout(), "mine\n", "{changed}");
         assert!(
