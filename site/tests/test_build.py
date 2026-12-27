@@ -275,6 +275,23 @@ class WholeSite(unittest.TestCase):
         self.assertIn(command, "".join(self.parse("get-started/index.html").text))
         self.assertIn(f"```sh\n{command}\n```", (self.out / "get-started/index.md").read_text())
 
+    def test_first_install_uses_source_while_the_release_installer_is_planned(self):
+        for suffix in ("html", "md"):
+            with self.subTest(suffix):
+                if suffix == "html":
+                    start = "".join(self.parse("get-started/index.html").text)
+                    home = "".join(self.parse("index.html").text)
+                else:
+                    start = (self.out / "get-started/index.md").read_text()
+                    home = (self.out / "index.md").read_text()
+                self.assertNotIn("curl -fsSL", start + home)
+                self.assertNotIn("aspc setup", start)
+                steps = ("Requirements", "Download the source", "Inspect the scripts",
+                         "Verify the source (optional)", "Build and install")
+                offsets = [start.index(heading) for heading in steps]
+                self.assertEqual(offsets, sorted(offsets))
+                self.assertIn("packaging/install.sh --enable", start)
+
     def marks(self, name):
         return Marks((self.out / name).read_text(encoding="utf-8"))
 

@@ -209,6 +209,31 @@ verb = "upgrade"
 status = "available"
 
 [[command]]
+id = "source-download"
+run = "git clone https://github.com/mayberuk/airspace.git && cd airspace"
+status = "available"
+
+[[command]]
+id = "source-read"
+run = "less packaging/install.sh packaging/bundle.sh"
+status = "available"
+
+[[command]]
+id = "source-revision"
+run = "git rev-parse HEAD"
+status = "available"
+
+[[command]]
+id = "source-install"
+run = "packaging/install.sh --enable"
+status = "available"
+
+[[command]]
+id = "claude-local-plugin"
+run = "claude --plugin-dir ./plugin"
+status = "available"
+
+[[command]]
 id = "install"
 run = "curl -fsSL {base_url}install.sh | sh"
 status = "planned"

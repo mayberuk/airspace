@@ -27,6 +27,7 @@ SPELLED_COMMAND = re.compile(
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 HEADING = re.compile(r"^(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 BLOCK_TOKEN = re.compile(r"^(\s*)@(cmd|capture|shot)\(([^)]*)\)\s*$")
+AVAILABILITY = re.compile(r"@(if-available\(([\w-]+(?:[ \t]+[\w-]+)*)\)|else|endif)")
 INLINE_TOKEN = re.compile(r"@(cmd|capture|shot)\(([^)\n]*)\)")
 CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
 PAGE_LINK = re.compile(r"\]\(page:([^)\s#]*)(#[^)\s]*)?")
@@ -69,6 +70,8 @@ def blocks(text: str):
             kind = "fence"
         elif BLOCK_TOKEN.match(line):
             kind = "token"
+        elif AVAILABILITY.fullmatch(line.strip()):
+            kind = "availability"
         elif HEADING.match(line):
             kind = "heading"
         elif not line.strip():
@@ -314,7 +317,37 @@ class Stage:
         if entry is None:
             fail(f"unknown command '{identifier}'")
             return ""
+        if entry.get("status") != "available":
+            fail(f"command '{identifier}' is unavailable here")
+            return ""
         return entry["run"]
+
+    def available_blocks(self, text: str, report):
+        branches = []
+        for start, kind, block in blocks(text):
+            if kind != "availability":
+                if all(active for _, active, _ in branches):
+                    yield start, kind, block
+                continue
+            action, identifiers = AVAILABILITY.fullmatch(block.strip()).groups()
+            if identifiers is not None:
+                names = identifiers.split()
+                for name in names:
+                    if name not in self.commands:
+                        report(start - 1, block.strip(), f"unknown command '{name}'")
+                active = all(self.commands.get(name, {}).get("status") == "available" for name in names)
+                branches.append((start, active, False))
+            elif not branches:
+                report(start - 1, block.strip(), f"@{action} without @if-available")
+            elif action == "endif":
+                branches.pop()
+            elif branches[-1][2]:
+                report(start - 1, block.strip(), "second @else in @if-available")
+            else:
+                line, active, _ = branches[-1]
+                branches[-1] = (line, not active, True)
+        for line, _, _ in branches:
+            report(line - 1, "@if-available", "@if-available without @endif")
 
     def expand(self, text: str, copy: bool, report) -> str:
         """Expands the tokens and `page:` links of page text.
@@ -329,7 +362,7 @@ class Stage:
                 f"'{words}' is spelled out; write it as @cmd(id)",
             )
         done = []
-        for start, kind, block in blocks(text):
+        for start, kind, block in self.available_blocks(text, report):
             if kind == "fence":
                 done.append(block)
                 continue
@@ -341,6 +374,8 @@ class Stage:
 
                 if token == "cmd":
                     run = self.command(identifier, fail)
+                    if not run:
+                        continue
                     body = fenced(run, "sh")
                 else:
                     body = f"\n{self.figure(token, identifier, copy, fail)}\n"
@@ -358,7 +393,8 @@ class Stage:
                 elif token != "cmd":
                     fail(f"@{token}({identifier}) must be alone on its line")
                 else:
-                    return f"`{self.command(identifier, fail)}`"
+                    run = self.command(identifier, fail)
+                    return f"`{run}`" if run else ""
                 return match[0]
 
             def link(match):
@@ -470,7 +506,7 @@ class Stage:
         def command(identifier):
             return self.command(
                 identifier,
-                lambda problem: report(identifier, problem, keys=("command", "commands")),
+                lambda problem: report(identifier, problem, keys=("commands",)),
             )
 
         def link(value):
@@ -492,11 +528,9 @@ class Stage:
         if not data:
             return page, ""
         hero = data.get("hero", {})
-        for key in ("title", "lede", "motto"):
+        for key in ("title", "lede", "action", "motto"):
             page["hero"][key], in_copy = text(hero.get(key, ""))
             copy.append(f"## {in_copy}" if key == "title" else in_copy)
-        page["hero"]["command"] = command(hero.get("command", ""))
-        copy.append(fenced(page["hero"]["command"], "sh"))
 
         for section in data.get("section", []):
             title, title_copy = text(section.get("title", ""))
@@ -511,7 +545,9 @@ class Stage:
                 entry["items"].append({"title": item_title, "body": item_body, "link": url})
                 heading = f"[{item_title_copy}]({url_copy})" if url else item_title_copy
                 copy += [f"### {heading}", item_body_copy]
-            entry["commands"] = [command(name) for name in section.get("commands", [])]
+            entry["commands"] = [
+                run for name in section.get("commands", []) if (run := command(name))
+            ]
             copy += [fenced(run, "sh") for run in entry["commands"]]
             entry["captures"] = []
             for name in section.get("captures", []):

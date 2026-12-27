@@ -45,6 +45,10 @@ The three data files:
 | `@shot(id)` alone on a line | A figure with a screenshot |
 | `[text](page:gates#serial-lane)` | A link to a page by manifest id |
 
+Wrap release-specific text in `@if-available(id other-id)` and `@endif` on their own lines.
+It appears only when every listed command is available. An optional `@else` supplies fallback text.
+An active reference to a planned command fails the build, including references in the home data.
+
 Tokens inside code are left as written. Writing out an `aspc` subcommand in `content/` or
 `home.toml` fails the build: add it to `data/commands.toml` and use `@cmd(id)`.
 

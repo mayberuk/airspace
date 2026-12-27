@@ -32,7 +32,7 @@ source = "content/agents.md"
 group = "use"
 nav = "Agents"
 title = "Connect your coding agents to airspace"
-description = "Run the builds and tests of Claude Code, Codex and Model Context Protocol (MCP) clients through one scheduler on a Linux machine."
+description = "Run builds and tests from Claude Code, Codex and other agents through one scheduler on a Linux machine."
 
 [[page]]
 id = "gates"

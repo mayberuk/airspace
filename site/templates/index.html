@@ -3,13 +3,11 @@
 {% block main_class %}home{% endblock %}
 {% block main %}
 {%- set home = load_data(path="data/home.json") %}
-{%- set lede = home.hero.lede | split(pat="\n\n") %}
 <div class="hero wrap">
 <h1>{{ home.hero.title | markdown(inline=true) | safe }}</h1>
 <div class="pitch">
-<div class="lede">{{ lede[0] | markdown | safe }}</div>
-<div class="command"><pre><code>{{ home.hero.command }}</code></pre></div>
-<div class="needs">{% for part in lede %}{% if not loop.first %}{{ part | markdown | safe }}{% endif %}{% endfor %}</div>
+<div class="lede">{{ home.hero.lede | markdown | safe }}</div>
+<div class="hero-action">{{ home.hero.action | markdown(inline=true) | safe }}</div>
 <div class="motto">{% include "partials/mark.html" %}{{ home.hero.motto | markdown | safe }}</div>
 </div>
 {% include "partials/scope.html" %}

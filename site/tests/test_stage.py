@@ -38,7 +38,7 @@ FILES = {
     "site/manifest.toml": MANIFEST,
     "site/data/commands.toml": (
         '[[command]]\nid = "status"\nrun = "aspc status"\nverb = "status"\nstatus = "available"\n'
-        '[[command]]\nid = "install"\nrun = "curl {base_url}install.sh"\nstatus = "planned"\n'
+        '[[command]]\nid = "install"\nrun = "curl {base_url}install.sh"\nstatus = "available"\n'
     ),
     "site/data/captures.toml": (
         '[[capture]]\nid = "queue"\nkind = "terminal"\nfile = "captures/queue"\n'
@@ -51,7 +51,7 @@ FILES = {
     "site/static/img/now.webp": "image",
     "site/data/home.toml": (
         '[hero]\ntitle = "Hero"\nlede = "See [gates](page:gates#serial-lane)."\n'
-        'motto = "Motto"\ncommand = "status"\n'
+        'motto = "Motto"\naction = "[Get started](page:start)"\n'
         '[[section]]\nid = "one"\ntitle = "Section"\nbody = "Run @cmd(status) first."\n'
         'commands = ["install"]\ncaptures = ["queue"]\n'
         '[[section.item]]\ntitle = "Item"\nbody = "Body"\nlink = "page:start"\n'
@@ -156,7 +156,7 @@ class Tokens(StageCase):
     def test_home(self):
         home = json.loads(self.read("data/home.json"))
         section = home["sections"][0]
-        self.assertEqual(home["hero"]["command"], "aspc status")
+        self.assertEqual(home["hero"]["action"], f"[Get started]({BASE}start/)")
         self.assertEqual(home["hero"]["lede"], f"See [gates]({BASE}gates/#serial-lane).")
         self.assertEqual(section["body"], "Run `aspc status` first.")
         self.assertEqual(section["commands"], [f"curl {BASE}install.sh"])
@@ -167,7 +167,7 @@ class Tokens(StageCase):
         for expected in (
             "# Title of home\n\n> About home\n\n## Hero\n\n",
             f"See [gates]({BASE}gates/index.md#serial-lane).",
-            "Motto\n\n```sh\naspc status\n```",
+            f"[Get started]({BASE}start/index.md)\n\nMotto",
             "## Section\n\nRun `aspc status` first.",
             f"### [Item]({BASE}start/index.md)\n\nBody",
             f"```sh\ncurl {BASE}install.sh\n```",
@@ -195,6 +195,43 @@ class Tokens(StageCase):
             ["airspace-32-light.svg", "airspace-32.png", "airspace-32.svg"],
         )
         self.assertTrue((self.out / "static" / "fonts" / "OFL-Inter.txt").is_file())
+
+
+class Availability(StageCase):
+    def plan_install(self):
+        data = FILES["site/data/commands.toml"].removesuffix('status = "available"\n')
+        self.put("site/data/commands.toml", data + 'status = "planned"\n')
+
+    def test_planned_text_uses_fallback_and_returns_when_available(self):
+        self.put(
+            "site/content/gates.md",
+            "@if-available(status install)\n\n@cmd(install)\n\n"
+            "@if-available(status)\n\nCheck with @cmd(status).\n\n@endif\n\n"
+            "@else\n\nBuild from source.\n\n@endif\n",
+        )
+        self.put("site/content/start.md", "@cmd(status)\n")
+        self.put("site/data/home.toml", FILES["site/data/home.toml"].replace('["install"]', '[]'))
+        self.plan_install()
+        for available in (False, True):
+            if available:
+                self.put("site/data/commands.toml", FILES["site/data/commands.toml"])
+            self.staged()
+            for path in ("content/gates.md", "copies/gates/index.md"):
+                result = self.read(path)
+                self.assertEqual(f"curl {BASE}install.sh" in result, available)
+                self.assertEqual("Check with `aspc status`." in result, available)
+                self.assertEqual("Build from source." in result, not available)
+
+    def test_unguarded_planned_command_fails_in_prose_blocks_and_home_data(self):
+        self.plan_install()
+        self.put("site/content/gates.md", "Try @cmd(install).\n")
+        result = self.stage()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.splitlines(), [
+            "site: site/data/home.toml:10: command 'install' is unavailable here",
+            "site: site/content/start.md:3: command 'install' is unavailable here",
+            "site: site/content/gates.md:1: command 'install' is unavailable here",
+        ])
 
 
 class RepositoryDocuments(StageCase):
@@ -284,7 +321,7 @@ class Errors(StageCase):
     def test_home_errors_name_the_line(self):
         home = FILES["site/data/home.toml"]
         cases = [
-            ('command = "status"', 'command = "nope"', 5, "unknown command 'nope'"),
+            ('action = "[Get started](page:start)"', 'action = "[Get started](page:nope)"', 5, "unknown page 'nope'"),
             ('commands = ["install"]', 'commands = ["nope"]', 10, "unknown command 'nope'"),
             ('captures = ["queue"]', 'captures = ["nope"]', 11, "unknown capture 'nope'"),
             ('link = "page:start"', 'link = "page:nope"', 15, "unknown page 'nope'"),

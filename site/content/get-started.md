@@ -8,6 +8,7 @@ Check these before you install:
 - systemd 254 or later, with a working user manager (the part of systemd that runs services for your own account). Ubuntu 22.04 and Debian 12 ship an older systemd.
 - cgroup (control group) v2, the kernel's process groups with limits, delegated to your user so that airspace can create its own groups.
 - `~/.local/bin` on your `PATH`.
+- For a source build, Git and Rust 1.88 or newer, including Cargo.
 
 macOS and Windows are not supported.
 
@@ -31,50 +32,83 @@ stat -fc %T /sys/fs/cgroup
 printf '%s\n' "$PATH" | tr ':' '\n' | grep -Fx "$HOME/.local/bin"
 ```
 
-Delegation means your account's service manager may create control groups and set resource limits on them, which lets airspace limit its own jobs. Setup checks it for you, and reports a failed check with its fix before it changes anything. After install, the doctor command reports a delegation problem under its `delegation` check.
+Delegation lets the user manager create control groups and set limits on them. After installation, the doctor command reports problems under its `delegation` check.
 
 ## Install
 
-The install script is small. It finds your processor type, downloads the version it names into a private temporary folder, checks it against a SHA-256 (Secure Hash Algorithm) checksum written in the script, unpacks it and hands over to setup. It stops on any mismatch. If GitHub's `gh` tool is present and signed in, it also verifies the release's signed record.
+Start with the [requirements](#requirements). For a first install, follow these steps in order.
 
-To verify and read the script before it runs, download it:
+@if-available(install-download install-read install-run)
+
+### Download the installer
 
 @cmd(install-download)
 
-Check that it came from the release. This needs `gh`, signed in:
+### Inspect the script
 
-@cmd(install-verify)
-
-Read it:
+Read the downloaded script before running it:
 
 @cmd(install-read)
 
-Then run it:
+### Verify the download (optional)
+
+This step needs a signed-in GitHub CLI (`gh`). It checks that the file matches a GitHub release attestation.
+
+@if-available(install-verify)
+
+@cmd(install-verify)
+
+@endif
+
+### Run the installer
 
 @cmd(install-run)
 
-The one-line form does the download and the run in a single step:
+@else
+
+### Download the source
+
+Start with a fresh checkout:
+
+@cmd(source-download)
+
+### Inspect the scripts
+
+Read the installer and the build script it runs:
+
+@cmd(source-read)
+
+### Verify the source (optional)
+
+If you have a trusted commit ID, compare it with the checked-out revision:
+
+@cmd(source-revision)
+
+If you install from a GitHub release asset, verification is optional and needs a signed-in GitHub CLI (`gh`).
+
+### Build and install
+
+From the checkout, run:
+
+@cmd(source-install)
+
+This builds both programs, installs them under `~/.local/bin`, starts the user service and enables it at login.
+
+@endif
+
+@if-available(install)
+
+### One-line install
+
+Use the steps above to inspect the code first. Piping a download to a shell runs whatever the site sends as your user.
 
 @cmd(install)
 
-Piping to a shell trusts the site. Whatever it sends at that moment runs as your user, before you have seen it. The checksum is inside the script, so it cannot protect you from a script that was replaced.
+@endif
 
-## What setup asks
+## Check the installation
 
-Setup first checks the requirements above and looks for an existing install. Each failed check is explained with its fix.
-
-It then asks one question at a time, each with a default:
-
-1. How much of the machine airspace may use.
-2. Whether to start it now and at each login.
-3. Whether it keeps running after you log out.
-4. Whether to connect Claude Code and other agents.
-
-It shows every change before making it. Without a terminal it prints the plan and changes nothing unless you tell it yes:
-
-@cmd(setup-yes)
-
-It ends with a health check, a first job and the next commands to try. You can run the health check again at any time:
+Use the doctor command to check the installed programs and service:
 
 @cmd(doctor)
 
@@ -126,11 +160,11 @@ The command runs as a single step, with no shared resources. To split a slow sui
 
 ## Update
 
-To update, run the install script again. An existing install is upgraded when no work can be lost, and is never overwritten.
+Follow the repository's [import and upgrade steps](https://github.com/mayberuk/airspace#import). Import copies a new version into place. The upgrade switches to it when the running and queued work can be preserved.
 
-Setup asks whether CI (continuous integration) runners on this machine depend on airspace. Only a clear no, or this option, upgrades without a program that holds CI jobs back:
+On a machine that runs no CI (continuous integration) jobs, pass:
 
-@cmd(setup-no-ci)
+@cmd(upgrade-no-ci)
 
 ## Remove
 

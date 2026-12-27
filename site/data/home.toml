@@ -1,11 +1,8 @@
 [hero]
 title = "Run parallel coding agents without every test suite starting at once"
-lede = """
-airspace is a Linux scheduler that puts builds and tests on the cores that are idle, and says why anything waits.
-
-Linux with systemd 254 or later. [Read the script first](page:get-started#install)"""
+lede = "airspace is a Linux scheduler that puts builds and tests on idle cores and says why jobs wait."
+action = "[Get started](page:get-started)"
 motto = "The goal: nothing waits while a core sits idle."
-command = "install"
 
 [[section]]
 id = "problems"
@@ -99,21 +96,7 @@ body = "Agents and people share one queue. [Set up your agent](page:agents)"
 
 [[section.item]]
 title = "Claude Code"
-body = """
-The plugin sends heavy commands, such as `cargo test` and `npm run build`, through airspace before they run. Your normal permission checks still apply.
-
-@cmd(claude-marketplace)
-
-@cmd(claude-plugin)"""
-
-[[section.item]]
-title = "Model Context Protocol (MCP) clients"
-body = """
-@cmd(mcp) is an MCP server. Add it to Claude Code or Codex:
-
-@cmd(claude-mcp)
-
-@cmd(codex-mcp)"""
+body = "The plugin routes heavy commands such as `cargo test` through airspace. Your normal permission checks still apply."
 
 [[section.item]]
 title = "Any agent with a shell"
@@ -175,4 +158,3 @@ answer = "The command-line client talks to the daemon over a Unix socket that on
 id = "install"
 title = "Try it on your next test run"
 body = "The [Get started](page:get-started) page takes you from the install to a first job."
-commands = ["install"]

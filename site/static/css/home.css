@@ -15,9 +15,9 @@
 .hero h1 { font-size: var(--text-display); line-height: 1.06; letter-spacing: -.032em; }
 .pitch { min-width: 0; }
 .lede { font-size: var(--text-lead); line-height: 1.5; color: var(--ink-2); max-width: 34rem; }
-.hero .command { margin-top: 1.375rem; }
-.needs { margin-top: .75rem; color: var(--ink-3); font-size: var(--text-small); }
-.needs a { color: var(--ink-2); }
+.hero-action { margin-top: 1.375rem; }
+.hero-action a { display: inline-flex; align-items: center; min-height: 2.75rem; padding-inline: 1rem; background: var(--sage); color: var(--sage-ink); border-radius: var(--radius-control); font-size: var(--text-small); font-weight: 600; text-decoration: none; }
+.hero-action a:hover { text-decoration: underline; text-decoration-color: currentColor; }
 .motto { display: flex; align-items: center; gap: .75rem; margin-top: 1.75rem; font-weight: 500; }
 .motto .mark { width: 2rem; height: 2rem; }
 
@@ -111,18 +111,8 @@
 .questions { display: grid; gap: 2.25rem; margin-top: 2rem; }
 .questions p { margin-top: .5rem; color: var(--ink-2); max-width: var(--measure); }
 
-#install .command { margin-top: 1.5rem; max-width: 40rem; }
-
 @media (max-width: 29.99em) {
-  :is(.hero, #install) .command { padding: .625rem .75rem .75rem; }
-  :is(.hero, #install) .command pre { flex-basis: 100%; }
-  :is(.hero, #install) .command button { flex: 1; min-height: 2.375rem; }
-  @media (scripting: enabled) {
-    :is(.hero, #install) .command:not(:has(button)) { padding-bottom: 3.625rem; }
-  }
-  .needs { font-size: var(--text-caption); }
   .scope .gate-name, .scope .state { font-size: 11px; }
-  #reasons .items > li { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (min-width: 60em) {

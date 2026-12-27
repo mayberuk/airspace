@@ -1,12 +1,20 @@
-When several coding agents work on one machine, each starts builds and tests without knowing about the others. Send those commands through airspace and they share one queue. There are three ways to connect an agent: the Claude Code plugin, the Model Context Protocol (MCP) server, or a written rule for any agent with a shell.
+When several coding agents work on one machine, each starts builds and tests without knowing about the others. Send those commands through airspace and they share one queue. Agents with a shell can submit commands directly. Claude Code can also route commands through the plugin.
 
 ## Claude Code through the plugin
 
-[Install airspace](page:get-started) first. Then add airspace's plugin catalog, which Claude Code calls a marketplace, and install the plugin from it:
+[Install airspace](page:get-started) first. From the airspace checkout, start Claude Code with the plugin:
+
+@cmd(claude-local-plugin)
+
+@if-available(claude-marketplace claude-plugin)
+
+You can also add the airspace plugin catalog and install from it:
 
 @cmd(claude-marketplace)
 
 @cmd(claude-plugin)
+
+@endif
 
 The plugin adds a hook, a small check that runs before Claude Code uses its shell. When a command contains a heavy program, the hook puts airspace in front of it. So `cargo test` becomes:
 
@@ -30,6 +38,8 @@ To switch the hook off for one command, put this variable in front of it:
 @cmd(hook-off)
 
 The plugin also adds two skills: `airspace-status` explains why work is waiting or failed, and `airspace-convert` prepares a repository to run its tests in parallel.
+
+@if-available(claude-mcp codex-mcp claude-mcp-submit codex-mcp-submit mcp-root)
 
 ## Claude Code and Codex through MCP
 
@@ -58,6 +68,8 @@ An agent with this option can run programs as your user, so give it only to agen
 @cmd(mcp-root)
 
 A submission returns a handle at once, and every wait is limited in time, so the agent asks again instead of hanging. The server offers no settings, upgrades, tokens or shell command strings.
+
+@endif
 
 ## Any agent with a shell
 
