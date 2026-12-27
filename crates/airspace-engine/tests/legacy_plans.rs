@@ -124,3 +124,79 @@ fn finished_base_gate_keeps_its_result_when_the_legacy_plan_cannot_be_rewritten(
         (Outcome::Passed, 0)
     );
 }
+
+/// The oldest plans hold the declaration too, but as text to read resources from, and with the
+/// guard limit beside it.
+#[test]
+fn a_rewritten_legacy_plan_stays_one_of_an_older_version_and_a_closed_one_is_left_as_it_is() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sim = Sim::new("", None);
+    let declaration = "version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n";
+    sim.declaration(declaration);
+    let mut engine = sim.open();
+    let ids = [(); 3].map(|()| {
+        let id = engine.submit_gate(sim.gate(Guard::Report)).unwrap();
+        sim.tick(&mut engine, 1);
+        sim.finish(sim.spawner.spawns().pop().unwrap().pid, 0);
+        sim.tick(&mut engine, 1);
+        id
+    });
+    drop(engine);
+    let [legacy, closed, current] =
+        ids.map(|id| sim.state.join("runs").join(id.as_str()).join("plan.json"));
+    let read = |path: &Path| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let edit = |path: &Path, field: &str, text: &str| {
+        let mut plan = read(path);
+        plan["declaration"] = serde_json::json!(text);
+        let guard = plan["plan"].as_object_mut().unwrap();
+        guard.remove(field).unwrap();
+        fs::write(path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    };
+    edit(&legacy, "guard_reruns", declaration);
+    edit(&closed, "guard_max_units", "not a declaration");
+    let stored = [&closed, &current].map(|path| fs::read(path).unwrap());
+
+    drop(sim.open());
+
+    let rewritten = read(&legacy);
+    assert_eq!(rewritten.get("declaration"), None);
+    assert_eq!(rewritten["plan"]["guard_max_units"], 32);
+    assert_eq!(rewritten["plan"].get("guard_reruns"), None);
+    assert_eq!(
+        [&closed, &current].map(|path| fs::read(path).unwrap()),
+        stored
+    );
+}
+
+/// Neither rule could replay it, so starting would risk a wrong result.
+#[test]
+fn an_unfinished_plan_without_any_guard_limit_is_refused() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sim = Sim::new("", None);
+    sim.declaration("version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n");
+    let mut engine = sim.open();
+    let id = engine.submit_gate(sim.gate(Guard::Report)).unwrap();
+    sim.tick(&mut engine, 1);
+    drop(engine);
+    let path = sim.state.join("runs").join(id.as_str()).join("plan.json");
+    let mut plan: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let fields = plan["plan"].as_object_mut().unwrap();
+    fields.remove("guard_max_units").unwrap();
+    fields.remove("guard_reruns").unwrap();
+    fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
+
+    let error = sim.try_open().err().expect("the plan is refused");
+
+    assert!(
+        error
+            .to_string()
+            .contains("a stored plan has no guard limit"),
+        "{error}"
+    );
+}

@@ -14,7 +14,12 @@ const REPO: &str = "/repo";
 struct FakeGo(BTreeMap<&'static str, Vec<String>>);
 
 impl GoLister for FakeGo {
-    fn list(&self, dir: &Path, pattern: &str) -> io::Result<Vec<PathBuf>> {
+    fn list(
+        &self,
+        dir: &Path,
+        pattern: &str,
+        _env: &std::collections::BTreeMap<String, String>,
+    ) -> io::Result<Vec<PathBuf>> {
         let packages = self
             .0
             .get(pattern)

@@ -975,3 +975,38 @@ fn status_json_without_a_daemon_counts_every_list() {
         json!({"running": 0, "queued": 0, "gates": 0, "serial": 0})
     );
 }
+
+#[test]
+fn a_refused_control_command_exits_77() {
+    let fixture = Fixture::new();
+    let listener = UnixListener::bind(fixture.path("aspc.sock")).unwrap();
+    for slug in ["forbidden", "token_required"] {
+        let output = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                read_line(&mut reader).unwrap().unwrap();
+                send(
+                    &mut stream,
+                    json!({"type":"hello","proto":1,"min_proto":1,"pid":1,
+                        "submission_tokens":true,"submission_fingerprints":true,
+                        "server_version":env!("CARGO_PKG_VERSION")}),
+                );
+                let request = read_line(&mut reader).unwrap().unwrap();
+                assert_eq!(
+                    serde_json::to_value(request).unwrap(),
+                    json!({"type":"cancel","id":"r-1"})
+                );
+                send(
+                    &mut stream,
+                    json!({"type":"error","code":slug,"message":"refused"}),
+                );
+            });
+            fixture.aspc(&["cancel", "r-1"])
+        });
+        error(&output, 77, slug);
+    }
+}

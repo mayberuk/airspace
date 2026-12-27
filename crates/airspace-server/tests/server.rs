@@ -17,6 +17,7 @@ use airspace_host::{
     Spawned, Spawner,
 };
 use airspace_model::{CounterIds, CpuList, HostFacts, HostSnapshot, MachineConfig, PressureSample};
+use airspace_proto::RequestOptions;
 use airspace_server::{
     Running, ServeError, ServerConfig, recv_with_fds, send_with_fds, socket_path, start,
 };
@@ -47,7 +48,12 @@ max_threads = 4
 struct NoGo;
 
 impl GoLister for NoGo {
-    fn list(&self, _dir: &Path, pattern: &str) -> io::Result<Vec<PathBuf>> {
+    fn list(
+        &self,
+        _dir: &Path,
+        pattern: &str,
+        _env: &std::collections::BTreeMap<String, String>,
+    ) -> io::Result<Vec<PathBuf>> {
         Err(io::Error::other(format!(
             "unexpected go list for {pattern}"
         )))
@@ -229,6 +235,7 @@ impl Fixture {
                 signal: None,
                 ended_at: Timestamp::try_from(self.clock.wall()).unwrap(),
                 max_rss_kib: 128,
+                launch_error: None,
                 not_launched: false,
                 output_lost: false,
             },
@@ -394,7 +401,9 @@ fn hello_with_protocol_one_answers_the_protocol_range_version_and_pid() {
             "type": "hello", "proto": 1, "min_proto": 1, "submission_tokens": true, "submission_fingerprints": true,
             "repro_env_guard": true, "server_version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
             "server": {"commit": airspace_build::COMMIT, "state_dir": fixture.state,
-                "options": ["caller_env", "reason", "follow", "rejoin_ms"], "status_pages": true,
+                "options": ["caller_env", "reason", "follow", "rejoin_ms", "parent_job"],
+                "status_pages": true,
+                "why_pages": true,
                 "maintenance": true},
         })
     );
@@ -1583,4 +1592,58 @@ fn a_repro_of_a_pruned_run_says_that_its_files_are_gone() {
     );
     let why = fixture.ask(&json!({"type": "why", "id": id}));
     assert_eq!(why["finish"]["run_dir_gone"], true, "{why}");
+}
+
+#[test]
+fn a_wait_history_over_one_frame_is_refused_whole_and_read_in_pages() {
+    let fixture = Fixture::new();
+    let mut before = fixture.engine();
+    let mut request = fixture.run_request(false);
+    request["id"] = json!("big");
+    before
+        .submit_run_with(
+            serde_json::from_value(request).unwrap(),
+            &RequestOptions::default(),
+            None,
+        )
+        .unwrap();
+    drop(before);
+    // The history of a request the daemon knows, too long to write by waiting.
+    let rows: String = (0..400)
+        .map(|at| {
+            let row = json!({"ts": EPOCH, "event": "wait", "id": "big", "job": "big",
+                "kind": "run", "repo": null, "gate": null, "step": null, "shard": null,
+                "reason": "cpu", "detail": format!("{at} {}", "x".repeat(5_000)), "position": 1,
+                "queue_depth": 1, "busy_threads": 0.0, "threads": 8, "mem_available": 0,
+                "mode": "default", "waited_ms": null});
+            format!("{row}\n")
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    fs::write(fixture.state.join("waits.jsonl"), rows).unwrap();
+    let _running = fixture.start();
+
+    let whole = fixture.ask(&json!({"type": "why", "id": "big"}));
+    assert_eq!(whole["code"], "result_truncated", "{whole}");
+
+    let mut details = Vec::new();
+    let mut after = Value::Null;
+    let mut pages = 0;
+    loop {
+        let page =
+            fixture.ask(&json!({"type": "why_page", "id": "big", "after": after, "limit": 200}));
+        assert_eq!(page["type"], "why_page", "{page}");
+        pages += 1;
+        details.extend(page["waits"].as_array().unwrap().iter().map(|wait| {
+            let detail = wait["detail"].as_str().unwrap();
+            detail.split(' ').next().unwrap().to_owned()
+        }));
+        after = page["next"].clone();
+        if after.is_null() {
+            break;
+        }
+    }
+    assert!(pages > 2, "the byte limit must end pages early: {pages}");
+    let expected: Vec<String> = (0..400).map(|at| at.to_string()).collect();
+    assert_eq!(details, expected);
 }

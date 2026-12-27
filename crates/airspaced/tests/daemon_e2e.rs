@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::ops::Index;
-use std::os::unix::fs::{MetadataExt as _, symlink};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -438,18 +438,16 @@ impl Fixture {
     }
 
     fn daemon(&self) -> Daemon {
+        self.start_daemon(self.command(Path::new(env!("CARGO_BIN_EXE_airspaced")), &[]))
+    }
+
+    fn start_daemon(&self, mut command: Command) -> Daemon {
         let log = OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.path("daemon.log"))
             .unwrap();
-        let mut daemon = Daemon(
-            self.command(Path::new(env!("CARGO_BIN_EXE_airspaced")), &[])
-                .stdout(Stdio::null())
-                .stderr(log)
-                .spawn()
-                .unwrap(),
-        );
+        let mut daemon = Daemon(command.stdout(Stdio::null()).stderr(log).spawn().unwrap());
         let started = Instant::now();
         while UnixStream::connect(self.socket()).is_err() {
             assert!(
@@ -686,6 +684,150 @@ fn run_passes_the_commands_output_through_and_exits_with_its_status() {
 }
 
 #[test]
+fn run_and_attach_distinguish_launch_errors_from_command_statuses() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    fs::create_dir(repo.join("blocked")).unwrap();
+    fs::create_dir(repo.join("bin")).unwrap();
+    fs::write(repo.join("blocked/no-execute"), "exit 0\n").unwrap();
+    fs::write(repo.join("blocked/run-from-bin"), "exit 0\n").unwrap();
+    symlink("launch-loop", repo.join("launch-loop")).unwrap();
+    symlink("/bin/sh", repo.join("bin/run-from-bin")).unwrap();
+    symlink("/bin/sh", repo.join("run-from-cwd")).unwrap();
+    let _daemon = fixture.daemon();
+
+    let caller_path = Some("blocked:bin:");
+    for (args, path, code, slug) in [
+        (
+            &["./launch-loop"][..],
+            caller_path,
+            125,
+            Some("spawn_failed"),
+        ),
+        (
+            &["no-execute"][..],
+            caller_path,
+            126,
+            Some("not_executable"),
+        ),
+        (&["missing"][..], caller_path, 127, Some("not_found")),
+        (&["sh", "-c", "printf ran; exit 125"][..], None, 125, None),
+        (
+            &["run-from-bin", "-c", "printf ran; exit 126"][..],
+            caller_path,
+            126,
+            None,
+        ),
+        (
+            &["run-from-cwd", "-c", "printf ran; exit 127"][..],
+            caller_path,
+            127,
+            None,
+        ),
+    ] {
+        let outcome = if slug.is_some() { "error" } else { "failed" };
+        let id = format!("run-{code}-{outcome}");
+        let report = fixture.path("run.json");
+        let mut run = vec![
+            "run",
+            "--no-fallback",
+            "--threads",
+            "1",
+            "--id",
+            &id,
+            "--report",
+            report.to_str().unwrap(),
+            "--",
+        ];
+        run.extend_from_slice(args);
+        let mut client = fixture.command(&Fixture::aspc_bin(), &run);
+        match path {
+            Some(path) => client.env("PATH", path),
+            None => client.env_remove("PATH"),
+        };
+        let output = client.output().unwrap();
+        if slug.is_none() {
+            assert_eq!(stdout_of(&output), "ran");
+        }
+        let expected_close = match slug {
+            Some(slug) => format!("aspc: {id} exited {code} ({slug})"),
+            None => format!("aspc: {id} exited {code}"),
+        };
+        for output in [output, fixture.aspc(&["attach", &id])] {
+            let stderr = stderr_of(&output);
+            assert_eq!(output.status.code(), Some(code), "{stderr}");
+            assert_eq!(
+                error_codes(&output),
+                slug.into_iter().collect::<Vec<_>>(),
+                "{stderr}"
+            );
+            assert_eq!(
+                stderr.lines().last(),
+                Some(expected_close.as_str()),
+                "{stderr}"
+            );
+        }
+        let result = fixture.report("run.json");
+        assert_eq!(result["outcome"].text(), outcome);
+        assert_eq!(result["exit_code"].uint(), Some(code.try_into().unwrap()));
+        if slug.is_some() {
+            assert!(result["reason"].text().contains(args[0]), "{result:?}");
+        } else {
+            assert!(result["reason"].is_null(), "{result:?}");
+        }
+    }
+}
+
+#[test]
+fn an_executable_with_a_missing_interpreter_is_a_launch_error() {
+    let fixture = Fixture::new();
+    let path = fixture.repo().join("bad-interpreter");
+    fs::write(&path, "#!/no-such-airspace-interpreter\nexit 0\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = fixture.command(Path::new(env!("CARGO_BIN_EXE_airspaced")), &[]);
+    command
+        .current_dir(&fixture.dir)
+        .env("AIRSPACE_STATE_DIR", "state");
+    let _daemon = fixture.start_daemon(command);
+    let report = fixture.path("run.json");
+    let run = fixture.aspc(&[
+        "run",
+        "--id",
+        "missing-interpreter",
+        "--report",
+        report.to_str().unwrap(),
+        "--",
+        "./bad-interpreter",
+    ]);
+    let attached = fixture.aspc(&["attach", "missing-interpreter"]);
+    for output in [run, attached] {
+        let stderr = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(127), "{stderr}");
+        assert_eq!(error_codes(&output), ["not_found"], "{stderr}");
+        assert_eq!(
+            stderr.lines().last(),
+            Some("aspc: missing-interpreter exited 127 (not_found)"),
+            "{stderr}"
+        );
+    }
+    let result = fixture.report("run.json");
+    assert_eq!(result["outcome"].text(), "error");
+    assert!(
+        result["reason"].text().contains("./bad-interpreter"),
+        "{result:?}"
+    );
+    let why = fixture.aspc(&["--json", "why", "missing-interpreter"]);
+    assert_eq!(why.status.code(), Some(0), "{}", stderr_of(&why));
+    let why = json(&stdout_of(&why));
+    assert!(
+        why["finish"]["cause"]
+            .text()
+            .starts_with("refused before it started: cannot start \"./bad-interpreter\""),
+        "{why:?}"
+    );
+}
+
+#[test]
 fn gate_on_a_repo_returns_a_gate_result_as_the_last_json_line() {
     let fixture = Fixture::new();
     let _daemon = fixture.daemon();
@@ -807,18 +949,22 @@ fn legacy_hook_logs_are_renamed_only_after_the_writer_closes() {
 }
 
 #[test]
-fn purge_legacy_requires_confirmation_and_removes_only_quarantine() {
+fn purge_legacy_requires_confirmation_and_a_stopped_daemon() {
     let fixture = Fixture::new();
     let batch = fixture.path("state/legacy-quarantine/old/hooks");
     fs::create_dir_all(&batch).unwrap();
     fs::write(batch.join("s-old.log"), b"private diagnostics").unwrap();
     let current = fixture.path("state/current");
     fs::write(&current, b"keep").unwrap();
-    let _daemon = fixture.daemon();
+    let daemon = fixture.daemon();
 
     let refused = fixture.aspc(&["state", "purge-legacy"]);
     assert_eq!(refused.status.code(), Some(64), "{refused:?}");
+    let owned = fixture.aspc(&["state", "purge-legacy", "--yes"]);
+    assert_eq!(owned.status.code(), Some(69), "{owned:?}");
+    assert!(stderr_of(&owned).contains("systemctl --user stop airspace.service"));
     assert!(batch.is_dir());
+    drop(daemon);
     for _ in 0..2 {
         let purged = fixture.aspc(&["state", "purge-legacy", "--yes"]);
         assert_eq!(purged.status.code(), Some(0), "{purged:?}");
@@ -827,15 +973,56 @@ fn purge_legacy_requires_confirmation_and_removes_only_quarantine() {
     }
 }
 
-#[test]
-fn oversized_guard_write_reports_unapplied_proposals_and_keeps_them_recoverable() {
-    let fixture = Fixture::new();
+/// Each of the two units clashes once, beside the other, and passes after that. The pipe holds each
+/// until the other has started, so they overlap on any machine.
+fn clash_once(fixture: &Fixture) {
     fs::write(
         fixture.repo().join("airspace.toml"),
         "version = 1\n[steps.unit]\nrun = 'sh check.sh {units}'\nunits = ['t/*.sh']\nshards = 1\n[gates]\ndefault = ['unit']\n",
     )
     .unwrap();
-    fs::write(fixture.repo().join("check.sh"), "test \"$#\" -eq 1\n").unwrap();
+    fs::write(
+        fixture.repo().join("check.sh"),
+        "[ \"$#\" -eq 1 ] || exit 1\n[ ! -e \"$1.ran\" ] || exit 0\n: > \"$1.ran\"\n\
+         case $1 in *a.sh) : > meet ;; *) : < meet ;; esac\nexit 1\n",
+    )
+    .unwrap();
+    let pipe = Command::new("mkfifo")
+        .arg(fixture.repo().join("meet"))
+        .status();
+    assert!(pipe.unwrap().success());
+}
+
+#[test]
+fn attach_to_a_guard_report_gate_never_writes_what_was_dismissed() {
+    let fixture = Fixture::new();
+    clash_once(&fixture);
+    let _daemon = fixture.daemon();
+    let report = fixture.path("report.json");
+    let gate = fixture.aspc(&["gate", "--report", report.to_str().unwrap()]);
+    assert_eq!(gate.status.code(), Some(1), "{}", stderr_of(&gate));
+    let result = json(&fs::read_to_string(&report).unwrap());
+    assert_eq!(result["serial_proposals"].items().len(), 2);
+    for unit in ["t/a.sh", "t/b.sh"] {
+        let dismissed = fixture.aspc(&["serial", "dismiss", "--step", "unit", "--unit", unit]);
+        assert_eq!(
+            dismissed.status.code(),
+            Some(0),
+            "{}",
+            stderr_of(&dismissed)
+        );
+    }
+
+    let attached = fixture.aspc(&["attach", result["id"].text()]);
+
+    assert_eq!(attached.status.code(), Some(1), "{}", stderr_of(&attached));
+    assert!(!fixture.repo().join("airspace.serial.toml").exists());
+}
+
+#[test]
+fn oversized_guard_write_reports_unapplied_proposals_and_keeps_them_recoverable() {
+    let fixture = Fixture::new();
+    clash_once(&fixture);
     for args in [
         &["init", "-q"][..],
         &[

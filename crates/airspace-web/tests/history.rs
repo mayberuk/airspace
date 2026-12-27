@@ -600,10 +600,10 @@ fn the_slowest_table_lists_the_units_in_order() {
     assert_eq!(
         rows,
         [
-            ["cc-plugins", "go", "./cmd/dp", "11m 40s", "×38"],
-            ["reviewdesk", "e2e", "e2e/checkout.spec.ts", "4m 05s", "×21"],
-            ["rucode", "unit", "apps/desktop", "3m 12s", "×54"],
-            ["cc-plugins", "go", "./internal/wave", "2m 51s", "×38"],
+            ["tools", "go", "./cmd/dp", "11m 40s", "×38"],
+            ["webapp", "e2e", "e2e/checkout.spec.ts", "4m 05s", "×21"],
+            ["api", "unit", "apps/desktop", "3m 12s", "×54"],
+            ["tools", "go", "./internal/wave", "2m 51s", "×38"],
         ]
     );
     assert!(text(&html).starts_with("Slowest units median"));
@@ -694,13 +694,13 @@ fn memory_lists_paused_and_waited_starts_and_each_stop_in_the_zone() {
         [
             "3 paused starts",
             "5 waited starts",
-            "1 stopped rucode e2e · 6.1 GiB · Tue 14:02"
+            "1 stopped api e2e · 6.1 GiB · Tue 14:02"
         ]
     );
     assert!(!text(&html).contains("would have"));
 
     let shifted = region(&render_in(doc(), TimeZone::fixed(tz::offset(14))), "memory");
-    assert!(text(&shifted).contains("stopped rucode e2e · 6.1 GiB · Wed 04:02"));
+    assert!(text(&shifted).contains("stopped api e2e · 6.1 GiB · Wed 04:02"));
 }
 
 #[test]

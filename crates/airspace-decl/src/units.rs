@@ -1,5 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -10,8 +11,33 @@ use crate::{DeclError, REPO_FILE, StepDecl};
 const SKIPPED_DIRS: [&str; 3] = [".git", "node_modules", "target"];
 
 pub trait GoLister {
-    /// Absolute directories of the Go packages `pattern` names, resolved in `dir`.
-    fn list(&self, dir: &Path, pattern: &str) -> io::Result<Vec<PathBuf>>;
+    /// Absolute directories of the Go packages `pattern` names, resolved in `dir`, as a caller
+    /// with `env` would list them.
+    fn list(
+        &self,
+        dir: &Path,
+        pattern: &str,
+        env: &BTreeMap<String, String>,
+    ) -> io::Result<Vec<PathBuf>>;
+}
+
+/// Lists as the caller with `env`, whatever environment it is asked for: [`expand_units`] has
+/// none of its own to give.
+#[derive(Clone, Copy)]
+pub struct CallerGo<'a> {
+    pub go: &'a dyn GoLister,
+    pub env: &'a BTreeMap<String, String>,
+}
+
+impl GoLister for CallerGo<'_> {
+    fn list(
+        &self,
+        dir: &Path,
+        pattern: &str,
+        _: &BTreeMap<String, String>,
+    ) -> io::Result<Vec<PathBuf>> {
+        self.go.list(dir, pattern, self.env)
+    }
 }
 
 /// Runs `go list -f '{{.Dir}}' <pattern>` in the step dir.
@@ -19,8 +45,13 @@ pub trait GoLister {
 pub struct GoList;
 
 impl GoLister for GoList {
-    fn list(&self, dir: &Path, pattern: &str) -> io::Result<Vec<PathBuf>> {
-        go_list(dir, pattern, |_| {})
+    fn list(
+        &self,
+        dir: &Path,
+        pattern: &str,
+        env: &BTreeMap<String, String>,
+    ) -> io::Result<Vec<PathBuf>> {
+        go_list(dir, pattern, env, |_| {})
     }
 }
 
@@ -29,19 +60,46 @@ impl GoLister for GoList {
 pub struct PreparedGoList(pub fn(&mut Command));
 
 impl GoLister for PreparedGoList {
-    fn list(&self, dir: &Path, pattern: &str) -> io::Result<Vec<PathBuf>> {
-        go_list(dir, pattern, self.0)
+    fn list(
+        &self,
+        dir: &Path,
+        pattern: &str,
+        env: &BTreeMap<String, String>,
+    ) -> io::Result<Vec<PathBuf>> {
+        go_list(dir, pattern, env, self.0)
     }
 }
 
-fn go_list(dir: &Path, pattern: &str, prepare: fn(&mut Command)) -> io::Result<Vec<PathBuf>> {
-    let mut command = Command::new("go");
+fn go_list(
+    dir: &Path,
+    pattern: &str,
+    env: &BTreeMap<String, String>,
+    prepare: fn(&mut Command),
+) -> io::Result<Vec<PathBuf>> {
+    let missing = || io::Error::new(io::ErrorKind::NotFound, "go was not found in your PATH");
+    // A caller that sent no PATH is listed with this process's own, as its jobs would be.
+    let program = match env.get("PATH") {
+        Some(path) => find_go(path).ok_or_else(missing)?,
+        None => PathBuf::from("go"),
+    };
+    let mut command = Command::new(program);
     command
         .args(["list", "-f", "{{.Dir}}", pattern])
         .current_dir(dir)
         .stdin(Stdio::null());
+    for name in ["HOME", "PATH"] {
+        if let Some(value) = env.get(name) {
+            command.env(name, value);
+        }
+    }
     prepare(&mut command);
-    let output = command.output()?;
+    let output = command.output().map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound && !env.contains_key("PATH") {
+            missing()
+        } else {
+            error
+        }
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(io::Error::other(format!(
@@ -54,6 +112,17 @@ fn go_list(dir: &Path, pattern: &str, prepare: fn(&mut Command)) -> io::Result<V
         .filter(|line| !line.is_empty())
         .map(PathBuf::from)
         .collect())
+}
+
+/// Relative entries are skipped: they would resolve inside the repository being listed.
+fn find_go(path: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|entry| entry.is_absolute())
+        .map(|entry| entry.join("go"))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
+        })
 }
 
 /// The step's units: files matched by its globs, relative to the step dir, and Go packages as
@@ -79,7 +148,7 @@ pub fn expand_units(
         let unit_error = |message: String| error(Some(unit.line), "units", message);
         if let Some(pattern) = unit.pattern.strip_prefix("go:") {
             let packages = go
-                .list(&dir, pattern.trim())
+                .list(&dir, pattern.trim(), &BTreeMap::new())
                 .map_err(|failure| unit_error(failure.to_string()))?;
             let canonical = dir.canonicalize().ok();
             for package in packages {

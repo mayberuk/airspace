@@ -93,11 +93,8 @@ fn toml_values_keep_their_type() {
     assert_eq!(edited, "[profiles.gaming]\nmax_threads = \"auto\"\n");
     let edited = set(None, "route.enabled", "false");
     assert_eq!(edited, "[route]\nenabled = false\n");
-    let edited = set(None, "profiles.gaming.priority", "{ rucode = \"low\" }");
-    assert_eq!(
-        edited,
-        "[profiles.gaming]\npriority = { rucode = \"low\" }\n"
-    );
+    let edited = set(None, "profiles.gaming.priority", "{ api = \"low\" }");
+    assert_eq!(edited, "[profiles.gaming]\npriority = { api = \"low\" }\n");
     let edited = set(None, "route.heavy", " [\"make\"] ");
     assert_eq!(edited, "[route]\nheavy = [\"make\"]\n");
 }

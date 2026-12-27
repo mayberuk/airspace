@@ -145,6 +145,19 @@ fn read_from(
     }
 }
 
+pub(crate) fn drain_rejected_request(stream: &mut TcpStream) {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let mut remaining = 128 * 1024;
+    let mut buffer = [0; 4096];
+    while remaining > 0 {
+        let limit = remaining.min(buffer.len());
+        let Ok(read) = read_from(stream, &mut buffer[..limit], deadline) else {
+            break;
+        };
+        remaining -= read;
+    }
+}
+
 fn content_length(headers: &[httparse::Header<'_>], maximum: usize) -> Result<usize, HttpError> {
     if headers
         .iter()

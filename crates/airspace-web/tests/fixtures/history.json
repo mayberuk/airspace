@@ -1090,28 +1090,28 @@
   ],
   "slowest_units": [
     {
-      "repo": "/home/biruk/dev/cc-plugins",
+      "repo": "/home/sam/dev/tools",
       "step": "go",
       "unit": "./cmd/dp",
       "median_ms": 700000,
       "runs": 38
     },
     {
-      "repo": "/home/biruk/dev/reviewdesk",
+      "repo": "/home/sam/dev/webapp",
       "step": "e2e",
       "unit": "e2e/checkout.spec.ts",
       "median_ms": 245000,
       "runs": 21
     },
     {
-      "repo": "/home/biruk/dev/rucode",
+      "repo": "/home/sam/dev/api",
       "step": "unit",
       "unit": "apps/desktop",
       "median_ms": 192000,
       "runs": 54
     },
     {
-      "repo": "/home/biruk/dev/cc-plugins",
+      "repo": "/home/sam/dev/tools",
       "step": "go",
       "unit": "./internal/wave",
       "median_ms": 171000,
@@ -1127,7 +1127,7 @@
     "stops": [
       {
         "ts": "2026-12-01T14:02:00Z",
-        "repo": "/home/biruk/dev/rucode",
+        "repo": "/home/sam/dev/api",
         "step": "e2e",
         "job": "r-0c22",
         "bytes": 6549342208

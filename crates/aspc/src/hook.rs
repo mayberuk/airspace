@@ -15,6 +15,8 @@ const MAX_INPUT: u64 = 4 << 20;
 pub struct Route {
     pub enabled: bool,
     pub heavy: Vec<String>,
+    pub extra: Vec<String>,
+    pub skip: Vec<String>,
 }
 
 impl Route {
@@ -36,10 +38,14 @@ impl Route {
                 Self {
                     enabled: true,
                     heavy: Vec::new(),
+                    extra: Vec::new(),
+                    skip: Vec::new(),
                 },
                 |config| Self {
                     enabled: config.route.enabled,
                     heavy: config.route.heavy,
+                    extra: config.route.extra,
+                    skip: config.route.skip,
                 },
             )
     }
@@ -94,7 +100,7 @@ pub fn decide(input: &str, env: &impl Fn(&str) -> Option<String>, route: &Route)
         return None;
     };
     let command = tool_input.get("command")?.as_str()?;
-    let rewritten = rewrite(command, &route.heavy)?;
+    let rewritten = rewrite(command, route)?;
     let mut updated: Map<String, Value> = tool_input.clone();
     updated.insert("command".into(), Value::String(rewritten));
     Some(
@@ -273,7 +279,7 @@ const KEYWORDS: &[&str] = &[
 ];
 const REFUSED: &[&str] = &["nohup", "setsid", "disown", "--help", "-h", "--version"];
 
-fn rewrite(command: &str, heavy: &[String]) -> Option<String> {
+fn rewrite(command: &str, route: &Route) -> Option<String> {
     if command.contains("aspc ") {
         return None;
     }
@@ -295,7 +301,7 @@ fn rewrite(command: &str, heavy: &[String]) -> Option<String> {
     let mut inserts = Vec::new();
     for (index, part) in commands.iter().enumerate() {
         if let Some(at) = executable(&part.words)
-            && is_heavy(&part.words[at..], heavy)
+            && is_heavy(&part.words[at..], route)
         {
             inserts.push((part.words[at].start, PREFIX));
             // `(` right behind a word continues it, as in `tests/(unit|e2e)`.
@@ -567,11 +573,11 @@ fn program_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
-fn is_heavy(words: &[&Word], configured: &[String]) -> bool {
+fn is_heavy(words: &[&Word], route: &Route) -> bool {
     let name = program_name(&words[0].value);
     let args: Vec<&str> = words[1..].iter().map(|word| word.value.as_str()).collect();
-    if !configured.is_empty() {
-        return configured.iter().any(|entry| {
+    let listed = |entries: &[String]| {
+        entries.iter().any(|entry| {
             let mut parts = entry.split_whitespace();
             parts
                 .next()
@@ -579,9 +585,14 @@ fn is_heavy(words: &[&Word], configured: &[String]) -> bool {
                 && parts
                     .enumerate()
                     .all(|(index, part)| args.get(index) == Some(&part))
-        });
-    }
-    builtin_heavy(name, &args)
+        })
+    };
+    let base = if route.heavy.is_empty() {
+        builtin_heavy(name, &args)
+    } else {
+        listed(&route.heavy)
+    };
+    (base || listed(&route.extra)) && !listed(&route.skip)
 }
 
 fn builtin_heavy(name: &str, args: &[&str]) -> bool {
@@ -603,6 +614,7 @@ fn builtin_heavy(name: &str, args: &[&str]) -> bool {
         }
         "npm" | "pnpm" | "bun" | "yarn" => {
             first == "test"
+                || (name != "npm" && matches!(script(first).as_str(), "build" | "test" | "lint"))
                 || (first == "run"
                     && matches!(
                         script(second).as_str(),
@@ -631,7 +643,12 @@ fn builtin_heavy(name: &str, args: &[&str]) -> bool {
             )
         }
         "jest" | "vitest" | "tsc" | "pytest" | "tox" | "nox" | "make" | "gmake" | "ninja"
-        | "ctest" | "mvn" | "gradle" | "gradlew" => true,
+        | "ctest" | "mvn" | "mvnw" | "gradle" | "gradlew" | "rake" | "rspec" => true,
+        "deno" => matches!(first, "test" | "check"),
+        "dotnet" | "swift" => matches!(first, "build" | "test"),
+        "zig" => first == "build",
+        "mix" => matches!(first, "test" | "compile"),
+        "just" | "task" => matches!(script(first).as_str(), "test" | "check" | "build"),
         "bazel" | "bazelisk" => {
             let command = args
                 .iter()
@@ -683,7 +700,16 @@ mod tests {
     use super::*;
 
     fn heavy(command: &str) -> Option<String> {
-        rewrite(command, &[])
+        rewrite(command, &route(&[]))
+    }
+
+    fn route(heavy: &[&str]) -> Route {
+        Route {
+            enabled: true,
+            heavy: heavy.iter().map(|&entry| entry.to_owned()).collect(),
+            extra: Vec::new(),
+            skip: Vec::new(),
+        }
     }
 
     #[test]
@@ -921,7 +947,7 @@ mod tests {
 
     #[test]
     fn configured_list_replaces_builtin() {
-        let configured = vec!["just test".to_owned(), "cargo".to_owned()];
+        let configured = route(&["just test", "cargo"]);
         assert_eq!(
             rewrite("just test && make", &configured).as_deref(),
             Some("aspc run -- just test && make")
@@ -937,8 +963,7 @@ mod tests {
         #[test]
         fn arbitrary_commands_never_panic(command in ".{0,200}") {
             let input = json!({"tool_name": "Bash", "tool_input": {"command": command}}).to_string();
-            let route = Route { enabled: true, heavy: Vec::new() };
-            if let Some(output) = decide(&input, &|_| None, &route) {
+            if let Some(output) = decide(&input, &|_| None, &route(&[])) {
                 prop_assert!(!output.contains("permissionDecision"));
                 let value: Value = serde_json::from_str(&output).unwrap();
                 let rewritten = value["hookSpecificOutput"]["updatedInput"]["command"]
@@ -963,7 +988,7 @@ mod tests {
             )
         ) {
             let command = parts.join(" ");
-            let _ = rewrite(&command, &[]);
+            let _ = rewrite(&command, &route(&[]));
         }
     }
 }

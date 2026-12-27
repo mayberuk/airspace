@@ -25,12 +25,16 @@ pub fn render_report(history: &HistoryDoc, level: Level) -> String {
         &history.held_windows.len().to_string(),
     ));
     for hold in &history.held_windows {
+        // A hold on every start reserves no threads, and "0 thr" would read as holding nothing.
+        let held = if hold.threads == 0 {
+            "new starts paused".to_owned()
+        } else {
+            format!("{}  {} thr", hold.purpose, hold.threads)
+        };
         rows.push(text_row(
             level,
             &format!(
-                "  {}  {} thr  {} → {}",
-                hold.purpose,
-                hold.threads,
+                "  {held}  {} → {}",
                 hold.from,
                 hold.to.as_deref().unwrap_or("ongoing")
             ),
@@ -70,8 +74,8 @@ pub fn render_report(history: &HistoryDoc, level: Level) -> String {
         level,
         "memory model",
         &format!(
-            "{mode} · {}/{} days recorded · {} paused · {} waited · {} stopped",
-            memory.days_recorded,
+            "{mode} · {} recorded ({} needed) · {} paused · {} waited · {} stopped",
+            counted(u64::from(memory.days_recorded), "day"),
             memory.days_required,
             memory.paused_starts,
             memory.waited_starts,

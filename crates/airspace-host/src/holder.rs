@@ -251,9 +251,9 @@ pub struct HolderHost {
     pub move_child: Arc<MoveChild>,
     /// The longest [`HolderGroups`] waits for its first answer.
     pub first_wait: Duration,
-    /// The pause before asking again after no answer.
+    /// The pause before retrying a manager question or lock acquisition that failed.
     pub retry: Duration,
-    /// The pause before asking again after an answer.
+    /// The pause between regular checks.
     pub recheck: Duration,
 }
 
@@ -365,6 +365,7 @@ struct Seen {
     groups: Option<CgroupFs>,
     group: Group,
     limits: Vec<(String, String)>,
+    check_after: Duration,
 }
 
 impl State {
@@ -467,8 +468,10 @@ impl Drop for HolderGroups {
     fn drop(&mut self) {
         let mut state = self.shared.state();
         state.closed = true;
-        // The worker can still be waiting for systemd and would keep the lock until then.
-        state.lock = None;
+        // Closing alone leaves the lock held by a child between fork and exec.
+        if let Some(lock) = state.lock.take() {
+            let _ = flock(&lock, FlockOperation::Unlock);
+        }
     }
 }
 
@@ -630,7 +633,7 @@ impl Shared {
                 if seen.groups.is_some() {
                     state.groups = seen.groups;
                 }
-                self.host.recheck
+                seen.check_after
             }
             Err(error) => {
                 if matches!(state.holder, HolderState::Unknown) {
@@ -671,6 +674,7 @@ impl Shared {
             groups: None,
             group: Group::Unknown,
             limits: named(&self.own_unit, own.limits),
+            check_after: self.host.recheck,
         };
         if own.main_pid != self.own_pid {
             seen.detail = format!(
@@ -682,6 +686,9 @@ impl Shared {
         let facts = self.manager.show(unit)?;
         seen.limits.extend(named(unit, facts.limits.clone()));
         let locked = self.lock();
+        if locked.is_err() {
+            seen.check_after = self.host.retry;
+        }
         let opened = facts.control_group.as_ref().map(|path| self.open(path));
         seen.group = match &opened {
             None => Group::None,

@@ -90,6 +90,11 @@ fn entries(list: &Value) -> Vec<(String, String)> {
 const PASSING: &str = "version = 1\n[steps.unit]\nrun = \"true {units}\"\nunits = [\"units/*.t\"]\n\
 [gates]\ndefault = [\"unit\"]\n";
 
+/// Each unit clashes once, beside another part of the shard, and passes after that. The pipe holds
+/// each of two parts until the other has started, so they overlap on any machine.
+const CLASH: &str = "case $# in 3) exit 1 ;; 1) [ ! -e \"$1.ran\" ] || exit 0; : > \"$1.ran\" ;; esac\n\
+     case $1 in *a.t) : > meet ;; *) : < meet ;; esac\nexit 1\n";
+
 const PARALLEL_ONLY: &str = "version = 1\n[steps.unit]\n\
 run = \"sh check.sh {units}\"\nunits = [\"units/*.t\"]\nshards = 1\n\
 [gates]\ndefault = [\"unit\"]\n";
@@ -168,8 +173,11 @@ fn remove_or_dismiss_of_something_absent_is_a_usage_error() {
 #[test]
 fn list_shows_report_guard_proposals_and_dismiss_drops_one() {
     let env = Env::new(PARALLEL_ONLY);
+    fs::write(env.repo.join("check.sh"), CLASH).unwrap();
+    let pipe = Command::new("mkfifo").arg(env.repo.join("meet")).status();
+    assert!(pipe.unwrap().success());
     let gate = env.aspc(&["gate", "--guard", "report"]);
-    assert_eq!(gate.status.code(), Some(0), "{}", stderr(&gate));
+    assert_eq!(gate.status.code(), Some(1), "{}", stderr(&gate));
     let list = env.list();
     let pending: Vec<_> = list["proposals"]
         .as_array()

@@ -65,6 +65,12 @@ const REQUESTS: &[RequestCase] = request_cases![
     (Queue, r#"{"type":"queue"}"#, false, true),
     (Why, r#"{"type":"why","id":"r-1"}"#, false, true),
     (
+        WhyPage,
+        r#"{"type":"why_page","id":"r-1","after":"20","limit":20}"#,
+        false,
+        true,
+    ),
+    (
         StatusPage,
         r#"{"type":"status_page","section":"queued","after":"j-1","limit":20}"#,
         false,
@@ -407,7 +413,9 @@ fn responses_and_events_round_trip_and_ignore_extensions() {
         "steps":[{"step":"unit","outcome":"failed","needs":["install"],"wall_ms":5000,
             "shards":[{"shard":6,"of":6,"serial":false,"units":["./a"],"threads":4,"attempts":1,
                 "outcome":"failed","exit_code":1,"duration_ms":4000,"log":"/logs/6","peak_bytes":123,"waits":[shard_wait]}],
-            "guard":[{"unit":"a","failed_in_parallel":true,"passed_alone":true}]}]
+            "guard":[{"unit":"a","failed_in_parallel":true,"passed_alone":true}]},
+            {"step":"e2e","outcome":"failed","needs":[],"wall_ms":1,"shards":[],"guard":[],
+            "guard_skips":[{"shard":2,"units":3,"reason":"not re-run: the shard timed out"}]}]
     });
     for document in [
         json!({"type":"hello","proto":1,"min_proto":1,"server_version":"0.1.0","pid":1234}),
@@ -423,6 +431,8 @@ fn responses_and_events_round_trip_and_ignore_extensions() {
                 "exit_code":null,"signal":9,"log":"/logs/2","run_dir":"/runs/g-1",
                 "started_at":null,"ended_at":null}],"more_shards":3}}),
         json!({"type":"status_page","section":"gates","rows":[{"id":"g-1"}],"next":"g-1"}),
+        json!({"type":"why_page","id":"g-1","waits":[wait],"next":"1"}),
+        json!({"type":"why_page","id":"g-1","waits":[],"next":null}),
         json!({"type":"doctor","checks":[{"name":"psi","ok":false,"detail":"missing"}]}),
         json!({"type":"serial","repo":"/abs","entries":[serial_entry],"proposals":[proposal]}),
         json!({"type":"token","token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}),
@@ -431,7 +441,7 @@ fn responses_and_events_round_trip_and_ignore_extensions() {
             "finished_at":null,"limit":null,"seed":42,"steps":[],"shards":[],"lint":[],"proposals":[],"result":null}),
         json!({"type":"gate_detail","id":"g-1","repo":"/abs","gate":"unit","label":null,"client":"dp",
             "state":"finished","outcome":"failed","submitted_at":"2026-12-11T21:40:00Z","started_at":null,
-            "finished_at":"2026-12-11T21:40:06Z","limit":null,"seed":42,
+            "finished_at":"2026-12-11T21:40:06Z","limit":null,"seed":42,"guard":"report",
             "steps":[{"step":"unit","state":"failed","needs":["install"],"threads_max":4,"shards_total":6,"shards_done":6,"wall_ms":5000}],
             "shards":[{"step":"unit","shard":6,"of":6,"serial":false,"guard":false,"units":["./a"],"state":"failed","threads":4,"attempts":1,
                 "queued_at":"2026-12-11T21:40:00Z","started_at":"2026-12-11T21:40:01Z","finished_at":"2026-12-11T21:40:05Z",
@@ -462,6 +472,7 @@ fn assert_response_variant_and_extensions(document: &Value) {
         Message::Response(Response::Why { finish: None, .. }) => ("why", &["", "/waits/0"]),
         Message::Response(Response::Why { .. }) => ("why", &["", "/finish", "/finish/shards/0"]),
         Message::Response(Response::StatusPage { .. }) => ("status_page", &[""]),
+        Message::Response(Response::WhyPage { .. }) => ("why_page", &[""]),
         Message::Response(Response::Doctor(_)) => ("doctor", &["", "/checks/0"]),
         Message::Response(Response::Serial(_)) => ("serial", &["", "/entries/0", "/proposals/0"]),
         Message::Response(Response::Token { .. }) => ("token", &[""]),
@@ -489,7 +500,12 @@ fn assert_response_variant_and_extensions(document: &Value) {
         Message::Response(Response::RunFinished { .. }) => ("run_finished", &[""]),
         Message::Response(Response::GateFinished { .. }) => (
             "gate_finished",
-            &["", "/result", "/result/steps/0/shards/0"],
+            &[
+                "",
+                "/result",
+                "/result/steps/0/shards/0",
+                "/result/steps/1/guard_skips/0",
+            ],
         ),
         message => panic!("unexpected variant for {document}: {message:?}"),
     };
@@ -509,7 +525,7 @@ fn profiles_preserve_work_policies_priorities_and_expiry() {
             "type":"profiles","active":{"name":"gaming","source":"set","until":until,"set_at":"2026-12-11T21:40:00Z"},
             "default":"desk","profiles":[{"name":"gaming","builtin":false,"keep_cpus":"0-7,16-23",
                 "max_threads":12,"margin_bytes":8_589_934_592_u64,"new_work":wire_new_work,
-                "priority":{"rucode":"low","aspc":"normal","dp":"high"}}]
+                "priority":{"api":"low","aspc":"normal","dp":"high"}}]
         });
         let Message::Response(Response::Profiles(profiles)) = round_trip(&document) else {
             panic!("expected profiles response");
@@ -517,7 +533,7 @@ fn profiles_preserve_work_policies_priorities_and_expiry() {
         assert_eq!(profiles.active.until.as_deref(), until);
         let gaming = &profiles.profiles[0];
         assert_eq!(gaming.new_work, new_work);
-        assert_eq!(gaming.priority["rucode"], Priority::Low);
+        assert_eq!(gaming.priority["api"], Priority::Low);
         assert_eq!(gaming.priority["aspc"], Priority::Normal);
         assert_eq!(gaming.priority["dp"], Priority::High);
         assert_extensions(&document, &["", "/active", "/profiles/0"]);
@@ -663,7 +679,7 @@ fn status_preserves_running_argv_and_other_dashboard_fields() {
             "enforcement":{"state":"advisory","reason":"conflict"},"memory_model":"shadow","pressure":"open",
             "host":{"name":"workstation","threads":32,"busy_threads":31.5,"mem_total":1024,"mem_available":512,
                 "mem_used":512,"psi_mem_some_avg10":0.5,"psi_mem_full_avg10":null},
-            "running":[running,command,empty_shard_argv,empty_command_argv],"queued":[queued],"conflicts":[{"name":"dp-referee","active":true}],
+            "running":[running,command,empty_shard_argv,empty_command_argv],"queued":[queued],"conflicts":[{"name":"other-scheduler","active":true}],
             "sampled_at":"2026-12-11T21:40:00Z","free_threads":0,"kept_threads":0,"margin_bytes":512,
             "profile":{"name":"desk","source":"default","until":null},
             "holds":{"starts":{"until":null},"threads":[{"purpose":"build","threads":2,"until":"2026-12-11T21:50:00Z"}]},
@@ -943,14 +959,14 @@ fn exit_codes_match_the_contract() {
         ("not_found", 127),
         ("cancelled", 130),
         ("bad_request", 64),
-        ("forbidden", 70),
-        ("token_required", 70),
+        ("forbidden", 77),
+        ("token_required", 77),
         ("unknown_error", 70),
     ] {
         let exit = airspace_proto::for_error_code(slug);
         let expected_slug = match slug {
             "bad_request" => "usage",
-            "forbidden" | "token_required" | "unknown_error" => "internal",
+            "unknown_error" => "internal",
             _ => slug,
         };
         assert_eq!(exit.code(), code, "{slug}");
@@ -1056,6 +1072,7 @@ const STORED_FIELDS: &[(&str, &[&str])] = &[
     ("log", &["id", "step", "shard", "offset", "max_bytes"]),
     ("history", &["days"]),
     ("status_page", &["section", "after", "limit"]),
+    ("why_page", &["id", "after", "limit"]),
     (
         "maintenance",
         &["action", "level", "owner", "reason", "for_ms"],
@@ -1120,6 +1137,7 @@ fn every_option() -> RequestOptions {
         reason: Some("release".into()),
         follow: true,
         rejoin_ms: Some(250),
+        parent_job: Some("s-1".into()),
     }
 }
 
@@ -1156,7 +1174,7 @@ fn options_travel_beside_the_request_and_come_back() {
     for (options, object) in [
         (
             every_option(),
-            r#"{"caller_env":{"K":"V"},"reason":"release","follow":true,"rejoin_ms":250}"#,
+            r#"{"caller_env":{"K":"V"},"reason":"release","follow":true,"rejoin_ms":250,"parent_job":"s-1"}"#,
         ),
         (
             RequestOptions {
@@ -1176,7 +1194,7 @@ fn options_travel_beside_the_request_and_come_back() {
     }
     assert_eq!(
         every_option().set_names(),
-        ["caller_env", "follow", "reason", "rejoin_ms"]
+        ["caller_env", "follow", "parent_job", "reason", "rejoin_ms"]
     );
     assert_eq!(RequestOptions::default().set_names(), Vec::<String>::new());
 }
@@ -1295,6 +1313,7 @@ fn hello_carries_the_daemons_facts_only_when_it_has_some() {
         options: vec!["follow".into()],
         status_pages: true,
         maintenance: true,
+        why_pages: true,
     };
     let commit_only = ServerFacts {
         commit: Some("abc".into()),
@@ -1304,7 +1323,7 @@ fn hello_carries_the_daemons_facts_only_when_it_has_some() {
         (
             every,
             json!({"commit":"abc","state_dir":"/state","options":["follow"],
-                "status_pages":true,"maintenance":true}),
+                "status_pages":true,"maintenance":true,"why_pages":true}),
         ),
         (commit_only, json!({"commit":"abc"})),
     ] {
@@ -1437,4 +1456,13 @@ fn replies_about_output_do_not_end_a_follow() {
     };
     assert!(!output.ends_follow());
     assert!(!Response::OutputLost { id, job }.ends_follow());
+}
+
+#[test]
+fn why_page_takes_a_limit_of_1_to_200() {
+    for (limit, taken) in [(0, false), (1, true), (200, true), (201, false)] {
+        let line = format!("{{\"type\":\"why_page\",\"id\":\"r-1\",\"limit\":{limit}}}");
+        let decoded = decode(&serde_json::from_str(&line).unwrap());
+        assert_eq!(decoded.is_ok(), taken, "{limit}: {decoded:?}");
+    }
 }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -52,6 +53,7 @@ fn gate(id: &str, finished_at: &str, wall_ms: u64, shards: Vec<ShardResult>) -> 
                 wall_ms,
                 shards,
                 guard: vec![],
+                guard_skips: vec![],
             }],
             serial_proposals: vec![],
             serial_written: false,
@@ -132,7 +134,20 @@ fn write_history_ledger(dir: &Path) {
         vec![shard(vec!["a".into(), "b".into()], 400)],
     );
     ledger.append(&first_gate).unwrap();
-    ledger.rotate_if_over(0, &[build, first_gate]).unwrap();
+    // A compaction has to leave at most half.
+    for _ in 0..40 {
+        ledger
+            .append(LedgerRecord::DaemonStarted {
+                ts: ts("2026-12-04T12:00:00Z"),
+                pid: 1,
+            })
+            .unwrap();
+    }
+    let kept = [build, first_gate];
+    ledger
+        .compact(|record| kept.contains(record).then_some(Cow::Borrowed(record)))
+        .unwrap()
+        .expect("an archive");
     ledger
         .append(LedgerRecord::HoldReleased {
             ts: ts("2026-12-10T10:30:00Z"),
@@ -564,11 +579,13 @@ fn invalid_committed_frames_are_skipped_by_history() {
     fs::write(&path, &committed).unwrap();
     assert_eq!(summarise(dir, 7, now).unwrap(), expected);
 
-    let archive = ledger.rotate_if_over(0, &[]).unwrap().unwrap();
+    assert!(matches!(ledger.compact(|_| None), Err(StoreError::Json(_))));
+    assert_eq!(fs::read(&path).unwrap(), committed);
     drop(ledger);
+    fs::rename(&path, dir.join(OLDER)).unwrap();
     assert_eq!(summarise(dir, 7, now).unwrap(), expected);
 
-    fs::rename(archive, &path).unwrap();
+    fs::rename(dir.join(OLDER), &path).unwrap();
     assert!(matches!(Ledger::open(dir), Err(StoreError::Json(_))));
     assert_eq!(fs::read(&path).unwrap(), committed);
 }
@@ -586,4 +603,139 @@ fn ledger_open_preserves_an_unsupported_committed_frame() {
         Err(StoreError::LedgerVersion(2))
     ));
     assert_eq!(fs::read(&path).unwrap(), committed.as_bytes());
+}
+
+/// Writes a file of the state folder as a ledger that holds exactly these records.
+fn write_ledger(dir: &Path, name: &str, records: &[LedgerRecord]) {
+    let made = tempdir().unwrap();
+    let (mut ledger, _) = Ledger::open(made.path()).unwrap();
+    for record in records {
+        ledger.append(record).unwrap();
+    }
+    fs::copy(made.path().join("ledger.jsonl"), dir.join(name)).unwrap();
+}
+
+const OLDER: &str = "ledger.20261211T000000.000000000.0000000000.jsonl";
+const NEWER: &str = "ledger.20261211T010000.000000000.0000000000.jsonl";
+const LIVE: &str = "ledger.jsonl";
+
+#[test]
+fn a_gate_in_several_files_counts_once_with_the_steps_that_one_of_them_kept() {
+    let full = || {
+        let shards = vec![shard(vec!["a".into()], 400), shard(vec!["b".into()], 600)];
+        gate("g-a", "2026-12-10T11:00:00Z", 300, shards)
+    };
+    let slim = || {
+        let mut record = gate("g-a", "2026-12-10T11:00:00Z", 300, vec![]);
+        let LedgerRecord::RequestFinished {
+            result: RequestResult::Gate(gate),
+            ..
+        } = &mut record
+        else {
+            unreachable!()
+        };
+        gate.steps.clear();
+        record
+    };
+    for (case, files) in [
+        ("archive then live", [(OLDER, full()), (LIVE, slim())]),
+        ("two archives", [(OLDER, full()), (NEWER, full())]),
+        (
+            "the fuller one is read last",
+            [(OLDER, slim()), (LIVE, full())],
+        ),
+    ] {
+        let state = tempdir().unwrap();
+        for (name, record) in files {
+            write_ledger(state.path(), name, &[record]);
+        }
+        let report = summarise(state.path(), 7, ts("2026-12-11T12:00:00Z")).unwrap();
+        assert_eq!(
+            report.gates,
+            HistoryGates {
+                count: 1,
+                wall_ms: 300,
+                one_at_a_time_ms: 1_000,
+            },
+            "{case}"
+        );
+        let units = report.slowest_units.iter();
+        assert_eq!(
+            units
+                .map(|unit| (unit.unit.as_str(), unit.median_ms, unit.runs))
+                .collect::<Vec<_>>(),
+            [("b", 600, 1), ("a", 400, 1)],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_gate_id_that_was_used_again_counts_for_each_gate() {
+    let state = tempdir().unwrap();
+    let first = gate("g-a", "2026-12-08T11:00:00Z", 300, vec![]);
+    let second = gate("g-a", "2026-12-10T11:00:00Z", 40, vec![]);
+    write_ledger(state.path(), OLDER, &[first]);
+    write_ledger(state.path(), LIVE, &[second]);
+    let report = summarise(state.path(), 7, ts("2026-12-11T12:00:00Z")).unwrap();
+    assert_eq!((report.gates.count, report.gates.wall_ms), (2, 340));
+}
+
+#[test]
+fn a_hold_event_in_an_archive_and_the_live_file_counts_once() {
+    let set_at = ts("2026-12-10T10:00:00Z");
+    let set = LedgerRecord::HoldSet {
+        ts: set_at,
+        purpose: "build".into(),
+        threads: 2,
+        until: None,
+    };
+    let released = LedgerRecord::HoldReleased {
+        ts: set_at,
+        purpose: "build".into(),
+    };
+    let window = HeldWindow {
+        purpose: "build".into(),
+        threads: 2,
+        from: "2026-12-10T10:00:00Z".into(),
+        to: None,
+    };
+    for (case, archived, live, expected) in [
+        (
+            "still held",
+            vec![set.clone()],
+            vec![set.clone()],
+            vec![window.clone()],
+        ),
+        (
+            "a repeated set does not undo the release that followed it",
+            vec![set.clone(), released.clone()],
+            vec![set.clone()],
+            vec![],
+        ),
+        (
+            "a repeated release does not end the next hold at the same timestamp",
+            vec![set.clone(), released.clone(), set.clone()],
+            vec![released.clone()],
+            vec![window.clone()],
+        ),
+        (
+            "set again in the archive",
+            vec![set.clone(), released.clone(), set.clone()],
+            vec![set.clone()],
+            vec![window],
+        ),
+        (
+            "released after the archive was made",
+            vec![set.clone()],
+            vec![set, released],
+            vec![],
+        ),
+    ] {
+        let state = tempdir().unwrap();
+        write_ledger(state.path(), OLDER, &archived);
+        write_ledger(state.path(), LIVE, &live);
+        let report = summarise(state.path(), 7, ts("2026-12-11T12:00:00Z")).unwrap();
+        assert_eq!(report.held_windows, expected, "{case}");
+    }
 }

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use airspace_engine::{CallerInfo, CallerKind, Engine};
 use airspace_model::RequestId;
 use airspace_proto::{GateState, Guard, Outcome, ProfileSource, Request, Response, ShardState};
-use sim_support::{Sim, control, outcome};
+use sim_support::{GIB, Sim, control, outcome};
 
 const SINGLE: &str = "version = 1\n[steps.unit]\nrun = 'test {units}'\nunits = ['*.case']\nshards = 2\n[gates]\ndefault = ['unit']\n";
 
@@ -114,6 +114,13 @@ fn profile_unknown_and_invalid_config_leave_controls_and_file_intact() {
             },
             "decl_invalid",
         ),
+        (
+            Request::ConfigSet {
+                key: "dashboard.hosts".into(),
+                value: "[\"https://dash.example\"]".into(),
+            },
+            "decl_invalid",
+        ),
     ] {
         assert_eq!(
             engine
@@ -134,9 +141,10 @@ fn profile_unknown_and_invalid_config_leave_controls_and_file_intact() {
 fn atomic_config_update_keeps_comments_and_applies_on_next_tick() {
     use std::io::Read as _;
     let sim = Sim::new(
-        "# host settings\n[cpu]\nheadroom_threads = 7 # keep this\n",
+        "# host settings\n[cpu]\nheadroom_threads = 6 # keep this\n",
         None,
     );
+    sim.host.set_snapshot(Sim::snapshot(1, 16 * GIB));
     let mut old = fs::File::open(&sim.config).unwrap();
     let mut engine = sim.open();
     let (id, _) = sim.submit_run(&mut engine, 2, 2);
@@ -146,19 +154,19 @@ fn atomic_config_update_keeps_comments_and_applies_on_next_tick() {
         &mut engine,
         Request::ConfigSet {
             key: "cpu.headroom_threads".into(),
-            value: "6".into(),
+            value: "5".into(),
         },
     );
     assert!(matches!(reply, Response::Applied { op, .. } if op == "config_set"));
     assert_eq!(
         fs::read_to_string(&sim.config).unwrap(),
-        "# host settings\n[cpu]\nheadroom_threads = 6 # keep this\n"
+        "# host settings\n[cpu]\nheadroom_threads = 5 # keep this\n"
     );
     let mut old_text = String::new();
     old.read_to_string(&mut old_text).unwrap();
     assert_eq!(
         old_text,
-        "# host settings\n[cpu]\nheadroom_threads = 7 # keep this\n"
+        "# host settings\n[cpu]\nheadroom_threads = 6 # keep this\n"
     );
     sim.tick(&mut engine, 1);
     assert_eq!(engine.status().running[0].id, id.as_str());

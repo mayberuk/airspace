@@ -8,6 +8,7 @@ use airspace_decl::{
 };
 use airspace_model::{GateConfig, Guard, ManifestShard, ThreadRange};
 
+use crate::guard::GuardRule;
 use crate::split::split_within;
 use crate::variants::shuffle_units;
 
@@ -50,6 +51,15 @@ pub enum ShardKind {
     Serial,
     /// One unit of a failed parallel shard, re-run alone by the runtime guard.
     Guard,
+    /// A part of a failed parallel shard, re-run by the runtime guard beside other work.
+    Split,
+}
+
+impl ShardKind {
+    /// Whether the runtime guard added the shard, so that no plan or manifest lists it.
+    pub fn is_guard_work(self) -> bool {
+        matches!(self, Self::Guard | Self::Split)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -104,7 +114,7 @@ pub struct ShardSpec {
 impl ShardSpec {
     /// Serial and guard shards run with no other shard of their gate beside them.
     pub fn exclusive(&self) -> bool {
-        self.kind != ShardKind::Parallel
+        matches!(self.kind, ShardKind::Serial | ShardKind::Guard)
     }
 
     /// The placeholders known before the shard starts; the engine adds threads, ports, name and
@@ -152,6 +162,8 @@ pub struct GatePlan {
     pub gate: String,
     pub seed: u64,
     pub guard: Guard,
+    pub guard_rule: GuardRule,
+    /// The most guard re-runs for one failed shard.
     pub guard_max_units: u32,
     /// Every needed step before the steps that need it.
     pub steps: Vec<StepPlan>,
@@ -252,6 +264,7 @@ impl GatePlan {
                 .guard
                 .or(decl.defaults.guard)
                 .unwrap_or(config.guard),
+            guard_rule: GuardRule::Halves,
             guard_max_units: config.guard_max_units,
             steps,
         })
@@ -355,6 +368,7 @@ fn fallback_plan(
         gate: gate.to_owned(),
         seed: options.seed,
         guard: options.guard.unwrap_or(config.guard),
+        guard_rule: GuardRule::Halves,
         guard_max_units: config.guard_max_units,
         steps: vec![StepPlan {
             id: gate.to_owned(),

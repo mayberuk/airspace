@@ -1,4 +1,8 @@
-use airspace_provision::{HookError, HookOutput, parse_hook_output};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use airspace_model::JobId;
+use airspace_provision::{Hook, HookError, HookOutput, Pools, parse_hook_output};
 
 fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
     items
@@ -127,5 +131,37 @@ fn the_bytes_a_setup_left_in_its_slot_are_read_as_its_exports() {
             stdout: stdout.to_vec(),
         };
         assert_eq!(output.into_env(), expected);
+    }
+}
+
+#[test]
+fn a_hook_that_names_the_gate_folder_is_refused() {
+    for (setup, teardown) in [
+        ("create.sh {gatedir}", "drop.sh {name}"),
+        ("create.sh {name}", "drop.sh {gatedir}"),
+    ] {
+        let mut pools = Pools::new(Duration::from_secs(600));
+        let hook = Hook {
+            setup: setup.into(),
+            teardown: Some(teardown.into()),
+            pool: 1,
+        };
+        let error = pools
+            .acquire(
+                "/work/app",
+                "mysql",
+                &hook,
+                &JobId("j-1".into()),
+                &BTreeMap::new(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error,
+            HookError::Template {
+                message: "resource mysql: gatedir: {gatedir} is only available to gate steps"
+                    .into()
+            }
+        );
+        assert_eq!(pools.records(), []);
     }
 }

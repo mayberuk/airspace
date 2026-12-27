@@ -1,7 +1,7 @@
 mod hooks;
 pub(crate) mod relay;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
@@ -13,17 +13,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use airspace_decl::{render, shell_quote};
-use airspace_gate::{InterruptKind, Program, ShardEnv, ShardKind, ShardOutcome, ShardSpec};
+use airspace_gate::{InterruptKind, Program, ShardEnv, ShardOutcome, ShardSpec};
 use airspace_host::{
     Capture, CgroupLeaf, CgroupUsage, Cgroups, ExitRecord, HeldRequest, HeldShim, HolderId,
     HolderState, HostError, JobStdio, LeafId, LeafSettings, MemoryLimits, NOT_LAUNCHED, Signal,
     SpawnRequest, Spawned, Spawner, StartToken,
 };
 use airspace_memory::{
-    CapVerdict, Estimate, Growth, Usage, cap_for, estimate, retry_allowed, retry_estimate,
+    CapVerdict, Decision, Estimate, Growth, Usage, cap_for, estimate, retry_allowed, retry_estimate,
 };
 use airspace_model::{
-    JobId, JobKind, JobSpec, MemoryMode, class_key_for, fingerprint, format_size,
+    JobId, JobKind, JobSpec, MemoryMode, RequestId, class_key_for, fingerprint, format_size,
 };
 use airspace_proto::{EnforcementState, Outcome, ShardState};
 use airspace_provision::{Acquire, Hook};
@@ -64,6 +64,9 @@ const JOB_TMP_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 const JOB_TMP_RETRIES: u32 = 16;
 /// 80 random bits.
 const NONCE: usize = 16;
+/// Names the folder a gate's shards share, in the gate's run folder.
+const GATE_DIR_RECORD: &str = "gatedir.json";
+const GATE_DIR_VAR: &str = "AIRSPACE_GATEDIR";
 /// How long new output or a new input socket can go unnoticed, since neither wakes a poll.
 const OUTPUT_CHECK: Duration = Duration::from_millis(20);
 /// Swap for a job under the ceiling. With none, its memory cannot be swapped out and the pressure
@@ -93,6 +96,9 @@ pub(crate) struct Job {
     /// The configured ceiling, when it is what set `cap`.
     pub(crate) ceiling: Option<u64>,
     pub(crate) retry_prior: Option<u64>,
+    /// The jobs, of any request, that ran at the same moment. Named so that one whose command turns
+    /// out never to have run can be taken back. Not recorded, so a restart forgets them.
+    beside: BTreeSet<JobId>,
     relaunch: Option<Relaunch>,
     instances: Vec<String>,
     hook_env: BTreeMap<String, String>,
@@ -136,6 +142,7 @@ impl Job {
             cap: None,
             ceiling: None,
             retry_prior: None,
+            beside: BTreeSet::new(),
             relaunch: None,
             instances: Vec::new(),
             hook_env: BTreeMap::new(),
@@ -290,6 +297,10 @@ impl Spawner for RecordedExits {
 
     fn hold(&self, request: HeldRequest) -> Result<HeldShim, HostError> {
         self.0.hold(request)
+    }
+
+    fn hold_run(&self, request: HeldRequest, argv: &[String]) -> Result<HeldShim, HostError> {
+        self.0.hold_run(request, argv)
     }
 
     fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
@@ -739,6 +750,7 @@ impl Engine {
         job.log = None;
         job.cap = None;
         job.ceiling = None;
+        job.beside.clear();
         job.instances.clear();
         job.hook_env.clear();
         job.next_resource = 0;
@@ -752,6 +764,9 @@ impl Engine {
             .filter_map(|job| job.started)
             .min();
         self.requests.get_mut(&request).unwrap().started = started;
+        for other in self.jobs.values_mut() {
+            other.beside.remove(id);
+        }
     }
 
     fn prepare_launch(&mut self, id: &JobId) -> Result<Launch, LaunchError> {
@@ -761,12 +776,20 @@ impl Engine {
         private_dir(&dir)?;
         let tmpdir = create_job_tmpdir(&std::env::temp_dir(), random_tmp_name)?;
         let mut unrecorded = UnrecordedTmpdir(Some(tmpdir.clone()));
+        let gatedir = job.shard.is_some().then(|| gate_folder(&dir)).transpose()?;
         let log = self.log_path(job);
         let nonce = random_name(NONCE)?;
         let exit = format!("{id}.{nonce}.{EXIT}");
         let mut env = job.spec.env.clone();
         let caller_env = &self.requests[&job.spec.request].caller_env;
-        let (command, ports) = job_command(job, &tmpdir, candidate, caller_env, &mut env)?;
+        let (command, ports) = job_command(
+            job,
+            &tmpdir,
+            gatedir.as_deref(),
+            candidate,
+            caller_env,
+            &mut env,
+        )?;
         let dur = job
             .shard
             .as_ref()
@@ -814,11 +837,12 @@ impl Engine {
             nonce: Some(nonce),
             exit: Some(exit.clone()),
         };
+        let log_cap = job.shard.as_ref().and(self.deps.config.logs.max_bytes);
         let spawn = SpawnRequest {
             command,
             cwd: job.spec.cwd.clone(),
             env,
-            stdio: JobStdio::Log(log.clone()),
+            stdio: JobStdio::log(log, log_cap),
             exit_file: dir.join(exit),
             affinity: candidate.affinity.clone(),
             cgroup_procs: None,
@@ -838,24 +862,36 @@ impl Engine {
         )?;
         unrecorded.0 = None;
         if let Some((threads, memory)) = leaf_settings {
-            if let Some((_, decision)) = &memory {
-                self.record_decision(decision)?;
-            }
-            let settings = LeafSettings {
-                threads,
-                memory: memory.map(|(limits, _)| limits),
-            };
-            let placement = self
-                .place(request.as_str(), id, &settings)
-                .map_err(|error| LaunchError::NotLaunched(error.to_string()))?;
-            // An earlier try can have left the same name to remove.
-            self.retired_leaves.remove(&placement.leaf.name);
-            launch.spawn.cgroup_procs = Some(placement.leaf.procs);
-            launch.spawn.shim_procs = Some(placement.shims);
-            launch.leaf = Some(placement.leaf.name);
-            launch.group = Some(placement.group);
+            self.place_leaf(&mut launch, &request, id, threads, memory)?;
         }
         Ok(launch)
+    }
+
+    fn place_leaf(
+        &mut self,
+        launch: &mut Launch,
+        request: &RequestId,
+        id: &JobId,
+        threads: u32,
+        memory: Option<(MemoryLimits, Decision)>,
+    ) -> Result<(), LaunchError> {
+        if let Some((_, decision)) = &memory {
+            self.record_decision(decision)?;
+        }
+        let settings = LeafSettings {
+            threads,
+            memory: memory.map(|(limits, _)| limits),
+        };
+        let placement = self
+            .place(request.as_str(), id, &settings)
+            .map_err(|error| LaunchError::NotLaunched(error.to_string()))?;
+        // An earlier try can have left the same name to remove.
+        self.retired_leaves.remove(&placement.leaf.name);
+        launch.spawn.cgroup_procs = Some(placement.leaf.procs);
+        launch.spawn.shim_procs = Some(placement.shims);
+        launch.leaf = Some(placement.leaf.name);
+        launch.group = Some(placement.group);
+        Ok(())
     }
 
     fn refresh_holder(&self) {
@@ -969,7 +1005,7 @@ impl Engine {
                 && match &shard.env {
                     ShardEnv::Declared(values) | ShardEnv::Recorded(values) => values.is_empty(),
                 };
-            if shard.kind != ShardKind::Guard {
+            if !shard.kind.is_guard_work() {
                 if let Some(existing) = gate
                     .manifest
                     .shards
@@ -1017,6 +1053,7 @@ impl Engine {
                 log: record.log.clone(),
                 index,
                 input: exit.with_extension(INPUT),
+                max_bytes: self.deps.config.logs.max_bytes,
             })
         } else {
             None
@@ -1026,11 +1063,17 @@ impl Engine {
                 "the job group is not ready any more".into(),
             ));
         }
-        let held = self.deps.spawner.hold(HeldRequest {
+        let request = HeldRequest {
             spawn,
             capture,
             extra: Vec::new(),
-        });
+        };
+        let spec = &self.jobs[id].spec;
+        let held = if spec.kind == JobKind::Run {
+            self.deps.spawner.hold_run(request, &spec.argv)
+        } else {
+            self.deps.spawner.hold(request)
+        };
         let held = match held {
             Ok(held) => held,
             Err(error) if leaf.is_some() && error.is_group_refusal() => {
@@ -1073,6 +1116,7 @@ impl Engine {
         job.log = Some(record.log);
         job.cap = record.cap;
         job.ceiling = record.ceiling;
+        self.note_overlap(id);
         if let Err(error) = held.release(None) {
             // It counts as running until its exit record or its group says otherwise.
             eprintln!("airspace: warning: {error}");
@@ -1094,6 +1138,17 @@ impl Engine {
         self.start_clients(&request_id);
         self.shard_event(id, ShardState::Running, None, None, None);
         Ok(())
+    }
+
+    /// Marks the job that has just started, and all it started beside.
+    fn note_overlap(&mut self, id: &JobId) {
+        let running = self.jobs.values_mut().filter(|job| job.running.is_some());
+        let mut others = BTreeSet::new();
+        for other in running.filter(|job| job.spec.id != *id) {
+            other.beside.insert(id.clone());
+            others.insert(other.spec.id.clone());
+        }
+        self.jobs.get_mut(id).unwrap().beside.append(&mut others);
     }
 
     pub(crate) fn duration_estimate(&self, job: &Job, shard: &ShardSpec) -> u64 {
@@ -1127,6 +1182,40 @@ impl Engine {
         let daemon = fnv1a(self.deps.state_dir.as_os_str().as_bytes());
         let uid = airspace_host::user_id();
         std::env::temp_dir().join(format!("airspace-{uid}-{daemon:08x}"))
+    }
+
+    /// Removes the folder a gate's shards shared, once the gate has ended and none of its jobs
+    /// still runs.
+    pub(crate) fn remove_gate_folder(&self, id: &airspace_model::RequestId) {
+        let ended = self
+            .requests
+            .get(id)
+            .is_some_and(|request| request.result.is_some());
+        let running = self
+            .jobs
+            .values()
+            .any(|job| job.spec.request == *id && job.running.is_some());
+        if !ended || running {
+            return;
+        }
+        let record = self.run_dir(id).join(GATE_DIR_RECORD);
+        let Ok(bytes) = fs::read(&record) else {
+            return;
+        };
+        if let Ok(dir) = serde_json::from_slice::<PathBuf>(&bytes) {
+            remove_recorded_tmpdir(&dir);
+            let found = fs::symlink_metadata(&dir);
+            // The record is what lets a later start try again.
+            if !matches!(found, Err(error) if error.kind() == io::ErrorKind::NotFound) {
+                return;
+            }
+        }
+        if let Err(error) = fs::remove_file(&record) {
+            eprintln!(
+                "airspace: warning: could not remove {}: {error}",
+                record.display()
+            );
+        }
     }
 
     fn remove_job_tmpdir(&self, job: &Job) {
@@ -1174,7 +1263,7 @@ impl Engine {
         let name = match &job.shard {
             Some(shard)
                 if safe_component(&shard.step)
-                    && shard.kind != ShardKind::Guard
+                    && !shard.kind.is_guard_work()
                     && !matches!(
                         self.requests[&job.spec.request].request,
                         airspace_proto::Request::SerialProve { .. }
@@ -1222,12 +1311,13 @@ fn argv_command(argv: &[String]) -> String {
 fn job_command(
     job: &Job,
     tmpdir: &Path,
+    gatedir: Option<&str>,
     candidate: &Candidate,
     caller_env: &BTreeMap<String, String>,
     env: &mut BTreeMap<String, String>,
 ) -> Result<(String, BTreeMap<String, u16>), EngineError> {
-    if let Some(shard) = &job.shard {
-        return shard_command(job, shard, tmpdir, candidate, caller_env, env);
+    if let (Some(shard), Some(gatedir)) = (&job.shard, gatedir) {
+        return shard_command(job, shard, tmpdir, gatedir, candidate, caller_env, env);
     }
     env.insert("AIRSPACE_JOB_ID".into(), job.spec.id.to_string());
     env.entry("AIRSPACE_THREADS".into())
@@ -1239,6 +1329,7 @@ fn shard_command(
     job: &Job,
     shard: &ShardSpec,
     tmpdir: &Path,
+    gatedir: &str,
     candidate: &Candidate,
     caller_env: &BTreeMap<String, String>,
     env: &mut BTreeMap<String, String>,
@@ -1247,6 +1338,7 @@ fn shard_command(
     let mut sub = shard.substitution(repo);
     sub.threads = Some(candidate.threads);
     sub.tmpdir = Some(tmpdir.to_path_buf());
+    sub.gatedir = Some(gatedir.to_owned());
     sub.name = Some(
         job.instances
             .first()
@@ -1274,7 +1366,18 @@ fn shard_command(
             env.extend(job.hook_env.clone());
         }
         ShardEnv::Recorded(values) => {
-            *env = over_caller_env(caller_env, values);
+            let mut values = values.clone();
+            // Recorded values were rendered with the folder of the gate being repeated.
+            if let Some(old) = values
+                .get(GATE_DIR_VAR)
+                .cloned()
+                .filter(|old| !old.is_empty())
+            {
+                for value in values.values_mut() {
+                    *value = value.replace(&old, gatedir);
+                }
+            }
+            *env = over_caller_env(caller_env, &values);
         }
     }
     for (key, value) in [
@@ -1288,6 +1391,7 @@ fn shard_command(
         ("AIRSPACE_SEED", shard.seed.to_string()),
         ("AIRSPACE_TMPDIR", tmpdir.display().to_string()),
         ("TMPDIR", tmpdir.display().to_string()),
+        (GATE_DIR_VAR, gatedir.to_owned()),
     ] {
         env.insert(key.into(), value);
     }
@@ -1429,6 +1533,32 @@ fn create_job_tmpdir(
         io::ErrorKind::AlreadyExists,
         format!("no unused temp folder name in {}", root.display()),
     ))
+}
+
+/// The folder every shard of the gate with run folder `run` shares, made on first use.
+fn gate_folder(run: &Path) -> io::Result<String> {
+    let root = std::env::temp_dir();
+    let record = run.join(GATE_DIR_RECORD);
+    match fs::read(&record) {
+        Ok(bytes) => {
+            let dir: String = serde_json::from_slice(&bytes)?;
+            let ours = is_job_tmpdir(Path::new(&dir), &root, airspace_host::user_id());
+            if matches!(ours, Ok(true)) {
+                return Ok(dir);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let made = create_job_tmpdir(&root, random_tmp_name)?;
+    let mut unrecorded = UnrecordedTmpdir(Some(made.clone()));
+    let dir = made
+        .into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::other("the temp folder's path is not UTF-8"))?;
+    atomic_write(&record, &serde_json::to_vec(&dir)?)?;
+    unrecorded.0 = None;
+    Ok(dir)
 }
 
 /// Removes a folder no launch record names yet: cleanup would never find it.
@@ -2038,6 +2168,9 @@ impl Engine {
                 );
                 reason.as_deref().filter(|r| {
                     job.shard.is_some() && cut_short
+                        || job.spec.kind == JobKind::Run
+                            && outcome == Outcome::Error
+                            && exit.is_some_and(|exit| exit.launch_error.is_some())
                         || inputs_lost(r)
                         || r.starts_with(LIMIT_REASON)
                         || r.starts_with(LOST_REASON)
@@ -2097,11 +2230,13 @@ impl Engine {
         }
         if exit.is_some()
             && stop.is_none()
+            && outcome != Outcome::Error
             && !matches!(shard_outcome, ShardOutcome::Interrupted { .. })
         {
             self.learn_job(&job, duration, peak)?;
         }
         self.jobs.insert(id.clone(), job);
+        self.remove_gate_folder(&request_id);
         self.dispatch_finish(id, &request_id, shard_outcome, reason)
     }
 
@@ -2163,6 +2298,10 @@ impl Engine {
             };
             self.shard_event(id, state, Some(duration), Some(code), reason);
             let shard_id = self.jobs[id].shard.as_ref().unwrap().id;
+            if !self.jobs[id].beside.is_empty() {
+                let gate = self.requests.get_mut(request_id).unwrap().gate.as_mut();
+                gate.unwrap().run.mark_overlapped(shard_id);
+            }
             self.on_shard_result(request_id, shard_id, shard_outcome)?;
         } else {
             if outcome == Outcome::Preempted {
@@ -2263,6 +2402,16 @@ impl Engine {
             .exit_code
             .or_else(|| exit.signal.map(|signal| 128_i32.saturating_add(signal)))
             .unwrap_or(70);
+        if let Some(reason) = &exit.launch_error
+            && job.spec.kind == JobKind::Run
+        {
+            return (
+                Outcome::Error,
+                code,
+                ShardOutcome::Failed(code),
+                Some(reason.clone()),
+            );
+        }
         if code == 0 {
             (Outcome::Passed, 0, ShardOutcome::Passed, None)
         } else {

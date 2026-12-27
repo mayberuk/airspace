@@ -545,6 +545,7 @@ fn a_held_command_that_cannot_enter_its_group_says_so_in_its_captured_output() {
             log: job.log(),
             index: index.clone(),
             input: job.dir.path().join("input"),
+            max_bytes: None,
         }),
         extra: Vec::new(),
     };

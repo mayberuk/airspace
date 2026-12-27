@@ -178,6 +178,7 @@ fn run(flags: Flags, passed: Vec<(String, OwnedFd)>) -> Result<(), Failure> {
         session_idle_timeout: dashboard.session_idle_timeout,
         config_path: config_path.clone(),
         zone: TimeZone::system(),
+        hosts: dashboard.hosts.clone(),
     };
     let deps = EngineDeps {
         state_dir,

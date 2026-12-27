@@ -58,7 +58,7 @@ fn list_problems(code_ids: &[String], listed: &str) -> Vec<String> {
     for id in code_ids {
         if !listed_ids.contains(id.as_str()) {
             problems.push(format!(
-                "{id} is missing from rule-ids.txt. Add the rule to dp's catalog and to rule-ids.txt."
+                "{id} is missing from rule-ids.txt. Add it to rule-ids.txt."
             ));
         }
     }
@@ -73,7 +73,7 @@ fn declared_ids_match_rule_source() {
 }
 
 #[test]
-fn declared_ids_match_catalog_contract() {
+fn declared_ids_keep_their_public_names() {
     let listed: Vec<_> = RULE_LIST
         .lines()
         .map(str::trim)
@@ -103,9 +103,7 @@ fn a_new_rule_arm_requires_a_list_entry() {
         let ids = ids_in_rule_source(&source).unwrap();
         assert_eq!(
             list_problems(&ids, RULE_LIST),
-            [
-                "new-rule is missing from rule-ids.txt. Add the rule to dp's catalog and to rule-ids.txt."
-            ],
+            ["new-rule is missing from rule-ids.txt. Add it to rule-ids.txt."],
             "{new_arm}"
         );
     }

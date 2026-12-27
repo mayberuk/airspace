@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read as _;
+use std::ops::Range;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -9,17 +10,21 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use airspace_decl::{LintGate, ResourceDecl, SerialFile, load_repo};
+use airspace_decl::{CallerGo, LintGate, ResourceDecl, SerialFile, load_repo};
 use airspace_gate::{
     CancelReason, GateOptions, GatePlan, GateRun, GateSource, PortLease, Program, Prove,
-    RunContext, ShardId, ShardOutcome, ShardSpec, SplitMix64, plan_prove, plan_repro,
+    RunContext, ShardId, ShardKind, ShardOutcome, ShardSpec, SplitMix64, plan_prove, plan_repro,
 };
-use airspace_model::{JobId, JobKind, JobSpec, RequestId, RequestKind, ThreadRange, fingerprint};
+use airspace_model::{
+    JobId, JobKind, JobSpec, MachineConfig, RequestId, RequestKind, ThreadRange, fingerprint,
+};
 use airspace_proto::{
-    AcceptedState, GateResult, Guard, LintFinding, Message, Outcome, Request, RequestOptions,
-    ResourceInterruption, Response, RunResult, ShardState, write_line,
+    AcceptedState, GateResult, Guard, LintFinding, Message, Outcome, PARENT_JOB_OP, Request,
+    RequestOptions, ResourceInterruption, Response, RunResult, ShardState, write_line,
 };
-use airspace_sched::{ResourceKind, ResourceUse};
+use airspace_sched::{
+    Grant, Holder, ResourceBook, ResourceKey, ResourceKind, ResourceUse, thread_ceiling,
+};
 use airspace_store::ledger::BootTime;
 use airspace_store::{Ledger, LedgerRecord, RequestResult, RunManifest};
 use jiff::Timestamp;
@@ -67,9 +72,10 @@ pub(crate) struct RequestState {
     pub(crate) caller: Caller,
     /// The gate environment that a resumed repro took from its original.
     pub(crate) repro_env: Option<BTreeMap<String, String>>,
-    pub(crate) fingerprint: Option<String>,
-    /// The fingerprints sent by clients that joined although no `caller_env` was recorded.
-    joined_as: BTreeSet<String>,
+    pub(crate) fingerprints: Fingerprints,
+    /// The job that an accepted gate was submitted from inside. Not recorded, so a restart ends
+    /// the walk up through the jobs around a later gate here.
+    parent: Option<JobId>,
     queued_reply: Option<Response>,
     pub(crate) request: Request,
     /// The submitting client's HOME and PATH. Held in memory only, never stored.
@@ -93,6 +99,48 @@ pub(crate) struct RequestState {
     cancel_waiters: Vec<(Sender<Message>, Option<Response>)>,
     pub(crate) expired: bool,
     proposals: ProposalState,
+}
+
+/// What tells a repeated submission from another one that uses its token.
+#[derive(Default)]
+pub(crate) struct Fingerprints {
+    recorded: Option<String>,
+    /// Sent by clients that joined although no `caller_env` was recorded.
+    joined_as: BTreeSet<String>,
+}
+
+impl Fingerprints {
+    pub(crate) fn recorded(&self) -> Option<&str> {
+        self.recorded.as_deref()
+    }
+
+    fn know(&self, sent: &str) -> bool {
+        self.recorded() == Some(sent) || self.joined_as.contains(sent)
+    }
+
+    /// Also accepts a client that now sends a `caller_env` for a submission recorded without one.
+    fn join(&mut self, request: &Request, options: &RequestOptions) -> Result<(), EngineError> {
+        let sent = request.fingerprint_with(options);
+        if self.recorded != sent {
+            if self.recorded != request.submission_fingerprint() {
+                return Err(EngineError::SubmissionConflict);
+            }
+            self.joined_as.extend(sent);
+        }
+        Ok(())
+    }
+}
+
+/// What stays in memory of a request that ended, so that its token starts no second job and `why`
+/// can still name the outcome.
+pub(crate) struct Forgotten {
+    pub(crate) token: Option<String>,
+    fingerprints: Fingerprints,
+    pub(crate) finished: Timestamp,
+    pub(crate) outcome: Outcome,
+    pub(crate) exit_code: i32,
+    /// The profile it last waited under.
+    pub(crate) profile: Option<String>,
 }
 
 /// What the ledger keeps of a submission beside the request itself.
@@ -131,6 +179,10 @@ pub(crate) struct Gate {
     pub(crate) lint_complete: bool,
     pub(crate) max_requeues: u32,
     pub(crate) prove: Option<ProveRun>,
+    /// The stored plan is one that an older version counts as unreadable.
+    pub(crate) closed_to_older: bool,
+    /// The stored `GateRun::proposed_beside`, as overlap itself does not outlive the daemon.
+    pub(crate) ran_beside: BTreeSet<ShardId>,
 }
 
 pub(crate) struct ProveRun {
@@ -155,7 +207,7 @@ impl RequestState {
         }
     }
 
-    fn writes_serial(&self) -> bool {
+    pub(crate) fn writes_serial(&self) -> bool {
         matches!(
             self.request,
             Request::SubmitGate {
@@ -188,6 +240,21 @@ impl RequestState {
             RequestResult::Run(run) => Some(run.outcome),
             RequestResult::Gate(gate) => Some(gate.outcome),
         }
+    }
+
+    /// `None` while the request has not ended.
+    pub(crate) fn forget(self, profile: Option<String>) -> Option<Forgotten> {
+        Some(Forgotten {
+            outcome: self.outcome()?,
+            exit_code: match self.result.as_ref()? {
+                RequestResult::Run(run) => run.exit_code,
+                RequestResult::Gate(gate) => gate.exit_code,
+            },
+            token: self.request.submission_token().map(str::to_owned),
+            finished: self.finished?,
+            fingerprints: self.fingerprints,
+            profile,
+        })
     }
 
     pub(crate) fn accepted(&self, ready: bool) -> AcceptedState {
@@ -266,14 +333,30 @@ impl Engine {
             .submissions
             .get(token)
             .ok_or_else(|| EngineError::UnknownId(RequestId(token.to_owned())))?;
-        let state = &self.requests[id];
-        if let Some(fingerprint) = fingerprint
-            && state.fingerprint.as_deref() != Some(fingerprint)
-            && !state.joined_as.contains(fingerprint)
-        {
+        let fingerprints = match (self.requests.get(id), self.forgotten.get(id)) {
+            (Some(state), _) => &state.fingerprints,
+            (None, Some(forgotten)) => &forgotten.fingerprints,
+            (None, None) => return Err(EngineError::UnknownId(id.clone())),
+        };
+        if fingerprint.is_some_and(|fingerprint| !fingerprints.know(fingerprint)) {
             return Err(EngineError::SubmissionConflict);
         }
         Ok(id.clone())
+    }
+
+    /// For an id that came from a client.
+    fn request(&self, id: &RequestId) -> Result<&RequestState, EngineError> {
+        self.requests
+            .get(id)
+            .ok_or_else(|| EngineError::UnknownId(id.clone()))
+    }
+
+    /// The ledger is asked, too: a record that names an id would be replayed as one of the request
+    /// that took the id again.
+    fn is_taken(&self, id: &RequestId) -> bool {
+        self.requests.contains_key(id)
+            || self.forgotten.contains_key(id)
+            || self.ledger.names_request(id)
     }
 
     pub fn existing_submission(
@@ -284,7 +367,8 @@ impl Engine {
     }
 
     /// Also finds a submission recorded without a `caller_env`, as a daemon that did not know the
-    /// option records it, for a client that now sends one.
+    /// option records it, for a client that now sends one. A token is found for 30 days after its
+    /// request ended.
     pub fn existing_submission_with(
         &mut self,
         request: &Request,
@@ -296,19 +380,17 @@ impl Engine {
         else {
             return Ok(None);
         };
-        let state = self.requests.get_mut(id).unwrap();
-        let sent = request.fingerprint_with(options);
-        if state.fingerprint != sent {
-            if state.fingerprint != request.submission_fingerprint() {
-                return Err(EngineError::SubmissionConflict);
-            }
-            state.joined_as.extend(sent);
-        }
+        let fingerprints = match (self.requests.get_mut(id), self.forgotten.get_mut(id)) {
+            (Some(state), _) => &mut state.fingerprints,
+            (None, Some(forgotten)) => &mut forgotten.fingerprints,
+            (None, None) => return Err(EngineError::UnknownId(id.clone())),
+        };
+        fingerprints.join(request, options)?;
         Ok(Some(id.clone()))
     }
 
     pub fn queued_retry(&self, id: &RequestId) -> Option<Receiver<Message>> {
-        let state = &self.requests[id];
+        let state = self.requests.get(id)?;
         if state.started.is_some() || state.result.is_some() {
             return None;
         }
@@ -342,7 +424,14 @@ impl Engine {
         self.refresh_time();
         request.validate().map_err(bad)?;
         let rejoin_ms = rejoin_ms(options)?;
-        let Request::SubmitRun { id, argv, cwd, .. } = &request else {
+        let Request::SubmitRun {
+            id,
+            argv,
+            cwd,
+            threads,
+            ..
+        } = &request
+        else {
             return Err(bad("expected submit_run"));
         };
         if let Some(id) = self.existing_submission_with(&request, options)? {
@@ -386,10 +475,11 @@ impl Engine {
                 }
                 return Ok(id.clone());
             }
-            if self.used_ids.contains(id) {
+            if self.is_taken(id) {
                 return Err(bad("request id already used"));
             }
         }
+        Self::check_run_threads(&self.deps.config, self.facts.threads, threads.min)?;
         let id = explicit.unwrap_or_else(|| self.request_id(RequestKind::Run));
         let inputs = self.keep_inputs(&request, options, None, &options.caller_env)?;
         let submission = Submission {
@@ -578,7 +668,7 @@ impl Engine {
                 return Err(bad("invalid gate request id"));
             }
             let id = RequestId(id.clone());
-            if self.used_ids.contains(&id) {
+            if self.is_taken(&id) {
                 return Err(bad("request id already used"));
             }
             id
@@ -586,7 +676,6 @@ impl Engine {
             self.request_id(RequestKind::Gate)
         };
         let seed = SplitMix64::new(fingerprint(id.as_str(), &[])).next_u64();
-        let gate = self.build_gate(&id, &request, seed, self.time.wall, lint)?;
         let original = match &request {
             Request::SubmitRepro { id, .. } => self
                 .root_request(&RequestId(id.clone()))
@@ -595,7 +684,18 @@ impl Engine {
             _ => None,
         };
         let caller_env = original.unwrap_or(&options.caller_env).clone();
-        let inputs = self.keep_inputs(&request, options, Some(&gate), &caller_env)?;
+        let gate = self.build_gate(&id, &request, seed, self.time.wall, lint, &caller_env)?;
+        let parent = options.parent_job.as_ref().map(|job| JobId(job.clone()));
+        let parent = parent.filter(|job| self.unfinished_job(job).is_some());
+        if let Some(parent) = &parent {
+            self.refuse_nested(parent, &gate)?;
+        }
+        // Launch inputs refuse unknown fields, so an installed daemon could not read this one.
+        let kept = RequestOptions {
+            parent_job: None,
+            ..options.clone()
+        };
+        let inputs = self.keep_inputs(&request, &kept, Some(&gate), &caller_env)?;
         let submission = Submission {
             fingerprint: request.fingerprint_with(options),
             rejoin_ms,
@@ -611,9 +711,132 @@ impl Engine {
             .inspect_err(|_| self.discard_inputs(inputs.as_deref()))?;
         if let Some(state) = self.requests.get_mut(&id) {
             state.caller_env = caller_env;
+            state.parent = parent;
         }
         let dispatched = self.dispatch_shards(&id);
         self.or_abandon(id, dispatched)
+    }
+
+    pub fn check_run_threads(
+        config: &MachineConfig,
+        host_threads: u32,
+        minimum: u32,
+    ) -> Result<(), EngineError> {
+        let most = most_threads(config, host_threads);
+        if minimum > most {
+            return Err(bad(format!(
+                "{minimum} threads can never be free here: this machine gives a job at most {most}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn unfinished_job(&self, id: &JobId) -> Option<&Job> {
+        self.jobs.get(id).filter(|job| job.finished.is_none())
+    }
+
+    /// Refuses a gate with a shard that cannot start while `parent` and the jobs around it run,
+    /// as each of them waits for this gate and so keeps what it holds. Memory is left out, as an
+    /// estimate can change while they run.
+    fn refuse_nested(&self, parent: &JobId, gate: &Gate) -> Result<(), EngineError> {
+        let around: Vec<&Job> = std::iter::successors(self.unfinished_job(parent), |job| {
+            let parent = self.requests.get(&job.spec.request)?.parent.as_ref()?;
+            self.unfinished_job(parent)
+        })
+        .collect();
+        let held: u32 = around.iter().filter_map(|job| job.granted_threads).sum();
+        let most = most_threads(&self.deps.config, self.facts.threads);
+        let free_port = |_: u16| true;
+        let mut book = ResourceBook::new(self.deps.config.ports.range.clone());
+        let mut port_holders = Vec::new();
+        for job in &around {
+            let holder = Holder {
+                job: job.spec.id.clone(),
+                request: job.spec.request.clone(),
+            };
+            for lease in self.scheduler.resources().leases_of(&job.spec.id) {
+                let key = ResourceKey {
+                    repo: job.spec.repo.clone(),
+                    name: lease.resource,
+                };
+                // The scheduler granted these together, so they fit into an empty book again.
+                let _ = match lease.grant {
+                    Grant::Capacity => {
+                        let any = ResourceKind::Capacity(u32::MAX);
+                        book.lease(&holder, &key, any, &free_port)
+                    }
+                    Grant::Pool => {
+                        book.lease(&holder, &key, ResourceKind::Pool(u32::MAX), &free_port)
+                    }
+                    Grant::Ports { base, count } => {
+                        let lease = book.lease_exact(&holder, &key, count, base, &free_port);
+                        if lease.is_ok() {
+                            port_holders.push((port_block(base, count), &job.spec.id));
+                        }
+                        lease
+                    }
+                };
+            }
+        }
+        let name = &gate.plan.gate;
+        let shard_holder = Holder {
+            job: JobId(String::new()),
+            request: RequestId(String::new()),
+        };
+        for shard in gate.plan.steps.iter().flat_map(|step| &step.shards) {
+            let step = &shard.step;
+            let need = shard.threads.min;
+            if need > most.saturating_sub(held) {
+                return Err(bad(format!(
+                    "gate {name} can never start inside job {parent}: step {step} needs {need} \
+                     threads and the jobs around it hold {held} of {most}. Run it outside that \
+                     job, or start that job with fewer threads."
+                )));
+            }
+            let mut trial = book.clone();
+            for wanted in resource_uses(&gate.resources, shard) {
+                let key = ResourceKey {
+                    repo: Some(gate.repo.clone()),
+                    name: wanted.name,
+                };
+                let leased = match (wanted.kind, wanted.exact_base) {
+                    (ResourceKind::Ports(count), Some(base)) => {
+                        trial.lease_exact(&shard_holder, &key, count, base, &free_port)
+                    }
+                    (kind, _) => trial.lease(&shard_holder, &key, kind, &free_port),
+                };
+                let Err(refusal) = leased else {
+                    continue;
+                };
+                if refusal.never_fits {
+                    continue;
+                }
+                let holder = match wanted.kind {
+                    ResourceKind::Ports(count) => {
+                        let exact = wanted.exact_base.map(|base| port_block(base, count));
+                        port_holders.iter().find_map(|(block, job)| {
+                            exact
+                                .as_ref()
+                                .is_none_or(|exact| {
+                                    block.start < exact.end && exact.start < block.end
+                                })
+                                .then_some(*job)
+                        })
+                    }
+                    _ => book.holders(&key).first().map(|holder| &holder.job),
+                };
+                // Without a holder around it, the refusal is not the nesting's doing.
+                if let Some(holder) = holder {
+                    let resource = key.name;
+                    return Err(bad(format!(
+                        "gate {name} can never start inside job {parent}: step {step} needs \
+                         {resource}, which job {holder} holds until it ends. Run it outside that \
+                         job."
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn refresh_time(&mut self) {
@@ -623,7 +846,7 @@ impl Engine {
     fn request_id(&self, kind: RequestKind) -> RequestId {
         loop {
             let id = self.deps.ids.request_id(kind);
-            if safe_component(id.as_str()) && !self.used_ids.contains(&id) {
+            if safe_component(id.as_str()) && !self.is_taken(&id) {
                 return id;
             }
         }
@@ -632,7 +855,10 @@ impl Engine {
     fn job_id(&self, kind: JobKind) -> JobId {
         loop {
             let id = self.deps.ids.job_id(kind);
-            if safe_component(id.as_str()) && !self.used_jobs.contains(&id) {
+            if safe_component(id.as_str())
+                && !self.jobs.contains_key(&id)
+                && !self.ledger.names_job(&id)
+            {
                 return id;
             }
         }
@@ -690,13 +916,15 @@ impl Engine {
         if let Some(token) = request.submission_token() {
             self.submissions.insert(token.to_owned(), id.clone());
         }
-        self.used_ids.insert(id.clone());
         self.requests.insert(
             id,
             RequestState {
-                fingerprint,
-                joined_as: BTreeSet::new(),
+                fingerprints: Fingerprints {
+                    recorded: fingerprint,
+                    joined_as: BTreeSet::new(),
+                },
                 caller_env: BTreeMap::new(),
+                parent: None,
                 queued_reply: None,
                 inputs: Inputs::Submitted,
                 caller: Caller::Known,
@@ -770,6 +998,7 @@ impl Engine {
         seed: u64,
         submitted: Timestamp,
         lint: Option<GateLint>,
+        caller_env: &BTreeMap<String, String>,
     ) -> Result<Gate, EngineError> {
         let GateLocation {
             repo,
@@ -785,7 +1014,10 @@ impl Engine {
             repo_root: &repo,
             decl: declaration.as_ref(),
             fallback_argv: fallback,
-            go: self.deps.go.as_ref(),
+            go: &CallerGo {
+                go: self.deps.go.as_ref(),
+                env: caller_env,
+            },
         };
         let (plan, prove) =
             self.plan_gate(request, seed, &source, &serial, original_manifest.as_ref())?;
@@ -831,6 +1063,8 @@ impl Engine {
             lint_complete: !self.replaying,
             max_requeues,
             prove,
+            closed_to_older: false,
+            ran_beside: BTreeSet::new(),
         })
     }
 
@@ -1085,7 +1319,7 @@ impl Engine {
     }
 
     /// When the last job ended that the shard had to wait for: one of a step it needs, its own
-    /// earlier attempt, or any job when one of the two has to run alone.
+    /// earlier attempt, the failure it looks into, or any job when one of the two has to run alone.
     fn ready_since(&self, id: &RequestId, shard: &ShardSpec) -> Time {
         let gate = self.requests[id].gate.as_ref().unwrap();
         let step = gate.plan.steps.iter().find(|step| step.id == shard.step);
@@ -1094,6 +1328,9 @@ impl Engine {
             shard.exclusive()
                 || other.exclusive()
                 || other.id == shard.id
+                || shard.kind == ShardKind::Split
+                    && other.step == shard.step
+                    && other.shard == shard.shard
                 || needs.contains(&other.step)
         };
         self.jobs
@@ -1118,6 +1355,9 @@ impl Engine {
         shard: ShardSpec,
         since: Time,
     ) -> Result<(), EngineError> {
+        self.close_plan_to_older(id)?;
+        self.keep_proposals(id)?;
+        let guard_work = shard.kind.is_guard_work();
         let (spec, uses) = self.shard_job(id, &shard);
         let retry_prior = self.raised_prior(id, shard.id);
         self.requests
@@ -1132,8 +1372,51 @@ impl Engine {
         let mut job = Job::new(spec, Some(shard), uses, since.wall, since.ms);
         job.retry_prior = retry_prior;
         self.enqueue(job)?;
-        self.shard_event(&job_id, ShardState::Queued, None, None, None);
+        let state = if guard_work {
+            ShardState::Guard
+        } else {
+            ShardState::Queued
+        };
+        self.shard_event(&job_id, state, None, None, None);
         Ok(())
+    }
+
+    /// An older version queues other jobs than these once the guard has acted, and does not start
+    /// when a recorded job is not the one it expects. It does start without a finished gate's plan.
+    fn close_plan_to_older(&mut self, id: &RequestId) -> Result<(), EngineError> {
+        let gate = self.requests.get_mut(id).unwrap().gate.as_mut().unwrap();
+        if gate.closed_to_older || !gate.run.guard_acted() {
+            return Ok(());
+        }
+        gate.closed_to_older = true;
+        let gate = self.requests[id].gate.as_ref().unwrap();
+        let saved = self.save_gate_plan(id, gate);
+        if saved.is_err() {
+            let gate = self.requests.get_mut(id).unwrap().gate.as_mut().unwrap();
+            gate.closed_to_older = false;
+        }
+        saved
+    }
+
+    /// A proposal can excuse a step, so it has to be stored before any job that needs the step is
+    /// recorded: a later daemon that does not expect that job does not start.
+    fn keep_proposals(&mut self, id: &RequestId) -> Result<(), EngineError> {
+        let gate = self.requests.get_mut(id).unwrap().gate.as_mut().unwrap();
+        let proposed = gate.run.proposed_beside();
+        let new: Vec<ShardId> = proposed
+            .filter(|shard| !gate.ran_beside.contains(shard))
+            .collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        gate.ran_beside.extend(&new);
+        let gate = self.requests[id].gate.as_ref().unwrap();
+        let saved = self.save_gate_plan(id, gate);
+        if saved.is_err() {
+            let gate = self.requests.get_mut(id).unwrap().gate.as_mut().unwrap();
+            gate.ran_beside.retain(|shard| !new.contains(shard));
+        }
+        saved
     }
 
     /// The raised memory prior that the last attempt of a shard hands to the next one.
@@ -1144,27 +1427,7 @@ impl Engine {
 
     pub(crate) fn shard_resources(&self, id: &RequestId, shard: &ShardSpec) -> Vec<ResourceUse> {
         let gate = self.requests[id].gate.as_ref().unwrap();
-        shard
-            .uses
-            .iter()
-            .filter_map(|name| {
-                let resource = gate.resources.get(name)?;
-                let kind = match resource {
-                    ResourceDecl::Capacity { limit } => ResourceKind::Capacity(*limit),
-                    ResourceDecl::Hooked { pool, .. } => ResourceKind::Pool(*pool),
-                    ResourceDecl::Ports { count } => ResourceKind::Ports(*count),
-                };
-                let exact_base = match &shard.ports {
-                    PortLease::Any => None,
-                    PortLease::Exact(map) => map.get(name).copied(),
-                };
-                Some(ResourceUse {
-                    name: name.clone(),
-                    kind,
-                    exact_base,
-                })
-            })
-            .collect()
+        resource_uses(&gate.resources, shard)
     }
 
     /// The environment that the jobs of a request are queued with. A setup hook sees only this, not
@@ -1238,7 +1501,6 @@ impl Engine {
         })?;
         self.scheduler
             .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
-        self.used_jobs.insert(job.spec.id.clone());
         self.jobs.insert(job.spec.id.clone(), job);
         Ok(())
     }
@@ -1296,6 +1558,11 @@ impl Engine {
             state: request.accepted(ready),
             run: self.is_run(&id),
         };
+        let parent = request
+            .parent
+            .as_ref()
+            .filter(|job| self.unfinished_job(job).is_some())
+            .map(ToString::to_string);
         let finished = request.result.is_some();
         let (to_files, files) = mpsc::channel();
         let output = match stdio {
@@ -1329,6 +1596,12 @@ impl Engine {
         }
         let (send, events) = mpsc::channel();
         let _ = send.send(Message::Response(accepted));
+        if let Some(parent) = parent {
+            let _ = send.send(Message::Response(Response::Applied {
+                op: PARENT_JOB_OP.into(),
+                detail: parent,
+            }));
+        }
         let client = self.add_client(&id, Some(send), output, output_files)?;
         if finished {
             self.deliver_result(&id)?;
@@ -1508,8 +1781,7 @@ impl Engine {
             _ => return Err(bad("expected a cancellation")),
         };
         let (send, receive) = mpsc::channel();
-        let state = &self.requests[&id];
-        if let Some(result) = &state.result {
+        if let Some(result) = &self.request(&id)?.result {
             let _ = send
                 .send(reply.map_or_else(|| self.terminal_reply(&id, result), Message::Response));
         } else {
@@ -1749,6 +2021,7 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let gate = self.requests.get_mut(id).unwrap().gate.as_mut().unwrap();
         let followups = gate.run.on_shard_finished(shard, outcome);
+        self.keep_proposals(id)?;
         if let Some(outcome) = followups.finished {
             self.advance_gate(id, outcome)?;
         } else if !self.replaying {
@@ -1847,6 +2120,7 @@ impl Engine {
             result: result.clone(),
         })?;
         self.mark_finished(id, result);
+        self.remove_gate_folder(id);
         self.deliver_result(id)
     }
 
@@ -1945,11 +2219,51 @@ impl Engine {
     }
 }
 
+fn resource_uses(
+    resources: &BTreeMap<String, ResourceDecl>,
+    shard: &ShardSpec,
+) -> Vec<ResourceUse> {
+    shard
+        .uses
+        .iter()
+        .filter_map(|name| {
+            let kind = match resources.get(name)? {
+                ResourceDecl::Capacity { limit } => ResourceKind::Capacity(*limit),
+                ResourceDecl::Hooked { pool, .. } => ResourceKind::Pool(*pool),
+                ResourceDecl::Ports { count } => ResourceKind::Ports(*count),
+            };
+            let exact_base = match &shard.ports {
+                PortLease::Any => None,
+                PortLease::Exact(map) => map.get(name).copied(),
+            };
+            Some(ResourceUse {
+                name: name.clone(),
+                kind,
+                exact_base,
+            })
+        })
+        .collect()
+}
+
 fn rejoin_ms(options: &RequestOptions) -> Result<Option<u64>, EngineError> {
     if options.rejoin_ms.is_some_and(|ms| ms > MAX_REJOIN_MS) {
         return Err(bad(format!("rejoin_ms is at most {MAX_REJOIN_MS}")));
     }
     Ok(options.rejoin_ms)
+}
+
+fn most_threads(config: &MachineConfig, host_threads: u32) -> u32 {
+    config
+        .profiles
+        .values()
+        .map(|profile| thread_ceiling(profile, host_threads, config.cpu.headroom_threads))
+        .max()
+        .unwrap_or_default()
+}
+
+fn port_block(base: u16, count: u16) -> Range<u32> {
+    let start = u32::from(base);
+    start..start + u32::from(count)
 }
 
 pub(crate) fn bad(detail: impl Into<String>) -> EngineError {
@@ -2045,3 +2359,220 @@ fn read_lint_input(path: &Path) -> std::io::Result<String> {
 #[cfg(test)]
 #[path = "../tests/sim_support.rs"]
 pub(crate) mod sim_support;
+
+#[cfg(test)]
+mod tests {
+    use super::sim_support::{Sim, control};
+    use super::*;
+
+    const CPU: &str = "[cpu]\nwindow = '1ms'\nstart_charge = '0s'\nheadroom_threads = 0\n";
+
+    fn inside(job: &str) -> RequestOptions {
+        RequestOptions {
+            parent_job: Some(job.into()),
+            ..RequestOptions::default()
+        }
+    }
+
+    fn running(engine: &Engine, request: &RequestId) -> airspace_proto::RunningEntry {
+        engine
+            .status()
+            .running
+            .into_iter()
+            .find(|entry| entry.id == request.as_str())
+            .expect("request has a running job")
+    }
+
+    #[test]
+    fn an_exact_port_repro_names_the_ancestor_with_the_recorded_block() {
+        let sim = Sim::new(&format!("{CPU}[ports]\nrange = '21000-21003'\n"), None);
+        sim.declaration(
+            "version = 1\n[resources.web]\nports = 2\n[steps.web]\nrun = 'true'\n\
+             uses = ['web']\n[gates]\ndefault = ['web']\n",
+        );
+        let mut engine = sim.open();
+        let outer = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+        sim.tick(&mut engine, 2);
+        let outer_job = running(&engine, &outer).job;
+        let inner = engine
+            .submit_gate_with(sim.gate(Guard::Off), &inside(&outer_job))
+            .unwrap();
+        sim.tick(&mut engine, 2);
+        let inner_job = running(&engine, &inner).job;
+
+        for (original, holder) in [(outer, outer_job.as_str()), (inner, inner_job.as_str())] {
+            let repro = Request::SubmitRepro {
+                submission_token: None,
+                id: original.to_string(),
+                step: Some("web".into()),
+                shard: 1,
+                label: None,
+            };
+            let error = engine
+                .submit_repro_with(repro, &inside(&inner_job))
+                .unwrap_err();
+            assert_eq!(error.code(), "bad_request");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "gate default can never start inside job {inner_job}: step web needs web, \
+                     which job {holder} holds until it ends. Run it outside that job."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_nested_shard_can_fit_at_its_minimum_under_another_profile() {
+        let sim = Sim::new(
+            &format!("{CPU}[profiles.desk]\nmax_threads = 6\n[profiles.night]\nmax_threads = 8\n"),
+            None,
+        );
+        sim.declaration(
+            "version = 1\n[steps.flexible]\nrun = 'true'\nthreads = '3..4'\n\
+             [gates]\ndefault = ['flexible']\n",
+        );
+        let mut engine = sim.open();
+        let (parent, _) = sim.submit_run(&mut engine, 5, 5);
+        sim.tick(&mut engine, 2);
+        let parent = running(&engine, &parent);
+        assert_eq!(parent.threads, 5);
+        engine
+            .submit_gate_with(sim.gate(Guard::Off), &inside(&parent.job))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_flexible_parent_can_hold_every_thread() {
+        let sim = Sim::new(CPU, None);
+        let mut engine = sim.open();
+        let (parent, _) = sim.submit_run(&mut engine, 1, 8);
+        sim.tick(&mut engine, 2);
+        let parent = running(&engine, &parent);
+        assert_eq!(parent.threads, 8);
+        sim.declaration("version = 1\n[steps.one]\nrun = 'true'\n[gates]\ndefault = ['one']\n");
+        let error = engine
+            .submit_gate_with(sim.gate(Guard::Off), &inside(&parent.job))
+            .unwrap_err();
+        assert_eq!(error.code(), "bad_request");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "gate default can never start inside job {}: step one needs 1 threads and the jobs \
+                 around it hold 8 of 8. Run it outside that job, or start that job with fewer threads.",
+                parent.job
+            )
+        );
+    }
+
+    #[test]
+    fn a_later_step_that_needs_an_occupied_pool_is_refused_before_writing_the_manifest() {
+        let sim = Sim::new(CPU, None);
+        sim.declaration(
+            "version = 1\n[resources.db]\nsetup = 'true'\npool = 1\n\
+             [steps.first]\nrun = 'true'\n[steps.db]\nrun = 'true'\nuses = ['db']\n\
+             needs = ['first']\n[gates]\ndefault = ['db']\nhold = ['db']\n",
+        );
+        let mut engine = sim.open();
+        let mut hold = sim.gate(Guard::Off);
+        let Request::SubmitGate { gate, .. } = &mut hold else {
+            unreachable!()
+        };
+        *gate = "hold".into();
+        let holder = engine.submit_gate(hold).unwrap();
+        sim.tick(&mut engine, 2);
+        sim.finish(sim.spawner.running()[0], 0);
+        sim.tick(&mut engine, 2);
+        sim.finish(sim.spawner.running()[0], 0);
+        sim.tick(&mut engine, 2);
+        let holder = running(&engine, &holder).job;
+
+        let mut nested = sim.gate(Guard::Off);
+        let Request::SubmitGate { id, .. } = &mut nested else {
+            unreachable!()
+        };
+        let nested_id = RequestId("g-refused".into());
+        *id = Some(nested_id.to_string());
+        let error = engine
+            .submit_gate_with(nested, &inside(&holder))
+            .unwrap_err();
+        assert_eq!(error.code(), "bad_request");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "gate default can never start inside job {holder}: step db needs db, which job \
+                 {holder} holds until it ends. Run it outside that job."
+            )
+        );
+        assert!(RunManifest::read(&sim.state, &nested_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_run_waits_for_the_profile_that_can_grant_its_minimum() {
+        let sim = Sim::new(
+            &format!(
+                "{CPU}[profiles.desk]\nmax_threads = 4\n\
+                 [profiles.night]\nmax_threads = 8\nkeep_cpus = '6-7'\n\
+                 [profiles.gaming]\nmax_threads = 2\n"
+            ),
+            None,
+        );
+        let mut engine = sim.open();
+        let error = engine
+            .submit_run(sim.run(7, 7, false, true), sim.stdio())
+            .unwrap_err();
+        assert_eq!(error.code(), "bad_request");
+        assert_eq!(
+            error.to_string(),
+            "7 threads can never be free here: this machine gives a job at most 6"
+        );
+        let (id, _) = sim.submit_run(&mut engine, 6, 8);
+        sim.tick(&mut engine, 2);
+        assert_eq!(sim.spawner.spawns().len(), 0);
+        assert_eq!(engine.status().queued[0].id, id.as_str());
+
+        control(
+            &mut engine,
+            Request::ProfileUse {
+                name: "night".into(),
+                for_ms: None,
+                until: None,
+            },
+        );
+        sim.tick(&mut engine, 2);
+        assert_eq!(running(&engine, &id).threads, 6);
+    }
+
+    #[test]
+    fn attaching_a_gate_does_not_confirm_an_inactive_parent() {
+        let sim = Sim::new(CPU, None);
+        let mut engine = sim.open();
+        let (parent, _) = sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, 2);
+        let parent = running(&engine, &parent).job;
+        sim.finish(sim.spawner.running()[0], 0);
+        sim.tick(&mut engine, 2);
+        sim.declaration("version = 1\n[steps.one]\nrun = 'true'\n[gates]\ndefault = ['one']\n");
+
+        for job in ["j-unknown", &parent] {
+            let options = inside(job);
+            let id = engine
+                .submit_gate_with(sim.gate(Guard::Off), &options)
+                .unwrap();
+            let messages: Vec<_> = engine
+                .attach_with(id, &options, None)
+                .unwrap()
+                .events
+                .try_iter()
+                .collect();
+            assert!(matches!(
+                messages.first(),
+                Some(Message::Response(Response::Accepted { .. }))
+            ));
+            assert!(!messages.iter().any(|message| matches!(
+                message,
+                Message::Response(Response::Applied { op, .. }) if op == PARENT_JOB_OP
+            )));
+        }
+    }
+}

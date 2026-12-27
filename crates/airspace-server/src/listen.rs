@@ -82,6 +82,7 @@ pub fn start(config: ServerConfig, engine: Engine) -> Result<Running, ServeError
         state_dir: Some(config.state_dir.to_string_lossy().into_owned()),
         options: SUPPORTED_OPTIONS.iter().map(|&name| name.into()).collect(),
         status_pages: true,
+        why_pages: true,
         maintenance: true,
     });
     thread::Builder::new()

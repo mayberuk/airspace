@@ -430,7 +430,13 @@ fn rotated_and_archived_ledgers_omit_nested_environments() {
     };
     let (mut ledger, _) = airspace_store::Ledger::open(&sim.state).unwrap();
     ledger.append(&row).unwrap();
-    assert!(ledger.rotate_if_over(0, &[row]).unwrap().is_some());
+    ledger.append(&row).unwrap();
+    let mut seen = 0;
+    let archive = ledger.compact(|record| {
+        seen += 1;
+        (seen == 1).then(|| std::borrow::Cow::Owned(record.clone()))
+    });
+    assert!(archive.unwrap().is_some());
     check_files(&sim.state);
 }
 
@@ -963,6 +969,10 @@ fn caller(home: &str, path: &str) -> RequestOptions {
     }
 }
 
+/// A name the machine's `client.pass_env` would add beside HOME and PATH.
+const PASSED: &str = "GOPRIVATE";
+const PASSED_VALUE: &str = "git.example.test/private-882";
+
 fn gate_with_env(sim: &Sim, pairs: &[(&str, &str)]) -> Request {
     let mut request = sim.gate(Guard::Off);
     let Request::SubmitGate { env, .. } = &mut request else {
@@ -986,7 +996,13 @@ fn assert_not_stored(dir: &Path) {
             assert_not_stored(&path);
         } else {
             let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
-            for needle in [CALLER_HOME, CALLER_PATH, OTHER_HOME, OTHER_PATH] {
+            for needle in [
+                CALLER_HOME,
+                CALLER_PATH,
+                OTHER_HOME,
+                OTHER_PATH,
+                PASSED_VALUE,
+            ] {
                 assert!(!text.contains(needle), "{needle} in {}", path.display());
             }
         }
@@ -1021,11 +1037,12 @@ fn gate_steps_get_the_callers_home_and_path_beneath_the_request_env_and_the_step
             "version = 1\n[steps.unit]\nrun = 'true'\n{step}[gates]\ndefault = ['unit']\n"
         ));
         let mut engine = sim.open();
+        let mut options = caller(CALLER_HOME, CALLER_PATH);
+        options
+            .caller_env
+            .insert(PASSED.into(), PASSED_VALUE.into());
         engine
-            .submit_gate_with(
-                gate_with_env(&sim, request),
-                &caller(CALLER_HOME, CALLER_PATH),
-            )
+            .submit_gate_with(gate_with_env(&sim, request), &options)
             .unwrap();
         sim.tick(&mut engine, 1);
         let spawned = sim.spawner.spawns().pop().unwrap();
@@ -1034,6 +1051,7 @@ fn gate_steps_get_the_callers_home_and_path_beneath_the_request_env_and_the_step
             (Some(home), Some(path)),
             "{step:?} {request:?}"
         );
+        assert_eq!(spawned.env[PASSED], PASSED_VALUE);
         assert_not_stored(&sim.state);
     }
 
@@ -1216,6 +1234,61 @@ fn a_serial_prove_gets_the_callers_home_and_path() {
         (Some(CALLER_HOME), Some(CALLER_PATH))
     );
     assert_not_stored(&sim.state);
+}
+
+#[test]
+fn a_forgotten_gate_keeps_the_callers_accepted_fingerprint() {
+    let sent = caller(CALLER_HOME, CALLER_PATH);
+    for (case, recorded) in [
+        ("joined before forgetting", RequestOptions::default()),
+        (
+            "only the recorded caller PATH changes",
+            caller(CALLER_HOME, CALLER_PATH),
+        ),
+    ] {
+        let sim = Sim::new("", None);
+        sim.declaration(ONE_STEP);
+        let mut request = sim.gate(Guard::Off);
+        if let Request::SubmitGate {
+            submission_token, ..
+        } = &mut request
+        {
+            *submission_token = Some("one-gate".into());
+        }
+        let mut engine = sim.open();
+        let id = engine.submit_gate_with(request.clone(), &recorded).unwrap();
+        let fingerprint = request.fingerprint_with(&sent).unwrap();
+        assert_eq!(
+            engine.submit_gate_with(request.clone(), &sent).unwrap(),
+            id,
+            "{case}"
+        );
+        let lookup = |engine: &Engine| engine.submission_id("one-gate", Some(&fingerprint));
+        assert_eq!(lookup(&engine).unwrap(), id, "{case}");
+        sim.tick(&mut engine, 1);
+        sim.finish(sim.spawner.spawns()[0].pid, 0);
+        sim.tick(&mut engine, 1);
+        sim.tick(&mut engine, 8 * 24 * 60 * 60 * 1000);
+        assert!(engine.remembered().contains(&("forgotten", 1)), "{case}");
+        assert_eq!(lookup(&engine).unwrap(), id, "{case}");
+        assert_eq!(
+            engine.submit_gate_with(request.clone(), &sent).unwrap(),
+            id,
+            "{case}"
+        );
+        if !recorded.caller_env.is_empty() {
+            let changed = caller(CALLER_HOME, OTHER_PATH);
+            let other = request.fingerprint_with(&changed).unwrap();
+            for refused in [
+                engine.submission_id("one-gate", Some(&other)),
+                engine.submit_gate_with(request, &changed),
+            ] {
+                assert_eq!(refused.unwrap_err().code(), "submission_conflict", "{case}");
+            }
+        }
+        sim.tick(&mut engine, 1);
+        assert_eq!(sim.spawner.spawns().len(), 1, "{case}");
+    }
 }
 
 #[test]

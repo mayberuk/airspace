@@ -4,6 +4,9 @@ The machine config is `${AIRSPACE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/airs
 Every key is optional. A missing file means every default below. `aspc config set KEY VALUE` edits one
 key and keeps the file's comments.
 
+A key the running version does not know makes it refuse the file. Before rolling back to an older
+version, remove every key that version does not have, and a table that is then empty. airspace adds no key to the file by itself.
+
 A size is a byte count (`1048576`), or a number with a unit: `K`, `M`, `G`, `T`, `KiB`, `MiB`, `GiB`
 or `TiB`, all powers of 1024. A decimal fraction such as `1.5GiB` needs a unit. `KB`, `MB`, `GB` and
 `TB` are refused.
@@ -54,7 +57,7 @@ cap_margin = "25%"
 cap_margin_min = "512MiB"
 retry_factor = 1.25
 cap_retries = 1
-unstated_ceiling = "36GiB"
+unstated_ceiling = "38945742028"
 
 [pressure]
 window = "2s"
@@ -63,6 +66,7 @@ urgent_full = "2%"
 stop_some = "10%"
 stop_windows = 2
 resume_some = "2%"
+resume_full = "1%"
 resume_windows = 2
 
 [queue]
@@ -90,6 +94,7 @@ lan = ""
 token_file = "$AIRSPACE_STATE_DIR/dashboard.token"
 session_absolute_timeout = "12h"
 session_idle_timeout = "1h"
+hosts = []
 
 [ports]
 range = "20000-29999"
@@ -104,8 +109,8 @@ shard_target = "60s"
 max_shards = 64
 unknown_unit_duration = "5s"
 default_timeout = "1800s"
-guard = "write"
-guard_max_units = 16
+guard = "report"
+guard_max_units = 32
 prove_runs = 3
 
 [stop]
@@ -118,14 +123,19 @@ rotate_bytes = "64MiB"
 [enforcement]
 mode = "auto"
 recheck = "30s"
-
-[[enforcement.conflicts]]
-name = "dp-referee"
-socket = "$XDG_RUNTIME_DIR/dp-referee/dp-referee.sock"
+conflicts = []
 
 [route]
 enabled = true
 heavy = []
+extra = []
+skip = []
+
+[client]
+pass_env = []
+
+[logs]
+max_bytes = "1GiB"
 ```
 
 ## Keys
@@ -133,19 +143,19 @@ heavy = []
 Each line gives the meaning of one key. Defaults are in the table above, not repeated here.
 
 ### `[cpu]`
-- `headroom_threads`: threads left unused for the desktop; `auto` is `max(1, threads / 16)`.
+- `headroom_threads`: threads left unused for the desktop; `auto` is `max(1, threads / 16)`, and never more than `threads - 1`, so one thread stays usable.
 - `window`: averaging window for measured busy threads at admission.
 - `start_charge`: how long a started job's threads count against idle before its usage is measured.
 
 ### `[memory]`
 - `mode`: `shadow` records memory decisions only; `enforce` makes them and adds `memory.max` caps to every job. In both modes `aspc run --mem SIZE` limits that run, and `unstated_ceiling` limits jobs that state no size, under cgroup enforcement.
-- `desktop_cushion`: memory kept free for the desktop; `auto` is `max(2 GiB, 7% of RAM)`.
+- `desktop_cushion`: memory kept free for the desktop; `auto` is `max(7% of RAM, min(2 GiB, RAM / 8))`.
 - `growth_horizon`: how far ahead memory growth is forecast when deciding a start.
 - `sample_interval`: memory sampling period while jobs start or run.
 - `idle_sample_interval`: memory sampling period when nothing runs.
 - `startup_settle`: time after a start before its memory debit is released, plus two fresh samples.
-- `large_cutoff`: an estimate at or above this counts as a large start; `auto` is `max(4 GiB, 13% of RAM)`.
-- `unknown_estimate`: estimate for a unit with no history; `auto` is `max(1 GiB, 7% of RAM)`.
+- `large_cutoff`: an estimate at or above this counts as a large start; `auto` is `max(13% of RAM, min(4 GiB, RAM / 4))`.
+- `unknown_estimate`: estimate for a unit with no history; `auto` is `max(7% of RAM, min(1 GiB, RAM / 8))`.
 - `estimate_percentile`: which percentile of past peaks becomes the estimate once enough runs exist.
 - `estimate_margin`: percentage added on top of the estimate.
 - `estimate_margin_min`: smallest margin added on top of the estimate.
@@ -155,7 +165,7 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `cap_margin_min`: smallest margin added to a memory cap.
 - `retry_factor`: multiplier applied to a cap when a shard is retried after hitting it.
 - `cap_retries`: how many times a shard may be retried after hitting its memory cap.
-- `unstated_ceiling`: the most memory a run without `--mem`, or a shard whose step has no `mem`, may use under cgroup enforcement; `"off"` removes it. It is cut to RAM minus the profile's `margin`, and a job under it may also use 8 GiB of swap. `aspc config set memory.unstated_ceiling 24GiB` applies to jobs started afterwards; an edit of the file by hand needs a daemon restart. Programs from before this key refuse a file that contains it, so remove it before going back to them.
+- `unstated_ceiling`: 60% of RAM unless set. It is the most memory a run without `--mem`, or a shard whose step has no `mem`, may use under cgroup enforcement; `"off"` removes it. It is cut to RAM minus the profile's `margin`, and a job under it may also use 8 GiB of swap. `aspc config set memory.unstated_ceiling 24GiB` applies to jobs started afterwards; an edit of the file by hand needs a daemon restart. Programs from before this key refuse a file that contains it, so remove it before going back to them.
 
 ### `[pressure]`
 - `window`: length of one pressure reading window.
@@ -163,7 +173,8 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `urgent_full`: memory "full" pressure above this moves to stopping.
 - `stop_some`: memory "some" pressure above this, held for `stop_windows`, stops a job.
 - `stop_windows`: consecutive windows of high pressure needed before a stop.
-- `resume_some`: pressure below this counts as calm.
+- `resume_some`: a window counts as calm only with memory "some" pressure below this.
+- `resume_full`: and with memory "full" pressure below this. A missing or unreadable reading restarts the count of calm windows. Remove it before rolling back to a version without it.
 - `resume_windows`: consecutive calm windows needed before starts resume.
 
 ### `[queue]`
@@ -190,6 +201,7 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `token_file`: where the dashboard write token is stored. Defaults to the state directory. Rotating the token revokes browser sessions.
 - `session_absolute_timeout`: maximum browser session lifetime after sign-in. Defaults to `12h`.
 - `session_idle_timeout`: maximum time between authenticated browser requests. Defaults to `1h`. An open event stream or download does not extend the idle timeout.
+- `hosts`: extra `name` or `name:port` values the dashboard accepts as `Host` and `Origin`. An entry may not be empty. Remove it before rolling back to a version without it.
 
 The dashboard keeps up to 64 sessions in memory and evicts the oldest on sign-in when full. A same-origin `POST /logout` revokes the session in its cookie.
 
@@ -206,8 +218,8 @@ The dashboard keeps up to 64 sessions in memory and evicts the oldest on sign-in
 - `max_shards`: most shards one step may split into; `auto` is twice the thread count.
 - `unknown_unit_duration`: duration assumed for a unit with no history.
 - `default_timeout`: per-shard-attempt timeout when a step sets none.
-- `guard`: default runtime guard mode (`write`, `report` or `off`).
-- `guard_max_units`: most units re-run alone per step after a parallel failure.
+- `guard`: default runtime guard mode. `report` looks for units that fail only beside other work and lists them, `write` also adds them to `airspace.serial.toml`, and `off` runs nothing again.
+- `guard_max_units`: most re-runs the guard may use on one failed shard. Each part of the shard and each unit run alone counts as one.
 - `prove_runs`: default number of parallel runs in `aspc serial prove`.
 
 ### `[stop]`
@@ -220,8 +232,22 @@ The dashboard keeps up to 64 sessions in memory and evicts the oldest on sign-in
 ### `[enforcement]`
 - `mode`: `auto` picks cgroup enforcement when available and no conflict is active; `advisory` and `cgroup` force one.
 - `recheck`: how often the daemon re-evaluates whether it can upgrade to cgroup enforcement.
-- `conflicts`: other schedulers that make airspace stay advisory while their socket accepts connections.
+- `conflicts`: other schedulers that make airspace stay advisory while their socket accepts connections. None by default. Declare each with a name and the path of its socket:
+
+```toml
+[[enforcement.conflicts]]
+name = "other-scheduler"
+socket = "$XDG_RUNTIME_DIR/other-scheduler/daemon.sock"
+```
 
 ### `[route]`
 - `enabled`: whether the Claude Code hook rewrites heavy commands through `aspc run`.
 - `heavy`: an empty list uses the built-in heavy-command list; a non-empty list replaces it.
+- `extra`: commands to add to the routed list, each a program and optionally its first arguments, such as `task e2e`. An entry may not be empty. Remove it before rolling back to a version without it.
+- `skip`: commands to take out of the routed list, written the same way; it wins over `heavy` and `extra`. An entry may not be empty. Remove it before rolling back to a version without it.
+
+### `[client]`
+- `pass_env`: names of the caller's variables passed to jobs, besides `HOME` and `PATH`. A name may not be empty, contain `=`, or start with `AIRSPACE_`. Remove it before rolling back to a version without it.
+
+### `[logs]`
+- `max_bytes`: largest stored log for one job; `"off"` removes the cap. `0` is refused. Remove it before rolling back to a version without it.

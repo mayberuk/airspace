@@ -20,8 +20,8 @@ mod top;
 #[cfg(target_os = "linux")]
 mod upgrade;
 
-use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
@@ -32,24 +32,26 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use airspace_decl::{RepoDecl, SerialFile, load_repo};
+use airspace_decl::{RepoDecl, SerialFile, load_repo, names_gatedir};
 use airspace_engine::{Block, BlockState, EngineError, block_state};
 use airspace_host::{HostProbe as _, LinuxHost};
 use airspace_model::{
     IdSource as _, RequestKind, ThreadRange, WallIds, parse_duration, parse_size,
 };
 use airspace_proto::{
-    ExitCode, GateResult, Guard, Message, Outcome, PROTOCOL, Request, RequestOptions, Response,
-    RunResult, Severity, Threads, TruncatedGateResult,
+    ExitCode, GateResult, Guard, LedgerRecordRef, Message, Outcome, PARENT_JOB_OP, PROTOCOL,
+    Request, RequestOptions, Response, RunResult, SerialProposal, Severity, Threads,
+    TruncatedGateResult,
 };
 use airspace_store::{DaemonOwner, StoreError, read_owner};
+use airspace_term::progress::render_guard_skip;
 use airspace_term::{Level, render_guard, render_progress};
 use clap::Parser as _;
 use clap::error::ErrorKind;
 use jiff::Timestamp;
 use serde::Serialize;
 
-use output::{print_following, print_out};
+use output::{print_err, print_following, print_out};
 
 use crate::cli::{Cli, Command as Verb, GateArgs, GuardArg, HookCommand, PrintLogs, RunArgs};
 use crate::client::{Conn, Connect, Recovery};
@@ -94,6 +96,44 @@ pub struct Ctx {
     pub rejoin_for: Option<Duration>,
     /// Set once the caller has been told that an upgrade holds the submission up.
     told_of_upgrade: Cell<bool>,
+    closing: RefCell<Closing>,
+}
+
+#[derive(Default)]
+struct Closing {
+    /// Unset until a request is known: there is nothing to name before.
+    id: Option<String>,
+    /// The job's status alone does not show that airspace stopped it for resources.
+    stopped_for_resources: bool,
+    gate: Option<GateClosing>,
+}
+
+impl Closing {
+    fn of(result: &RunResult) -> Self {
+        Self {
+            id: Some(result.id.clone()),
+            stopped_for_resources: result.outcome == Outcome::ResourceInterrupted
+                || (result.outcome == Outcome::Error && result.exit_code == 71),
+            gate: None,
+        }
+    }
+}
+
+enum GateClosing {
+    Full(String),
+    Abbreviated(LedgerRecordRef),
+}
+
+impl GateClosing {
+    fn say(&self, status: i32) {
+        match self {
+            Self::Full(line) => print_err(format_args!("{line} · exit {status}")),
+            Self::Abbreviated(record) => print_err(format_args!(
+                "aspc: gate {} result abbreviated, exit {status}. See request_finished in {}",
+                record.id, record.path,
+            )),
+        }
+    }
 }
 
 fn boot_id() -> Option<String> {
@@ -160,10 +200,10 @@ impl Ctx {
 
     fn tell_of_upgrade(&self, goal: &str) {
         if !self.told_of_upgrade.replace(true) {
-            eprintln!(
+            print_err(format_args!(
                 "aspc: airspace is being upgraded; waiting up to {} to {goal}",
                 wait_text(self.upgrade_limit())
-            );
+            ));
         }
     }
 
@@ -211,12 +251,12 @@ impl Ctx {
                 self.tell_of_upgrade(goal);
             } else if !told {
                 told = true;
-                eprintln!(
+                print_err(format_args!(
                     "aspc: no daemon at {}, but one owns {}; waiting up to {} for it",
                     self.socket.display(),
                     self.paths.state_dir.display(),
                     wait_text(limit)
-                );
+                ));
             }
             nap(left.min(SUBMIT_AGAIN))?;
         }
@@ -251,10 +291,10 @@ impl Ctx {
             Backend::Local(mut engine) => {
                 let response = client::check(local::control(&mut engine, request)?)?;
                 if write {
-                    eprintln!(
+                    print_err(format_args!(
                         "aspc: no daemon; applied in-process to {}",
                         self.paths.state_dir.display()
-                    );
+                    ));
                 }
                 Ok((response, None))
             }
@@ -359,6 +399,7 @@ fn main() {
     let ctx = Ctx {
         rejoin_for,
         told_of_upgrade: Cell::new(false),
+        closing: RefCell::default(),
         json: cli.json,
         no_local: cli.no_local || submission.is_some_and(Option::is_some),
         socket: client::socket_path(cli.socket.as_deref(), env_var),
@@ -375,42 +416,94 @@ fn main() {
             fail(&Failure::new(ExitCode::Internal, detail))
         });
     }
+    let closes = matches!(cli.command, Verb::Run(_) | Verb::Attach(_));
     let result = dispatch(&ctx, cli.command);
+    conclude(&ctx, result, closes, submitting);
+}
+
+fn conclude(ctx: &Ctx, result: Done, closes: bool, submitting: bool) -> ! {
+    let end = |code: ExitCode, why: Option<ExitCode>| -> ! {
+        let status = code.code();
+        let closing = ctx.closing.borrow();
+        if let Some(gate) = &closing.gate {
+            gate.say(status);
+        }
+        if closes {
+            say_closing(&closing, status, why);
+        }
+        leave(code);
+    };
     if let Some(signal) = interrupt::pending() {
         let code = ExitCode::Command(128 + signal.as_raw());
         match &result {
             Ok(ExitCode::Cancelled) => {
-                eprintln!("ERROR_CODE=cancelled");
-                exit(code);
+                print_err(format_args!("ERROR_CODE=cancelled"));
+                end(code, Some(ExitCode::Cancelled));
             }
             Err(failure) if failure.code == ExitCode::Cancelled => {
                 if submitting {
-                    eprintln!("ERROR_CODE=not_submitted");
+                    print_err(format_args!("ERROR_CODE=not_submitted"));
                 }
-                exit(code);
+                end(code, None);
             }
             _ => {}
         }
     }
-    match result {
-        Ok(code) => exit(code),
-        Err(failure) => fail(&failure),
+    let code = match result {
+        Ok(code) => {
+            say_error_code(code);
+            code
+        }
+        Err(failure) => {
+            say_failure(&failure);
+            failure.code
+        }
+    };
+    end(code, Some(code));
+}
+
+/// The last line of `run` and `attach`, so that the tail of a log says how it ended. A reason is
+/// given when the status is airspace's verdict rather than the job's own.
+fn say_closing(closing: &Closing, status: i32, why: Option<ExitCode>) {
+    let Some(id) = &closing.id else {
+        return;
+    };
+    let why = if status == ExitCode::ResourceInterrupted.code() && closing.stopped_for_resources {
+        ExitCode::ResourceInterrupted.slug()
+    } else {
+        why.filter(|code| *code != ExitCode::GateFailed)
+            .and_then(ExitCode::slug)
+    };
+    let why = why.map_or_else(String::new, |why| format!(" ({why})"));
+    print_err(format_args!("aspc: {id} exited {status}{why}"));
+}
+
+fn say_error_code(code: ExitCode) {
+    if let Some(slug) = code.slug() {
+        print_err(format_args!("ERROR_CODE={slug}"));
     }
 }
 
-fn exit(code: ExitCode) -> ! {
-    if let Some(slug) = code.slug() {
-        eprintln!("ERROR_CODE={slug}");
+fn say_failure(failure: &Failure) {
+    if !failure.message.is_empty() {
+        print_err(format_args!("aspc: {}", failure.message));
     }
+    say_error_code(failure.code);
+}
+
+fn exit(code: ExitCode) -> ! {
+    say_error_code(code);
+    leave(code)
+}
+
+fn leave(code: ExitCode) -> ! {
     let _ = io::stdout().flush();
     std::process::exit(code.code());
 }
 
 fn fail(failure: &Failure) -> ! {
-    if !failure.message.is_empty() {
-        eprintln!("aspc: {}", failure.message);
-    }
-    exit(failure.code);
+    say_failure(failure);
+    leave(failure.code)
 }
 
 fn dispatch(ctx: &Ctx, command: Verb) -> Done {
@@ -422,7 +515,7 @@ fn dispatch(ctx: &Ctx, command: Verb) -> Done {
         Verb::Status { line: true, .. } => render::status_line(ctx),
         Verb::Status { full, section, .. } => render::status(ctx, full, section),
         Verb::Queue => render::queue(ctx),
-        Verb::Why { id } => render::why(ctx, id),
+        Verb::Why { id } => render::why(ctx, &id),
         Verb::Check(args) => render::check(ctx, args.repo.as_deref()),
         Verb::Lint(args) => lint_cmd::lint(ctx, &args),
         Verb::Serial(command) => serial_cmd::serial(ctx, command),
@@ -610,6 +703,8 @@ pub enum Stream<'a> {
         options: Box<RequestOptions>,
         /// When the connection went away before any daemon accepted the request.
         lost_unaccepted: Option<Instant>,
+        /// The job this gate was submitted from inside, until the warning about it is printed.
+        nested_in: Option<String>,
     },
     Local(LocalEvents<'a>),
 }
@@ -641,6 +736,7 @@ impl Stream<'_> {
             attach: attach.map(Box::new),
             options: Box::new(options),
             lost_unaccepted: None,
+            nested_in: None,
         }
     }
 
@@ -668,6 +764,7 @@ impl Stream<'_> {
                 attach,
                 options,
                 lost_unaccepted,
+                nested_in,
                 ..
             } => {
                 loop {
@@ -702,6 +799,7 @@ impl Stream<'_> {
                             continue;
                         }
                     }
+                    warn_nested(nested_in, &message);
                     recovery.progressed();
                     return Ok(Some(message));
                 }
@@ -725,7 +823,7 @@ impl Stream<'_> {
                     }
                 };
                 let name = id.unwrap_or("submission");
-                eprintln!("aspc: {name} lost the daemon; reattaching");
+                print_err(format_args!("aspc: {name} lost the daemon; reattaching"));
                 let awaiting_log = follower
                     .as_ref()
                     .is_some_and(|follower| !follower.has_log());
@@ -747,7 +845,7 @@ impl Stream<'_> {
                     },
                 )?;
                 if !matches!(&reply, Message::Response(Response::Error { .. })) {
-                    eprintln!("aspc: {name} reattached");
+                    print_err(format_args!("aspc: {name} reattached"));
                 }
                 Ok(Some(reply))
             }
@@ -903,7 +1001,7 @@ fn follow(
                 {
                     announce_seeds(stream, &accepted, runs, seed);
                 }
-                id = Some(accepted);
+                id = Some(ctx.closing.borrow_mut().id.insert(accepted).clone());
             }
             Response::Error { code, message } => {
                 let failure = unconfirmed(client::error_failure(&code, &message));
@@ -944,6 +1042,7 @@ fn follow(
                     peak_bytes,
                 };
                 stream.drain_output(None);
+                *ctx.closing.borrow_mut() = Closing::of(&result);
                 return finish_run(&result, options.report.as_deref());
             }
             event => {
@@ -951,7 +1050,7 @@ fn follow(
                     print_following(&json_line(&event).map_err(unconfirmed)?);
                 }
                 if let Some(line) = render_progress(&event, ctx.err_level) {
-                    eprintln!("{line}");
+                    print_err(format_args!("{line}"));
                 }
             }
         }
@@ -979,13 +1078,13 @@ fn announce_seeds(stream: &mut Stream<'_>, id: &str, runs: u32, seed: Option<u64
         let seeds: Vec<String> = (0..runs)
             .map(|run| base.wrapping_add(u64::from(run)).to_string())
             .collect();
-        eprintln!("aspc: prove {id} seeds {}", seeds.join(", "));
+        print_err(format_args!("aspc: prove {id} seeds {}", seeds.join(", ")));
     }
 }
 
 fn finish_run(result: &RunResult, report: Option<&Path>) -> Done {
     if let Some(reason) = &result.reason {
-        eprintln!("aspc: {reason}");
+        print_err(format_args!("aspc: {reason}"));
     }
     if let Some(path) = report {
         write_report(path, result)?;
@@ -999,6 +1098,7 @@ fn finish_run(result: &RunResult, report: Option<&Path>) -> Done {
 pub fn run_exit(outcome: Outcome, exit_code: i32) -> ExitCode {
     match outcome {
         Outcome::Passed => ExitCode::Success,
+        Outcome::Failed => ExitCode::Command(exit_code),
         Outcome::Queued => ExitCode::Queued,
         Outcome::Preempted => ExitCode::Preempted,
         Outcome::Cancelled => ExitCode::Cancelled,
@@ -1007,7 +1107,7 @@ pub fn run_exit(outcome: Outcome, exit_code: i32) -> ExitCode {
             125 => ExitCode::SpawnFailed,
             126 => ExitCode::NotExecutable,
             127 => ExitCode::NotFound,
-            0 if outcome == Outcome::Error => ExitCode::Internal,
+            0 | 70 if outcome == Outcome::Error => ExitCode::Internal,
             code => ExitCode::Command(code),
         },
     }
@@ -1022,22 +1122,46 @@ fn finish_gate(
     let write = match options.serial {
         SerialWrite::No => false,
         SerialWrite::Yes => true,
-        SerialWrite::Unclaimed => !pending_for_gate(stream, &result),
+        SerialWrite::Unclaimed => !left_to_the_daemon(stream, &result),
     };
     if write && !result.serial_written && !result.serial_proposals.is_empty() {
         let added = append_proposals(&result)?;
         result.serial_written = true;
-        eprintln!(
+        print_err(format_args!(
             "aspc: gate {} {added} serial proposal(s) written to {}",
             result.id,
             Path::new(&result.repo)
                 .join(airspace_decl::SERIAL_FILE)
                 .display()
-        );
+        ));
     }
     for step in &result.steps {
         for guard in &step.guard {
-            eprintln!("{}", render_guard(&result.id, guard, ctx.err_level));
+            let proposed = result
+                .serial_proposals
+                .iter()
+                .any(|item| item.step == step.step && item.unit == guard.unit);
+            print_err(format_args!(
+                "{}",
+                render_guard(&result.id, guard, proposed, ctx.err_level)
+            ));
+        }
+        for skip in &step.guard_skips {
+            print_err(format_args!(
+                "{}",
+                render_guard_skip(&step.step, skip, ctx.err_level)
+            ));
+        }
+    }
+    if !result.serial_written {
+        for proposal in &result.serial_proposals {
+            print_err(format_args!(
+                "aspc: gate {} proposes {} {} for the serial lane. To accept it:\n  {}",
+                result.id,
+                proposal.step,
+                proposal.unit,
+                accept_command(&result.repo, proposal)
+            ));
         }
     }
     if let Some(missing) = result
@@ -1045,27 +1169,31 @@ fn finish_gate(
         .iter()
         .find(|item| item.kind == "environment")
     {
-        eprintln!("aspc: {}", missing.detail);
+        print_err(format_args!("aspc: {}", missing.detail));
     }
     for stopped in result
         .resource_interruptions
         .iter()
         .filter(|item| item.detail.starts_with("memory_cap:"))
     {
-        eprintln!(
+        print_err(format_args!(
             "aspc: gate {} {} shard {}: {}",
             result.id, stopped.step, stopped.shard, stopped.detail
-        );
+        ));
     }
     print_logs(&result, options.print_logs);
-    if let Some(line) = render_progress(
+    let code = gate_exit(&result, options.prove.is_some());
+    let line = render_progress(
         &Response::GateFinished {
             id: result.id.clone(),
             result: Box::new(result.clone()),
         },
         ctx.err_level,
-    ) {
-        eprintln!("{line}");
+    );
+    {
+        let mut closing = ctx.closing.borrow_mut();
+        closing.id = Some(result.id.clone());
+        closing.gate = line.map(GateClosing::Full);
     }
     if ctx.json {
         print_following(&json_line(&result)?);
@@ -1073,7 +1201,6 @@ fn finish_gate(
     if let Some(path) = &options.report {
         write_report(path, &result)?;
     }
-    let code = gate_exit(&result, options.prove.is_some());
     if code == ExitCode::Queued && !ctx.json {
         print_following(&result.id);
     }
@@ -1081,33 +1208,56 @@ fn finish_gate(
 }
 
 fn finish_gate_summary(ctx: &Ctx, result: &TruncatedGateResult, options: &Follow) -> Done {
-    eprintln!(
-        "aspc: gate {} result abbreviated. See request_finished in {}",
-        result.ledger_record.id, result.ledger_record.path,
-    );
+    {
+        let mut closing = ctx.closing.borrow_mut();
+        closing.id = Some(result.summary.id.clone());
+        closing.gate = Some(GateClosing::Abbreviated(result.ledger_record.clone()));
+    }
+    let code = gate_exit(&result.summary, options.prove.is_some());
     if ctx.json {
         print_following(&json_line(result)?);
     }
     if let Some(path) = &options.report {
         write_report(path, result)?;
     }
-    let code = gate_exit(&result.summary, options.prove.is_some());
     if code == ExitCode::Queued && !ctx.json {
         print_following(&result.summary.id);
     }
     Ok(code)
 }
 
-fn pending_for_gate(stream: &mut Stream<'_>, result: &GateResult) -> bool {
+fn accept_command(repo: &str, proposal: &SerialProposal) -> String {
+    let mut command = String::from("aspc serial add");
+    for (flag, value) in [
+        ("repo", Some(repo)),
+        ("step", Some(&*proposal.step)),
+        ("unit", Some(&*proposal.unit)),
+        ("reason", Some(&*proposal.reason)),
+        ("evidence", Some(&*proposal.evidence)),
+        ("note", proposal.note.as_deref()),
+    ] {
+        if let Some(value) = value {
+            // Joined by `=`, so that a value with a leading dash is not taken for a flag.
+            let _ = write!(command, " --{flag}={}", airspace_decl::shell_quote(value));
+        }
+    }
+    command
+}
+
+/// Whether the proposals are not this client's to write: the daemon keeps them as pending, or the
+/// gate was only to report them.
+fn left_to_the_daemon(stream: &mut Stream<'_>, result: &GateResult) -> bool {
     match stream.query(Request::GateDetail {
         id: result.id.clone(),
     }) {
-        Ok(Response::GateDetail(detail)) => result.serial_proposals.iter().any(|proposal| {
-            detail
-                .proposals
-                .iter()
-                .any(|pending| pending.step == proposal.step && pending.unit == proposal.unit)
-        }),
+        Ok(Response::GateDetail(detail)) => {
+            detail.guard.is_some_and(|guard| guard != Guard::Write)
+                || result.serial_proposals.iter().any(|proposal| {
+                    detail.proposals.iter().any(|pending| {
+                        pending.step == proposal.step && pending.unit == proposal.unit
+                    })
+                })
+        }
         _ => true,
     }
 }
@@ -1330,7 +1480,8 @@ pub fn submit_streaming(ctx: &Ctx, request: Request, options: &Follow) -> Done {
                 .refuse_during_maintenance()
                 .and_then(|()| engine.refuse_pruned_repro(&request))
                 .map_err(|error| local::engine_failure(&error))?;
-            let mut stream = Stream::Local(local::submit(&mut engine, request)?);
+            let beside = caller_options(ctx, |_| true, &request);
+            let mut stream = Stream::Local(local::submit(&mut engine, request, &beside)?);
             follow(ctx, &mut stream, options, false, None)
         }
     }
@@ -1411,7 +1562,15 @@ fn default_run_threads(available: u32) -> ThreadRange {
     }
 }
 
+fn names_gate_folder(command: &[String]) -> bool {
+    command.iter().any(|word| names_gatedir(word))
+}
+
 fn run(ctx: &Ctx, args: RunArgs) -> Done {
+    // An instance can outlive a gate, so only a gate's own steps are given its folder.
+    if names_gate_folder(&args.command) {
+        return Err(Failure::usage("{gatedir} is only available to gate steps"));
+    }
     let threads = match &args.threads {
         Some(text) => text
             .parse::<ThreadRange>()
@@ -1433,9 +1592,11 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
             ctx.connect()?;
         }
         if mem_bytes.is_some() {
-            eprintln!("aspc: nested in an airspace job, so --mem sets no limit of its own");
+            print_err(format_args!(
+                "aspc: nested in an airspace job, so --mem sets no limit of its own"
+            ));
         }
-        return run_direct(ctx, &args.command, args.report.as_deref());
+        return run_direct(ctx, &args.command, args.report.as_deref(), direct_id());
     }
     let conn = match ctx.connect_or_wait("submit", args.fail_fast)? {
         Connect::Ready(conn) => conn,
@@ -1443,17 +1604,26 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
             return Err(ctx.unreachable("--no-fallback refuses to run the command unmanaged"));
         }
         Connect::Absent => {
+            if args.threads.is_some()
+                && let Ok(facts) = local::host_facts()
+                && let Ok(config) = local::load_config(&ctx.paths, &facts)
+            {
+                airspace_engine::Engine::check_run_threads(&config, facts.threads, threads.min)
+                    .map_err(|error| local::engine_failure(&error))?;
+            }
             let unlimited = if mem_bytes.is_some() {
                 " and without the --mem limit"
             } else {
                 ""
             };
-            eprintln!(
+            print_err(format_args!(
                 "aspc: no daemon at {} ({}); running the command directly, unmanaged{unlimited}",
                 ctx.socket.display(),
                 how_to_start(&ctx.paths.state_dir)
-            );
-            return run_direct(ctx, &args.command, args.report.as_deref());
+            ));
+            let id = direct_id();
+            ctx.closing.borrow_mut().id = Some(id.clone());
+            return run_direct(ctx, &args.command, args.report.as_deref(), id);
         }
     };
     let cwd = ctx
@@ -1654,14 +1824,14 @@ fn follow_daemon(ctx: &Ctx, conn: Conn, request: &Request, options: &Follow, std
         && error.code == ExitCode::OutcomeUnknown
         && let Some(token) = token
     {
-        eprintln!("SUBMISSION_TOKEN={token}");
+        print_err(format_args!("SUBMISSION_TOKEN={token}"));
         if let Some(path) = &options.report {
             let unknown = serde_json::json!({
                 "type": "outcome_unknown", "proto": PROTOCOL,
                 "submission_token": token, "exit_code": ExitCode::OutcomeUnknown.code(),
             });
             if let Err(error) = write_report(path, &unknown) {
-                eprintln!("aspc: {}", error.message);
+                print_err(format_args!("aspc: {}", error.message));
             }
         }
     }
@@ -1694,7 +1864,7 @@ fn follow_once(
 ) -> Result<Sent, Failure> {
     let observer = is_attach(request);
     let stdio = stdio.then(StdHandles::new);
-    let mut beside = caller_options(&conn, request);
+    let mut beside = caller_options(ctx, |option| conn.supports(option), request);
     // Only a run or an attach comes with descriptors, and only those have output to follow.
     let follower = (stdio.is_some() && conn.supports("follow")).then(Box::<Follower>::default);
     let stdio = stdio.filter(|_| follower.is_none());
@@ -1726,8 +1896,14 @@ fn follow_once(
         Ok(()) | Err(_) => {}
     }
     let mut stream = Stream::daemon(ctx, conn, stdio, fingerprint, follower, attach, rejoin);
-    if let Stream::Daemon { recovery, .. } = &mut stream {
+    if let Stream::Daemon {
+        recovery,
+        nested_in,
+        ..
+    } = &mut stream
+    {
         recovery.lost_since(lost);
+        *nested_in = beside.parent_job;
     }
     let result = follow(ctx, &mut stream, options, observer, token);
     stream.drain_output(Some(LOST_DRAIN));
@@ -1746,30 +1922,80 @@ fn follow_once(
     })
 }
 
-/// HOME and PATH for the submissions whose steps would otherwise get the daemon's. Nothing else of
-/// this environment is sent.
-fn caller_options(conn: &Conn, request: &Request) -> RequestOptions {
+fn warn_nested(nested_in: &mut Option<String>, message: &Message) {
+    if let Some(job) = take_confirmed_parent(nested_in, message) {
+        print_err(format_args!(
+            "aspc: this gate runs inside job {job}, which keeps its own threads until the gate ends"
+        ));
+    }
+}
+
+fn take_confirmed_parent(nested_in: &mut Option<String>, message: &Message) -> Option<String> {
+    match message {
+        Message::Response(Response::Applied { op, detail })
+            if op == PARENT_JOB_OP && nested_in.as_ref() == Some(detail) =>
+        {
+            nested_in.take()
+        }
+        _ => None,
+    }
+}
+
+/// HOME, PATH and the machine's `client.pass_env` names for the submissions whose steps would
+/// otherwise get the daemon's, and the job that a gate or repro is submitted from inside. Nothing
+/// else of this environment is sent.
+fn caller_options(ctx: &Ctx, supports: impl Fn(&str) -> bool, request: &Request) -> RequestOptions {
     let mut options = RequestOptions::default();
+    if matches!(
+        request,
+        Request::SubmitGate { .. } | Request::SubmitRepro { .. }
+    ) && supports("parent_job")
+    {
+        options.parent_job = env_var("AIRSPACE_JOB_ID")
+            .and_then(|id| id.into_string().ok())
+            .filter(|id| !id.is_empty());
+    }
     let planned = matches!(
         request,
         Request::SubmitGate { .. } | Request::SubmitRepro { .. } | Request::SerialProve { .. }
     );
-    if !planned || !conn.supports("caller_env") {
+    if !planned || !supports("caller_env") {
         return options;
     }
-    for name in ["HOME", "PATH"] {
+    // A broken machine config must not stop a submission that needed nothing else from it.
+    let passed = ctx.config().map_or_else(
+        |failure| {
+            print_err(format_args!(
+                "aspc: client.pass_env cannot be read, so only HOME and PATH are sent: {}",
+                failure.message
+            ));
+            Vec::new()
+        },
+        |config| config.client.pass_env,
+    );
+    let names: BTreeSet<&str> = ["HOME", "PATH"]
+        .into_iter()
+        .chain(passed.iter().map(String::as_str))
+        .collect();
+    for name in names {
         match env_var(name).map(OsString::into_string) {
             Some(Ok(value)) => {
                 options.caller_env.insert(name.into(), value);
             }
-            Some(Err(_)) => eprintln!("aspc: {name} is not UTF-8, so it is not sent to the daemon"),
+            Some(Err(_)) => print_err(format_args!(
+                "aspc: {name} is not UTF-8, so it is not sent to the daemon"
+            )),
             None => {}
         }
     }
     options
 }
 
-fn run_direct(ctx: &Ctx, command: &[String], report: Option<&Path>) -> Done {
+fn direct_id() -> String {
+    WallIds.request_id(RequestKind::Run).to_string()
+}
+
+fn run_direct(ctx: &Ctx, command: &[String], report: Option<&Path>, id: String) -> Done {
     // A broken machine config must not stop a command that runs without the daemon.
     let grace = ctx
         .config()
@@ -1794,7 +2020,7 @@ fn run_direct(ctx: &Ctx, command: &[String], report: Option<&Path>) -> Done {
     let result = RunResult {
         reason: None,
         proto: PROTOCOL,
-        id: WallIds.request_id(RequestKind::Run).to_string(),
+        id,
         outcome: if interrupted.is_some() {
             Outcome::Cancelled
         } else if exit_code == 0 {
@@ -1829,6 +2055,7 @@ fn spawn_failure(program: &str, error: &io::Error) -> Failure {
 }
 
 fn attach(ctx: &Ctx, args: cli::AttachArgs) -> Done {
+    ctx.closing.borrow_mut().id.clone_from(&args.id);
     let absent = || ctx.unreachable("attach needs a running daemon");
     let conn = match ctx.connect_or_wait("attach", false) {
         Ok(Connect::Ready(conn)) => conn,
@@ -1863,6 +2090,36 @@ fn attach(ctx: &Ctx, args: cli::AttachArgs) -> Done {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_warning_requires_parent_confirmation() {
+        let mut parent = Some("s-1".to_owned());
+        let accepted = Message::Response(Response::Accepted {
+            id: "g-1".into(),
+            state: airspace_proto::AcceptedState::Queued,
+            run: false,
+        });
+        let confirmation = Message::Response(Response::Applied {
+            op: PARENT_JOB_OP.into(),
+            detail: "s-1".into(),
+        });
+
+        assert_eq!(take_confirmed_parent(&mut parent, &accepted), None);
+        assert_eq!(
+            take_confirmed_parent(&mut parent, &confirmation).as_deref(),
+            Some("s-1")
+        );
+        assert_eq!(take_confirmed_parent(&mut parent, &confirmation), None);
+    }
+
+    #[test]
+    fn a_run_may_use_the_shell_variable_and_the_escaped_gate_folder() {
+        assert!(names_gate_folder(&["--out={gatedir}".to_owned()]));
+        assert!(!names_gate_folder(&[
+            "${gatedir}".to_owned(),
+            "{{gatedir}}".to_owned()
+        ]));
+    }
 
     #[test]
     fn unsized_run_asks_for_at_most_eight_threads() {

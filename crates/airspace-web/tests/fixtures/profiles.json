@@ -24,7 +24,7 @@
       "margin_bytes": 8589934592,
       "new_work": "hold-heavy",
       "priority": {
-        "rucode": "low"
+        "api": "low"
       }
     },
     {

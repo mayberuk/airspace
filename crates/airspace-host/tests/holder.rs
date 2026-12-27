@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -568,6 +568,34 @@ fn a_stopped_daemon_frees_the_holder_while_systemd_is_still_silent() {
 }
 
 #[test]
+fn dropping_the_holder_unlocks_even_with_a_duplicate_descriptor_open() {
+    let setup = Setup::new();
+    let groups = setup.open();
+    assert_eq!(groups.holder(), HolderState::Ready(setup.id()));
+    let path = setup.path("run/airspace-jobs.lock").canonicalize().unwrap();
+    let descriptor = fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| fs::read_link(entry.path()).is_ok_and(|target| target == path))
+        .expect("holder lock descriptor");
+    let number = descriptor.file_name().to_str().unwrap().parse().unwrap();
+    // Only this holder opened the test's private lock file, and it keeps the descriptor until drop.
+    let duplicate = unsafe { BorrowedFd::borrow_raw(number) }
+        .try_clone_to_owned()
+        .unwrap();
+
+    let contender = fs::File::open(path).unwrap();
+    let exclusive = rustix::fs::FlockOperation::NonBlockingLockExclusive;
+    assert_eq!(
+        rustix::fs::flock(&contender, exclusive),
+        Err(rustix::io::Errno::WOULDBLOCK)
+    );
+    drop(groups);
+    rustix::fs::flock(&contender, exclusive).expect("holder lock released on drop");
+    drop(duplicate);
+}
+
+#[test]
 fn a_command_started_by_the_daemon_does_not_inherit_the_lock() {
     let setup = Setup::new();
     let _groups = setup.open();
@@ -956,6 +984,45 @@ fn a_leaf_of_an_earlier_daemon_is_used_through_its_recorded_group_while_the_hold
     assert_eq!(groups.usage(&made.name).unwrap().events_oom_kill, 3);
     groups.kill(&made.name).unwrap();
     assert_eq!(fs::read_to_string(path.join("cgroup.kill")).unwrap(), "1");
+}
+
+#[test]
+fn a_restarted_daemon_kills_an_adopted_leaf_after_the_old_lock_is_released() {
+    let setup = Setup::new();
+    let name = "req-r/j";
+    let path = setup.top().join("jobs").join(name);
+    fs::create_dir_all(&path).unwrap();
+    let kill = path.join("cgroup.kill");
+    let lock = fs::File::create(setup.path("run/airspace-jobs.lock")).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    setup.script.set(
+        HOLDER,
+        Ok(UnitFacts {
+            active: "inactive".into(),
+            control_group: None,
+            inode: None,
+            ..setup.facts()
+        }),
+    );
+
+    let groups = setup.open();
+    assert_eq!(groups.holder(), HolderState::NotActive);
+    assert!(groups.adopt(name, &setup.id()));
+    assert!(matches!(groups.kill(name), Err(HostError::NoHolder(_))));
+    assert!(!kill.exists());
+
+    drop(lock);
+    wait("the daemon to retake the holder lock", || {
+        match groups.kill(name) {
+            Ok(()) => true,
+            Err(HostError::NoHolder(_)) => {
+                thread::sleep(Duration::from_millis(1));
+                false
+            }
+            Err(err) => panic!("{err}"),
+        }
+    });
+    assert_eq!(fs::read_to_string(kill).unwrap(), "1");
 }
 
 #[test]

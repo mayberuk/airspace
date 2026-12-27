@@ -84,6 +84,9 @@ pub trait Spawner: Send + Sync {
             "this spawner cannot hold a launch".into(),
         ))
     }
+    fn hold_run(&self, request: HeldRequest, _argv: &[String]) -> Result<HeldShim, HostError> {
+        self.hold(request)
+    }
     /// Signals every process group of session `sid` except the leader's own, so the shim that
     /// leads the session survives to record how its command ended. Returns the groups signalled.
     fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError>;
@@ -138,6 +141,8 @@ pub struct ExitRecord {
     pub signal: Option<i32>,
     pub ended_at: Timestamp,
     pub max_rss_kib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_error: Option<String>,
     /// The command could not enter its group or was never released, so nothing of it ran and it can
     /// be started again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -306,11 +311,22 @@ pub struct CgroupUsage {
 pub enum JobStdio {
     /// stdin from `/dev/null`; stdout and stderr appended to the one log file.
     Log(PathBuf),
+    /// Like `Log`, with the held shim draining output after the file reaches its limit.
+    CappedLog { path: PathBuf, max_bytes: u64 },
     Handed {
         stdin: OwnedFd,
         stdout: OwnedFd,
         stderr: OwnedFd,
     },
+}
+
+impl JobStdio {
+    pub fn log(path: PathBuf, max_bytes: Option<u64>) -> Self {
+        match max_bytes {
+            Some(max_bytes) => Self::CappedLog { path, max_bytes },
+            None => Self::Log(path),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -350,6 +366,10 @@ pub struct Capture {
     pub index: PathBuf,
     /// The socket for [`crate::connect_input`].
     pub input: PathBuf,
+    /// The most bytes of output the log stores; the rest is read and dropped. Left out when unset,
+    /// because a shim of the previous version refuses a launch record with a field it does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

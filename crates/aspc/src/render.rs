@@ -492,8 +492,45 @@ pub fn queue(ctx: &Ctx) -> Done {
     Ok(ExitCode::Success)
 }
 
-pub fn why(ctx: &Ctx, id: String) -> Done {
-    let response = ctx.request(Request::Why { id })?;
+pub fn why(ctx: &Ctx, id: &str) -> Done {
+    let whole = || Request::Why { id: id.into() };
+    let page = |after| Request::WhyPage {
+        id: id.into(),
+        after,
+        limit: MAX_STATUS_PAGE,
+    };
+    let mut response = match local::backend(ctx)? {
+        local::Backend::Daemon(mut conn) => {
+            let request = if conn.server.why_pages {
+                page(None)
+            } else {
+                whole()
+            };
+            client::check(client::round_trip(&mut conn, request)?)?
+        }
+        local::Backend::Local(mut engine) => client::check(local::control(&mut engine, whole())?)?,
+    };
+    if let Response::WhyPage {
+        id,
+        mut waits,
+        finish,
+        mut next,
+    } = response
+    {
+        while let Some(after) = next {
+            let Response::WhyPage {
+                waits: more,
+                next: following,
+                ..
+            } = ctx.request(page(Some(after)))?
+            else {
+                return Err(unexpected("why"));
+            };
+            waits.extend(more);
+            next = following;
+        }
+        response = Response::Why { id, waits, finish };
+    }
     let Response::Why { waits, finish, .. } = &response else {
         return Err(unexpected("why"));
     };
@@ -777,6 +814,11 @@ pub fn doctor(ctx: &Ctx) -> Done {
         Err(failure) => checks.push(check("state-dir", false, failure.message)),
     }
     checks.push(check("systemd-oomd", true, oomd_state()));
+    let (ok, detail) = systemd_state();
+    checks.push(check("systemd", ok, detail));
+    checks.push(check("lingering", true, linger_state()));
+    let (ok, detail) = stored_environment_state(&ctx.paths.state_dir);
+    checks.push(check("stored environments", ok, detail));
     if let Some(repo) = ctx
         .cwd
         .ancestors()
@@ -829,6 +871,66 @@ fn oomd_state() -> String {
             || "state unknown; informational".into(),
             |state| format!("{}; informational", state.trim()),
         )
+}
+
+/// What a program from `PATH` printed, if it ran and succeeded.
+fn program_output(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn systemd_state() -> (bool, String) {
+    // The first release with `DelegateSubgroup=`, which the job group's unit needs.
+    const OLDEST: u32 = 254;
+    let version = program_output("systemctl", &["--user", "--version"]).and_then(|text| {
+        let word = text.split_whitespace().nth(1)?;
+        word.split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse::<u32>()
+            .ok()
+    });
+    match version {
+        Some(version) if version >= OLDEST => (true, format!("version {version}")),
+        Some(version) => (
+            false,
+            format!("version {version}; {OLDEST} or newer is needed to keep jobs over a restart"),
+        ),
+        None => (
+            false,
+            format!(
+                "not found; airspace needs systemd {OLDEST} or newer to keep jobs over a restart"
+            ),
+        ),
+    }
+}
+
+fn linger_state() -> String {
+    let user = airspace_host::user_id().to_string();
+    let linger = program_output("loginctl", &["show-user", &user, "--property=Linger"]);
+    match linger.as_deref().map(str::trim) {
+        Some("Linger=yes") => "on".into(),
+        Some("Linger=no") => "off: the daemon stops when you log out; turn it on with: \
+                              loginctl enable-linger"
+            .into(),
+        _ => "state unknown; informational".into(),
+    }
+}
+
+fn stored_environment_state(state_dir: &Path) -> (bool, String) {
+    match airspace_store::stored_environments(state_dir) {
+        Ok((0, _)) => (true, "none".into()),
+        Ok((records, files)) => (
+            false,
+            format!(
+                "{records} records in {files} files hold environment values in plain text; \
+                 remove them with: aspc state purge-legacy"
+            ),
+        ),
+        Err(error) => (false, error.to_string()),
+    }
 }
 
 #[derive(Serialize)]

@@ -23,9 +23,10 @@ use crate::output_log::CHUNK;
 use crate::protected::ProtectedFile;
 use crate::shim::{self, EXIT_INTERNAL, inherited};
 use crate::spawn::cpu_set_for;
-use crate::traits::{Capture, HeldRequest, HostError, Spawned};
+use crate::traits::{Capture, HeldRequest, HostError, JobStdio, Spawned};
 
 pub(crate) const HELD_ARG: &str = "--held";
+pub(crate) const HELD_RUN_ARG: &str = "--held-run";
 pub(crate) const CONTROL_FD: RawFd = 3;
 /// The kernel's limit for one message.
 const MAX_DESCRIPTORS: usize = 253;
@@ -72,7 +73,7 @@ impl HeldRequest {
     /// complete before the exit record of a success is written. More than 64 KiB, or a slot that
     /// cannot be written, makes the record a failure that says `output_lost`.
     pub fn keep_stdout(&mut self, file: &ProtectedFile, slot: u32) -> Result<(), HostError> {
-        if self.capture.is_some() {
+        if self.capture.is_some() || matches!(self.spawn.stdio, JobStdio::CappedLog { .. }) {
             return Err(HostError::InvalidRequest(
                 "a launch cannot keep its stdout in both a log and a slot".into(),
             ));
@@ -97,6 +98,15 @@ pub(crate) struct LaunchRecord {
     pub(crate) group: bool,
     pub(crate) affinity: Option<CpuList>,
     pub(crate) capture: Option<Capture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) capped_log: Option<CappedLog>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CappedLog {
+    pub(crate) path: PathBuf,
+    pub(crate) max_bytes: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -130,13 +140,28 @@ pub(crate) fn encode_launch(
         .map_err(|err| HostError::InvalidRequest(format!("cannot describe the launch: {err}")))
 }
 
+pub(crate) fn encode_argv(argv: &[String]) -> Result<Vec<u8>, HostError> {
+    let run = argv
+        .split_first()
+        .ok_or_else(|| HostError::InvalidRequest("the run has no program".into()))?;
+    encode(&run).map_err(|err| {
+        HostError::InvalidRequest(format!("cannot describe the run's arguments: {err}"))
+    })
+}
+
 pub(crate) fn send_launch(
     control: &OwnedFd,
     frame: &[u8],
     descriptors: &[BorrowedFd<'_>],
+    argv: Option<&[u8]>,
 ) -> io::Result<()> {
     set_socket_timeout(control, Timeout::Send, Some(SEND_TIMEOUT))?;
-    send(control, frame, descriptors)
+    send(control, frame, descriptors)?;
+    // A separate frame keeps the launch record readable by older daemons.
+    if let Some(argv) = argv {
+        send(control, argv, &[])?;
+    }
+    Ok(())
 }
 
 pub(crate) fn send_release(control: &OwnedFd, not_after_boot_ms: Option<u64>) -> io::Result<()> {
@@ -221,17 +246,16 @@ fn receive_exactly(
     Ok(())
 }
 
-/// Body of `__shim --held`: reads a launch from the control socket, waits for its release and only
-/// then runs it.
-pub(crate) fn held_main() -> i32 {
+pub(crate) fn held_main(direct: bool) -> i32 {
     let received = inherited(CONTROL_FD).and_then(|control| {
         let (json, descriptors) = receive(&control)?;
         // The parser's own message could quote a value of the environment.
         let record = serde_json::from_slice::<LaunchRecord>(&json)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "malformed launch record"))?;
-        Ok((control, record, descriptors))
+        let run = direct.then(|| receive_argv(&control)).transpose()?;
+        Ok((control, record, descriptors, run))
     });
-    let (control, record, descriptors) = match received {
+    let (control, record, descriptors, run) = match received {
         Ok(received) => received,
         Err(err) => {
             eprintln!("airspace shim: cannot read what to launch: {err}");
@@ -241,16 +265,25 @@ pub(crate) fn held_main() -> i32 {
     let mut descriptors = descriptors.into_iter();
     let group = record.group.then(|| descriptors.next());
     let extra: Vec<OwnedFd> = descriptors.collect();
-    let sink = match &record.capture {
-        Some(capture) => Some(Sink::Log(Relay::open(capture).into())),
-        None => ExportSlot::find(&extra).map(|slot| Sink::Slot(Exports::open(slot))),
+    let sink = match (&record.capture, &record.capped_log) {
+        (Some(capture), _) => Some(Sink::Log(Relay::open(capture).into())),
+        (None, Some(log)) => Some(Sink::Log(
+            Relay::open_merged(&log.path, log.max_bytes).into(),
+        )),
+        (None, None) => ExportSlot::find(&extra).map(|slot| Sink::Slot(Exports::open(slot))),
     };
     let released = !matches!(group, Some(None)) && wait_for_release(control);
     if !released {
         drop(sink);
         return shim::unreleased(&record.exit_file);
     }
-    launch(record, group.flatten(), sink)
+    launch(record, group.flatten(), sink, run)
+}
+
+fn receive_argv(control: &OwnedFd) -> io::Result<(String, Vec<String>)> {
+    let (json, _) = receive(control)?;
+    serde_json::from_slice(&json)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "malformed run arguments"))
 }
 
 /// Takes the control socket, so that it is closed before the command starts.
@@ -275,30 +308,63 @@ fn boot_ms() -> u64 {
     seconds * 1000 + nanos / 1_000_000
 }
 
-fn launch(record: LaunchRecord, group: Option<OwnedFd>, sink: Option<Sink>) -> i32 {
+fn launch(
+    record: LaunchRecord,
+    group: Option<OwnedFd>,
+    sink: Option<Sink>,
+    run: Option<(String, Vec<String>)>,
+) -> i32 {
     let LaunchRecord {
         command,
         cwd,
         env,
-        exit_file,
+        mut exit_file,
         affinity,
         ..
     } = record;
     if let Err(err) = affinity.as_ref().map_or(Ok(()), pin) {
-        return shim::not_started(&exit_file, sink, "cannot use the job's CPUs", &err);
+        return shim::not_started(
+            &exit_file,
+            sink,
+            "cannot use the job's CPUs",
+            &err,
+            run.is_some(),
+        );
     }
-    if let Err(err) = rustix::fs::access(&cwd, Access::EXEC_OK) {
+    let cwd_check = if run.is_some() {
+        if !exit_file.is_absolute() {
+            match std::path::absolute(&exit_file) {
+                Ok(path) => exit_file = path,
+                Err(err) => {
+                    return shim::not_started(
+                        &exit_file,
+                        sink,
+                        "cannot locate the exit record",
+                        &err,
+                        true,
+                    );
+                }
+            }
+        }
+        std::env::set_current_dir(&cwd)
+    } else {
+        rustix::fs::access(&cwd, Access::EXEC_OK).map_err(io::Error::from)
+    };
+    if let Err(err) = cwd_check {
         let what = format!("cannot enter {}", cwd.display());
-        return shim::not_started(&exit_file, sink, &what, &err.into());
+        return shim::not_started(&exit_file, sink, &what, &err, run.is_some());
     }
-    let mut shell = Command::new("/bin/sh");
-    shell
-        .arg("-c")
-        .arg(command)
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env);
-    shim::run(shell, group, &exit_file, sink)
+    let (mut child, program) = if let Some((program, args)) = run {
+        let mut child = Command::new(&program);
+        child.args(args);
+        (child, Some(program))
+    } else {
+        let mut shell = Command::new("/bin/sh");
+        shell.arg("-c").arg(command).current_dir(cwd);
+        (shell, None)
+    };
+    child.env_clear().envs(env);
+    shim::run(child, group, &exit_file, sink, program.as_deref())
 }
 
 fn pin(cpus: &CpuList) -> io::Result<()> {
@@ -315,4 +381,22 @@ pub(crate) fn borrow_all<'a>(
         .chain(extra)
         .map(|fd| fd.as_fd())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LaunchRecord, encode_launch};
+
+    #[test]
+    fn a_launch_without_a_log_cap_keeps_its_wire_format() {
+        let previous = concat!(
+            r#"{"command":"true","cwd":"/work","env":{},"exit_file":"/exit","#,
+            r#""group":false,"affinity":null,"capture":null}"#,
+        );
+        let record: LaunchRecord = serde_json::from_str(previous).unwrap();
+        let launch = encode_launch(&record, 0).unwrap();
+        let previous_length = u32::try_from(previous.len()).unwrap();
+        assert_eq!(&launch[..4], &previous_length.to_le_bytes());
+        assert_eq!(&launch[4..], previous.as_bytes());
+    }
 }

@@ -20,8 +20,8 @@ use rustix::thread::CpuSet;
 
 use crate::LinuxHost;
 use crate::held::{
-    CONTROL_FD, HELD_ARG, HeldShim, LaunchRecord, borrow_all, encode_launch, send_launch,
-    send_release,
+    CONTROL_FD, CappedLog, HELD_ARG, HELD_RUN_ARG, HeldShim, LaunchRecord, borrow_all, encode_argv,
+    encode_launch, send_launch, send_release,
 };
 use crate::shim::group_arg;
 use crate::traits::{
@@ -129,72 +129,11 @@ impl Spawner for LinuxHost {
     }
 
     fn hold(&self, request: HeldRequest) -> Result<HeldShim, HostError> {
-        self.reap();
-        let HeldRequest {
-            spawn,
-            capture,
-            extra,
-        } = request;
-        let SpawnRequest {
-            command,
-            cwd,
-            env,
-            stdio,
-            exit_file,
-            affinity,
-            cgroup_procs,
-            shim_procs,
-        } = spawn;
-        #[cfg(target_os = "linux")]
-        affinity.as_ref().map(cpu_set_for).transpose()?;
-        if capture.is_some() && matches!(stdio, JobStdio::Handed { .. }) {
-            return Err(HostError::InvalidRequest(
-                "a launch cannot both capture its output and be handed descriptors".into(),
-            ));
-        }
-        let record = LaunchRecord {
-            command,
-            cwd,
-            env,
-            exit_file,
-            group: cgroup_procs.is_some(),
-            affinity,
-            capture,
-        };
-        let descriptors = borrow_all(cgroup_procs.as_deref(), &extra);
-        let launch = encode_launch(&record, descriptors.len())?;
-        let (stdin, stdout, stderr) = if record.capture.is_some() {
-            (Stdio::null(), Stdio::null(), Stdio::null())
-        } else {
-            job_stdio(stdio)?
-        };
-        let (control, theirs) =
-            control_sockets().map_err(|err| HostError::io("control socket", err))?;
+        self.hold_inner(request, None)
+    }
 
-        let mut command_line = Command::new(&self.shim.program);
-        command_line
-            .args(&self.shim.args)
-            .arg(HELD_ARG)
-            .env_clear()
-            .stdin(stdin)
-            .stdout(stdout)
-            .stderr(stderr);
-        place_in_session(
-            &mut command_line,
-            #[cfg(target_os = "linux")]
-            None,
-            shim_procs.filter(|_| record.group),
-            None,
-            Some(theirs),
-        );
-        let spawned = self.start_shim(command_line)?;
-        send_launch(&control, &launch, &descriptors)
-            .map_err(|err| HostError::io("control socket", err))?;
-        let pid = spawned.pid;
-        Ok(HeldShim::new(spawned, move |not_after_boot_ms| {
-            send_release(&control, not_after_boot_ms)
-                .map_err(|source| HostError::MayHaveLaunched { pid, source })
-        }))
+    fn hold_run(&self, request: HeldRequest, argv: &[String]) -> Result<HeldShim, HostError> {
+        self.hold_inner(request, Some(argv))
     }
 
     fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
@@ -239,6 +178,92 @@ impl Spawner for LinuxHost {
 }
 
 impl LinuxHost {
+    fn hold_inner(
+        &self,
+        request: HeldRequest,
+        argv: Option<&[String]>,
+    ) -> Result<HeldShim, HostError> {
+        self.reap();
+        let HeldRequest {
+            spawn,
+            capture,
+            extra,
+        } = request;
+        let SpawnRequest {
+            command,
+            cwd,
+            env,
+            stdio,
+            exit_file,
+            affinity,
+            cgroup_procs,
+            shim_procs,
+        } = spawn;
+        #[cfg(target_os = "linux")]
+        affinity.as_ref().map(cpu_set_for).transpose()?;
+        let capped_log = match &stdio {
+            JobStdio::CappedLog { path, max_bytes } => Some(CappedLog {
+                path: path.clone(),
+                max_bytes: *max_bytes,
+            }),
+            _ => None,
+        };
+        if capture.is_some() && !matches!(stdio, JobStdio::Log(_)) {
+            return Err(HostError::InvalidRequest(
+                "capturing output requires ordinary log stdio".into(),
+            ));
+        }
+        let record = LaunchRecord {
+            command,
+            cwd,
+            env,
+            exit_file,
+            group: cgroup_procs.is_some(),
+            affinity,
+            capture,
+            capped_log,
+        };
+        let descriptors = borrow_all(cgroup_procs.as_deref(), &extra);
+        let launch = encode_launch(&record, descriptors.len())?;
+        let argv = argv.map(encode_argv).transpose()?;
+        let (stdin, stdout, stderr) = if record.capture.is_some() || record.capped_log.is_some() {
+            (Stdio::null(), Stdio::null(), Stdio::null())
+        } else {
+            job_stdio(stdio)?
+        };
+        let (control, theirs) =
+            control_sockets().map_err(|err| HostError::io("control socket", err))?;
+
+        let mut command_line = Command::new(&self.shim.program);
+        command_line
+            .args(&self.shim.args)
+            .arg(if argv.is_some() {
+                HELD_RUN_ARG
+            } else {
+                HELD_ARG
+            })
+            .env_clear()
+            .stdin(stdin)
+            .stdout(stdout)
+            .stderr(stderr);
+        place_in_session(
+            &mut command_line,
+            #[cfg(target_os = "linux")]
+            None,
+            shim_procs.filter(|_| record.group),
+            None,
+            Some(theirs),
+        );
+        let spawned = self.start_shim(command_line)?;
+        send_launch(&control, &launch, &descriptors, argv.as_deref())
+            .map_err(|err| HostError::io("control socket", err))?;
+        let pid = spawned.pid;
+        Ok(HeldShim::new(spawned, move |not_after_boot_ms| {
+            send_release(&control, not_after_boot_ms)
+                .map_err(|source| HostError::MayHaveLaunched { pid, source })
+        }))
+    }
+
     /// Takes the command so that its descriptors are closed here as soon as the shim has them.
     fn start_shim(&self, mut command_line: Command) -> Result<Spawned, HostError> {
         let child = command_line
@@ -309,6 +334,9 @@ fn job_stdio(stdio: JobStdio) -> Result<(Stdio, Stdio, Stdio), HostError> {
             let second = log.try_clone().map_err(|err| HostError::io(&path, err))?;
             Ok((Stdio::null(), Stdio::from(log), Stdio::from(second)))
         }
+        JobStdio::CappedLog { .. } => Err(HostError::InvalidRequest(
+            "a capped log requires a held launch".into(),
+        )),
         JobStdio::Handed {
             stdin,
             stdout,

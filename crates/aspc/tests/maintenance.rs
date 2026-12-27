@@ -255,6 +255,21 @@ fn inner(request: &Value) -> &Value {
     request.get("request").unwrap_or(request)
 }
 
+/// The rest of `stderr` once its closing line, which names an id made up by the run, has been
+/// checked.
+fn before_the_closing_line(stderr: &str) -> String {
+    let at = stderr
+        .trim_end()
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    let (rest, last) = stderr.split_at(at);
+    assert!(
+        last.starts_with("aspc: r-") && last.ends_with(" exited 0\n"),
+        "{stderr}"
+    );
+    rest.to_owned()
+}
+
 #[test]
 fn a_daemon_that_dies_before_its_reply_never_makes_the_client_run_the_command() {
     for claimed in [false, true] {
@@ -630,7 +645,8 @@ fn a_run_waits_for_a_socket_that_is_missing_for_two_seconds() {
     assert_eq!(
         aspc.stderr(),
         format!(
-            "aspc: no daemon at {}, but one owns {}; waiting up to 30 s for it\n",
+            "aspc: no daemon at {}, but one owns {}; waiting up to 30 s for it\n\
+             aspc: r-1 exited 0\n",
             fixture.path("sock").display(),
             fixture.path("state").display()
         )
@@ -688,7 +704,7 @@ fn a_run_without_a_socket_waits_for_the_block_and_then_runs_directly() {
     assert_eq!(aspc.exit(), 0, "{}", aspc.stderr());
     assert_eq!(fixture.ran(), "ran\n");
     assert_eq!(
-        aspc.stderr(),
+        before_the_closing_line(&aspc.stderr()),
         format!(
             "{UPGRADING}20 minutes to submit\naspc: no daemon at {} (start it with: airspaced); \
              running the command directly, unmanaged\n",
@@ -733,7 +749,7 @@ fn a_block_or_an_owner_of_another_boot_holds_nothing_up() {
     assert_eq!(aspc.exit(), 0, "{}", aspc.stderr());
     assert_eq!(fixture.ran(), "ran\n");
     assert_eq!(
-        aspc.stderr(),
+        before_the_closing_line(&aspc.stderr()),
         format!(
             "aspc: no daemon at {} (start it with: systemctl --user start airspace-x.service); \
              running the command directly, unmanaged\n",

@@ -19,7 +19,7 @@ fn now_renders_from_exactly_one_remote_read_of_each_document() {
     let backend = ScriptedBackend::reading();
     let response = get(run(&backend), "/");
     assert_page(&response, "Now");
-    assert!(response.text().contains("devbox"));
+    assert!(response.text().contains("workstation"));
     assert!(response.text().contains("desk"));
     backend.assert_calls(&READS);
 }
@@ -273,7 +273,7 @@ fn sends_no_partial_page_while_either_read_is_pending() {
     conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let response = read_response(conn);
     assert_page(&response, "Now");
-    assert!(response.text().contains("devbox"));
+    assert!(response.text().contains("workstation"));
     assert!(response.text().contains("desk"));
     backend.assert_calls(&READS);
 }

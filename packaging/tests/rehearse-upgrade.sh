@@ -396,8 +396,17 @@ one_job() {
 runs_commit() {
   [ "$(aspc version --json | field 'print(d["server_commit"])')" = "$commit" ]
 }
-doctor_failures() {
-  { aspc doctor 2>/dev/null || true; } | grep '^✗' || true
+doctor_checks() {
+  aspc --json doctor 2>/dev/null || true
+}
+new_doctor_failures() {
+  doctor_checks | python3 -I -c '
+import json, sys
+passed = {row["name"] for row in json.loads(sys.argv[1])["checks"] if row["ok"]}
+for row in json.load(sys.stdin)["checks"]:
+    if row["name"] in passed and not row["ok"]:
+        print("✗", row["name"], row["detail"])
+' "$1"
 }
 in_holder() {
   grep -q "/$holder/jobs/req-" "/proc/$(<"$shm/$1.pid")/cgroup"
@@ -497,7 +506,7 @@ rehearse() {
   check "a job and a gate ran on the old version" eval \
     'one_job old && aspc gate --no-local --repo "$work/repo" -- true >"$work/client-gate.log" 2>&1' || return 0
   before_report=$(totals "$history_keys")
-  before_doctor=$(doctor_failures)
+  before_doctor=$(doctor_checks)
 
   check "the bundle imported and the old install was kept as legacy" eval \
     '"$bundle/bin/aspc" import "$bundle" >"$work/import.log" 2>&1 && compgen -G "$lib/legacy-*" >/dev/null' || {
@@ -578,8 +587,11 @@ open(sys.argv[3], "w").close(); open(sys.argv[2]).read()' \
   fi
 
   check "version reports the new commit" runs_commit || true
-  new_doctor=$(comm -13 <(sort <<<"$before_doctor") <(doctor_failures | sort))
-  check "doctor reports no new failure" test -z "$new_doctor" || echo "note: $new_doctor"
+  if new_doctor=$(new_doctor_failures "$before_doctor"); then
+    check "doctor reports no new failure" test -z "$new_doctor" || echo "note: $new_doctor"
+  else
+    fail "doctor returned unreadable checks"
+  fi
   # A gate ran just before the first reading, so a zero count means the totals were never there.
   check "report totals are unchanged by the switch" eval \
     '[[ $before_report == *"\"count\": "[1-9]* ]] && [ "$(totals "$history_keys")" = "$before_report" ]' || true

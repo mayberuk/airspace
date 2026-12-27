@@ -64,9 +64,8 @@ fn next(follower: &mut LogFollower) -> Option<(Channel, Vec<u8>)> {
     channel.map(|channel| (channel, buf))
 }
 
-/// Opens the output as a new command's writer does and has that command write `new` to stderr.
-/// Returns whether it was stored.
-fn write_after(output: &Output) -> bool {
+/// Opens the output as a new command's writer does; returns the host and that command's pid.
+fn writer(output: &Output, max_bytes: Option<u64>) -> (FakeSpawner, u32) {
     let fake = FakeSpawner::new();
     let held = fake
         .hold(HeldRequest {
@@ -84,11 +83,122 @@ fn write_after(output: &Output) -> bool {
                 log: output.log(),
                 index: output.index(),
                 input: output.dir.path().join("input"),
+                max_bytes,
             }),
             extra: Vec::new(),
         })
         .unwrap();
-    fake.push_output(held.spawned.pid, Channel::Stderr, b"new")
+    (fake, held.spawned.pid)
+}
+
+/// Has a new command write `new` to stderr. Returns whether it was stored.
+fn write_after(output: &Output) -> bool {
+    let (fake, pid) = writer(output, None);
+    fake.push_output(pid, Channel::Stderr, b"new")
+}
+
+fn parts(output: &Output) -> Vec<(Channel, String)> {
+    let mut follower = output.follow();
+    std::iter::from_fn(|| next(&mut follower))
+        .map(|(channel, bytes)| (channel, String::from_utf8(bytes).unwrap()))
+        .collect()
+}
+
+#[test]
+fn a_log_is_cut_at_its_cap_with_one_notice_on_stderr() {
+    use Channel::{Stderr as Err, Stdout as Out};
+    let notice = |size: &str| {
+        format!("airspace: log cut at {size}; the job keeps running and later output is dropped\n")
+    };
+    // Name, bytes stored by an earlier writer, cap, writes, whether each was stored whole, parts.
+    #[allow(clippy::type_complexity)]
+    let cases: [(
+        &str,
+        &str,
+        Option<u64>,
+        &[(Channel, &str)],
+        &[bool],
+        Vec<(Channel, String)>,
+    ); 7] = [
+        (
+            "the part that fits, then the notice on its own line",
+            "",
+            Some(10),
+            &[(Out, "abcdef"), (Err, "ghijkl"), (Out, "more")],
+            &[true, false, false],
+            vec![
+                (Out, "abcdef".into()),
+                (Err, "ghij".into()),
+                (Err, format!("\n{}", notice("10"))),
+            ],
+        ),
+        (
+            "exactly the cap is not cut",
+            "",
+            Some(6),
+            &[(Out, "abcdef")],
+            &[true],
+            vec![(Out, "abcdef".into())],
+        ),
+        (
+            "one byte past a full log",
+            "",
+            Some(6),
+            &[(Out, "abcde\n"), (Err, "x")],
+            &[true, false],
+            vec![(Out, "abcde\n".into()), (Err, notice("6"))],
+        ),
+        (
+            "bytes already stored count",
+            "abcdef",
+            Some(10),
+            &[(Out, "ghijkl")],
+            &[false],
+            vec![
+                (Out, "abcdef".into()),
+                (Out, "ghij".into()),
+                (Err, format!("\n{}", notice("10"))),
+            ],
+        ),
+        (
+            "an already full log is cut only when the next write loses bytes",
+            "abcde\n",
+            Some(6),
+            &[(Out, ""), (Err, "x"), (Out, "more")],
+            &[true, false, false],
+            vec![(Out, "abcde\n".into()), (Err, notice("6"))],
+        ),
+        (
+            "a log already past the cap gets no second notice",
+            "abcdefgh",
+            Some(4),
+            &[(Out, "x")],
+            &[false],
+            vec![(Out, "abcdefgh".into())],
+        ),
+        (
+            "no cap",
+            "abcdef",
+            None,
+            &[(Out, "ghijkl")],
+            &[true],
+            vec![(Out, "abcdef".into()), (Out, "ghijkl".into())],
+        ),
+    ];
+    for (name, before, max_bytes, writes, stored, expected) in cases {
+        let output = Output::new();
+        if !before.is_empty() {
+            output.add_data(before.as_bytes());
+            output.add_index(&record(1, before.len() as u64));
+        }
+        let (fake, pid) = writer(&output, max_bytes);
+        let results: Vec<bool> = writes
+            .iter()
+            .map(|(channel, bytes)| fake.push_output(pid, *channel, bytes.as_bytes()))
+            .collect();
+        assert_eq!(results, stored, "{name}");
+        assert_eq!(parts(&output), expected, "{name}");
+    }
 }
 
 #[test]

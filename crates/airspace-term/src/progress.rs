@@ -1,4 +1,4 @@
-use airspace_proto::{GuardResult, Outcome, Response, ShardState};
+use airspace_proto::{GuardResult, GuardSkip, Outcome, Response, ShardState};
 
 use crate::{Level, Line, Role, duration};
 
@@ -71,18 +71,26 @@ pub fn render_progress(event: &Response, level: Level) -> Option<String> {
     Some(line.finish())
 }
 
-pub fn render_guard(id: &str, result: &GuardResult, level: Level) -> String {
+/// `proposed` says that the gate proposes the unit, which a pass alone is not enough for.
+pub fn render_guard(id: &str, result: &GuardResult, proposed: bool, level: Level) -> String {
     let mut line = prefix(level);
     line.plain(&format!("gate {id} guard {} alone → ", result.unit));
     if result.passed_alone {
         line.styled("passed", Role::Passed);
-        if result.failed_in_parallel {
+        if proposed {
             line.plain(" ");
             line.styled("(serial proposal)", Role::Label);
         }
     } else {
         line.styled("failed", Role::Failed);
     }
+    line.finish()
+}
+
+pub fn render_guard_skip(step: &str, skip: &GuardSkip, level: Level) -> String {
+    let mut line = Line::new(level, usize::MAX);
+    line.styled("guard:", Role::Label);
+    line.plain(&format!(" {step} shard {}: {}", skip.shard, skip.reason));
     line.finish()
 }
 

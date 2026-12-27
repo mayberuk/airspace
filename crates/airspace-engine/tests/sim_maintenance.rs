@@ -382,6 +382,7 @@ fn a_setup_that_never_launched_is_started_again_only_after_the_stop() {
             signal: None,
             ended_at: Timestamp::UNIX_EPOCH,
             max_rss_kib: 0,
+            launch_error: None,
             not_launched: true,
             output_lost: false,
         }

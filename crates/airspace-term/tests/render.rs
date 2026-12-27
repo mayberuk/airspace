@@ -1,10 +1,11 @@
 use airspace_proto::{
-    DailyWait, Enforcement, EnforcementState, GateResult, GuardResult, HeldWindow, HistoryDoc,
-    HistoryGates, HistoryMemory, HoldsStatus, HostStatus, HourlyUse, JobKind, MemoryMode,
-    MemoryStop, Need, NeedKind, Outcome, PressureState, ProfileSource, ProfileStatus, QueueEntry,
-    Response, RunningEntry, SerialSummary, ShardState, SlowUnit, StartsHold, StatusDoc,
+    DailyWait, Enforcement, EnforcementState, GateResult, GuardResult, GuardSkip, HeldWindow,
+    HistoryDoc, HistoryGates, HistoryMemory, HoldsStatus, HostStatus, HourlyUse, JobKind,
+    MemoryMode, MemoryStop, Need, NeedKind, Outcome, PressureState, ProfileSource, ProfileStatus,
+    QueueEntry, Response, RunningEntry, SerialSummary, ShardState, SlowUnit, StartsHold, StatusDoc,
     StatusFacts, StepResult,
 };
+use airspace_term::progress::render_guard_skip;
 use airspace_term::{
     Level, LineInput, Role, paint, render_board, render_board_with_headroom, render_connecting,
     render_guard, render_line, render_offline, render_progress, render_report,
@@ -59,7 +60,7 @@ fn queue_entries() -> Vec<QueueEntry> {
             id: "g-91c0".into(),
             job: "g-91c0-go-6".into(),
             kind: JobKind::Shard,
-            repo: Some("/work/cc-plugins".into()),
+            repo: Some("/work/tools".into()),
             gate: Some("unit".into()),
             step: Some("go".into()),
             shard: Some(6),
@@ -73,7 +74,7 @@ fn queue_entries() -> Vec<QueueEntry> {
             id: "g-a210".into(),
             job: "g-a210-check".into(),
             kind: JobKind::Shard,
-            repo: Some("/work/reviewdesk".into()),
+            repo: Some("/work/webapp".into()),
             gate: Some("check".into()),
             step: None,
             shard: None,
@@ -89,7 +90,7 @@ fn queue_entries() -> Vec<QueueEntry> {
 }
 
 fn status() -> StatusDoc {
-    let mut check = running("r-0c22", "rucode", "2026-12-11T16:59:09Z", 8, 26);
+    let mut check = running("r-0c22", "api", "2026-12-11T16:59:09Z", 8, 26);
     check.label = Some("check:changed".into());
     StatusDoc {
         server_version: "0.1.0".into(),
@@ -102,7 +103,7 @@ fn status() -> StatusDoc {
         memory_model: MemoryMode::Shadow,
         pressure: PressureState::Open,
         host: HostStatus {
-            name: "devbox".into(),
+            name: "workstation".into(),
             threads: 32,
             busy_threads: 21.0,
             mem_total: 60 * GIB,
@@ -113,21 +114,21 @@ fn status() -> StatusDoc {
         },
         running: vec![
             as_shard(
-                running("g-7f3a", "reviewdesk", "2026-12-11T16:57:46Z", 6, 31),
+                running("g-7f3a", "webapp", "2026-12-11T16:57:46Z", 6, 31),
                 "final",
                 "e2e",
                 2,
                 4,
             ),
             as_shard(
-                running("g-7f3a", "reviewdesk", "2026-12-11T16:58:58Z", 4, 22),
+                running("g-7f3a", "webapp", "2026-12-11T16:58:58Z", 4, 22),
                 "final",
                 "system",
                 1,
                 2,
             ),
             as_shard(
-                running("g-91c0", "cc-plugins", "2026-12-11T16:59:22Z", 4, 14),
+                running("g-91c0", "tools", "2026-12-11T16:59:22Z", 4, 14),
                 "unit",
                 "go",
                 5,
@@ -153,12 +154,12 @@ fn status() -> StatusDoc {
         gates: vec![],
         serial: vec![
             SerialSummary {
-                repo: "/work/reviewdesk".into(),
+                repo: "/work/webapp".into(),
                 entries: 2,
                 proposals: vec![],
             },
             SerialSummary {
-                repo: "/work/cc-plugins".into(),
+                repo: "/work/tools".into(),
                 entries: 1,
                 proposals: vec![],
             },
@@ -170,19 +171,19 @@ fn status() -> StatusDoc {
 #[test]
 fn board_matches_the_identity_sheet_for_a_full_width_frame() {
     assert_snapshot!(render_board(&status(), 80, Level::None), @r"
-    airspace · devbox · 32 threads · 60 GiB · desk · cgroup
+    airspace · workstation · 32 threads · 60 GiB · desk · cgroup
     cpu  ■■■■■■■■■■■■■■■■■■■■■···········  21/32 busy · 9 idle after 2 headroom
     mem  █████████████████░░░░░░░░░░░┃░  34.1G used · 21.6G avail · psi 0.8%
 
     running
-      ▶ g-7f3a  reviewdesk  final  e2e     shard 2/4  6 thr  3.1G  2m14s
-      ▶ g-7f3a  reviewdesk  final  system  shard 1/2  4 thr  2.2G  1m02s
-      ▶ g-91c0  cc-plugins  unit   go      shard 5/9  4 thr  1.4G    38s
-      ▶ r-0c22  rucode      run    check:changed      8 thr  2.6G    51s
+      ▶ g-7f3a  webapp      final  e2e     shard 2/4  6 thr  3.1G  2m14s
+      ▶ g-7f3a  webapp      final  system  shard 1/2  4 thr  2.2G  1m02s
+      ▶ g-91c0  tools       unit   go      shard 5/9  4 thr  1.4G    38s
+      ▶ r-0c22  api         run    check:changed      8 thr  2.6G    51s
     queued
-      … g-91c0  cc-plugins  unit   go      shard 6/9  wait cpu: needs 2, 1 idle
-      … g-a210  reviewdesk  check                     wait mysql: 4/4 in use
-    serial lane  reviewdesk 2 units · cc-plugins 1 unit
+      … g-91c0  tools       unit   go      shard 6/9  wait cpu: needs 2, 1 idle
+      … g-a210  webapp      check                     wait mysql: 4/4 in use
+    serial lane  webapp 2 units · tools 1 unit
     ");
 }
 
@@ -194,11 +195,11 @@ fn argv_never_becomes_a_column_or_a_label() {
     let board = render_board(&doc, 80, Level::None);
     assert_eq!(
         board.lines().nth(5),
-        Some("  ▶ g-7f3a  reviewdesk  final  e2e     shard 2/4  6 thr  3.1G  2m14s")
+        Some("  ▶ g-7f3a  webapp      final  e2e     shard 2/4  6 thr  3.1G  2m14s")
     );
     assert_eq!(
         board.lines().nth(8),
-        Some("  ▶ r-0c22  rucode      run    check:changed      8 thr  2.6G    51s")
+        Some("  ▶ r-0c22  api         run    check:changed      8 thr  2.6G    51s")
     );
     assert!(!board.contains("different"));
     assert!(!board.contains("injected"));
@@ -239,7 +240,7 @@ fn board_handles_absent_sections_and_an_empty_host_reading() {
     assert_eq!(
         render_board(&doc, usize::MAX, Level::None),
         concat!(
-            "airspace · devbox · 0 threads · 0 B · desk · cgroup\n",
+            "airspace · workstation · 0 threads · 0 B · desk · cgroup\n",
             "cpu    0/0 busy · 0 idle after 0 headroom\n",
             "mem  ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  0.0G used · 0.0G avail · psi —\n\n",
             "running\nqueued\nserial lane  0 units"
@@ -480,7 +481,7 @@ fn gate_finished() -> Response {
         result: Box::new(GateResult {
             proto: 1,
             id: "g-91c0".into(),
-            repo: "/work/cc-plugins".into(),
+            repo: "/work/tools".into(),
             gate: "unit".into(),
             outcome: Outcome::Passed,
             exit_code: 0,
@@ -496,6 +497,7 @@ fn gate_finished() -> Response {
                 wall_ms: 247_000,
                 shards: vec![],
                 guard: vec![],
+                guard_skips: vec![],
             }],
             serial_proposals: vec![],
             lint: vec![],
@@ -543,6 +545,16 @@ fn progress_matches_the_identity_sheet_for_each_event_in_order() {
             failed_in_parallel: true,
             passed_alone: true,
         },
+        true,
+        Level::None,
+    ));
+    lines.push(render_guard_skip(
+        "unit",
+        &GuardSkip {
+            shard: 6,
+            units: 48,
+            reason: "guard budget of 32 re-runs used up; 48 units not checked".into(),
+        },
         Level::None,
     ));
     lines.push(render_progress(&gate_finished(), Level::None).unwrap());
@@ -552,6 +564,7 @@ fn progress_matches_the_identity_sheet_for_each_event_in_order() {
     aspc: gate g-91c0 unit 1/9 passed 41s
     aspc: gate g-91c0 unit 6/9 failed 1m12s
     aspc: gate g-91c0 guard ./internal/wave alone → passed (serial proposal)
+    guard: unit shard 6: guard budget of 32 re-runs used up; 48 units not checked
     aspc: gate g-91c0 passed — 1/1 steps passed in 4m07s
     ");
 }
@@ -588,6 +601,7 @@ fn progress_maps_each_shard_state_even_without_a_duration() {
 fn progress_preserves_guard_outcome_and_marks_only_actual_proposals() {
     for (failed_in_parallel, passed_alone, expected) in [
         (true, false, "aspc: gate g-91c0 guard ./unit alone → failed"),
+        (true, true, "aspc: gate g-91c0 guard ./unit alone → passed"),
         (false, true, "aspc: gate g-91c0 guard ./unit alone → passed"),
         (
             false,
@@ -603,6 +617,7 @@ fn progress_preserves_guard_outcome_and_marks_only_actual_proposals() {
                     failed_in_parallel,
                     passed_alone,
                 },
+                false,
                 Level::None
             ),
             expected
@@ -616,9 +631,19 @@ fn progress_preserves_guard_outcome_and_marks_only_actual_proposals() {
                 failed_in_parallel: true,
                 passed_alone: true,
             },
+            true,
             Level::Ansi256
         ),
         "\x1b[38;5;245maspc:\x1b[39m gate g-91c0 guard ./unit alone → \x1b[38;5;151mpassed\x1b[39m \x1b[38;5;245m(serial proposal)\x1b[39m"
+    );
+    let skip = GuardSkip {
+        shard: 2,
+        units: 1,
+        reason: "not re-run: the shard timed out".into(),
+    };
+    assert_eq!(
+        render_guard_skip("unit", &skip, Level::Ansi256),
+        "\x1b[38;5;245mguard:\x1b[39m unit shard 2: not re-run: the shard timed out"
     );
 }
 
@@ -784,7 +809,7 @@ fn report_lists_measured_totals_and_pads_hours_across_days() {
       2026-12-10  3.1s · cpu 1.9s · hold 1.2s
     slowest units
       project  unit  ./pkg  41s median · 2 runs
-    memory model  shadow · 2/7 days recorded · 1 paused · 3 waited · 1 stopped
+    memory model  shadow · 2 days recorded (7 needed) · 1 paused · 3 waited · 1 stopped
       11:00  r-abc  2.0G
     ");
     let ansi = render_report(&doc, Level::Ansi256);
@@ -909,10 +934,29 @@ fn queue_keeps_reason_and_unknown_shard_total_after_running_rows_disappear() {
     let board = render_board(&doc, 80, Level::None);
     assert_eq!(
         board.lines().nth(6),
-        Some("  … g-91c0  cc-plugins  unit   go      shard 6    wait cpu: needs 2, 1 idle")
+        Some("  … g-91c0  tools       unit   go      shard 6    wait cpu: needs 2, 1 idle")
     );
     assert_eq!(
         board.lines().nth(7),
-        Some("  … g-a210  reviewdesk  check                     wait mysql: pool setup")
+        Some("  … g-a210  webapp      check                     wait mysql: pool setup")
     );
+}
+
+#[test]
+fn a_hold_on_all_starts_reads_as_paused_without_a_thread_count() {
+    let mut history = report_doc();
+    history.held_windows = vec![HeldWindow {
+        purpose: "starts".into(),
+        threads: 0,
+        from: "10:00".into(),
+        to: Some("11:00".into()),
+    }];
+    history.memory.days_recorded = 6;
+    let report = render_report(&history, Level::None);
+    assert!(
+        report.contains("\nheld windows  1\n  new starts paused  10:00 → 11:00\n"),
+        "{report}"
+    );
+    assert!(!report.contains("thr "), "{report}");
+    assert!(report.contains("6 days recorded (7 needed)"), "{report}");
 }

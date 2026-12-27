@@ -5,8 +5,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use airspace_proto::{
-    GateResult, Guard, GuardResult, LintFinding, Message, Outcome, PROTOCOL, ResourceInterruption,
-    Response, SerialProposal, ShardResult, ShardWait, StepResult,
+    GateResult, Guard, GuardResult, GuardSkip, LintFinding, Message, Outcome, PROTOCOL,
+    ResourceInterruption, Response, SerialProposal, ShardResult, ShardWait, StepResult,
 };
 use sim_support::{EPOCH, GIB, Sim};
 
@@ -113,6 +113,39 @@ fn gate_result_converts_to_the_wire_type() {
     );
 }
 
+#[test]
+fn a_shard_the_guard_left_alone_is_named_with_the_reason() {
+    let sim = gate_fixture();
+    let mut engine = sim.open();
+    let id = engine.submit_gate(sim.gate(Guard::Report)).unwrap();
+    let events = engine.attach(id, None).unwrap();
+    sim.tick(&mut engine, 1);
+    for code in [0, 137, 0, 0] {
+        sim.finish(sim.spawner.running()[0], code);
+        sim.tick(&mut engine, 1);
+    }
+
+    let result = events
+        .try_iter()
+        .find_map(|message| match message {
+            Message::Response(Response::GateFinished { result, .. }) => Some(*result),
+            _ => None,
+        })
+        .expect("terminal gate result");
+    let skips: Vec<_> = result
+        .steps
+        .iter()
+        .map(|step| (step.step.as_str(), step.guard_skips.clone()))
+        .collect();
+    let skipped = GuardSkip {
+        shard: 1,
+        units: 1,
+        reason: "not re-run: the shard was stopped by signal or could not start (exit 137)".into(),
+    };
+    assert_eq!(skips, [("install", vec![]), ("unit", vec![skipped])]);
+    assert_eq!(result.outcome, Outcome::Failed);
+}
+
 fn gate_fixture() -> Sim {
     let sim = Sim::new("[cpu]\nwindow = '1ms'\nstart_charge = '0s'\n", None);
     sim.declaration(
@@ -156,6 +189,7 @@ fn assert_steps(steps: &[StepResult], run_dir: &Path, guard_log: &str) {
             wall_ms: install_wall,
             shards: install_shards,
             guard: install_guard,
+            guard_skips: install_skips,
         },
         StepResult {
             step: unit,
@@ -164,6 +198,7 @@ fn assert_steps(steps: &[StepResult], run_dir: &Path, guard_log: &str) {
             wall_ms: unit_wall,
             shards: unit_shards,
             guard: unit_guard,
+            guard_skips: unit_skips,
         },
     ] = steps
     else {
@@ -174,6 +209,8 @@ fn assert_steps(steps: &[StepResult], run_dir: &Path, guard_log: &str) {
     assert_eq!(install_needs, &[] as &[String]);
     assert_eq!(*install_wall, 3);
     assert_eq!(install_guard, &[] as &[GuardResult]);
+    assert_eq!(install_skips, &[] as &[GuardSkip]);
+    assert_eq!(unit_skips, &[] as &[GuardSkip]);
     assert_eq!(unit, "unit");
     assert_eq!(*unit_outcome, Outcome::Passed);
     assert_eq!(unit_needs, &["install"]);
