@@ -266,8 +266,10 @@ for existing in plain-aspc plain-daemon foreign-link current-link; do
   expect_eq "$existing: exits 0" 0 "$status"
   client=$machine/lib/COMMIT/bin/aspc
   [ "$existing" != current-link ] || client=aspc
-  expect_eq "$existing: ends with the upgrade command" \
-    "imported COMMIT; to switch to it, run: $client upgrade --when-safe" "${out##*$'\n'}"
+  expect_eq "$existing: ends with the no-CI hint and upgrade command" \
+    "no CI on this machine? add --no-ci-fence
+imported COMMIT; to switch to it, run: $client upgrade --when-safe" \
+    "$(tail -n 2 <<<"$out")"
   expect_eq "$existing: changes no link" "$before" "$(links_of)"
   expect_eq "$existing: starts and enables nothing" "" "$(calls)"
   [ ! -e "$machine/units" ] || fail "$existing: wrote a unit"

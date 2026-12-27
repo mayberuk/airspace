@@ -113,6 +113,7 @@ struct State {
     next_pid: u32,
     running: Vec<Running>,
     queued: Vec<Work>,
+    open_gates: Vec<&'static str>,
     /// Starts are held by a person.
     hold: Option<String>,
     own_group: Vec<(u32, String)>,
@@ -611,6 +612,15 @@ impl Machine {
             .filter(|_| fault != "jobs")
             .map(|running| row(&running.work))
             .collect();
+        let gates: Vec<_> = state
+            .open_gates
+            .iter()
+            .map(|id| {
+                json!({"id": id, "repo": "/r", "gate": "default", "label": null, "client": null,
+                "state": "running", "submitted_at": "", "started_at": null, "threads": 1,
+                "limit": null, "mem_current": 0, "steps": []})
+            })
+            .collect();
         let mut doc = json!({"type": "status", "server_version": "0.1.0", "proto": 1,
             "mode": "day", "enforcement": {"state": limits, "reason": "scripted"},
             "memory_model": "shadow", "pressure": "open",
@@ -621,7 +631,7 @@ impl Machine {
             "queued": state.queued.iter().map(waiting).collect::<Vec<_>>(),
             "conflicts": [], "sampled_at": "", "free_threads": 4, "kept_threads": 0,
             "margin_bytes": 0, "profile": {"name": "day", "source": "default", "until": null},
-            "holds": {"starts": null, "threads": []}, "gates": [], "serial": []});
+            "holds": {"starts": null, "threads": []}, "gates": gates, "serial": []});
         if !program.starts_with("legacy") {
             doc["facts"] = json!({"queued_survives_restart":
                 {"ok": fault != "store", "reason": "no secret memory"}});
@@ -1305,6 +1315,68 @@ fn a_runner_that_is_busy_once_the_new_version_serves_is_only_mentioned() {
     let notes = machine.state().notes.join("\n");
     assert!(notes.contains("ci: a runner is busy"), "{notes}");
     machine.assert_settled(A);
+}
+
+#[test]
+fn the_first_wait_message_names_what_must_finish() {
+    type Prepare = fn(&Machine);
+    let cases: [(Prepare, &str); 5] = [
+        (
+            |machine| machine.submit("running", 1, 5 * SECOND),
+            "1 jobs running, 0 queued, 0 gates open: j-running",
+        ),
+        (
+            |machine| {
+                machine.state().hold = Some("ana".into());
+                machine.submit("queued", 1, SECOND);
+                machine.after(5 * SECOND, |machine| machine.state().hold = None);
+            },
+            "0 jobs running, 1 queued, 0 gates open: queued j-queued",
+        ),
+        (
+            |machine| {
+                machine.state().open_gates.push("g-open");
+                machine.after(5 * SECOND, |machine| machine.state().open_gates.clear());
+            },
+            "0 jobs running, 0 queued, 1 gates open: gate g-open",
+        ),
+        (
+            |machine| {
+                let daemon = machine.state().daemon.as_ref().unwrap().pid;
+                machine.proc_entry(60, daemon, &["sh", "-c", "TOKEN=s3cret"], "sh", "/x");
+                machine.after(5 * SECOND, |machine| machine.end_process(60));
+            },
+            "airspaced still runs a command of its own: 60 sh",
+        ),
+        (
+            |machine| {
+                machine.submit("running", 1, 2 * SECOND);
+                for id in ["one", "two", "three", "four"] {
+                    machine.submit(id, 1, SECOND);
+                }
+                machine.state().open_gates.push("g-open");
+                machine.after(5 * SECOND, |machine| machine.state().open_gates.clear());
+            },
+            "1 jobs running, 4 queued, 1 gates open: j-running, queued j-one, \
+             queued j-two, queued j-three, gate g-open and 1 more",
+        ),
+    ];
+
+    for (prepare, expected) in cases {
+        let machine = Machine::legacy();
+        machine.import(A, "");
+        prepare(&machine);
+
+        assert_code(&machine.upgrade(), 0);
+
+        let state = machine.state();
+        let first = state
+            .notes
+            .iter()
+            .find(|note| note.starts_with("waiting until "));
+        let expected = format!("waiting until accepted work has finished: {expected}");
+        assert_eq!(first, Some(&expected), "{:?}", state.notes);
+    }
 }
 
 #[test]

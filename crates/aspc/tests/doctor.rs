@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
@@ -49,11 +50,10 @@ impl Fixture {
         self.command(args).stdin(Stdio::null()).output().unwrap()
     }
 
-    /// `aspc doctor --json` against a daemon that finds nothing wrong of its own.
-    fn doctor(&self) -> (Option<i32>, Vec<Value>, String) {
+    fn doctor_output(&self, args: &[&str]) -> Output {
         let _ = fs::remove_file(self.path("aspc.sock"));
         let listener = UnixListener::bind(self.path("aspc.sock")).unwrap();
-        let output = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             scope.spawn(|| {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -68,8 +68,12 @@ impl Fixture {
                     write_line(&mut stream, &reply).unwrap();
                 }
             });
-            self.aspc(&["--json", "doctor"])
-        });
+            self.aspc(args)
+        })
+    }
+
+    fn doctor(&self) -> (Option<i32>, Vec<Value>, String) {
+        let output = self.doctor_output(&["--json", "doctor"]);
         let all = text(&output);
         let doc: Value = serde_json::from_slice(&output.stdout).expect(&all);
         (
@@ -115,6 +119,24 @@ impl Fixture {
     fn ledger(&self) -> String {
         fs::read_to_string(self.path("state/ledger.jsonl")).unwrap()
     }
+
+    fn state_snapshot(&self) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn collect(dir: &Path, entries: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let bytes = if path.is_dir() {
+                    collect(&path, entries);
+                    None
+                } else {
+                    Some(fs::read(&path).unwrap())
+                };
+                entries.insert(path, bytes);
+            }
+        }
+        let mut entries = BTreeMap::new();
+        collect(&self.path("state"), &mut entries);
+        entries
+    }
 }
 
 fn text(output: &Output) -> String {
@@ -138,7 +160,7 @@ fn row(checks: &[Value], name: &str) -> (bool, String) {
 
 #[test]
 fn systemd_must_be_254_or_newer() {
-    let missing = "not found; airspace runs its daemon as a systemd user service";
+    let missing = "not found; airspace needs systemd 254 or newer to keep jobs over a restart";
     for (version, ok, detail) in [
         (
             Some("systemd 253 (253.9)"),
@@ -175,7 +197,13 @@ fn lingering_is_reported_and_never_fails_doctor() {
     ] {
         let fixture = Fixture::new();
         fixture.healthy();
-        fixture.stub("loginctl", body);
+        fixture.stub(
+            "loginctl",
+            &format!(
+                "[ \"$*\" = 'show-user {} --property=Linger' ] || exit 2\n{body}",
+                airspace_host::user_id()
+            ),
+        );
 
         let (code, checks, all) = fixture.doctor();
 
@@ -185,6 +213,12 @@ fn lingering_is_reported_and_never_fails_doctor() {
             "{all}"
         );
         assert_eq!(code, Some(0), "{all}");
+
+        let output = fixture.doctor_output(&["doctor"]);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let expected = format!("✓ lingering {detail}");
+        assert!(stdout.lines().any(|line| line == expected), "{stdout}");
     }
 }
 
@@ -196,14 +230,19 @@ fn stored_environment_values_are_counted_and_never_shown() {
     assert_eq!(row(&checks, "stored environments"), (true, "none".into()));
     assert_eq!(code, Some(0), "{all}");
 
-    fixture.old_ledger("ledger.jsonl");
+    let live = fixture.old_ledger("ledger.jsonl");
+    fs::write(
+        fixture.path("state/ledger.jsonl"),
+        format!("{live}{}", live.replace("j-1", "j-2")),
+    )
+    .unwrap();
     fixture.old_ledger("ledger.jsonl.1");
     let (code, checks, all) = fixture.doctor();
     assert_eq!(
         row(&checks, "stored environments"),
         (
             false,
-            "2 records in 2 files hold environment values in plain text; remove them with: \
+            "3 records in 2 files hold environment values in plain text; remove them with: \
              aspc state purge-legacy"
                 .into()
         )
@@ -211,29 +250,49 @@ fn stored_environment_values_are_counted_and_never_shown() {
     assert_eq!(code, Some(1), "{all}");
     assert!(!all.contains(SECRET), "{all}");
 
-    fs::write(fixture.path("state/ledger.jsonl.1"), "not a frame\n").unwrap();
-    let (code, checks, all) = fixture.doctor();
-    let (ok, detail) = row(&checks, "stored environments");
     let file = fixture.path("state/ledger.jsonl.1");
-    assert!(!ok && detail.contains(file.to_str().unwrap()), "{detail}");
-    assert_eq!(code, Some(1), "{all}");
+    fs::write(&file, format!("{{\"v\":1,\"rec\":\"{SECRET}\"}}\n")).unwrap();
+    for is_directory in [false, true] {
+        if is_directory {
+            fs::remove_file(&file).unwrap();
+            fs::create_dir(&file).unwrap();
+        }
+        let (code, checks, all) = fixture.doctor();
+        let (ok, detail) = row(&checks, "stored environments");
+        assert!(!ok && detail.contains(file.to_str().unwrap()), "{detail}");
+        assert_eq!(code, Some(1), "{all}");
+        assert!(!all.contains(SECRET), "{all}");
+    }
 }
 
 #[test]
 fn purge_without_yes_or_a_terminal_changes_nothing() {
     let fixture = Fixture::new();
-    let ledger = fixture.old_ledger("ledger.jsonl");
-    let quarantine = fixture.quarantine();
-
-    let output = fixture.aspc(&["state", "purge-legacy"]);
-
-    let all = text(&output);
-    assert_eq!(output.status.code(), Some(64), "{all}");
-    assert!(all.contains("--yes"), "{all}");
-    assert!(all.contains("1 records in 1 files"), "{all}");
-    assert!(!all.contains(SECRET), "{all}");
-    assert_eq!(fixture.ledger(), ledger);
-    assert!(quarantine.is_dir());
+    fixture.old_ledger("ledger.jsonl");
+    fixture.quarantine();
+    let before = fixture.state_snapshot();
+    let args = ["state", "purge-legacy"];
+    for with_input in [false, true] {
+        let output = if with_input {
+            let mut child = fixture
+                .command(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+            child.wait_with_output().unwrap()
+        } else {
+            fixture.aspc(&args)
+        };
+        let all = text(&output);
+        assert_eq!(output.status.code(), Some(64), "{all}");
+        assert!(all.contains("--yes"), "{all}");
+        assert!(all.contains("1 records in 1 files"), "{all}");
+        assert!(!all.contains(SECRET), "{all}");
+        assert_eq!(fixture.state_snapshot(), before);
+    }
 }
 
 #[test]
@@ -271,22 +330,26 @@ fn a_confirmed_purge_clears_the_values_and_the_quarantine() {
 #[test]
 fn purge_refuses_while_the_state_folder_is_owned() {
     let fixture = Fixture::new();
-    let ledger = fixture.old_ledger("ledger.jsonl");
-    let quarantine = fixture.quarantine();
+    fixture.old_ledger("ledger.jsonl");
+    fixture.quarantine();
     let _owner = airspace_store::lock_state_dir(&fixture.path("state")).unwrap();
-
-    let output = fixture.aspc(&["state", "purge-legacy", "--yes"]);
-
-    let all = text(&output);
-    assert_eq!(output.status.code(), Some(69), "{all}");
+    let before = fixture.state_snapshot();
     let expected = format!(
         "the airspace daemon is using {}; stop it first with: \
          systemctl --user stop airspace.service",
         fixture.path("state").display()
     );
-    assert!(all.contains(&expected), "{all}");
-    assert_eq!(fixture.ledger(), ledger);
-    assert!(quarantine.is_dir());
+    for terminal in [false, true] {
+        let output = if terminal {
+            purge_on_a_terminal(&fixture, "y\n")
+        } else {
+            fixture.aspc(&["state", "purge-legacy", "--yes"])
+        };
+        let all = text(&output);
+        assert_eq!(output.status.code(), Some(69), "{all}");
+        assert!(all.contains(&expected), "{all}");
+        assert_eq!(fixture.state_snapshot(), before);
+    }
 }
 
 #[test]
@@ -344,9 +407,27 @@ fn purge_asks_on_a_terminal_and_acts_only_on_yes() {
         assert_eq!(output.status.code(), Some(0), "{answer:?}: {all}");
         assert!(all.contains(question), "{answer:?}: {all}");
         assert!(!all.contains(SECRET), "{all}");
-        assert_eq!(fixture.ledger() != ledger, removes, "{answer:?}: {all}");
-        assert_eq!(!fixture.ledger().contains(SECRET), removes, "{answer:?}");
+        if removes {
+            let mut expected: Value = serde_json::from_str(&ledger).unwrap();
+            expected["rec"]["job"]["env"] = json!({});
+            assert_eq!(
+                serde_json::from_str::<Value>(&fixture.ledger()).unwrap(),
+                expected
+            );
+        } else {
+            assert_eq!(fixture.ledger(), ledger, "{answer:?}: {all}");
+        }
     }
+}
+
+#[test]
+fn purge_help_describes_the_ledger_and_daemon_requirement() {
+    let fixture = Fixture::new();
+    let output = fixture.aspc(&["state", "purge-legacy", "--help"]);
+    let all = text(&output);
+    assert!(output.status.success(), "{all}");
+    assert!(all.contains("older versions stored in the ledger"), "{all}");
+    assert!(all.contains("The daemon must be stopped"), "{all}");
 }
 
 #[test]

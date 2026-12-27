@@ -840,7 +840,11 @@ fn run_no_fallback_exits_69() {
 #[test]
 fn run_of_a_missing_program_exits_127() {
     let env = Env::new("");
-    let output = env.aspc(&["run", "--", "airspace-no-such-program"]);
+    let output = env
+        .command(&["run", "--", "airspace-no-such-program"])
+        .env("PATH", &env.repo)
+        .output()
+        .unwrap();
     assert_eq!(output.status.code(), Some(127));
     assert_eq!(error_codes(&output), ["not_found"]);
 }
