@@ -1778,6 +1778,32 @@ fn a_silent_connection_is_waited_out_before_the_stop() {
 }
 
 #[test]
+fn a_plain_install_waits_for_processes_left_in_the_holder_before_switching() {
+    let machine = Machine::legacy();
+    machine.import(A, "");
+    {
+        let mut state = machine.state();
+        state.holder_active = true;
+        state.holder_group.push((4_321, "postgres".into()));
+    }
+    machine.after(30 * SECOND, |machine| {
+        let mut state = machine.state();
+        assert!(state.log.is_empty(), "{:?}", state.log);
+        state.holder_group.clear();
+    });
+
+    assert_code(&machine.upgrade(), 0);
+
+    let notes = machine.state().notes.join("\n");
+    assert!(
+        notes.contains("processes left in the job group: 4321 (postgres)"),
+        "the switch did not name the process left in the holder, notes: {notes:?}"
+    );
+    assert_eq!(machine.state().holder_group, []);
+    machine.assert_settled(A);
+}
+
+#[test]
 fn a_process_left_after_the_stop_is_waited_for() {
     let machine = Machine::legacy();
     machine.import(A, "");

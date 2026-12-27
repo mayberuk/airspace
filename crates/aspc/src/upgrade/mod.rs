@@ -624,7 +624,7 @@ impl<'a> Switch<'a> {
     fn groups(&self, from: &Version, to: &Version) -> Vec<String> {
         let own = self.journal.own_jobs.clone().filter(|_| !from.has_holder());
         let holder = self.journal.holder_jobs.clone();
-        let holder = holder.filter(|_| from.has_holder() || !to.has_holder());
+        let holder = holder.filter(|_| from.is_legacy() || from.has_holder() || !to.has_holder());
         own.into_iter().chain(holder).collect()
     }
 
