@@ -286,11 +286,24 @@ class WholeSite(unittest.TestCase):
                     home = (self.out / "index.md").read_text()
                 self.assertNotIn("curl -fsSL", start + home)
                 self.assertNotIn("aspc setup", start)
+                self.assertNotIn("signed-in GitHub CLI", start)
                 steps = ("Requirements", "Download the source", "Inspect the scripts",
                          "Verify the source (optional)", "Build and install")
                 offsets = [start.index(heading) for heading in steps]
                 self.assertEqual(offsets, sorted(offsets))
                 self.assertIn("packaging/install.sh --enable", start)
+
+    def test_memory_explanation_reaches_both_pages_and_markdown_copies(self):
+        explanation = (REPO / "site/content/shared/memory-limits.md").read_text()
+        paragraphs = explanation.strip().split("\n\n")[:-1]
+        for name in ("index", "get-started/index"):
+            with self.subTest(page=name):
+                rendered = "".join(self.parse(f"{name}.html").text)
+                copy = (self.out / f"{name}.md").read_text()
+                self.assertIn("\n\n".join(paragraphs), copy)
+                for paragraph in paragraphs:
+                    self.assertIn(paragraph.replace("`", ""), rendered)
+                self.assertIn(f"]({BASE}memory/index.md)", copy)
 
     def marks(self, name):
         return Marks((self.out / name).read_text(encoding="utf-8"))

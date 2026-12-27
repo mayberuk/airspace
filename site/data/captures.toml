@@ -10,7 +10,7 @@ alt = "Terminal output of the orders-api check gate. checks/unit/invoice-numbers
 id = "status"
 kind = "terminal"
 file = "captures/status"
-excerpt = "orders-api final integration shard 2 · since 2026-12-26T18:46:03.030981799Z · wait resource:database: database: need 1, 0 free"
+excerpt = "wait resource:database: database: need 1, 0 free"
 caption = "Demo data. The second orders-api integration shard is waiting for the database."
 alt = "Output of aspc status on a 32-thread host named workstation: 3 shards running, 4 threads held for video-call, 20 threads idle, and 1 orders-api integration shard waiting for the database."
 

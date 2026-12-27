@@ -43,6 +43,7 @@ The three data files:
 | `@cmd(id)` in a sentence | Inline code |
 | `@capture(id)` alone on a line | A figure with captured terminal output |
 | `@shot(id)` alone on a line | A figure with a screenshot |
+| `@include(id)` alone on a line | Shared Markdown from `content/shared/id.md` |
 | `[text](page:gates#serial-lane)` | A link to a page by manifest id |
 
 Wrap release-specific text in `@if-available(id other-id)` and `@endif` on their own lines.
@@ -58,8 +59,9 @@ template links yet.
 ## Styles
 
 Plain files with no build step: `static/css/tokens.css` holds every colour and size, `site.css` the
-styles all pages share, and `home.css` the home page. The one script, `static/js/copy.js`, adds copy
-buttons to commands. Pages are complete without it. The browser's `theme-color` in
+styles all pages share, and `home.css` the home page. `static/js/copy.js` adds copy buttons to
+commands, and `static/js/scope.js` enables the home animation and its pause control. Pages are
+complete without either script. The browser's `theme-color` in
 `templates/head.html` repeats the two surface colours, because a meta tag cannot read a token.
 
 `templates/partials/scope.html` draws the home page's illustration and holds its geometry and timing.
@@ -112,4 +114,4 @@ outline in light, where the text greens for running and passed look the same as 
 Text columns stop at 35rem, about 70 characters. Only the free count uses tabular numerals.
 
 **Motion.** The home page's scope has no sweep. In its place a gate splits, and its shards land on idle
-segments, run and pass, in a 12 second cycle that ends in one ping and a rest. A checkbox pauses it.
+segments, run and pass, in a 12 second cycle that ends in one ping and a rest. A button pauses and resumes it.

@@ -88,13 +88,10 @@ nav = "Commands and files"
 title = "Commands, exit codes and airspace.toml reference"
 description = "Every airspace command, exit code and airspace.toml key, with the socket protocol, state folder, wait reasons and install layout."
 intro = """
-This reference lists what you can type, what comes back and which files airspace reads. Start with:
-
 - [Commands](#aspc-verbs)
 - [Exit codes](#exit-codes)
-- Configuration: [`airspace.toml`](#airspacetoml-schema-version-1) for a repository, and [`machine.toml`](page:machine-config) for the machine
-
-The rest of the page is the repository's contract document, which also has details for people who build tools on airspace."""
+- [`airspace.toml`](#airspacetoml-schema-version-1) for a repository and [`machine.toml`](page:machine-config) for the machine
+"""
 
 [[page]]
 id = "machine-config"

@@ -35,6 +35,9 @@ p { margin: 0; text-wrap: pretty; }
 a { color: inherit; text-decoration-line: underline; text-decoration-color: var(--sage); text-decoration-thickness: 1px; text-underline-offset: .22em; }
 a:hover { text-decoration-thickness: 2px; }
 
+.primary-action, .hero-action a { display: inline-flex; align-items: center; min-height: 2.75rem; padding-inline: 1rem; background: var(--sage); color: var(--sage-ink); border-radius: var(--radius-control); font-size: var(--text-small); font-weight: 600; text-decoration: none; }
+:is(.primary-action, .hero-action a):hover { text-decoration: underline; }
+
 code, pre, kbd { font-family: var(--mono); font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
 code { font-size: .9em; overflow-wrap: anywhere; }
 pre { margin: 0; font-size: var(--text-log); line-height: 1.6; }

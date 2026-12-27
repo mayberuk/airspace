@@ -12,17 +12,16 @@
 </div>
 {% include "partials/scope.html" %}
 </div>
-{% for part in home.sections %}{% if part.id != "install" %}{% include "partials/section.html" %}{% endif %}{% endfor %}
+{% for part in home.sections %}{% include "partials/section.html" %}{% endfor %}
 {% if home.faq %}
 <section id="questions" class="wrap">
 <div class="intro"><h2>Questions</h2></div>
 <div class="questions">
-{% for faq in home.faq %}<div>
-<h3>{{ faq.question | markdown(inline=true) | safe }}</h3>
+{% for faq in home.faq %}<details>
+<summary>{{ faq.question | markdown(inline=true) | safe }}</summary>
 {{ faq.answer | markdown | safe }}
-</div>
+</details>
 {% endfor %}</div>
 </section>
 {% endif %}
-{% for part in home.sections %}{% if part.id == "install" %}{% include "partials/section.html" %}{% endif %}{% endfor %}
 {% endblock %}

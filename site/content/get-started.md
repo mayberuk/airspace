@@ -50,11 +50,11 @@ Read the downloaded script before running it:
 
 @cmd(install-read)
 
+@if-available(install-verify)
+
 ### Verify the download (optional)
 
 This step needs a signed-in GitHub CLI (`gh`). It checks that the file matches a GitHub release attestation.
-
-@if-available(install-verify)
 
 @cmd(install-verify)
 
@@ -84,8 +84,6 @@ If you have a trusted commit ID, compare it with the checked-out revision:
 
 @cmd(source-revision)
 
-If you install from a GitHub release asset, verification is optional and needs a signed-in GitHub CLI (`gh`).
-
 ### Build and install
 
 From the checkout, run:
@@ -114,15 +112,11 @@ Use the doctor command to check the installed programs and service:
 
 ## Run a first job
 
-Put airspace in front of any build or test command. In a Rust project:
-
-@cmd(run-test)
-
-In a Python project:
+Put airspace in front of any build or test command. In a Python project:
 
 @cmd(run-pytest)
 
-The command runs in your current folder with your environment, prints its output as usual and returns its own exit status.
+airspace starts the command in your current folder and shows its output. On a normal finish you get the command's exit status.
 
 ## Read the status
 
@@ -146,16 +140,19 @@ In this example, the reason is `resource:database`: the job needs a database tha
 
 ## Run a first gate
 
-A gate is a named set of checks that runs as a unit. A repository can declare gates in a file called `airspace.toml`, but you do not need one to start. Give the gate a name and a command:
+A gate is a named set of checks that runs as a unit. To try one in the same Python project, give the gate a name and pass `pytest` again:
 
 @cmd(gate-fallback)
 
-The command runs as a single step, with no shared resources. To split a slow suite into parallel parts, read [test gates](page:gates).
+This runs as a single step, with no shared resources. To declare a gate in `airspace.toml` and split a slow suite into parallel parts, read [test gates](page:gates).
+
+## Memory limits
+
+@include(memory-limits)
 
 ## Next steps
 
 - [Connect your agents](page:agents), so their builds and tests join the same queue.
-- [Set memory sizes](page:memory). By default, airspace records its memory decisions and does not act on them.
 - [See how scheduling works](page:how-it-works).
 
 ## Update

@@ -26,9 +26,9 @@ SPELLED_COMMAND = re.compile(
 )
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 HEADING = re.compile(r"^(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
-BLOCK_TOKEN = re.compile(r"^(\s*)@(cmd|capture|shot)\(([^)]*)\)\s*$")
+BLOCK_TOKEN = re.compile(r"^(\s*)@(cmd|capture|shot|include)\(([^)]*)\)\s*$")
 AVAILABILITY = re.compile(r"@(if-available\(([\w-]+(?:[ \t]+[\w-]+)*)\)|else|endif)")
-INLINE_TOKEN = re.compile(r"@(cmd|capture|shot)\(([^)\n]*)\)")
+INLINE_TOKEN = re.compile(r"@(cmd|capture|shot|include)\(([^)\n]*)\)")
 CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
 PAGE_LINK = re.compile(r"\]\(page:([^)\s#]*)(#[^)\s]*)?")
 LINK_TARGET = re.compile(
@@ -349,7 +349,7 @@ class Stage:
         for line, _, _ in branches:
             report(line - 1, "@if-available", "@if-available without @endif")
 
-    def expand(self, text: str, copy: bool, report) -> str:
+    def expand(self, text: str, copy: bool, report, *, allow_include: bool = True) -> str:
         """Expands the tokens and `page:` links of page text.
 
         `report(line, needle, problem)` takes the line within `text`, counted from 0.
@@ -372,7 +372,21 @@ class Stage:
                 def fail(problem):
                     report(start - 1, block.strip(), problem)
 
-                if token == "cmd":
+                if token == "include":
+                    if not allow_include:
+                        fail("shared text cannot include other shared text")
+                        continue
+                    path = self.site / "content" / "shared" / f"{identifier}.md"
+                    if not re.fullmatch(r"[a-z0-9-]+", identifier) or not path.is_file():
+                        fail(f"unknown shared text '{identifier}'")
+                        continue
+                    body = self.expand(
+                        path.read_text(encoding="utf-8").rstrip("\n"),
+                        copy,
+                        lambda line, _needle, problem: self.error(path, line + 1, problem),
+                        allow_include=False,
+                    )
+                elif token == "cmd":
                     run = self.command(identifier, fail)
                     if not run:
                         continue
@@ -387,6 +401,9 @@ class Stage:
                     report(start - 1 + line_of(match.string, match.start()), match[0], problem)
 
                 token, identifier = match.groups()
+                if token == "include":
+                    fail(f"@{token}({identifier}) must be alone on its line")
+                    return match[0]
                 known = self.commands if token == "cmd" else self.captures
                 if identifier not in known:
                     fail(f"unknown {TOKEN_NOUNS[token]} '{identifier}'")

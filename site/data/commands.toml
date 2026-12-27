@@ -96,7 +96,7 @@ status = "available"
 
 [[command]]
 id = "gate-fallback"
-run = "aspc gate tests -- npm test"
+run = "aspc gate tests -- pytest"
 verb = "gate"
 status = "available"
 

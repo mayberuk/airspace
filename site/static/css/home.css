@@ -7,7 +7,7 @@
 }
 .other { fill: var(--mark-other); }
 .other-dot { fill: var(--ink); }
-.idle { fill: var(--idle); }
+.idle { fill: var(--idle); stroke: var(--ink-3); stroke-width: 1; stroke-linejoin: round; }
 .failed { fill: var(--fail); }
 .memory { fill: none; stroke: var(--cushion); stroke-width: 7; }
 
@@ -16,8 +16,6 @@
 .pitch { min-width: 0; }
 .lede { font-size: var(--text-lead); line-height: 1.5; color: var(--ink-2); max-width: 34rem; }
 .hero-action { margin-top: 1.375rem; }
-.hero-action a { display: inline-flex; align-items: center; min-height: 2.75rem; padding-inline: 1rem; background: var(--sage); color: var(--sage-ink); border-radius: var(--radius-control); font-size: var(--text-small); font-weight: 600; text-decoration: none; }
-.hero-action a:hover { text-decoration: underline; text-decoration-color: currentColor; }
 .motto { display: flex; align-items: center; gap: .75rem; margin-top: 1.75rem; font-weight: 500; }
 .motto .mark { width: 2rem; height: 2rem; }
 
@@ -27,20 +25,19 @@
 .scope .gate-name { font-size: 9px; font-weight: 600; }
 .scope .gate-name tspan { font-weight: 400; fill: var(--ink-2); }
 .scope .state { font-size: 9px; }
-.scope .state-queued { fill: var(--ink-3); opacity: 0; }
+.scope .state-splitting { fill: var(--ink-3); opacity: 0; }
 .scope .state-running { fill: var(--run); }
 .scope .state-passed { fill: var(--pass); opacity: 0; }
 .track { fill: none; stroke: var(--line-2); stroke-width: 1; stroke-dasharray: 1; }
 .arc-track { fill: none; stroke: var(--idle); stroke-width: 7; }
-.scope-art .memory { stroke-dasharray: 48 100; }
-.count { transform: translateY(-150px); }
+.scope-art .memory { stroke-dasharray: 49 100; }
+.count { transform: translateY(-180px); }
 .count text { font-variant-numeric: tabular-nums; font-size: 30px; font-weight: 600; letter-spacing: -.02em; }
 .scope .unit { font-size: 12px; fill: var(--ink-3); }
 .shard, .ping { opacity: 0; }
 .shard { fill: var(--ground); stroke: var(--sage); stroke-width: 1.4; transform-box: view-box; transform-origin: 0 0; offset-rotate: auto -90deg; }
 .ping { fill: none; stroke: var(--pass); stroke-width: 1.5; transform-origin: 100px 100px; }
-.scope-art .live-0, .scope-art .done { opacity: 0; }
-.scope-art .done-0 { opacity: 1; }
+.scope-art .queued, .scope-art .done { opacity: 0; }
 
 .legend { list-style: none; display: flex; flex-wrap: wrap; justify-content: center; gap: .375rem 1.25rem; margin: 1.25rem 0 0; padding: 0; color: var(--ink-2); font-size: var(--text-caption); line-height: 1.5; }
 .legend li { display: inline-flex; align-items: center; gap: .5rem; }
@@ -50,26 +47,28 @@
 .pause { display: none; }
 
 @media (prefers-reduced-motion: no-preference) {
-  .legend .only-moving { display: inline-flex; }
-  .pause { display: inline-flex; align-items: center; position: relative; padding: 7px 11px; border: 1px solid var(--line-2); border-radius: var(--radius-control); color: var(--ink); font-weight: 500; line-height: 1.25; cursor: pointer; }
-  .pause:hover, .pause:has(input:checked) { background: var(--raised); }
-  .pause:has(input:checked) { box-shadow: inset 0 0 0 1px var(--ink-3); }
-  .pause input { appearance: none; position: absolute; inset: -1px; margin: 0; border-radius: var(--radius-control); cursor: pointer; }
-  .scope-art { --cycle: 12s linear infinite; }
-  /* The names come from the drawing's own style element, which a more specific rule here would reset. */
-  .pair, .track, .shard, :where(.scope-art) .live, :where(.scope-art) .done { animation: 12s linear infinite; }
-  .count { animation: count var(--cycle); transform: none; }
-  .scope-art .memory { animation: memory var(--cycle); stroke-dasharray: 40 100; }
-  .state-queued { animation: state-queued var(--cycle); }
-  .state-running { animation: state-running var(--cycle); }
-  .state-passed { animation: state-passed var(--cycle); }
-  .ping { animation: ping var(--cycle); }
-  .scope:has(.pause input:checked) .scope-art * { animation-play-state: paused; }
+  @supports (offset-path: path("M0 0L1 1")) {
+    :where(.can-animate) {
+      .legend .only-moving { display: inline-flex; }
+      .pause:not([hidden]) { display: inline-flex; align-items: center; justify-content: center; min-height: 2.75rem; min-width: 5.25rem; }
+      /* Start midway through the cycle, with all six shards running. */
+      .scope-art { --cycle: 12s linear -6s infinite; }
+      /* The names come from the drawing's own style element, which a more specific rule here would reset. */
+      .pair, .track, .shard, :where(.scope-art) :is(.queued, .live, .done) { animation: var(--cycle); }
+      .count { animation: count var(--cycle); transform: none; }
+      .scope-art .memory { animation: memory var(--cycle); stroke-dasharray: 40 100; }
+      .state-splitting { animation: state-splitting var(--cycle); }
+      .state-running { animation: state-running var(--cycle); }
+      .state-passed { animation: state-passed var(--cycle); }
+      .ping { animation: ping var(--cycle); }
+    }
+    .scope.is-paused .scope-art * { animation-play-state: paused; }
+  }
 }
 @keyframes memory { 0%, 27%, 72%, 100% { stroke-dasharray: 40 100; } 47%, 55% { stroke-dasharray: 49 100; } }
-@keyframes state-queued { 0%, 26%, 100% { opacity: 1; } 27%, 97% { opacity: 0; } }
+@keyframes state-splitting { 0%, 26% { opacity: 1; } 27%, 100% { opacity: 0; } }
 @keyframes state-running { 0%, 26% { opacity: 0; } 27%, 71% { opacity: 1; } 72%, 100% { opacity: 0; } }
-@keyframes state-passed { 0%, 71% { opacity: 0; } 72%, 96% { opacity: 1; } 97%, 100% { opacity: 0; } }
+@keyframes state-passed { 0%, 71% { opacity: 0; } 72%, 100% { opacity: 1; } }
 @keyframes ping {
   0%, 71.9% { transform: scale(1); opacity: 0; }
   72% { transform: scale(1); opacity: .9; animation-timing-function: cubic-bezier(.2, .8, .2, 1); }
@@ -86,9 +85,8 @@
 .items .text { color: var(--ink-2); max-width: var(--measure); }
 .home .capture { margin-top: 2.5rem; }
 
-#problems .items > li, #agents .items > li { display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem 4rem; padding-block: 2rem; border-top: 1px solid var(--line); }
-#problems .items > li:last-child, #agents .items > li:last-child { border-bottom: 1px solid var(--line); }
-#problems h3 { font-size: clamp(1.25rem, 1.15rem + .5vw, 1.5rem); line-height: 1.3; letter-spacing: -.015em; }
+#agents .items > li { display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem 4rem; padding-block: 2rem; border-top: 1px solid var(--line); }
+#agents .items > li:last-child { border-bottom: 1px solid var(--line); }
 
 #reasons .items > li { display: grid; grid-template-columns: minmax(0, 1fr) max-content; align-items: baseline; gap: .75rem; padding-block: .75rem; border-top: 1px solid var(--line); }
 #reasons .items h3 { font-size: var(--text-small); font-weight: 500; }
@@ -107,8 +105,13 @@
 #before-you-install .items > li { padding-block: 1rem; border-top: 1px solid var(--line); }
 #before-you-install .items .text { margin-top: .25rem; }
 
-.questions { display: grid; gap: 2.25rem; margin-top: 2rem; }
-.questions p { margin-top: .5rem; color: var(--ink-2); max-width: var(--measure); }
+.questions { margin-top: 1.25rem; border-bottom: 1px solid var(--line); }
+.questions details { border-top: 1px solid var(--line); }
+.questions summary { min-height: 2.75rem; padding: .75rem .375rem; font-weight: 500; cursor: pointer; }
+.questions summary:hover { background: var(--raised); }
+.questions summary::marker { color: var(--sage); }
+.questions details[open] { padding-bottom: 1rem; }
+.questions p { margin-inline: 1.25rem .375rem; color: var(--ink-2); max-width: var(--measure); }
 
 @media (max-width: 29.99em) {
   .scope .gate-name, .scope .state { font-size: 11px; }
@@ -117,7 +120,7 @@
 @media (min-width: 60em) {
   .hero { grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); grid-template-rows: auto 1fr; column-gap: 3.5rem; padding-top: 4rem; }
   .scope { grid-column: 2; grid-row: 1 / span 2; margin-top: -.75rem; }
-  #problems .items > li, #agents .items > li { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); }
+  #agents .items > li { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); }
   #reasons { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); column-gap: 4rem; }
   #reasons .items { margin-top: .25rem; }
   #reasons .capture { grid-column: 1 / -1; }

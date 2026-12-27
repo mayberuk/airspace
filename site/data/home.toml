@@ -5,36 +5,12 @@ action = "[Get started](page:get-started)"
 motto = "The goal: nothing waits while a core sits idle."
 
 [[section]]
-id = "problems"
-title = "Three problems it is built for"
-body = ""
-
-[[section.item]]
-title = "Several agents start their test suites at once, and the machine stops responding"
-body = """
-airspace queues those jobs together. It checks for idle processor threads before each start and leaves at least one thread out by default."""
-
-[[section.item]]
-title = "The full test run takes too long"
-body = """
-List your test files in `airspace.toml` and airspace divides them into shards, groups of test files that can run side by side on idle threads. It uses past run times to divide the work.
-
-[Split a test suite](page:gates)"""
-
-[[section.item]]
-title = "Tests fail under load and pass when run alone"
-body = """
-When a shard fails, airspace can rerun its test files one at a time. A file that passes alone can go in the serial lane, a list of tests run together after the parallel tests in that step, with no other shard of the gate running. A failure under load can still point to a real race.
-
-[Find load-only failures](page:troubleshooting)"""
-
-[[section]]
 id = "reasons"
 title = "Every wait has a reason"
 body = """
-Ask @cmd(status) and each waiting job names what it needs. Below, one shard waits for a database that another shard is using.
+airspace checks for idle threads before starting a job and reserves at least one thread by default. Ask @cmd(status) to see what each waiting job needs. Here, a group of integration tests is waiting for a database another job is using.
 
-@cmd(why) prints the full record for one job. Match the code in your terminal to the examples here, or [look it up in the reference](page:contract#wait-reasons)."""
+@cmd(why) prints the full wait history for a job. [Look up a wait reason](page:contract#wait-reasons)."""
 captures = ["status"]
 
 [[section.item]]
@@ -60,12 +36,12 @@ body = "`gate_limit`"
 [[section]]
 id = "gates"
 title = "How a gate runs"
-body = "A gate is a named set of checks, such as a type check and the unit tests. You list its steps in `airspace.toml` and run it with one command, such as @cmd(gate-unit)."
+body = "A gate is a named set of checks. Define its steps in `airspace.toml` and run it with one command, such as @cmd(gate-unit). [Set up a test gate](page:gates)."
 captures = ["guard"]
 
 [[section.item]]
 title = "Split the files"
-body = "Past run times help balance the shards."
+body = "airspace groups test files into shards, using past run times to balance the work."
 
 [[section.item]]
 title = "Run beside other work"
@@ -73,11 +49,11 @@ body = "Each shard starts when enough threads are idle, next to whatever else is
 
 [[section.item]]
 title = "Re-run a failure alone"
-body = "The rerun shows which files pass by themselves."
+body = "If a shard fails, airspace can run its files one at a time to see which pass alone. A failure under load can still point to a race."
 
 [[section.item]]
 title = "Keep a serial lane"
-body = "Review the rerun before keeping a file in the lane."
+body = "A file that passes alone can go in the serial lane, where tests run after the parallel shards in the step, with no other shard of the gate running."
 
 [[section]]
 id = "dashboard"
@@ -97,7 +73,7 @@ body = "The plugin routes heavy commands such as `cargo test` through airspace. 
 [[section.item]]
 title = "Any agent with a shell"
 body = """
-Tell the agent to put airspace in front of a command. The job runs in the same folder with the same environment, and exits with the command's own status.
+Tell the agent to put airspace in front of a command to queue it in the current folder.
 
 @cmd(run-test)"""
 
@@ -115,12 +91,8 @@ title = "One machine"
 body = "It does not send work to other machines."
 
 [[section.item]]
-title = "Memory protection starts in record-only mode"
-body = "With kernel limits available, a job is capped at its requested size or 36 GiB by default. That cap applies per job. For the whole machine, airspace only records when it would hold or stop a job until you [turn on memory enforcement](page:memory)."
-
-[[section.item]]
-title = "Splitting takes some setup"
-body = "Tests must be able to run side by side. An undeclared gate can still run a command you give it as one job."
+title = "Memory limits"
+body = "@include(memory-limits)"
 
 [[faq]]
 question = "How is this different from a lock or a worker cap?"
@@ -141,8 +113,3 @@ answer = "A single command can run directly outside the queue. Gates can run loc
 [[faq]]
 question = "What does it send over the network?"
 answer = "The command-line client talks to the daemon over a Unix socket that only your user can use. The commands you run can use the network as they always do."
-
-[[section]]
-id = "install"
-title = "Try it on your next test run"
-body = "The [Get started](page:get-started) page takes you from the install to a first job."
