@@ -83,6 +83,7 @@ pub fn start(config: ServerConfig, engine: Engine) -> Result<Running, ServeError
         options: SUPPORTED_OPTIONS.iter().map(|&name| name.into()).collect(),
         status_pages: true,
         why_pages: true,
+        why_tokens: true,
         maintenance: true,
     });
     thread::Builder::new()

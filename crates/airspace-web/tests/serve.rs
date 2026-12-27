@@ -421,6 +421,14 @@ fn first_log_read_maps_missing_and_backend_errors_before_the_stream_starts() {
             .into(),
             404,
         ),
+        (
+            Response::Error {
+                code: "unknown_shard".into(),
+                message: "no such step".into(),
+            }
+            .into(),
+            404,
+        ),
         (Reply::Closed, 503),
         (Response::Profiles(profiles_fixture()).into(), 503),
         (log_reply(0, 6, String::new(), false, 524_289), 503),

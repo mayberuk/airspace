@@ -433,6 +433,7 @@ fn responses_and_events_round_trip_and_ignore_extensions() {
         json!({"type":"status_page","section":"gates","rows":[{"id":"g-1"}],"next":"g-1"}),
         json!({"type":"why_page","id":"g-1","waits":[wait],"next":"1"}),
         json!({"type":"why_page","id":"g-1","waits":[],"next":null}),
+        json!({"type":"why_page","id":"g-1","state":"ready","waits":[],"next":null}),
         json!({"type":"doctor","checks":[{"name":"psi","ok":false,"detail":"missing"}]}),
         json!({"type":"serial","repo":"/abs","entries":[serial_entry],"proposals":[proposal]}),
         json!({"type":"token","token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}),
@@ -1314,6 +1315,7 @@ fn hello_carries_the_daemons_facts_only_when_it_has_some() {
         status_pages: true,
         maintenance: true,
         why_pages: true,
+        why_tokens: true,
     };
     let commit_only = ServerFacts {
         commit: Some("abc".into()),
@@ -1323,7 +1325,7 @@ fn hello_carries_the_daemons_facts_only_when_it_has_some() {
         (
             every,
             json!({"commit":"abc","state_dir":"/state","options":["follow"],
-                "status_pages":true,"maintenance":true,"why_pages":true}),
+                "status_pages":true,"maintenance":true,"why_pages":true,"why_tokens":true}),
         ),
         (commit_only, json!({"commit":"abc"})),
     ] {

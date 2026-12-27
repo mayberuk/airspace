@@ -1,6 +1,6 @@
 ---
 name: airspace-status
-description: Explains what the airspace scheduler is doing, why work is waiting and why a job failed — reads aspc status, queue and why output, explains each wait reason, and names the active profile, holds and gate limits. Use when asked why a build or test is queued or slow, what airspace is running, or how busy the machine is.
+description: Explains what the airspace scheduler is doing, why work is waiting and why a job failed — reads aspc status, queue and why output, explains each wait reason, and names the active profile, holds and gate limits. Use when a routed command seems stuck or when asked why a build or test is queued or slow, what airspace is running, or how busy the machine is.
 ---
 
 # Read airspace status and explain waits and failures
@@ -25,6 +25,19 @@ with its reason. This skill is for reading and explaining. It does not steer the
 `aspc report` reads the state directory directly and works with no daemon. For a request id you
 do not have, take it from `aspc queue`, or from the `aspc: <id> queued` line the caller printed.
 Use `--json` when you need to quote a number.
+
+## A long wait
+
+A routed command prints a line starting with `aspc: ID queued` to standard error and produces no
+output on stdout while it waits.
+
+Waiting is normal. airspace starts a job when the machine has room, and records why it waits.
+Do not start the work again and do not cancel it because it is waiting. Ask why with its id,
+tell the person the reason, and go on with other work.
+
+A tool timeout does not mean the job failed. Use `aspc why ID` to check what happened and
+`aspc attach ID` to reconnect promptly and follow the same request. For long work, use the
+client's option to run the tool in the background when available.
 
 ## Wait reasons
 

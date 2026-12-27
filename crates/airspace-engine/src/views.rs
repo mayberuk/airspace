@@ -8,15 +8,17 @@ use airspace_gate::{Program, ShardKind};
 use airspace_host::{ExitRecord, NOT_LAUNCHED};
 use airspace_model::{JobId, Priority, ProfileSource, RequestId, WaitReason};
 use airspace_proto::{
-    DoctorCheck, DoctorDoc, Finish, GateDetail, GateResult, GateState, GateSummary, GuardResult,
-    GuardSkip, HeldBy, HoldsStatus, HostStatus, JobKind, LogChunk, MemoryMode, Need, NeedKind,
-    Outcome, PressureState, ProfileStatus, QueueEntry, ResourceInterruption, Response,
+    AcceptedState, DoctorCheck, DoctorDoc, Finish, GateDetail, GateResult, GateState, GateSummary,
+    GuardResult, GuardSkip, HeldBy, HoldsStatus, HostStatus, JobKind, LogChunk, MemoryMode, Need,
+    NeedKind, Outcome, PressureState, ProfileStatus, QueueEntry, ResourceInterruption, Response,
     RunningEntry, SerialProposal, SerialSummary, ShardResult, ShardState, ShardSummary,
     ShardTimeline, ShardWait, StartsHold, StatusDoc, StatusFacts, StatusSection, StatusTotals,
     StepDetail, StepResult, StepState, StepSummary, ThreadsHold, WaitEvent, WaitRecord,
 };
 use airspace_store::{LedgerRecord, RequestResult};
 use jiff::Timestamp;
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
 
 use crate::control::{STARTS_TARGET, profile_source};
 use crate::engine::{count, elapsed};
@@ -546,11 +548,10 @@ impl Engine {
     /// The finish rides on the first page, so that joined pages carry it once.
     pub(crate) fn why_page(
         &self,
-        id: String,
+        request: &RequestId,
         after: Option<&str>,
         limit: u32,
     ) -> Result<Response, EngineError> {
-        let request = RequestId(id.clone());
         let mut waits = self.why(request.clone())?;
         // Records are only ever appended, so a record's position is a stable cursor.
         let from = match after {
@@ -559,8 +560,14 @@ impl Engine {
                 .parse::<usize>()
                 .map_err(|_| bad(format!("after: no wait record {after}")))?,
         };
+        let state = self
+            .requests
+            .get(request)
+            .map_or(AcceptedState::Finished, |held| {
+                held.accepted(self.is_ready(request))
+            });
         let finish = match after {
-            None => self.finish_of(&request)?,
+            None => self.finish_of(request)?,
             Some(_) => None,
         };
         let carried = match &finish {
@@ -573,7 +580,8 @@ impl Engine {
         let next = (fits < rest.len()).then(|| (from + fits).to_string());
         rest.truncate(fits);
         Ok(Response::WhyPage {
-            id,
+            id: request.to_string(),
+            state: Some(state),
             waits: rest,
             finish,
             next,
@@ -995,30 +1003,85 @@ impl Engine {
         offset: u64,
         max_bytes: u32,
     ) -> Result<LogChunk, EngineError> {
-        let unknown = || EngineError::UnknownId(id.clone());
-        let detail = self.gate_detail(id)?;
-        let item = detail
-            .shards
-            .iter()
-            .find(|item| item.step == step && item.shard == shard && !item.guard)
-            .ok_or_else(unknown)?;
-        let path = item.log.clone().ok_or_else(unknown)?;
-        let mut file = File::open(&path)?;
-        let size_bytes = file.metadata()?.len();
-        file.seek(SeekFrom::Start(offset.min(size_bytes)))?;
-        let max = u64::from(max_bytes).min(size_bytes.saturating_sub(offset));
-        let mut buffer = Vec::new();
-        file.take(max).read_to_end(&mut buffer)?;
-        Ok(LogChunk {
+        let mut chunk = LogChunk {
             id: id.to_string(),
+            path: self.log_of(id, &step, shard)?.unwrap_or_default(),
             step,
             shard,
-            path,
             offset,
-            eof: offset.saturating_add(buffer.len() as u64) >= size_bytes,
-            data: String::from_utf8_lossy(&buffer).into_owned(),
-            size_bytes,
-        })
+            data: String::new(),
+            eof: true,
+            size_bytes: 0,
+        };
+        if chunk.path.is_empty() {
+            return Ok(chunk);
+        }
+        // The job can put anything in place of its log, and this thread also schedules.
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let gone = || EngineError::LogGone(id.clone());
+        let mut file = match rustix::fs::open(&chunk.path, flags, Mode::empty()) {
+            Ok(file) => File::from(file),
+            Err(Errno::NOENT | Errno::LOOP | Errno::NXIO) => return Err(gone()),
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(gone());
+        }
+        let size = metadata.len();
+        let wanted = u64::from(max_bytes).min(size.saturating_sub(offset));
+        file.seek(SeekFrom::Start(offset.min(size)))?;
+        let mut buffer = Vec::new();
+        let read = file.take(wanted).read_to_end(&mut buffer)? as u64;
+        // A file that shrank meanwhile ends where the read did.
+        chunk.size_bytes = if read < wanted { offset + read } else { size };
+        chunk.eof = offset.saturating_add(read) >= chunk.size_bytes;
+        chunk.data = String::from_utf8_lossy(&buffer).into_owned();
+        Ok(chunk)
+    }
+
+    /// `None` when the run or shard has not been launched, so that it has no log.
+    fn log_of(
+        &self,
+        id: &RequestId,
+        step: &str,
+        shard: u32,
+    ) -> Result<Option<String>, EngineError> {
+        if self.requests.get(id).is_some_and(|held| !held.expired) && self.is_run(id) {
+            if !step.is_empty() || shard != 0 {
+                return Err(EngineError::UnknownShard(format!(
+                    "{id} is a run, which has no steps or shards"
+                )));
+            }
+            let log = self.run_job(id).and_then(|job| job.log.as_deref());
+            return Ok(log.map(|path| path.display().to_string()));
+        }
+        let detail = self.gate_detail(id)?;
+        if step.is_empty() {
+            return Err(bad(format!("{id} is a gate; name the step to read")));
+        }
+        if !detail.steps.iter().any(|item| item.step == step) {
+            return Err(EngineError::UnknownShard(format!(
+                "gate {id} has no step {step}"
+            )));
+        }
+        let mut shards = detail
+            .shards
+            .into_iter()
+            .filter(|item| item.step == step && !item.guard);
+        let of = shards.clone().map(|item| item.of).max().unwrap_or_default();
+        shards
+            .find(|item| item.shard == shard)
+            .map(|item| item.log)
+            .ok_or_else(|| {
+                let has = match of {
+                    0 => "it has none".into(),
+                    of => format!("its shards are 1 to {of}"),
+                };
+                EngineError::UnknownShard(format!(
+                    "step {step} of gate {id} has no shard {shard}; {has}"
+                ))
+            })
     }
 
     pub(crate) fn shard_event(

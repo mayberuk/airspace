@@ -7,7 +7,7 @@ a vulnerability in an issue, which everyone can read.
 
 ## Supported versions
 
-Only the latest release is supported.
+No release is out yet. From the first one on, only the latest release is supported.
 
 ## Scope
 
@@ -15,6 +15,8 @@ Only the latest release is supported.
 - The socket that `aspc` and `airspaced` talk over
 - The environments that jobs run with
 - The installer
+- The MCP server, `aspc mcp`
+- `aspc setup`
 
 ## What to expect
 

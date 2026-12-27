@@ -1,5 +1,12 @@
 {
   "name": "airspace",
   "version": "0.1.0",
-  "description": "Routes heavy builds and tests through the airspace scheduler, and teaches agents to convert a repository to airspace and to read its queue."
+  "description": "Routes heavy builds and tests through the airspace scheduler, and teaches agents to convert a repository to airspace and to read its queue.",
+  "author": {
+    "name": "mayberuk",
+    "url": "https://github.com/mayberuk"
+  },
+  "homepage": "https://github.com/mayberuk/airspace",
+  "repository": "https://github.com/mayberuk/airspace",
+  "license": "AGPL-3.0-only"
 }

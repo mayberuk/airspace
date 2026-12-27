@@ -515,6 +515,7 @@ pub fn why(ctx: &Ctx, id: &str) -> Done {
         mut waits,
         finish,
         mut next,
+        ..
     } = response
     {
         while let Some(after) = next {
@@ -835,16 +836,8 @@ pub fn doctor(ctx: &Ctx) -> Done {
         ctx.print_json(&Response::Doctor(DoctorDoc { checks }))?;
     } else {
         for item in &checks {
-            let mark = if item.ok {
-                paint(Role::Passed.glyph(), Role::Passed, ctx.out_level)
-            } else {
-                paint(Role::Failed.glyph(), Role::Failed, ctx.out_level)
-            };
-            print_out(&format!(
-                "{mark} {} {}",
-                item.name,
-                paint(&item.detail, Role::Label, ctx.out_level)
-            ))?;
+            let role = if item.ok { Role::Passed } else { Role::Failed };
+            print_out(&check_line(ctx.out_level, role, &item.name, &item.detail))?;
         }
         let lost = checks
             .iter()
@@ -859,6 +852,15 @@ pub fn doctor(ctx: &Ctx) -> Done {
     } else {
         ExitCode::Success
     })
+}
+
+/// A row of a check list: the role's mark, the check and what was found.
+pub fn check_line(level: Level, role: Role, name: &str, detail: &str) -> String {
+    format!(
+        "{} {name} {}",
+        paint(role.glyph(), role, level),
+        paint(detail, Role::Label, level)
+    )
 }
 
 fn oomd_state() -> String {
@@ -882,7 +884,7 @@ fn program_output(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn systemd_state() -> (bool, String) {
+pub fn systemd_state() -> (bool, String) {
     // The first release with `DelegateSubgroup=`, which the job group's unit needs.
     const OLDEST: u32 = 254;
     let version = program_output("systemctl", &["--user", "--version"]).and_then(|text| {
@@ -907,7 +909,7 @@ fn systemd_state() -> (bool, String) {
     }
 }
 
-fn linger_state() -> String {
+pub fn linger_state() -> String {
     let user = airspace_host::user_id().to_string();
     let linger = program_output("loginctl", &["show-user", &user, "--property=Linger"]);
     match linger.as_deref().map(str::trim) {

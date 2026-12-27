@@ -192,7 +192,13 @@ impl Engine {
                 shard,
                 offset,
                 max_bytes,
-            } => Response::Log(self.log_chunk(&RequestId(id), step, shard, offset, max_bytes)?),
+            } => {
+                let id = RequestId(id);
+                if caller == CallerKind::Remote && self.is_run(&id) {
+                    return Err(EngineError::UnknownId(id));
+                }
+                Response::Log(self.log_chunk(&id, step, shard, offset, max_bytes)?)
+            }
             Request::History { days } => Response::History(Box::new(read_history(
                 &self.deps.state_dir,
                 days,
@@ -216,7 +222,19 @@ impl Engine {
                 after,
                 limit,
             } => self.status_page(section, after.as_deref(), limit)?,
-            Request::WhyPage { id, after, limit } => self.why_page(id, after.as_deref(), limit)?,
+            Request::WhyPage { id, after, limit } => {
+                let mut id = RequestId(id);
+                // A run can be given an id that reads as the handle of another request.
+                let named = !id.as_str().starts_with("mcp-")
+                    && (self.requests.contains_key(&id) || self.forgotten.contains_key(&id));
+                if caller == CallerKind::Local
+                    && !named
+                    && let Some(submitted) = self.submissions.get(id.as_str())
+                {
+                    id = submitted.clone();
+                }
+                self.why_page(&id, after.as_deref(), limit)?
+            }
             Request::Doctor {} => Response::Doctor(self.doctor_facts()),
             Request::DashboardToken { rotate } => {
                 let token = read_or_mint_token(

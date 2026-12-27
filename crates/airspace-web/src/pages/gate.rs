@@ -1013,7 +1013,9 @@ pub(crate) fn stream_log(
             {
                 Ok(chunk)
             }
-            Err(QueryError::Refused { code, .. }) if code == "unknown_id" => {
+            Err(QueryError::Refused { code, .. })
+                if matches!(code.as_str(), "unknown_id" | "unknown_shard") =>
+            {
                 Err(PageError::NotFound)
             }
             Err(error) => Err(error.into()),

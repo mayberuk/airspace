@@ -13,3 +13,7 @@ The first release will hold:
 - install, upgrade and roll back as two systemd user units
 - a web dashboard protected by a token
 - a Claude Code plugin that routes heavy commands through `aspc`
+- a one-line install script that checks the download before it runs it
+- `aspc setup`, which checks the machine, asks plain questions and shows every step first
+- `aspc mcp`, an MCP server that is read only unless you allow it to submit jobs
+- a plugin marketplace named `airspace`, to install the Claude Code plugin from this repository

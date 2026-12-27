@@ -32,6 +32,30 @@ gh run download RUN_ID -n release-assets -D "$downloads"
 A pull request that changes the workflow, `.github/scripts/release.sh`, `.config/about.*`,
 `packaging/bundle.sh` or `packaging/make-bootstrap.sh` rehearses by itself.
 
+## The install script
+
+The `install.sh` asset is `packaging/bootstrap.sh`, with the version and the checksums of both
+archives filled in by `packaging/make-bootstrap.sh`. `SHA256SUMS` lists it too. It downloads from
+the release of its own version, so it works only once that release is published.
+
+## Try it on a clean machine
+
+`packaging/tests/clean-machine.sh` installs, upgrades, rolls back and uninstalls in one disposable
+podman container. It is for a person, not CI. It needs `podman`, and the container downloads
+packages. `IMAGE` is a distribution image with `apt-get` or `dnf`. `OLD_ASSETS` and `NEW_ASSETS` are
+the downloads of [two rehearsals](#rehearse) of different commits.
+
+```sh
+bash packaging/tests/clean-machine.sh IMAGE OLD_ASSETS NEW_ASSETS
+```
+
+With an image whose systemd is older than 254, this checks that the install is refused and writes
+nothing:
+
+```sh
+bash packaging/tests/clean-machine.sh --expect-refusal IMAGE OLD_ASSETS NEW_ASSETS
+```
+
 ## Cut a release
 
 1. Open a pull request that sets `version` under `[workspace.package]` in `Cargo.toml`, updates
@@ -100,6 +124,14 @@ step uses a different commit, because `aspc import` refuses a second build of on
    On a machine that already has airspace, `install.sh` only imports, so switch to the baseline with
    `"$old/bundle/bin/aspc" upgrade --when-safe` before going on. A machine that runs no CI jobs
    needs `--no-ci-fence` on each `upgrade`.
+
+   `0.1.0-rc.1` counts as older than the baseline's `0.1.0`. So where setup asks whether to switch
+   to the release candidate, answer `y`: Enter declines.
+
+   `"$old/bundle/bin/aspc" setup` installs the baseline too, with its questions. Once the release
+   candidate is published, its `install.sh` asset may do the upgrade step: `sh install.sh` adds the
+   new version and asks whether to switch. The baseline is not published, so its `install.sh` has
+   nothing to download.
 4. Commit the version `0.1.0` with its changelog section, and cut `v0.1.0` from it.
 
 ## Check a download

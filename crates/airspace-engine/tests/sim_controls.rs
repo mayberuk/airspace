@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use airspace_engine::{CallerInfo, CallerKind, Engine};
 use airspace_model::RequestId;
-use airspace_proto::{GateState, Guard, Outcome, ProfileSource, Request, Response, ShardState};
+use airspace_proto::{
+    GateState, Guard, LogChunk, Message, Outcome, ProfileSource, Request, Response, ShardState,
+};
 use sim_support::{GIB, Sim, control, outcome};
 
 const SINGLE: &str = "version = 1\n[steps.unit]\nrun = 'test {units}'\nunits = ['*.case']\nshards = 2\n[gates]\ndefault = ['unit']\n";
@@ -880,5 +882,205 @@ fn a_refused_cancel_by_submission_is_recorded() {
         if reason == "testing" {
             assert_eq!(row["target"], id.to_string());
         }
+    }
+}
+
+fn log_reply(
+    engine: &mut Engine,
+    (id, step, shard): (&RequestId, &str, u32),
+    offset: u64,
+    caller: CallerKind,
+) -> Result<LogChunk, (&'static str, String)> {
+    let request = Request::Log {
+        id: id.to_string(),
+        step: step.into(),
+        shard,
+        offset,
+        max_bytes: 4,
+    };
+    match engine.control(Message::Request(request), caller) {
+        Ok(Message::Response(Response::Log(chunk))) => Ok(chunk),
+        Ok(other) => panic!("expected a log, got {other:?}"),
+        Err(error) => Err((error.code(), error.to_string())),
+    }
+}
+
+fn read_part(chunk: &LogChunk) -> (u64, &str, bool, u64) {
+    (
+        chunk.offset,
+        chunk.data.as_str(),
+        chunk.eof,
+        chunk.size_bytes,
+    )
+}
+
+#[test]
+fn a_runs_log_is_empty_before_its_start_then_read_by_bytes_until_its_file_is_removed() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let (id, _events) = sim.submit_run(&mut engine, 1, 1);
+    let whole = (&id, "", 0);
+    let waiting = log_reply(&mut engine, whole, 7, CallerKind::Local).unwrap();
+    assert_eq!(read_part(&waiting), (7, "", true, 0));
+    assert_eq!(waiting.path, "");
+
+    sim.tick(&mut engine, 1);
+    let job = engine.status().running[0].job.clone();
+    let path = sim.state.join(format!("runs/{id}/{job}.log"));
+    fs::write(&path, b"a\xffbcde").unwrap();
+    for (offset, part) in [
+        (0, (0, "a\u{fffd}bc", false, 6)),
+        (4, (4, "de", true, 6)),
+        (9, (9, "", true, 6)),
+    ] {
+        let chunk = log_reply(&mut engine, whole, offset, CallerKind::Local).unwrap();
+        assert_eq!(read_part(&chunk), part);
+        assert_eq!(chunk.path, path.display().to_string());
+    }
+    let refused = |engine: &mut Engine, log, caller| log_reply(engine, log, 0, caller).unwrap_err();
+    assert_eq!(
+        refused(&mut engine, (&id, "unit", 1), CallerKind::Local).0,
+        "unknown_shard"
+    );
+    assert_eq!(
+        refused(&mut engine, whole, CallerKind::Remote).0,
+        "unknown_id"
+    );
+
+    fs::remove_file(&path).unwrap();
+    assert_eq!(
+        refused(&mut engine, whole, CallerKind::Local),
+        (
+            "log_gone",
+            format!("the log of {id} is gone; its file was removed")
+        )
+    );
+}
+
+#[test]
+fn a_gate_tells_a_shard_without_a_log_from_one_it_does_not_have() {
+    let sim = Sim::new("", None);
+    sim.declaration(SINGLE);
+    for name in ["one.case", "two.case"] {
+        fs::write(sim.repo.join(name), "").unwrap();
+    }
+    let mut engine = sim.open();
+    let hold = Request::HoldStarts {
+        for_ms: Some(60_000),
+        until: None,
+    };
+    control(&mut engine, hold);
+    let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.tick(&mut engine, 1);
+    let missing = RequestId("g-none".into());
+    let has_no_log = |engine: &mut Engine| {
+        let chunk = log_reply(engine, (&id, "unit", 2), 3, CallerKind::Local).unwrap();
+        assert_eq!(read_part(&chunk), (3, "", true, 0));
+    };
+
+    has_no_log(&mut engine);
+    for (log, code, message) in [
+        (
+            (&id, "unit", 0),
+            "unknown_shard",
+            format!("step unit of gate {id} has no shard 0; its shards are 1 to 2"),
+        ),
+        (
+            (&id, "lint", 1),
+            "unknown_shard",
+            format!("gate {id} has no step lint"),
+        ),
+        (
+            (&id, "", 0),
+            "bad_request",
+            format!("{id} is a gate; name the step to read"),
+        ),
+        (
+            (&missing, "unit", 1),
+            "unknown_id",
+            "unknown request or shard g-none".into(),
+        ),
+    ] {
+        assert_eq!(
+            log_reply(&mut engine, log, 0, CallerKind::Local),
+            Err((code, message))
+        );
+    }
+    engine.cancel(&id).unwrap();
+    sim.tick(&mut engine, 1);
+    has_no_log(&mut engine);
+}
+
+#[test]
+fn a_log_replaced_by_a_link_a_pipe_or_a_folder_reads_as_removed() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let (id, _events) = sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    let job = engine.status().running[0].job.clone();
+    let path = sim.state.join(format!("runs/{id}/{job}.log"));
+    let other = sim.dir.path().join("other");
+    fs::write(&other, "private").unwrap();
+    // Holds the pipe open for writing, so that a blocking open or read cannot hang this test.
+    let pipe = sim.dir.path().join("pipe");
+    let mode = rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR;
+    rustix::fs::mkfifoat(rustix::fs::CWD, &pipe, mode).unwrap();
+    let _writer = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&pipe)
+        .unwrap();
+
+    let replace: [&dyn Fn(); 3] = [
+        &|| std::os::unix::fs::symlink(&other, &path).unwrap(),
+        &|| fs::rename(&pipe, &path).unwrap(),
+        &|| fs::create_dir(&path).unwrap(),
+    ];
+    for put in replace {
+        fs::remove_file(&path).unwrap();
+        put();
+        let refused = log_reply(&mut engine, (&id, "", 0), 0, CallerKind::Local).unwrap_err();
+        assert_eq!(refused.0, "log_gone");
+    }
+}
+
+#[test]
+fn a_handle_names_the_request_submitted_with_it_and_not_a_run_with_that_id() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let mut submit = |given: Option<&str>, token: Option<&str>| {
+        let mut request = sim.run(1, 1, false, true);
+        let Request::SubmitRun {
+            id,
+            submission_token,
+            ..
+        } = &mut request
+        else {
+            unreachable!()
+        };
+        *id = given.map(Into::into);
+        *submission_token = token.map(Into::into);
+        engine.submit_run(request, sim.stdio()).unwrap()
+    };
+    let submitted = submit(None, Some("mcp-same"));
+    submit(Some("mcp-same"), None);
+    submit(Some("mcp-alone"), None);
+    submit(Some("r-given"), None);
+    submit(None, Some("r-given"));
+
+    for (asked, answered) in [
+        ("mcp-same", submitted.as_str()),
+        ("mcp-alone", "mcp-alone"),
+        ("r-given", "r-given"),
+    ] {
+        let page = Request::WhyPage {
+            id: asked.into(),
+            after: None,
+            limit: 1,
+        };
+        let Response::WhyPage { id, .. } = control(&mut engine, page) else {
+            panic!("expected a page")
+        };
+        assert_eq!(id, answered, "{asked}");
     }
 }

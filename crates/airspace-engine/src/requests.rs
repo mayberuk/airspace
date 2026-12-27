@@ -1552,10 +1552,9 @@ impl Engine {
                 "a client that follows its output passes no descriptors",
             ));
         }
-        let ready = self.run_job(&id).is_some_and(|job| job.ready_at.is_some());
         let accepted = Response::Accepted {
             id: id.to_string(),
-            state: request.accepted(ready),
+            state: request.accepted(self.is_ready(&id)),
             run: self.is_run(&id),
         };
         let parent = request
@@ -1613,7 +1612,12 @@ impl Engine {
         })
     }
 
-    fn run_job(&self, id: &RequestId) -> Option<&Job> {
+    /// Whether the request is a run that could start and waits only for a client.
+    pub(crate) fn is_ready(&self, id: &RequestId) -> bool {
+        self.run_job(id).is_some_and(|job| job.ready_at.is_some())
+    }
+
+    pub(crate) fn run_job(&self, id: &RequestId) -> Option<&Job> {
         self.jobs
             .values()
             .find(|job| job.spec.request == *id && job.spec.kind == JobKind::Run)

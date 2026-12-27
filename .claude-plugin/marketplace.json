@@ -1,0 +1,16 @@
+{
+  "name": "airspace",
+  "owner": {
+    "name": "mayberuk"
+  },
+  "metadata": {
+    "description": "The airspace scheduler plugin for Claude Code."
+  },
+  "plugins": [
+    {
+      "name": "airspace",
+      "source": "./plugin",
+      "description": "Routes heavy builds and tests through the airspace scheduler, and teaches agents to convert a repository to airspace and to read its queue."
+    }
+  ]
+}

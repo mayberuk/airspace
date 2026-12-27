@@ -20,8 +20,11 @@ test:
 packaging-test:
     cargo build --locked -p aspc -p airspaced
     bash packaging/tests/install-dry-run.sh
+    bash packaging/tests/bootstrap.sh
     bash packaging/tests/bundle.sh
     bash packaging/tests/rehearse-upgrade-self-test.sh
+    bash packaging/tests/setup.sh
+    bash packaging/tests/clean-machine-self-test.sh
     sh tests/tooling/docs-check-test.sh "${CARGO_TARGET_DIR:-target}/debug/aspc"
     sh tests/tooling/docs-check.sh "${CARGO_TARGET_DIR:-target}/debug/aspc"
 

@@ -193,6 +193,7 @@ pub enum Request {
     GateDetail {
         id: String,
     },
+    /// The log of a run has an empty step and shard 0.
     Log {
         id: String,
         step: String,
@@ -213,7 +214,7 @@ pub enum Request {
         limit: u32,
     },
     /// The wait records of one request that follow `after`, for a history too long for one
-    /// reply.
+    /// reply. A local caller can name the request by its submission token; the reply has its id.
     WhyPage {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -316,6 +317,7 @@ pub struct RequestFrame {
 
 /// The daemon's `server` object in `hello`; a daemon that sends none has every field unset.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ServerFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
@@ -329,6 +331,9 @@ pub struct ServerFacts {
     pub maintenance: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub why_pages: bool,
+    /// `why_page` also takes a submission token as its `id`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub why_tokens: bool,
 }
 
 impl ServerFacts {
@@ -567,6 +572,9 @@ pub enum Response {
     },
     WhyPage {
         id: String,
+        /// Older daemons send none, and they do not serve the log of a run either.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<AcceptedState>,
         waits: Vec<WaitRecord>,
         /// On the first page of a finished run or gate only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1261,8 +1269,11 @@ pub struct LogChunk {
     pub id: String,
     pub step: String,
     pub shard: u32,
+    /// Empty when nothing was started that could have written a log.
     pub path: String,
     pub offset: u64,
+    /// Invalid UTF-8 is replaced, so its length is not the number of bytes read. That number is
+    /// what `size_bytes` leaves after `offset`, at most `max_bytes`.
     pub data: String,
     pub eof: bool,
     pub size_bytes: u64,

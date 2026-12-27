@@ -96,6 +96,25 @@ struct Running {
 
 type Hook = Box<dyn FnOnce(&Machine) + Send>;
 
+fn wait_until_refused(socket: &Path) {
+    // A child forked by another test thread holds the closed listener open until it execs.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match UnixStream::connect(socket) {
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+                return;
+            }
+            Ok(_) => assert!(
+                Instant::now() < deadline,
+                "the old listener on {} still accepts after 5 s",
+                socket.display()
+            ),
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 struct Daemon {
     pid: u32,
     /// The words of its program file, which script how it behaves.
@@ -447,8 +466,7 @@ impl Machine {
 
         let socket = self.socket();
         if socket.exists() {
-            let refused = UnixStream::connect(&socket).unwrap_err();
-            assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
+            wait_until_refused(&socket);
             fs::remove_file(&socket).unwrap();
         }
         let listener = UnixListener::bind(&socket).unwrap();

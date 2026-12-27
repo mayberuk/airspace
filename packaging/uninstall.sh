@@ -193,6 +193,46 @@ soft systemctl --user reset-failed "$unit"
 run systemctl --user clean --what=fdstore "$unit" ||
   echo "uninstall.sh: systemd may keep stored launch inputs until logout" >&2
 
+# Prints why the socket $1 must stay, or nothing when a connection to it would be refused, which is
+# when the kernel lists no listener for it. A failed request by aspc would not show that.
+why_kept() {
+  local table flags path
+  if ! table=$(cat /proc/net/unix 2>/dev/null); then
+    echo "whether a process listens on it cannot be told"
+    return
+  fi
+  while read -r _ _ _ flags _ _ _ path; do
+    # The kernel's flag of a listening socket.
+    [ "$flags" = 00010000 ] && [[ $path != @* ]] || continue
+    if [[ $path == /* ]]; then
+      if [ "$path" = "$1" ] || [ "$path" -ef "$1" ]; then
+        echo "a process listens on it"
+        return
+      fi
+    elif [ "${path##*/}" = "${1##*/}" ]; then
+      echo "whether a process listens on it cannot be told"
+      return
+    fi
+  done <<<"$table"
+}
+
+# The daemon leaves its socket and its lock on the job groups behind when it stops. A socket with a
+# listener belongs to a daemon that this unit does not run.
+runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+socket=${AIRSPACE_SOCKET:-$runtime/airspace/aspc.sock}
+if [ -S "$socket" ]; then
+  reason=$(why_kept "$socket")
+  if [ -z "$reason" ]; then
+    run rm -f -- "$socket"
+  else
+    echo "uninstall.sh: keeping $socket, as $reason" >&2
+  fi
+fi
+lock=$runtime/${unit%.service}-jobs.lock
+if [ -e "$lock" ]; then
+  run rm -f -- "$lock"
+fi
+
 # The owner file keeps local commands out of the folder, and no daemon is left to serve it.
 run rm -f -- "$state_dir/daemon.json"
 run rm -f -- "$bindir/aspc" "$bindir/airspaced" "$unitdir/$unit" "${holder_file[@]}"
@@ -231,19 +271,47 @@ for link in "$libdir/current" "$libdir/previous"; do
     run rm -f -- "$link"
   fi
 done
+is_version_folder() {
+  [ ! -L "$1" ] && [ -d "$1" ] && [[ ${1##*/} =~ ^([0-9a-f]{40}(-dirty)?|legacy-[0-9a-f]{8})$ ]]
+}
+
 for dir in "$libdir"/*; do
-  if [ -L "$dir" ] || [ ! -d "$dir" ] ||
-    [[ ! ${dir##*/} =~ ^([0-9a-f]{40}(-dirty)?|legacy-[0-9a-f]{8})$ ]]; then
-    continue
-  fi
+  is_version_folder "$dir" || continue
   if [ "$dry_run" -eq 0 ] && runs_from "$dir"; then
     echo "uninstall.sh: keeping $dir, as a process still runs from it" >&2
     continue
   fi
   remove_version "$dir"
 done
+if [ ! -L "$libdir/licenses" ]; then
+  for dir in "$libdir/licenses"/*; do
+    is_version_folder "$dir" || continue
+    files=()
+    for name in LICENSE NOTICE OFL-Inter.txt OFL-JetBrainsMono.txt RUST-STD.html THIRD-PARTY.txt; do
+      if [ -f "$dir/$name" ] && [ ! -L "$dir/$name" ]; then
+        files+=("$dir/$name")
+      fi
+    done
+    if [ "${#files[@]}" -gt 0 ]; then
+      run rm -f -- "${files[@]}"
+    fi
+  done
+fi
 
 if [ -e "$pointer" ]; then
   run rm -f -- "$pointer"
+fi
+
+if [ -d "$state_dir" ]; then
   echo "uninstall.sh: the state is kept in $state_dir"
 fi
+config=${AIRSPACE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/airspace/machine.toml}
+if [ -e "$config" ]; then
+  echo "uninstall.sh: the machine config is kept in $config"
+fi
+if [ "$dry_run" -eq 0 ] &&
+  linger=$(loginctl show-user "$(id -u)" --property=Linger 2>/dev/null) &&
+  [ "$linger" = Linger=yes ]; then
+  echo "Lingering stays on; if nothing else needs it: loginctl disable-linger"
+fi
+echo "If you connected agents: claude plugin uninstall airspace@airspace; codex mcp remove airspace; remove airspace from ~/.cursor/mcp.json"

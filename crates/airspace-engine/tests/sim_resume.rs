@@ -15,7 +15,7 @@ use airspace_host::{
     HostError, ProtectedFile, Signal, SpawnRequest, Spawned, Spawner,
 };
 use airspace_model::{PressureLine, RequestId};
-use airspace_proto::{Guard, Message, Outcome, Request, RequestOptions, Response};
+use airspace_proto::{AcceptedState, Guard, Message, Outcome, Request, RequestOptions, Response};
 use jiff::Timestamp;
 use serde_json::Value;
 use sim_support::{GIB, Sim, control, outcome};
@@ -1013,6 +1013,42 @@ fn a_fail_fast_caller_that_was_not_answered_is_told_when_it_comes_back() {
     assert_eq!(outcome(&events), (Outcome::Queued, 75));
     sim.tick(&mut engine, 2 * GRACE_MS);
     assert_eq!(engine.queue()[0].id, id.as_str());
+}
+
+fn state(engine: &mut Engine, id: &RequestId) -> Option<AcceptedState> {
+    let page = Request::WhyPage {
+        id: id.to_string(),
+        after: None,
+        limit: 1,
+    };
+    match control(engine, page) {
+        Response::WhyPage { state, .. } => state,
+        other => panic!("expected a page, got {other:?}"),
+    }
+}
+
+#[test]
+fn why_pages_name_the_state_and_leave_a_ready_run_waiting() {
+    let (sim, _store, mut engine) = waiting_world();
+    let id = submit(&sim, &mut engine, secret_run(&sim, true));
+    engine.attach(id.clone(), None).unwrap();
+    sim.tick(&mut engine, 1);
+    assert_eq!(state(&mut engine, &id), Some(AcceptedState::Queued));
+    idle(&sim, &mut engine);
+
+    let before = sim.rows("ledger.jsonl").len();
+    for _ in 0..2 {
+        assert_eq!(state(&mut engine, &id), Some(AcceptedState::Ready));
+        sim.tick(&mut engine, 1);
+    }
+    assert_eq!(sim.rows("ledger.jsonl").len(), before);
+    assert_eq!(sim.spawner.spawns().len(), 0);
+
+    engine.attach(id.clone(), Some(sim.stdio())).unwrap();
+    sim.tick(&mut engine, 1);
+    assert_eq!(state(&mut engine, &id), Some(AcceptedState::Running));
+    finish_newest(&sim, &mut engine, 0);
+    assert_eq!(state(&mut engine, &id), Some(AcceptedState::Finished));
 }
 
 #[test]

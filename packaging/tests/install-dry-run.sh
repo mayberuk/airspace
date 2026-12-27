@@ -25,6 +25,32 @@ for tool in cargo systemctl; do
 done
 echo 'case "$*" in *is-active*) exit 3 ;; esac' >>"$work/stubs/systemctl"
 
+# Only these, and never the real tools that reach the account, its units or its agents.
+tools=$work/tools
+mkdir -p "$tools"
+for tool in bash env sh cp mkdir ln mv rm readlink dirname basename install sed touch mktemp cat \
+  id grep wc find realpath sha256sum; do
+  ln -s "$(command -v "$tool")" "$tools/$tool"
+done
+stub() {
+  printf '#!/bin/sh\n%s\n' "$2" >"$1"
+  chmod +x "$1"
+}
+stub "$tools/sleep" ':'
+stub "$tools/systemctl" 'echo "systemctl $*" >>"$STUB_CALLS"
+case "$*" in *"$STUB_FAIL"*) exit 1 ;; esac'
+# Answers only the one query the scripts may make, so that other arguments print nothing.
+linger_query="show-user $(id -u) --property=Linger"
+for folder in "$work/stubs" "$tools"; do
+  stub "$folder/loginctl" 'echo "loginctl $*" >>"$STUB_CALLS"
+[ "$*" = "'"$linger_query"'" ] || exit 64
+[ -z "$FAKE" ] || [ ! -e "$FAKE/linger" ] || cat "$FAKE/linger"
+[ -z "$FAKE" ] || [ ! -e "$FAKE/linger-fails" ] || exit 1'
+done
+for tool in claude codex; do
+  stub "$tools/$tool" 'echo "'"$tool"' $*" >>"$STUB_CALLS"'
+done
+
 # Runs a script from packaging/ with every path confined to $work; sets $status and $out.
 # state_env holds the state folder variables a case wants; the caller's own never leak in.
 state_env=()
@@ -33,9 +59,10 @@ run_script() {
   shift
   status=0
   env -u CARGO_TARGET_DIR -u AIRSPACE_STATE_DIR -u XDG_CONFIG_HOME -u XDG_STATE_HOME \
-    -u AIRSPACE_LIB_DIR -u AIRSPACE_UNIT \
+    -u AIRSPACE_LIB_DIR -u AIRSPACE_UNIT -u AIRSPACE_CONFIG -u FAKE \
+    AIRSPACE_SOCKET="$work/aspc.sock" \
     "${state_env[@]}" HOME="$work/home" PREFIX="$work/prefix" SYSTEMD_USER_DIR="$work/units" \
-    XDG_RUNTIME_DIR="$work/run" STUB_CALLS="$work/calls" PATH="$work/stubs:$PATH" \
+    XDG_RUNTIME_DIR="$work/run" STUB_CALLS="$work/calls" PATH="$work/stubs:$tools" \
     bash "$pkg/$script" "$@" >"$work/out" 2>"$work/err" || status=$?
   out=$(<"$work/out")
 }
@@ -102,6 +129,27 @@ $unit_step
 $link_steps" "$out"
 rm -f -- "$work/units/airspace-jobs.service"
 
+unstarted_plan="$build_step
+$import_step
+$unit_step
+$holder_step
+${link_steps%$'\n'+ systemctl --user daemon-reload*}"
+run_script install.sh --dry-run --no-start
+expect_eq "install --dry-run --no-start exits 0" 0 "$status"
+expect_eq "install --dry-run --no-start plans no systemctl call and claims no install" \
+  "$unstarted_plan" "$out"
+expect_untouched "install --dry-run --no-start"
+
+for flags in "--enable --no-start" "--no-start --enable" "--enable --no-start --help"; do
+  # shellcheck disable=SC2086
+  run_script install.sh $flags
+  expect_eq "install $flags exits 64" 64 "$status"
+  expect_eq "install $flags prints no plan" "" "$out"
+  expect_eq "install $flags says why" "install.sh: --enable and --no-start exclude each other" \
+    "$(head -n 1 "$work/err")"
+  expect_untouched "install $flags"
+done
+
 for bad in "--bogus" "--bundle"; do
   run_script install.sh --dry-run "$bad"
   expect_eq "install rejects '$bad' with 64" 64 "$status"
@@ -124,19 +172,6 @@ expect_eq "install prints no plan for a missing bundle" "" "$out"
 expect_untouched "install with a missing bundle"
 
 # Real installs from a stand-in bundle, on a PATH that holds no cargo.
-tools=$work/tools
-mkdir -p "$tools"
-for tool in bash env sh cp mkdir ln mv rm readlink dirname basename install sed touch mktemp cat; do
-  ln -s "$(command -v "$tool")" "$tools/$tool"
-done
-stub() {
-  printf '#!/bin/sh\n%s\n' "$2" >"$1"
-  chmod +x "$1"
-}
-stub "$tools/sleep" ':'
-stub "$tools/systemctl" 'echo "systemctl $*" >>"$STUB_CALLS"
-case "$*" in *"$STUB_FAIL"*) exit 1 ;; esac'
-
 # Its aspc copies the bundle into the layout, and answers or not as the daemon would.
 make_bundle() {
   mkdir -p "$1/bin" "$1/units"
@@ -145,6 +180,7 @@ make_bundle() {
     [ -z "$STUB_IMPORT_STATUS" ] || exit "$STUB_IMPORT_STATUS"
     mkdir -p "$AIRSPACE_LIB_DIR"
     cp -r "$2" "$AIRSPACE_LIB_DIR/COMMIT"
+    [ -z "$STUB_FOREIGN" ] || { mkdir -p "${STUB_FOREIGN%/*}" && echo foreign >"$STUB_FOREIGN"; }
     echo COMMIT ;;
   *)
     echo "aspc $*" >>"$STUB_CALLS"
@@ -200,6 +236,26 @@ for unit in airspace.service airspace-jobs.service; do
   expect_eq "a first install writes $unit" "$(<"$pkg/$unit")" "$(<"$machine/units/$unit")"
 done
 
+not_started() {
+  echo "airspace is installed and not started; to start it, run: systemctl --user daemon-reload && systemctl --user enable --now $1"
+}
+for unit in airspace.service trial.service; do
+  new_machine
+  stub_env=(AIRSPACE_UNIT="$unit")
+  stub_daemon=69 install_on_machine --no-start --bundle "$machine/bundle"
+  expect_eq "--no-start ($unit) exits 0" 0 "$status"
+  expect_eq "--no-start ($unit) keeps every link" "$(all_links)" "$(links_of)"
+  expect_eq "--no-start ($unit) calls neither systemctl nor the daemon" "" "$(calls)"
+  expect_eq "--no-start ($unit) says how to start it" "$(not_started "$unit")" \
+    "$(tail -n 1 <<<"$out")"
+  for file in "prefix/bin/aspc" "prefix/bin/airspaced"; do
+    [ -x "$machine/$file" ] || fail "--no-start ($unit): $file leads nowhere"
+  done
+  for file in "units/$unit" "units/${unit%.service}-jobs.service"; do
+    [ -f "$machine/$file" ] || fail "--no-start ($unit): $file is not installed"
+  done
+done
+
 new_machine
 install_on_machine --enable --bundle "$machine/bundle"
 expect_eq "--enable also starts it at login" "$started
@@ -229,12 +285,70 @@ expect_eq "a failed link change exits 1" 1 "$status"
 expect_eq "a failed link change takes back the earlier links" "" "$(links_of)"
 
 new_machine
+stub "$machine/mv" 'case "$3" in */lib/current) exit 1 ;; esac
+exec /usr/bin/mv "$@"'
+machine_path=$machine:$tools install_on_machine --no-start --bundle "$machine/bundle"
+expect_eq "--no-start with a failed link change exits 1" 1 "$status"
+expect_eq "--no-start with a failed link change leaves no link" "" "$(links_of)"
+expect_eq "--no-start with a failed link change calls no systemctl" "" "$(calls)"
+grep -qF "did not start" "$work/err" && fail "--no-start blames a daemon it never started"
+
+new_machine
 mkdir -p "$machine/prefix/bin" "$machine/lib"
 ln -s "$machine/lib/current/bin/aspc" "$machine/prefix/bin/aspc"
 ln -s OLDER "$machine/lib/.current.new"
 install_on_machine --bundle "$machine/bundle"
 expect_eq "an install interrupted between links is finished" 0 "$status"
 expect_eq "the finished install has every link" "$(all_links)" "$(links_of)"
+
+# Another program's unit: refused, left byte for byte, and nothing linked, stopped or started.
+expect_refused() {
+  local name=$1 file=$machine/units/airspace.service
+  expect_eq "$name: exits 1" 1 "$status"
+  expect_eq "$name: links nothing and calls no systemctl" "" "$(links_of)$(calls)"
+  [ ! -e "$machine/units/airspace-jobs.service" ] || fail "$name: wrote the holder unit"
+  expect_eq "$name: says why" \
+    "install.sh: $file is not from this release. Version COMMIT was imported, but the file was not changed and nothing was linked or started. If it belongs to another program, leave it alone." \
+    "$(<"$work/err")"
+}
+foreign_sum=$(echo foreign | sha256sum)
+
+new_machine
+stub_env=(STUB_FOREIGN="$machine/units/airspace.service")
+install_on_machine --bundle "$machine/bundle"
+expect_refused "a unit written during the import"
+expect_eq "a unit written during the import is kept" "$foreign_sum" \
+  "$(sha256sum <"$machine/units/airspace.service")"
+
+new_machine
+mkdir "$machine/units"
+echo foreign >"$machine/units/airspace.service"
+install_on_machine --bundle "$machine/bundle"
+expect_refused "a foreign unit"
+expect_eq "a foreign unit is kept" "$foreign_sum" "$(sha256sum <"$machine/units/airspace.service")"
+
+for target in absent other; do
+  new_machine
+  mkdir "$machine/units"
+  [ "$target" = absent ] || echo foreign >"$machine/other"
+  ln -s "$machine/$target" "$machine/units/airspace.service"
+  install_on_machine --bundle "$machine/bundle"
+  expect_refused "a link to an $target file"
+  expect_eq "a link to an $target file is kept" "$machine/$target" \
+    "$(readlink "$machine/units/airspace.service")"
+  [ "$target" = other ] || [ ! -e "$machine/$target" ] || fail "wrote through a dangling link"
+done
+
+for unit in airspace.service trial.service; do
+  new_machine
+  stub_env=(AIRSPACE_UNIT="$unit")
+  stub_daemon=69 install_on_machine --bundle "$machine/bundle"
+  expect_eq "an interrupted first install ($unit) leaves its unit" "1 yes" \
+    "$status $([ -f "$machine/units/$unit" ] && echo yes)"
+  install_on_machine --bundle "$machine/bundle"
+  expect_eq "a rerun over an identical $unit exits 0" 0 "$status"
+  expect_eq "a rerun over an identical $unit links the version" "$(all_links)" "$(links_of)"
+done
 
 new_machine
 mkdir "$machine/no-systemctl"
@@ -245,6 +359,9 @@ machine_path=$machine/no-systemctl install_on_machine --bundle "$machine/bundle"
 expect_eq "a missing systemctl exits 1" 1 "$status"
 expect_eq "a missing systemctl links nothing" "" "$(links_of)"
 grep -qF "systemctl is missing" "$work/err" || fail "a missing systemctl is not named"
+machine_path=$machine/no-systemctl install_on_machine --no-start --bundle "$machine/bundle"
+expect_eq "--no-start needs no systemctl" 0 "$status"
+expect_eq "--no-start without systemctl links the version" "$(all_links)" "$(links_of)"
 
 new_machine
 stub_env=(STUB_IMPORT_STATUS=65)
@@ -274,6 +391,12 @@ imported COMMIT; to switch to it, run: $client upgrade --when-safe" \
   expect_eq "$existing: starts and enables nothing" "" "$(calls)"
   [ ! -e "$machine/units" ] || fail "$existing: wrote a unit"
   grep -qF -- "--enable is ignored" "$work/err" || fail "$existing: --enable is dropped silently"
+  install_on_machine --bundle "$machine/bundle"
+  plain="$status $out $(<"$work/err")"
+  install_on_machine --no-start --bundle "$machine/bundle"
+  expect_eq "$existing: --no-start changes nothing about it" "$plain" "$status $out $(<"$work/err")"
+  expect_eq "$existing: --no-start changes no link" "$before" "$(links_of)"
+  expect_eq "$existing: --no-start calls nothing" "" "$(calls)"
 done
 
 new_machine
@@ -317,7 +440,8 @@ mkdir -p "$work/prefix/bin"
 touch "$work/prefix/bin/aspc" "$work/prefix/bin/airspaced" "$work/units/airspace.service"
 run_script uninstall.sh --dry-run
 expect_eq "uninstall --dry-run exits 0" 0 "$status"
-expect_eq "uninstall --dry-run prints the plan" "$uninstall_plan" "$out"
+expect_eq "uninstall --dry-run prints the plan" "$uninstall_plan
+If you connected agents: claude plugin uninstall airspace@airspace; codex mcp remove airspace; remove airspace from ~/.cursor/mcp.json" "$out"
 for installed in prefix/bin/aspc prefix/bin/airspaced units/airspace.service; do
   [ -e "$work/$installed" ] || fail "uninstall --dry-run removed $installed"
 done
@@ -479,9 +603,10 @@ if [ ! -e "$FAKE/unkillable" ] && [ -e "$FAKE/cg/airspace.service/cgroup.kill" ]
   echo "populated 0" >"$FAKE/cg/airspace.service/cgroup.events"
 fi'
 }
+extra_env=()
 uninstall_on_machine() {
-  stub_env=(FAKE="$fake" XDG_RUNTIME_DIR="$machine/run")
-  script=$pkg/uninstall.sh machine_path=$machine:$PATH install_on_machine "$@"
+  stub_env=(FAKE="$fake" XDG_RUNTIME_DIR="$machine/run" "${extra_env[@]}")
+  script=$pkg/uninstall.sh machine_path=$machine:$tools install_on_machine "$@"
 }
 kept() {
   local file
@@ -502,7 +627,8 @@ systemctl --user daemon-reload
 systemctl --user stop airspace-jobs.service
 systemctl --user is-active --quiet airspace-jobs.service
 systemctl --user reset-failed airspace.service
-systemctl --user clean --what=fdstore airspace.service"
+systemctl --user clean --what=fdstore airspace.service
+loginctl $linger_query"
 announcement="uninstall.sh: reloading the user manager once, which acts on every service of this account, so that airspace-jobs.service can be stopped"
 
 expect_uninstalled() {
@@ -532,6 +658,9 @@ expect_eq "an idle uninstall reloads once, between the service stop and the hold
   "$show_calls
 $holder_calls" "$(calls)"
 
+agents_line="If you connected agents: claude plugin uninstall airspace@airspace; codex mcp remove airspace; remove airspace from ~/.cursor/mcp.json"
+linger_line="Lingering stays on; if nothing else needs it: loginctl disable-linger"
+
 holder_machine
 uninstall_on_machine --dry-run
 expect_eq "a dry run with a holder exits 0" 0 "$status"
@@ -548,7 +677,8 @@ $announcement
 + rm -f -- $machine/state/daemon.json
 + rm -f -- $machine/prefix/bin/aspc $machine/prefix/bin/airspaced $machine/units/airspace.service $machine/units/airspace-jobs.service
 + rm -f -- $machine/home/.config/airspace/state-dir
-uninstall.sh: the state is kept in $machine/state" "$out"
+uninstall.sh: the state is kept in $machine/state
+$agents_line" "$out"
 expect_eq "a dry run with a holder calls nothing" "" "$(calls)"
 [ ! -e "$machine/run" ] || fail "a dry run wrote a drop-in"
 kept "a dry run with a holder"
@@ -620,6 +750,7 @@ expect_eq "queued work: refused with 75" 75 "$status"
 grep -qF "drop 2 queued jobs" "$work/err" || fail "queued work: the refusal does not count it"
 grep -qF -- "--stop-jobs" "$work/err" || fail "queued work: the refusal does not name --stop-jobs"
 expect_eq "queued work: the daemon is not stopped" "$before_stop" "$(calls)"
+expect_eq "queued work: a refusal says nothing is left" "" "$out"
 kept "queued work"
 
 holder_machine
@@ -662,6 +793,113 @@ expect_eq "a manager that does not answer: only asked about the holder" \
   "systemctl --user show -p ControlGroup --value airspace-jobs.service" "$(calls)"
 grep -qF "does not answer" "$work/err" || fail "a manager that does not answer is not reported"
 kept "a manager that does not answer"
+
+# What is printed after the last removal.
+closing() {
+  after=${out##*$'\n'+ }
+  if [[ $after == *$'\n'* ]]; then
+    printf '%s\n' "${after#*$'\n'}"
+  fi
+}
+
+holder_machine
+echo Linger=yes >"$fake/linger"
+mkdir -p "$machine/home/.config/airspace"
+touch "$machine/home/.config/airspace/machine.toml"
+uninstall_on_machine
+expect_eq "everything left: each is said" "uninstall.sh: the state is kept in $machine/state
+uninstall.sh: the machine config is kept in $machine/home/.config/airspace/machine.toml
+$linger_line
+$agents_line" "$(closing)"
+[ -e "$machine/home/.config/airspace/machine.toml" ] || fail "uninstall removed machine.toml"
+
+for how in off failing missing; do
+  holder_machine
+  echo "$machine/no-state" >"$machine/home/.config/airspace/state-dir"
+  case $how in
+    off) echo Linger=no >"$fake/linger" ;;
+    failing)
+      echo Linger=yes >"$fake/linger"
+      touch "$fake/linger-fails"
+      ;;
+    missing) mv "$tools/loginctl" "$work/loginctl.aside" ;;
+  esac
+  uninstall_on_machine
+  expect_eq "nothing left, lingering $how: exits 0" 0 "$status"
+  expect_eq "nothing left, lingering $how: only the agents line" "$agents_line" "$(closing)"
+  [ "$how" != missing ] || mv "$work/loginctl.aside" "$tools/loginctl"
+done
+
+for variable in AIRSPACE_CONFIG XDG_CONFIG_HOME; do
+  holder_machine
+  config=$machine/elsewhere/airspace/machine.toml
+  mkdir -p "${config%/*}"
+  touch "$config"
+  if [ "$variable" = AIRSPACE_CONFIG ]; then
+    extra_env=(AIRSPACE_CONFIG="$config")
+  else
+    extra_env=(XDG_CONFIG_HOME="$machine/elsewhere")
+    echo "$machine/state" >"$machine/elsewhere/airspace/state-dir"
+  fi
+  uninstall_on_machine
+  extra_env=()
+  expect_eq "machine.toml named by $variable" "uninstall.sh: the state is kept in $machine/state
+uninstall.sh: the machine config is kept in $config
+$agents_line" "$(closing)"
+done
+
+license_names=(LICENSE NOTICE OFL-Inter.txt OFL-JetBrainsMono.txt RUST-STD.html THIRD-PARTY.txt)
+license_folder() {
+  local name
+  mkdir -p "$1"
+  for name in "${license_names[@]}"; do
+    touch "$1/$name"
+  done
+}
+# Every file and link under the folder, so that a case states all that stays.
+left_under() {
+  (cd "$1" && find . ! -type d | LC_ALL=C sort)
+}
+every_file_in() {
+  local folder name
+  for folder; do
+    for name in "${license_names[@]}"; do
+      echo "./$folder/$name"
+    done
+  done
+}
+
+holder_machine
+licenses=$machine/lib/licenses
+for name in "$commit" "$commit-dirty" legacy-0123abcd not-a-version; do
+  license_folder "$licenses/$name"
+done
+touch "$licenses/$commit/unknown"
+license_folder "$machine/outside"
+linked=1111111111111111111111111111111111111111
+ln -s "$machine/outside" "$licenses/$linked"
+ln -sf "$machine/outside/NOTICE" "$licenses/legacy-0123abcd/NOTICE"
+before=$(left_under "$licenses")
+uninstall_on_machine --dry-run
+expect_eq "a dry run removes no license file" "$before" "$(left_under "$licenses")"
+uninstall_on_machine
+expect_eq "uninstall with licenses exits 0" 0 "$status"
+expect_eq "uninstall removes the license files by name and nothing else" "./$commit/unknown
+./$linked
+./legacy-0123abcd/NOTICE
+$(every_file_in not-a-version)" "$(left_under "$licenses")"
+expect_eq "a linked license folder keeps its files" "$(every_file_in . | sed 's|^\./\./|./|')" \
+  "$(left_under "$machine/outside")"
+[ -d "$licenses/$commit-dirty" ] || fail "uninstall removed an emptied license folder"
+
+holder_machine
+license_folder "$machine/outside/$commit"
+mkdir -p "$machine/lib"
+ln -s "$machine/outside" "$machine/lib/licenses"
+uninstall_on_machine
+expect_eq "a linked licenses folder: exits 0" 0 "$status"
+expect_eq "a linked licenses folder keeps its files" "$(every_file_in "$commit")" \
+  "$(left_under "$machine/outside")"
 
 service_unit="[Unit]
 Description=airspace scheduler daemon

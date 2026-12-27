@@ -5,12 +5,34 @@ and adds two skills.
 
 ## Install
 
-Install `aspc` and `airspaced` first (see the repository's [README](../README.md)). The plugin does nothing harmful
-without them: when `aspc` is not on `PATH` the hook exits silently and commands run as written.
+Install `aspc` and `airspaced` first using the [airspace setup instructions](../README.md).
 
 ```sh
-claude plugin validate ./plugin
-claude --plugin-dir ./plugin
+claude plugin marketplace add mayberuk/airspace
+claude plugin install airspace@airspace
+```
+
+In Claude Code 2.1.275 or newer, you can install in one step from a Claude Code session.
+
+```text
+/plugin install airspace --marketplace mayberuk/airspace
+```
+
+## Remove
+
+```sh
+claude plugin uninstall airspace@airspace
+claude plugin marketplace remove airspace
+```
+
+## Turn off routing
+
+Set `AIRSPACE_NO_ROUTE=1` in the environment that launches Claude Code to turn off routing for
+that session. To turn it off in the machine configuration, set this in `machine.toml`.
+
+```toml
+[route]
+enabled = false
 ```
 
 ## Hook
@@ -22,10 +44,10 @@ executable (`cargo test`, `go build`, `npm run build`, `pytest`, `make` and the 
 built-in list) and keeps pipes, chains and redirections. It never sets a permission decision, so
 normal permission checks apply to the rewritten command.
 
-The hook leaves a command alone when it already contains `aspc `, runs in the background, uses a
-heredoc or command substitution, asks for `--help`, or when `AIRSPACE_NO_ROUTE=1` or
-`AIRSPACE_JOB_ID` is set. `[route] enabled = false` in machine.toml turns routing off; a non-empty
-`[route] heavy` list replaces the built-in list.
+The hook leaves a command alone when `aspc` is missing from `PATH`, when routing is off, or when
+`AIRSPACE_JOB_ID` is set. It also leaves commands alone if they already contain `aspc `, run in the
+background, use a heredoc or command substitution, or ask for `--help`. A non-empty `[route] heavy`
+list replaces the built-in list.
 
 ## Skills
 
@@ -38,5 +60,7 @@ heredoc or command substitution, asks for `--help`, or when `AIRSPACE_NO_ROUTE=1
 
 ```sh
 sh plugin/tests/route-hook.sh
-claude plugin validate ./plugin
+claude plugin validate .
+claude plugin validate ./plugin --strict
+claude --plugin-dir ./plugin
 ```

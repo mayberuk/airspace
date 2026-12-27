@@ -51,7 +51,9 @@ call airspace. Use `--json` or `--report` for scripts. Human-readable output may
   it exits 75 and removes nothing, and a daemon it stopped is started again. With no daemon to ask,
   stored launch inputs count as queued work. `--stop-jobs` kills every job, drops queued requests and
   says how many. It reloads the user manager once, which acts on every service of the account: with
-  the holder installed, before stopping it, with `RefuseManualStop` lifted for that unit.
+  the holder installed, before stopping it, with `RefuseManualStop` lifted for that unit. It removes
+  the job holder's lock file in the runtime folder. It removes the daemon's socket only when nothing
+  accepts a connection on it: a socket the kernel lists a listener for, or may list one for, stays.
 - Environment read by `aspc`: `AIRSPACE_SOCKET`, `AIRSPACE_STATE_DIR`, `AIRSPACE_CONFIG`,
   `AIRSPACE_NO_ROUTE=1` (the hook rewrites nothing), `AIRSPACE_JOB_ID` (set inside every job; the
   hook rewrites nothing and `aspc run` executes directly, so nested work is never queued twice).
@@ -71,7 +73,7 @@ call airspace. Use `--json` or `--report` for scripts. Human-readable output may
   stderr once. Memory is not part of the rule, because an estimate can change while the job runs.
   An unknown or finished job is ignored, and the daemon forgets the links between jobs when it
   restarts, so a restart can miss a refusal and never causes a wrong one.
-- Environment read by `aspc import`, `aspc upgrade` and the two scripts, not by `airspaced`:
+- Environment read by `aspc import`, `aspc upgrade`, `aspc setup` and the two scripts, not by `airspaced`:
   `AIRSPACE_UNIT` (the service's name, default `airspace.service`), `AIRSPACE_LIB_DIR` (default
   `~/.local/lib/airspace`), `SYSTEMD_USER_DIR` (default `~/.config/systemd/user`) and `PREFIX`
   (the links go in `$PREFIX/bin`, default `~/.local/bin`).
@@ -136,7 +138,9 @@ running a command directly. The state directory stays unchanged. Local-only comm
 | report | `aspc report [--days N]` | Summary of the last N days (7): gates, hourly thread use, held windows, waiting added per day, slowest units, memory-model decisions. Reads the state directory directly, so it works with no daemon. |
 | import | `aspc import DIR` | Checks every checksum of the bundle in DIR and copies it into the install layout. Changes nothing that is active. See Install layout and upgrade. |
 | upgrade | `aspc upgrade --when-safe [--to COMMIT] [--no-ci-fence]` | Switches to an imported version (default: the one imported last) once no work can be lost. |
+| setup | `aspc setup [--yes] [--dry-run] [--no-ci-fence]` | Checks this machine, asks how airspace should be set up, shows every step and takes them after a yes. See Setup. |
 | doctor | `aspc doctor` | Runs the checks listed under Doctor and exits 1 if any check fails. |
+| mcp | `aspc mcp [--allow-submit] [--root DIR]` | Serves Model Context Protocol tools over stdin and stdout. They only read, unless `--allow-submit` adds the tools that submit and cancel jobs. Requires the daemon for tool calls and refuses `--json` with exit 64. See MCP server. |
 | hook | `aspc hook pre-tool-use` | Claude Code PreToolUse hook body (see Plugin). |
 | version | `aspc version` | Client version, protocol version, and the daemon's when reachable. With `--json`, also reports `repro_env_guard` (`null` without a daemon). |
 | state purge-legacy | `aspc state purge-legacy --yes` | Permanently deletes the legacy log quarantine in the configured state directory and removes the environment values that older versions stored in the ledger files. A ledger file with a row it cannot decode stays as it is and is named. On a terminal it asks before acting when `--yes` is not given; without a terminal it then changes nothing and exits 64. It exits 69 with `daemon_owned` while a daemon owns the state directory. |
@@ -429,9 +433,10 @@ the current attempt. A prior attempt with the same token could still be running.
   accepts replies from older daemons that omit the flag.
 - A daemon's hello also carries `"server":{"commit":"<40 hex>","state_dir":"/abs",
   "options":["caller_env","reason","follow","rejoin_ms","parent_job"],"status_pages":true,
-  "why_pages":true,"maintenance":true}`.
+  "why_pages":true,"why_tokens":true,"maintenance":true}`.
   `commit` is the build. A client sends an option only when `options` names it, `status_page` only
-  when `status_pages` is true, `why_page` only when `why_pages` is true, and relies on the maintenance
+  when `status_pages` is true, `why_page` only when `why_pages` is true, a submission token as its `id` only when `why_tokens`
+  is true, and relies on the maintenance
   block only when `maintenance` is true.
   Empty and false fields may be left out. The protocol stays 1.
 - Options travel beside a request, never inside it:
@@ -504,7 +509,8 @@ the current attempt. A prior attempt with the same token could still be running.
   - `{"type":"dashboard_token","rotate":false}`.
   - Dashboard reads: `{"type":"gate_detail","id":"g-…"}`,
     `{"type":"log","id":"g-…","step":"unit","shard":6,"offset":0,"max_bytes":262144}` (`max_bytes`
-    at most 524288), `{"type":"history","days":7}`.
+    at most 524288), `{"type":"history","days":7}`. A `log` with an empty `step` and `shard` 0 reads
+    the log of a run, for a local caller only; a remote one gets `unknown_id`.
 - Streaming requests receive `{"type":"accepted","id":"…","state":"queued|running|ready|finished"}`
   followed by the events below. Run acknowledgements also include `"run":true`.
   A gate with a live parent receives `{"type":"applied","op":"parent_job","detail":"<parent job id>"}`
@@ -514,7 +520,8 @@ the current attempt. A prior attempt with the same token could still be running.
   `{"type":"applied","op":"<request type>","detail":"<short text>"}` (`maintenance` names its
   action, above); errors
   `{"type":"error","code":"<slug>","message":"…"}` with codes `version_skew`, `bad_request`,
-  `unknown_id`, `decl_invalid`, `forbidden`, `internal`, `token_required`, `too_late`,
+  `unknown_id`, `unknown_shard`, `log_gone`, `decl_invalid`, `forbidden`, `internal`,
+  `token_required`, `too_late`,
   `unknown_profile`, `submission_conflict`, `lint_unknown`, `outcome_unknown`, `result_truncated`,
   `inputs_full`, `maintenance`.
 - `profiles`: `{"type":"profiles","active":{"name","source":"default|set","until":null|"<ts>","set_at"},
@@ -590,8 +597,12 @@ On the socket, `status_page` takes `limit` from 1 to 200. With `section` null th
 null on the last page. A page can end before `limit` so that it fits one message.
 
 `why_page` takes `limit` from 1 to 200 and answers
-`{"type":"why_page","id","waits":[wait records],"finish","next"}`. It pages like `status_page`: pass
-`next` as the following `after`. `finish` comes on the first page only. `why` still answers in one
+`{"type":"why_page","id","state":"queued|running|ready|finished","waits":[wait records],"finish","next"}`.
+It pages like `status_page`: pass `next` as the following `after`. `finish` comes on the first page
+only. `state` is what `accepted` would say at that moment, and reading it attaches nothing. Older
+daemons leave it out; those do not serve the log of a run either. A local caller can give a
+submission token as `id`. The reply then has the request's id, and nothing is attached or recorded.
+An id that names a request comes before a token, but text that starts with `mcp-` is a token first. `why` still answers in one
 reply, and with `result_truncated` when that reply would be over 1 MiB.
 - `gate_detail`: `{"type":"gate_detail","id","repo","gate","label","client","state":"queued|running|finished",
   "outcome","submitted_at","started_at","finished_at","limit","seed",
@@ -606,7 +617,13 @@ reply, and with `result_truncated` when that reply would be over 1 MiB.
 - `log`: `{"type":"log","id","step","shard","path","offset","data","eof","size_bytes"}`; `data` is
   UTF-8 with invalid bytes replaced, starting at byte `offset` of the shard's log; `size_bytes` (an
   integer) is the log file's total size in bytes at the moment of the read, so a reader can compute
-  a tail offset.
+  a tail offset. The read took `size_bytes - offset` bytes, at least 0 and at most `max_bytes`;
+  replaced bytes make the length of `data` differ from that. A run or shard that has not been
+  launched, or ended before its launch, has an empty `path` and `data`, `size_bytes` 0 and `eof`
+  true. A step or shard that the gate does not have, or any step of a run, is `unknown_shard`; the
+  message says which. A log whose file was removed, or replaced by
+  something other than a regular file, is `log_gone`. A gate with an empty `step` is
+  `bad_request`.
 - `history` (also what `aspc report --json` prints):
   `{"type":"history","from","to","days","gates":{"count","wall_ms","one_at_a_time_ms"},
   "hourly":[{"hour","threads","busy_avg","held_avg"}],
@@ -838,6 +855,179 @@ input, 30 seconds, `AIRSPACE_UPGRADE_ID`, and `AIRSPACE_UPGRADE_UNTIL` (seconds 
 - `release` undoes the fence. It may be called more than once, or without a `fence` before it.
 
 Without a fence program, upgrade needs `--no-ci-fence`.
+
+## Setup
+
+`aspc setup [--yes] [--dry-run] [--no-ci-fence] [--json]` checks this machine, asks how airspace
+should be set up, shows the plan, which is every step with its commands, and takes the steps after
+a yes. `--dry-run` ends after the plan. `--yes` asks nothing and takes the steps. Without a terminal
+and without `--yes` it shows the plan and exits 64 with
+`nothing was changed; to make these changes without questions, add --yes`. It refuses to run inside
+an airspace job.
+
+The path of the running program says what there is to install. In an unpacked release, which has
+`MANIFEST.json` beside `bin/`, it is that release, with its license files in `../licenses`. The
+installed program offers only what is still missing. Any other program is refused when nothing is
+installed.
+
+### Checks
+
+| Name | Passes when |
+|---|---|
+| `platform` | Linux on x86-64 or 64-bit ARM. |
+| `account` | Not started with `sudo`. A plain root login passes, and jobs then run as root. |
+| `systemd` | systemd 254 or newer. |
+| `user-manager` | `systemctl --user show -p ControlGroup --value` answers a path within 5 s. |
+| `cgroup` | cgroup v2 is mounted and the user manager's group has the `cpu` and `memory` controllers. |
+| `path` | `~/.local/bin` is on `PATH`. Not required: setup prints the line to add and edits no shell file. |
+| `install` | What is there is nothing, a version and commit, or an older install without version folders. Files that setup does not know fail. Where nothing is installed, so does a held service name: setup goes ahead only when systemd reports the unit `not-found` and not active, and no file of its name is in the unit folder or in another user unit folder that systemd searches. The check says what it found and how to go on; a first setup that stopped halfway ends here until its service file is removed. A state that cannot be read fails. |
+
+All checks are shown, each with its fix when it fails. When a required one fails, setup exits 1
+with `nothing was changed`.
+
+### Questions
+
+Questions are asked on the terminal itself (`/dev/tty`), so they work when stdin is a script. Each
+is asked only when it applies, in this order. Enter takes the default.
+
+| Question | Meaning |
+|---|---|
+| How much of this machine may airspace use? | The value of `profiles.desk.max_threads`: the present limit (default), half of the threads, or a number from 1 to the present limit. A step writes it only when it differs. Not asked by the installed program when `machine.toml` states a limit. |
+| Start airspace now, and each time you log in? | Default yes. Not asked when an installed airspace answers. No installs without starting. |
+| Keep airspace running after you log out? | Default yes: lingering, which agents and jobs over SSH need. Not asked when lingering is on. |
+| Switch from A to B now? | Asked for an install of another commit. Default yes, or no when the release has a lower version. No keeps the installed version and only adds the new one beside it. |
+| Do CI runners on this machine start jobs through airspace? | Asked after a yes to the switch, unless a fence program exists or `--no-ci-fence` is given. `No` plans the switch with `--no-ci-fence`. `Yes` or `I am not sure` (default) leaves the switch waiting for a program that pauses CI jobs (see Install layout and upgrade). |
+| Connect Claude Code? Its plugin sends heavy builds and tests through airspace. | Default yes. Asked when `claude` is found and has no plugin named airspace (see Agents). |
+| Connect NAME? | Asked for Codex, then Cursor. `1` read only (default), `2` may also start and cancel its own jobs, `3` no. Choice 2 says: `Those jobs run as you, outside the agent's sandbox, and the agent may not ask you first.` |
+| Make these changes? | Asked last, below the plan, when it has a step. Default no. Only `y` or `yes` goes on; no says `nothing was changed` and exits 0. |
+
+Three unusable answers to one question, or the end of input, exit 64 with
+`no usable answer; nothing was changed`.
+
+`--yes`, `--dry-run`, `--json` and a missing terminal ask nothing. The plan then keeps the present
+limit, starts airspace and keeps it running after logout, and connects no agent. Only `--yes` then goes on. It switches an existing install only when
+a fence program exists or `--no-ci-fence` is given, and never to a lower version; setup then names
+`aspc upgrade --when-safe --to COMMIT` as the way to go back.
+
+### Agents
+
+An agent is found when `claude` or `codex` is in a folder of `PATH`, and Cursor when `cursor-agent`
+is, or `~/.cursor` is a folder. Relative `PATH` entries are not searched. One that is not found is
+not mentioned.
+
+Setup registers the server as `~/.local/bin/aspc` by its absolute path, because an agent started
+from a desktop may not have that folder on `PATH`. Read only is `mcp`, and submitting is
+`mcp --allow-submit`. For Cursor the arguments end with `--root ${workspaceFolder}`. Codex gets no
+`--root`, so jobs may run in the folder Codex starts the server in.
+
+| Agent | Read before asking | Connected by | Left as it is |
+|---|---|---|---|
+| Claude Code | `claude plugin list --json` | `claude plugin marketplace add mayberuk/airspace --json`, then `claude plugin install airspace@airspace --json`. Each succeeds with `"outcome":"ok"` on its last line. | `airspace@airspace` is installed, or another enabled plugin is named airspace, because two hooks would both rewrite commands. Setup names it. |
+| Codex | `codex mcp get airspace --json`, where exit 1 means no entry | `codex mcp add airspace -- COMMAND ARGS` | An entry named airspace exists. Of a different one setup says only that it differs, with the command that replaces it, because `codex mcp add` overwrites without asking. |
+| Cursor | `~/.cursor/mcp.json` | Creating that file, mode 0600, with `mcpServers.airspace` | The file exists, or `~/.cursor` is a link. Setup prints what to add and writes nothing. |
+
+The programs get `/dev/null` as stdin and 60 seconds, after which setup ends them and what they
+started in their process group. Their output can hold other servers' settings, so it is not shown:
+a failure shows the last line, with the command to run by hand. Nothing of another entry is shown,
+neither its command and arguments nor its environment or URL, because they can hold credentials.
+
+With `--yes`, `--dry-run`, `--json` or no terminal, the plan has no agent step. With `--yes`, setup
+runs the reads and says for each agent found how to connect it by hand, or why it is left. These
+lines follow the plan, on stderr with `--json`. Without `--yes`, when nothing can be asked, no agent
+program is run.
+
+### Plan
+
+The text output is the check list, then `This is what setup will do:` with numbered steps and their
+commands, or `There is nothing to do.`. With `--json` it is one line:
+
+```json
+{"type":"setup_plan","from":null,"to":{"commit":"<40 hex>","version":"0.1.0"},
+ "checks":[{"name":"systemd","ok":true,"required":true,"detail":"version 257","fix":null}],
+ "steps":[{"id":"install","title":"Install airspace 0.1.0 and start it","commands":["…"],"waits_for":null}]}
+```
+
+`from` is the installed version, or null when there is none or it has no version folders. `to` is
+the release to install, or null for the installed program. `steps` is empty when a required check
+failed. `waits_for` is null, or says in words what the step still needs.
+
+| Step id | Planned when |
+|---|---|
+| `limit` | The thread limit changes. |
+| `install` | Nothing is installed. Its commands are those that the release's `install.sh --dry-run` lists. |
+| `import` | Another commit is installed, and the release is not the version imported last. Its commands come from the installer too. |
+| `switch` | Another commit is installed, unless the switch was declined. |
+| `start` | An existing install does not answer. |
+| `licenses` | The release has license files, and the install's `licenses/<commit>/` holds none. |
+| `linger` | Lingering is off. |
+| `claude`, `codex`, `cursor` | The person chose to connect that agent, and it is not left as it is (see Agents). |
+| `doctor`, `first-job` | There is another step that waits for nothing, and airspace will be running. |
+
+### Steps
+
+Right before the first change setup checks everything again. When the installed version, the
+release's manifest or a step is no longer what the plan showed, it exits 1 with
+`the install changed while you were deciding; run setup again`. There is then one more check when
+setup runs from a release: its checksums are verified before any change, and setup exits 65 with
+nothing changed when one does not match. A plan that starts with `import` or `switch` leaves this to
+the import, which verifies them before it writes anything. The steps are taken in the order of the
+plan:
+
+- `limit` sets `profiles.desk.max_threads` as `aspc config set` does.
+- `install` runs the release's `install.sh --enable`, or `install.sh --no-start` when starting was
+  declined. When it fails, no link to the new version is left, unless only its last command,
+  `systemctl --user enable`, failed: airspace then stays installed and running, and setup says that
+  it is not enabled at login, names the command that enables it, and exits 1.
+- `import` and `switch` are `aspc import` and `aspc upgrade --when-safe`. Setup itself writes no
+  link and no unit of an existing install. A switch that waits is skipped, and setup prints the
+  command to run later; the running version and its links stay as they are.
+- `start` runs `systemctl --user daemon-reload` and `systemctl --user enable --now UNIT`, then waits
+  up to 30 s for an answer. It is skipped when airspace answers by then, for example after a switch.
+  Setup then names the command that starts it at login, and does not run it. When the unit is active
+  and airspace is unreachable at the socket, the step fails and runs neither command.
+- `licenses` copies the regular files of the release's `licenses/` to
+  `~/.local/lib/airspace/licenses/<commit>/`, all or none. A link among them is refused. A release
+  without the folder gives a warning.
+- `linger` runs `loginctl enable-linger` and says how to undo it. When that is refused, setup says
+  what an administrator can run and goes on.
+- `claude`, `codex` and `cursor` read the agent's state again, then connect it as under Agents. A
+  step is skipped when the agent is connected by then or has something else under the name, which
+  stays. A step that fails undoes nothing and leaves the exit code unchanged.
+- `doctor` runs `aspc doctor`. A check that fails is named, and the first job is not run.
+- `first-job` runs a small command through airspace and shows its output.
+
+A step that fails ends setup, except `linger`, `claude`, `codex` and `cursor`. The message lists the steps done before it. Running
+setup again is safe: it plans only what is missing, or, after a first install that stopped halfway,
+refuses and says how to go on.
+
+A signal before the first change ends setup with `nothing was changed`, and ends an agent program
+that setup is reading from, with what that started in its process group. During a step, setup lets
+the step end, stops before the next one and lists what was done. The switch keeps the rules of
+`aspc upgrade`.
+
+With `--json`, each step gives a line after the plan, and the last line is the result. When setup
+ends before the first change, stdout holds only the plan.
+
+```json
+{"type":"step","step":"install","state":"done","detail":"airspace 0.1.0 runs"}
+{"type":"result","exit_code":0,"message":"setup is done"}
+```
+
+`state` is `done`, `failed` or `skipped`. The lines of `aspc upgrade --json` come before the one of
+`switch`, without `state`; its result line is left out, and its message is the `detail`. The output
+of other commands goes to stderr.
+
+### Exit codes of setup
+
+| Exit | Meaning |
+|---|---|
+| 0 | Done, nothing to do, declined, or `--dry-run`. Also when the person said that CI jobs may use airspace, so that the switch waits. |
+| 1 | A required check failed, the program is not part of a release and nothing is installed, the release's `install.sh --dry-run` failed, the install changed since the plan, or a step that ends setup, other than `switch`, failed. |
+| 64 | Usage error, run inside a job, no terminal and no `--yes`, no usable answer, or an unsafe fence program. Nothing was changed. |
+| 65 | The release or the installed version is damaged. Nothing was changed. |
+| 75 | `--yes` added the new version and did not switch to it, because there is no fence program and no `--no-ci-fence`. |
+| 129, 130, 143 | Interrupted by SIGHUP, SIGINT or SIGTERM. The message says what was changed. |
+| other | The exit code of `aspc upgrade`, unchanged. A failed switch can also give 1, 64, 65 and 75; the message then lists the steps done before it. |
 
 ## airspace.toml (schema version 1)
 ```toml
@@ -1182,9 +1372,136 @@ without them, remove `[client] pass_env`, `[logs] max_bytes`, `[pressure] resume
 `[dashboard] hosts`, `[route] extra`, `[route] skip` and `[memory] unstated_ceiling`, together with
 a table that is then empty.
 
+## MCP server
+
+`aspc mcp` speaks JSON-RPC over stdin and stdout. Send one JSON message per line,
+up to 1 MiB before the newline. The server runs up to 16 tool calls concurrently.
+Replies may arrive out of order. Only MCP messages go to stdout. Diagnostics go
+to stderr. Closing stdin exits 0 immediately. A `notifications/cancelled` message
+with the call's `requestId` suppresses its reply. Neither action sends a job
+cancellation to the daemon.
+
+For 2026-07-28, each request carries `io.modelcontextprotocol/protocolVersion`
+and `io.modelcontextprotocol/clientCapabilities` in `params._meta`. Use
+`server/discover` to get the supported versions, tools capability and instructions.
+Then use `tools/list` and `tools/call`. Results carry `resultType: "complete"`
+and `io.modelcontextprotocol/serverInfo` in `_meta`. Discovery and tool listing
+have `ttlMs: 3600000` and `cacheScope: "public"`.
+
+Older clients open with `initialize`. The server selects 2025-11-25,
+2025-06-18 or 2025-03-26 when requested, and 2025-11-25 otherwise.
+After initialization, use `ping`, `tools/list` and `tools/call` without
+per-request version metadata. Replies use the older result format.
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `status` | None | Daemon status with each list limited to 20 rows. |
+| `queue` | Optional `after` cursor and `limit` from 1 to 200 (default 50) | Daemon queue page, including its next cursor. |
+| `why` | `id` | The finish record if available, the last 20 waits, and the total number of waits. |
+| `result` | `id` and optional `wait_seconds` from 0 to 50 (default 0) | The current state, plus the outcome, exit code, reason if available, and timing when finished. Gate results include failed shards and may report how many more were omitted from the daemon reply. Reaching the wait limit returns the current state successfully. |
+| `log` | `id`, `step` (required for gates), optional `shard` (default 1; the shards of a gate count from 1), byte `offset`, and `max_bytes` from 1 to 65536 (default 16384) | Lossy UTF-8 `text`, `offset`, `next_offset`, `total_bytes`, the request's `state`, and `complete`, which is true when the request has finished and the read reached the end of the log. Without an offset, it returns the tail, using up to 64 daemon log reads. |
+
+An `id` can be a request ID or an `mcp-` submission handle, from 1 to 1024
+characters. These tools advertise read-only access. Every tool rejects undeclared
+arguments. A successful call returns an
+object in `structuredContent` and the same JSON as a single text item. A tool
+failure returns `isError: true` and one plain text item. If the daemon is
+unreachable, or takes over 3 seconds to answer a read, the text says how to start
+it. For an unknown request ID, the text names it and the 24-hour retention period.
+When the daemon refuses a read, such as one with a bad queue cursor, the text is the
+daemon's own message.
+
+`result` takes the state and the finish record from the daemon's `why_page` reply.
+`why_page` also takes an `mcp-` handle, so no read tool attaches to a request or
+changes how long it waits for its client.
+
+`log` uses the daemon's `log` request for gates and runs. The client opens no log
+file, so its own state directory does not matter, and it does not attach to the
+request. A run or shard that has not started, or was cancelled before it did,
+returns empty text at the offset asked for. While `complete` is false, call again
+from `next_offset`. A step or shard that is not there and a log that was removed
+each give a tool failure that says so.
+
+With an older daemon, `result` for a request that has not ended and `log` for a run
+fail with a text that says to restart or upgrade airspace, and so does any read by
+an `mcp-` handle. A daemon whose `hello` does not report `status_pages` or `why_pages`
+is not sent the request that needs it, and the text says the same. `log` for a gate then
+leaves out `state`, and `complete` says only that the read reached the end of the log.
+
+Known limits of `log`:
+
+- With an older daemon, or when something cuts a log file short during a read, the
+  text can miss some bytes and `next_offset` can point past them.
+- A finished gate whose run folder was removed reads as an unknown request after
+  the daemon restarts.
+
+### Submitting tools
+
+`aspc mcp --allow-submit` also lists the tools below. Without the flag they are not
+listed, and a call to one is refused with -32602 and
+`this server only reads; start it with --allow-submit to let it run jobs`.
+Jobs run as the user, outside the agent's sandbox.
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `run` | `argv` (the program and its arguments), and optional `cwd`, `threads` (`N` or `A..B`), `mem` (such as `8GiB`) and `label` | `handle`, the request's `id` and its `state`. |
+| `gate` | Optional `repo`, `name`, `steps` (a list), `base` and `label` | As `run`. |
+| `cancel` | `handle`, and optional `reason` of 1 to 200 characters (default `cancelled by an agent`) | What `result` answers once the request has ended. A request that had already ended gives its result too. |
+
+`run` and `gate` return once the daemon has accepted the request, and do not wait for
+the job to start. `state` is `queued`, `running`, `ready` or `finished`. Use `result`
+to wait. `argv` reaches the program unchanged: no shell reads it, and there is no
+input for environment variables. The job gets the server's environment, as with
+`aspc run`. A gate gets what `aspc gate` sends.
+
+`--root DIR` names the folder that jobs may run in. It defaults to the folder the
+server starts in. `cwd` and `repo` default to the root, and a relative path starts
+there. Links are resolved, and a folder that is not the root or below it is refused.
+The same goes for the folder of each step that a gate would run. Through MCP these step
+folders must already exist: a gate that needs an earlier step to create one is refused.
+This guards against mistakes and is not a sandbox: a command can still reach other
+folders. The server exits 64 at start when the root is no folder, or when it is `/`
+together with `--allow-submit`. Without `--allow-submit`, the root changes nothing.
+
+The handle is the submission token: `mcp-` and a new UUID. Each submission runs in an
+`aspc` client of its own, which looks for a lost daemon for 30 minutes. The server
+keeps no table of handles, so a job goes on when the server ends, stdin closes or the
+tool call is cancelled, and another server can use the handle. If the client is
+killed as well, a running job goes on and a queued one is cancelled 30 minutes later.
+
+A submission that airspace refuses is a tool failure with airspace's own message and
+its `ERROR_CODE`. When acceptance is still not known after 10 seconds, the call
+succeeds with the `handle`, the state `unknown` and a `message`. Ask `result` with
+that handle, and do not submit the work again.
+
+The daemon can be without a handle whose `aspc` client still runs, for example while
+`aspc upgrade` drains it and has not yet accepted the submission. The tools then say
+that the submission is still pending, and not that there is no such request:
+
+- `result` succeeds with the `handle`, the state `unknown` and a `message`. With
+  `wait_seconds`, it looks again until the request has finished or the wait ends.
+- `why` and `log` are tool failures that say to ask `result` with the handle again.
+- `cancel` is a tool failure that says the submission was not cancelled and can still
+  run. Call it again later.
+
+`cancel` takes only a handle, of at most 1024 characters, and refuses anything else
+with -32602. It waits up to 50 seconds for the job to stop, and then answers with the
+state the job has.
+
+A server that runs inside an airspace job refuses to submit.
+
+| JSON-RPC code | Meaning |
+|---|---|
+| -32700 | Malformed JSON or a line over 1 MiB. Reading resumes at the next line. |
+| -32600 | Invalid request, including a batch, missing or null request ID, or duplicate active call ID. |
+| -32601 | Unknown method. |
+| -32602 | Invalid params, including an unknown tool, a submitting tool without `--allow-submit`, invalid arguments, a NUL in a submitting tool's string, missing modern client capabilities, or a request before version negotiation. |
+| -32022 | Unsupported per-request version. Error data contains `supported` and `requested`. |
+| -32000 | All 16 tool-call slots are busy. |
+
 ## Claude Code plugin
-- Location: `plugin/` in this repository, manifest `plugin/.claude-plugin/plugin.json` with name
-  `airspace`. The `tools` marketplace lists it by git source (`git-subdir`, path `plugin`).
+- Marketplace `airspace` is defined in this repository at `.claude-plugin/marketplace.json`.
+  It lists one plugin named `airspace` from `./plugin`, with manifest `plugin/.claude-plugin/plugin.json`.
 - Hook: `plugin/hooks/hooks.json` registers one `PreToolUse` hook, matcher `Bash`, command
   `${CLAUDE_PLUGIN_ROOT}/hooks/route.sh`, timeout 5 s. `route.sh` exits 0 silently when `aspc` is not
   on PATH, else execs `aspc hook pre-tool-use`.
