@@ -748,6 +748,26 @@ fn run_without_a_daemon_executes_directly_with_the_commands_status() {
 }
 
 #[test]
+fn an_unmanaged_run_refuses_an_impossible_thread_count() {
+    let env = Env::new("[cpu]\nheadroom_threads = 0\n[profiles.desk]\nmax_threads = 1\n");
+    let output = env.aspc(&["run", "--threads", "2", "--", "printf", "ran"]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(64), "{err}");
+    assert_eq!(error_codes(&output), ["usage"], "{err}");
+    assert!(
+        err.lines().any(|line| {
+            line == "aspc: 2 threads can never be free here: this machine gives a job at most 1"
+        }),
+        "{err}"
+    );
+    assert_eq!(stdout(&output), "");
+
+    let output = env.aspc(&["run", "--threads", "1", "--", "printf", "ran"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "ran");
+}
+
+#[test]
 fn run_inside_a_job_executes_directly_without_a_note() {
     let env = Env::new("");
     let output = env

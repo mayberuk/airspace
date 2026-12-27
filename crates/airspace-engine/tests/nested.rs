@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use airspace_engine::{Engine, EngineError, InputStore as _};
+use airspace_model::RequestId;
 use airspace_proto::{Guard, Request, RequestOptions};
+use airspace_store::RunManifest;
 use sim_support::{KeptInputs, Sim};
 
 /// Eight threads, none of them headroom, so eight is the most a job can ever get.
@@ -112,12 +114,18 @@ fn accepts(sim: &Sim, engine: &mut Engine, name: &str, parent: &str) {
         .unwrap_or_else(|error| panic!("gate {name} inside {parent}: {error}"));
 }
 
-fn refusal(sim: &Sim, engine: &mut Engine, request: Request, parent: &str) -> String {
+fn refusal(sim: &Sim, engine: &mut Engine, mut request: Request, parent: &str) -> String {
+    let Request::SubmitGate { id, .. } = &mut request else {
+        unreachable!()
+    };
+    let refused = RequestId("g-refused".into());
+    *id = Some(refused.to_string());
     let recorded = sim.rows("ledger.jsonl").len();
     let error = engine
         .submit_gate_with(request, &inside(parent))
         .unwrap_err();
     assert_eq!(sim.rows("ledger.jsonl").len(), recorded, "nothing recorded");
+    assert!(RunManifest::read(&sim.state, &refused).unwrap().is_none());
     let EngineError::BadRequest(message) = error else {
         panic!("expected bad_request, got {error:?}");
     };
@@ -184,28 +192,38 @@ fn a_nested_gate_that_needs_a_resource_the_parent_fills_is_refused() {
 }
 
 #[test]
-fn a_nested_repro_that_needs_the_ports_its_parent_holds_is_refused() {
+fn a_nested_repro_names_the_ancestor_holding_the_requested_port_block() {
     let sim = sim();
     let mut engine = sim.open();
-    let original = engine.submit_gate(gate(&sim, "web")).unwrap();
-    let parent = started(&sim, &mut engine);
-    let repro = Request::SubmitRepro {
-        submission_token: None,
-        id: original.to_string(),
-        step: Some("web".into()),
-        shard: 1,
-        label: None,
-    };
-    let recorded = sim.rows("ledger.jsonl").len();
-    let error = engine
-        .submit_repro_with(repro, &inside(&parent))
-        .unwrap_err();
-    assert_eq!(sim.rows("ledger.jsonl").len(), recorded, "nothing recorded");
-    assert_eq!(error.code(), "bad_request");
-    assert_eq!(
-        error.to_string(),
-        resource_message("web", &parent, "web", &parent)
-    );
+    let outer_run = engine.submit_gate(gate(&sim, "web")).unwrap();
+    let outer = started(&sim, &mut engine);
+    let inner_run = engine
+        .submit_gate_with(gate(&sim, "web"), &inside(&outer))
+        .unwrap();
+    let inner = started(&sim, &mut engine);
+    for (original, parent, holder) in [
+        (&outer_run, &outer, &outer),
+        (&outer_run, &inner, &outer),
+        (&inner_run, &inner, &inner),
+    ] {
+        let repro = Request::SubmitRepro {
+            submission_token: None,
+            id: original.to_string(),
+            step: Some("web".into()),
+            shard: 1,
+            label: None,
+        };
+        let recorded = sim.rows("ledger.jsonl").len();
+        let error = engine
+            .submit_repro_with(repro, &inside(parent))
+            .unwrap_err();
+        assert_eq!(sim.rows("ledger.jsonl").len(), recorded, "nothing recorded");
+        assert_eq!(error.code(), "bad_request");
+        assert_eq!(
+            error.to_string(),
+            resource_message("web", parent, "web", holder)
+        );
+    }
 }
 
 #[test]
