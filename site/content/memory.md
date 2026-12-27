@@ -28,7 +28,7 @@ A size does not limit a command that runs with no daemon, or one nested inside a
 
 ## Jobs with no stated size
 
-The default ceiling for a command without `--mem` or a shard whose step has no `mem` is 36 GiB. If the desktop reserve leaves a smaller positive amount, airspace uses that amount. A job limited by this ceiling can use up to 8 GiB of swap.
+The default ceiling for a command without `--mem` or a shard whose step has no `mem` is 60% of RAM. If the desktop reserve leaves a smaller positive amount, airspace uses that amount. A job limited by this ceiling can use up to 8 GiB of swap.
 
 **The ceiling is per job, and nothing adds them up.** Two jobs under their own ceilings can together use more memory than the machine has.
 

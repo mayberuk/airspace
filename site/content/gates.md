@@ -17,7 +17,7 @@ unit = ["unit"]
 
 @cmd(gate-unit)
 
-`{units}` is replaced by the test files each shard gets. By default, a test that fails in parallel and passes alone can be added to the [serial lane](#serial-lane).
+`{units}` is replaced by the test files each shard gets. By default, airspace can propose a test for the [serial lane](#serial-lane) if it fails in parallel and passes alone.
 
 ## With a database and ports
 
@@ -64,7 +64,7 @@ With `shards = "auto"`, the default, airspace aims for a target length per shard
 
 A shard does not inherit your whole environment. It gets:
 
-- your `HOME` and `PATH`, then anything passed with `--env` or `--env-file`, and the step's `env`
+- your `HOME`, `PATH` and any configured `client.pass_env` variables, then anything passed with `--env` or `--env-file`, and the step's `env`
 - `AIRSPACE_SHARD`, `AIRSPACE_SHARDS` and `AIRSPACE_THREADS`
 - a fresh temporary folder for each attempt, in `TMPDIR`
 - `AIRSPACE_PORT_BASE` and `AIRSPACE_PORT_COUNT` when the step uses ports
@@ -75,23 +75,21 @@ Its standard input is empty and its output goes to a log.
 
 ## Re-running a failed unit alone
 
-When a shard fails in parallel, airspace runs each of its units again on its own. A unit that fails alone fails the step. A unit that passes alone is proposed for the serial lane, and its failure no longer fails the step.
+The guard splits a failed shard into halves and repeats the process on halves that fail. A single unit that fails beside other work can be proposed for the serial lane if it passes alone. In the default report mode, a failed shard with more than one unit still fails the step.
 
-By default at most 16 units per step are run again. A failed shard that would take the step past that is not re-run, and the step fails.
+By default each failed shard has a budget of 32 re-runs, counting both groups and single units. This demo used write mode to save its proposal.
 
 @capture(guard)
 
-This run wrote its proposal to the serial lane.
+The default report mode leaves the file alone. To write proposals for your `unit` gate, choose write mode:
 
-By default airspace writes these proposals to the serial lane. To see them without changing the file:
-
-@cmd(gate-guard-report)
+@cmd(gate-guard-write)
 
 **Read a parallel-only failure as a question.** It may be two tests getting in each other's way. It may also be a real race in your product, which the serial lane would hide. Look at the log before you accept the proposal.
 
 ## Serial lane
 
-Units in the serial lane run after the parallel shards of their step, together as one shard, with no other shard of that gate beside them. They still have to pass. The lane is a file, `airspace.serial.toml`, beside `airspace.toml`. airspace writes it and you commit it.
+Units in the serial lane run after the parallel shards of their step, together as one shard, with no other shard of that gate beside them. They still have to pass. The lane is a file, `airspace.serial.toml`, beside `airspace.toml`. airspace writes proposals there when you opt in, and you can commit the file.
 
 ```toml
 version = 1
@@ -131,6 +129,8 @@ To allow one case, put `airspace-lint: allow <rule> <reason>` on that line or th
 @cmd(lint)
 
 To check other files, name them or pass `--base` with a revision.
+
+<a id="running-only-what-changed"></a>
 
 ## Lint only changed files
 

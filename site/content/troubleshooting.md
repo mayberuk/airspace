@@ -24,11 +24,11 @@ For a gate, [set the step's memory estimate](page:memory#a-size-on-a-gate-step).
 
 ## Flaky under load: tests fail in a gate and pass alone
 
-**Confirm.** By default, when a parallel part of a gate fails, airspace runs its tests again alone, up to a limit. Look on the error stream for a `guard` line ending in `alone → passed`.
+**Confirm.** By default, when a parallel shard fails, the guard can split it into smaller groups and retry individual tests alone. Look on the error stream for a `guard` line containing `alone → passed`.
 
 **Cause.** Tests share a port, database, temporary path or global state, or your code has a real race.
 
-**Fix.** Give each part its own copy of the shared thing in [`airspace.toml`](page:gates). Check the [serial lane](page:gates#serial-lane) for any test that passed alone. To explicitly apply proposals to that file:
+**Fix.** Give each part its own copy of the shared thing in [`airspace.toml`](page:gates). Review any [serial-lane proposals](page:gates#serial-lane) printed by the guard. To run the gate and write its proposals to the serial lane:
 
 @cmd(gate-guard-write)
 
@@ -102,7 +102,7 @@ Code 75 means it was not safe in time, or another upgrade is running; try again 
 
 **Confirm.** The dashboard will not accept an action.
 
-**Cause.** The browser has no token, or the token was replaced. Some actions are never allowed from a browser, even on the same machine, such as submitting work or changing dashboard settings.
+**Cause.** The browser's sign-in session may have expired, or the token was replaced. Submitting arbitrary jobs and changing dashboard settings require the local client.
 
 **Fix.** Print the token on the machine running airspace and paste it into the dashboard:
 

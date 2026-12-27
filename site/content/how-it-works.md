@@ -4,7 +4,7 @@ airspace is a Linux scheduler for builds and tests. A daemon, `airspaced`, holds
 
 A test runner or build tool often picks its worker count from the size of the machine. That works when it runs alone. When several agents share the machine, each one picks the same number without knowing about the others, and together they ask for far more than the machine has.
 
-A low fixed cap has the opposite problem. It leaves processor (CPU) cores unused when only one agent is working. It also limits only the tool it is set on: several capped tools still add up, in threads and in memory.
+A low fixed cap can leave processor (CPU) cores unused when only one agent is working. It applies to one tool at a time, so several capped tools still add up in threads and memory.
 
 airspace decides at the moment a job could start, from what the machine is doing then.
 
@@ -14,7 +14,7 @@ airspace decides at the moment a job could start, from what the machine is doing
 - **Free memory.** How much memory is still available, less a margin kept for the desktop.
 - **Memory pressure.** The Linux measure of how long processes stall while waiting for memory, called pressure stall information.
 
-Idle threads decide when processor work starts. By default the memory decisions are recorded and not acted on. [Memory limits](page:memory) says what is enforced and how to change it.
+Idle threads help decide when work starts. By default, airspace records what it would do under memory pressure and can still set per-job limits. See [Memory limits](page:memory) for the defaults and how to change them.
 
 ## A job from submission to result
 

@@ -97,8 +97,8 @@ enabled = true
 listen = "127.0.0.1:7461"
 lan = ""
 token_file = "$AIRSPACE_STATE_DIR/dashboard.token"
-session_absolute_timeout = "12h"
-session_idle_timeout = "1h"
+session_absolute_timeout = "43200s"
+session_idle_timeout = "3600s"
 hosts = []
 
 [ports]
