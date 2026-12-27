@@ -6,6 +6,7 @@
   .done { fill: var(--idle); stroke: var(--pass); stroke-width: 1.5; }
 }
 .other { fill: var(--mark-other); }
+.other-dot { fill: var(--ink); }
 .idle { fill: var(--idle); }
 .failed { fill: var(--fail); }
 .memory { fill: none; stroke: var(--cushion); stroke-width: 7; }

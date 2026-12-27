@@ -16,9 +16,10 @@
 <figure class="scope">
 <svg class="scope-art" viewBox="16 0 268 278" role="img" aria-labelledby="scope-title scope-text">
 <title id="scope-title">Shards of a test gate filling idle processor threads</title>
-<desc id="scope-text">A ring of 32 segments, one for each processor thread. 10 are busy with other work. A gate of 12 test files splits into 6 shards, and each shard lands on an idle segment, which turns green while it runs and is outlined in green when it passes. The number of free threads in the centre falls and rises with them.</desc>
+<desc id="scope-text">A ring of 32 segments, one for each processor thread. 10 marked with dots are busy with other work. A gate of 12 test files splits into 6 shards, and each shard lands on an idle segment, which turns green while it runs and is outlined in green when it passes. The number of free threads in the centre falls and rises with them.</desc>
 <defs>
 <path id="seg" d="M101.77 8.02A92 92 0 0 1 116.21 9.44L113.39 25.19A76 76 0 0 0 101.46 24.01Z"/>
+<g id="other-seg"><use class="other" href="#seg"/><circle class="other-dot" cx="108.25" cy="16.4" r="2.5"/></g>
 <g id="pair"><rect x="-13.5" y="-4" width="12" height="8" rx="2"/><rect x="1.5" y="-4" width="12" height="8" rx="2"/></g>
 <clipPath id="count-window"><rect x="60" y="79" width="80" height="30"/></clipPath>
 </defs>
@@ -52,7 +53,7 @@
 {% endfor %}{% for shard in shards %}<g transform="translate({{ 50 + 40 * loop.index0 }} 22)"><g class="pair pair-{{ loop.index0 }}"><use class="queued" href="#pair"/><use class="live live-{{ loop.index0 }}" href="#pair"/><use class="done done-{{ loop.index0 }}" href="#pair"/></g></g>
 {% endfor %}<g transform="translate(50 84)">
 <circle class="ping" cx="100" cy="100" r="93"/>
-{% for i in range(end=32) %}<use class="{% if i in busy %}other{% else %}idle{% endif %}" href="#seg"{% if i %} transform="rotate({{ i * 11.25 }} 100 100)"{% endif %}/>
+{% for i in range(end=32) %}<use{% if i in busy %} href="#other-seg"{% else %} class="idle" href="#seg"{% endif %}{% if i %} transform="rotate({{ i * 11.25 }} 100 100)"{% endif %}/>
 {% endfor %}{% for shard in shards %}<g transform="rotate({{ shard.segment * 11.25 }} 100 100)"><use class="live live-{{ loop.index0 }}" href="#seg"/><use class="done done-{{ loop.index0 }}" href="#seg"/></g>
 {% endfor %}<circle class="arc-track" cx="100" cy="100" r="62"/>
 <circle class="memory" cx="100" cy="100" r="62" pathLength="100" transform="rotate(-90 100 100)"/>
@@ -65,7 +66,7 @@
 <li class="only-moving"><svg viewBox="-1 -1 14 10" aria-hidden="true"><rect class="queued" width="12" height="8" rx="2"/></svg>Test file, queued</li>
 <li><svg viewBox="91 7 18 18" aria-hidden="true"><use class="live" href="#seg" transform="rotate(-5.625 100 100)"/></svg><svg viewBox="-1 -1 14 10" aria-hidden="true"><rect class="live" width="12" height="8" rx="2"/></svg>Shard running</li>
 <li><svg viewBox="91 7 18 18" aria-hidden="true"><use class="done" href="#seg" transform="rotate(-5.625 100 100)"/></svg><svg viewBox="-1 -1 14 10" aria-hidden="true"><rect class="done" width="12" height="8" rx="2"/></svg>Shard passed</li>
-<li><svg viewBox="91 7 18 18" aria-hidden="true"><use class="other" href="#seg" transform="rotate(-5.625 100 100)"/></svg>Busy with other work</li>
+<li><svg viewBox="91 7 18 18" aria-hidden="true"><use href="#other-seg" transform="rotate(-5.625 100 100)"/></svg>Busy with other work</li>
 <li><svg viewBox="91 7 18 18" aria-hidden="true"><use class="idle" href="#seg" transform="rotate(-5.625 100 100)"/></svg>Idle thread</li>
 <li><svg viewBox="85 31 30 14" aria-hidden="true"><path class="memory" d="M86 39.6A62 62 0 0 1 114 39.6"/></svg>Memory in use</li>
 </ul>

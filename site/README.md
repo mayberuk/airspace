@@ -89,7 +89,7 @@ node site/captures/shot.mjs --url "file://$PWD/site/social/card.html" \
 | log-dim | `#5A6E60` | | |
 
 **Two fills for marks.** `mark-other` is work that is not the gate in the drawing: `#4C7A4A` dark,
-`#86A98A` light. `mark-pass` is a passed mark: the pass colour in dark, and `#B7DDAE` with a pass
+`#86A98A` light, with a dot in both schemes. `mark-pass` is a passed mark: the pass colour in dark, and `#B7DDAE` with a pass
 outline in light, where the text greens for running and passed look the same as areas.
 
 **A reading scale.** The dashboard's sizes suit dense rows. The site uses the same two families.
