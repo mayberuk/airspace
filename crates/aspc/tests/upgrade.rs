@@ -2475,6 +2475,31 @@ fn recovery_preserves_holder_jobs_started_by_a_reboot_before_start() {
 }
 
 #[test]
+fn recovery_waits_for_old_holder_jobs_when_only_the_target_unit_was_installed() {
+    let machine = Machine::versioned();
+    machine.import_with(B, "", 2);
+    machine.on_step(Step::Replace, false, |machine| {
+        let target = machine.layout.version(B).unwrap();
+        machine.layout.install_units(&target).unwrap();
+        machine.kill_upgrade();
+    });
+    assert!(machine.upgrade_until_killed(None));
+
+    write(&machine.path("proc/sys/kernel/random/boot_id"), "boot-2\n");
+    fs::remove_file(machine.path("state/maintenance.json")).unwrap();
+    machine.boot();
+    assert_eq!(machine.running_version(), A);
+    let job = stop_with_holder_job(&machine);
+
+    let ended = machine.upgrade();
+    assert_code(&ended, 70);
+    assert!(message(&ended).contains("4321 (make)"), "{ended:?}");
+    assert_eq!(machine.state().log, Vec::<String>::new());
+    assert_eq!(machine.state().holder_group, [job]);
+    assert_eq!(machine.layout.current().unwrap().unwrap().name, A);
+}
+
+#[test]
 fn recovery_reinstalls_the_target_after_a_restore_left_the_start_record() {
     let machine = Machine::versioned();
     machine.import_with(B, "", 2);
@@ -2502,6 +2527,38 @@ fn recovery_reinstalls_the_target_after_a_restore_left_the_start_record() {
         state.running.clear();
     }
     assert_code(&machine.upgrade(), 0);
+    machine.assert_settled(B);
+}
+
+#[test]
+fn recovery_reports_repeated_steps_without_rewinding_the_journal() {
+    let machine = Machine::versioned();
+    machine.import(B, "");
+    machine.on_step(Step::Open, false, Machine::kill_upgrade);
+    assert!(machine.upgrade_until_killed(None));
+    machine.stop().unwrap();
+    machine.state().steps.clear();
+    machine.on_step(Step::Replace, false, |machine| {
+        let saved = upgrade::journal::read(&machine.path("state"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((saved.step, saved.done), (Step::Open, false));
+    });
+
+    assert_code(&machine.upgrade(), 0);
+
+    assert_eq!(
+        machine.state().steps,
+        [
+            (Step::Replace, false),
+            (Step::Replace, true),
+            (Step::Start, false),
+            (Step::Start, true),
+            (Step::Health, false),
+            (Step::Health, true),
+            (Step::Open, false),
+        ]
+    );
     machine.assert_settled(B);
 }
 

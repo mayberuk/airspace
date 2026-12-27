@@ -326,11 +326,15 @@ impl<'a> Switch<'a> {
     /// Writes the journal, then says so. The journal is what a later command goes by, so a switch
     /// that cannot write it does not begin.
     fn record(&mut self, step: Step, done: bool) -> Result<(), Failure> {
-        self.journal.step = step;
-        self.journal.done = done;
-        journal::write(self.world.state_dir, &self.journal)?;
+        self.write_step(step, done)?;
         (self.world.tell)(Event::Step { step, done });
         Ok(())
+    }
+
+    fn write_step(&mut self, step: Step, done: bool) -> Result<(), Failure> {
+        self.journal.step = step;
+        self.journal.done = done;
+        journal::write(self.world.state_dir, &self.journal)
     }
 
     /// As [`Switch::record`] once the service is touched, when stopping half-way would be worse
@@ -342,9 +346,12 @@ impl<'a> Switch<'a> {
     }
 
     fn record_forward(&mut self, step: Step, done: bool) {
-        if (step, done) >= (self.journal.step, self.journal.done) {
-            self.record_or_note(step, done);
+        if (step, done) >= (self.journal.step, self.journal.done)
+            && let Err(failure) = self.write_step(step, done)
+        {
+            self.note(&failure.message);
         }
+        (self.world.tell)(Event::Step { step, done });
     }
 
     fn run(&mut self) -> Result<String, Failure> {
