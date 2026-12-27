@@ -231,19 +231,47 @@ for link in "$libdir/current" "$libdir/previous"; do
     run rm -f -- "$link"
   fi
 done
+is_version_folder() {
+  [ ! -L "$1" ] && [ -d "$1" ] && [[ ${1##*/} =~ ^([0-9a-f]{40}(-dirty)?|legacy-[0-9a-f]{8})$ ]]
+}
+
 for dir in "$libdir"/*; do
-  if [ -L "$dir" ] || [ ! -d "$dir" ] ||
-    [[ ! ${dir##*/} =~ ^([0-9a-f]{40}(-dirty)?|legacy-[0-9a-f]{8})$ ]]; then
-    continue
-  fi
+  is_version_folder "$dir" || continue
   if [ "$dry_run" -eq 0 ] && runs_from "$dir"; then
     echo "uninstall.sh: keeping $dir, as a process still runs from it" >&2
     continue
   fi
   remove_version "$dir"
 done
+if [ ! -L "$libdir/licenses" ]; then
+  for dir in "$libdir/licenses"/*; do
+    is_version_folder "$dir" || continue
+    files=()
+    for name in LICENSE NOTICE OFL-Inter.txt OFL-JetBrainsMono.txt RUST-STD.html THIRD-PARTY.txt; do
+      if [ -f "$dir/$name" ] && [ ! -L "$dir/$name" ]; then
+        files+=("$dir/$name")
+      fi
+    done
+    if [ "${#files[@]}" -gt 0 ]; then
+      run rm -f -- "${files[@]}"
+    fi
+  done
+fi
 
 if [ -e "$pointer" ]; then
   run rm -f -- "$pointer"
+fi
+
+if [ -d "$state_dir" ]; then
   echo "uninstall.sh: the state is kept in $state_dir"
 fi
+config=${AIRSPACE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/airspace/machine.toml}
+if [ -e "$config" ]; then
+  echo "uninstall.sh: the machine config is kept in $config"
+fi
+if [ "$dry_run" -eq 0 ] &&
+  linger=$(loginctl show-user "$(id -u)" --property=Linger 2>/dev/null) &&
+  [ "$linger" = Linger=yes ]; then
+  echo "Lingering stays on; if nothing else needs it: loginctl disable-linger"
+fi
+echo "If you connected agents: claude plugin uninstall airspace@airspace; codex mcp remove airspace; remove airspace from ~/.cursor/mcp.json"

@@ -2,15 +2,17 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: install.sh [--enable] [--dry-run] [--bundle DIR]" >&2
+  echo "usage: install.sh [--enable | --no-start] [--dry-run] [--bundle DIR]" >&2
 }
 
 enable=0
+no_start=0
 dry_run=0
 bundle=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --enable) enable=1 ;;
+    --no-start) no_start=1 ;;
     --dry-run) dry_run=1 ;;
     --bundle)
       if [ -z "${2:-}" ]; then
@@ -32,6 +34,11 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+if [ "$enable" -eq 1 ] && [ "$no_start" -eq 1 ]; then
+  echo "install.sh: --enable and --no-start exclude each other" >&2
+  usage
+  exit 64
+fi
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # The unit's ExecStart is %h/.local/bin/airspaced, so PREFIX is for tests and staging, not relocation.
@@ -59,9 +66,14 @@ pending_links=0
 finish() {
   local status=$?
   if [ "$pending_links" -eq 1 ]; then
-    run systemctl --user stop "$unit" || true
+    local reason="airspaced did not start"
+    if [ "$no_start" -eq 0 ]; then
+      run systemctl --user stop "$unit" || true
+    else
+      reason="the links could not all be made"
+    fi
     run rm -f -- "$bindir/aspc" "$bindir/airspaced" "$libdir/current"
-    echo "install.sh: airspaced did not start, so the links were removed" >&2
+    echo "install.sh: $reason, so the links were removed" >&2
     status=1
   fi
   if [ -n "$built" ]; then
@@ -128,7 +140,7 @@ if [ "$installed" -eq 1 ]; then
   exit 0
 fi
 
-if [ "$dry_run" -eq 0 ] && ! command -v systemctl >/dev/null; then
+if [ "$no_start" -eq 0 ] && [ "$dry_run" -eq 0 ] && ! command -v systemctl >/dev/null; then
   echo "install.sh: systemctl is missing, so airspaced cannot be started; nothing was linked" >&2
   exit 1
 fi
@@ -174,6 +186,13 @@ pending_links=1
 link "$libdir/current/bin/aspc" "$bindir/aspc"
 link "$libdir/current/bin/airspaced" "$bindir/airspaced"
 link "$version" "$libdir/current"
+if [ "$no_start" -eq 1 ]; then
+  pending_links=0
+  if [ "$dry_run" -eq 0 ]; then
+    echo "airspace is installed and not started; to start it, run: systemctl --user daemon-reload && systemctl --user enable --now $unit"
+  fi
+  exit 0
+fi
 run systemctl --user daemon-reload
 run systemctl --user restart "$unit"
 if ! daemon_answers; then
