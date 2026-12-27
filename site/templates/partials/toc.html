@@ -1,11 +1,22 @@
+{%- set contract_labels = {
+    "aspc-verbs": "Commands",
+    "airspacetoml-schema-version-1": "Repository configuration",
+    "machinetoml-defaults": "Machine settings",
+    "outcomes-reports-and-events": "Machine-readable results and events",
+    "cutover-handshake-conflicting-scheduler": "Switching from another scheduler",
+    "socket-protocol-json-lines-protocol-1": "Socket protocol",
+    "durable-logs-read-by-other-parts": "Log files",
+    "control-verbs-and-the-token-rule": "Controls and access",
+    "rust-surface-for-the-dashboard-part": "Dashboard API for Rust"
+} %}
 {%- set subheadings = 0 %}
 {%- for heading in headings %}{% set_global subheadings = subheadings + heading.children | length %}{% endfor %}
 <ul>
-{% for heading in headings %}<li><a href="#{{ heading.id }}">{{ heading.title }}</a>
+{% for heading in headings %}{% set label = heading.title %}{% if meta.extra.id == "contract" and contract_labels[heading.id] %}{% set label = contract_labels[heading.id] %}{% endif %}<li><a href="#{{ heading.id }}">{{ label }}</a>
 {%- if heading.children %}
 {#- A long page starts with its groups closed, so the top level stays in view. #}
 {%- if subheadings > 8 %}
-<details class="toc-group"><summary><span class="toc-count">{{ heading.children | length }} subsection{% if heading.children | length > 1 %}s{% endif %}</span><span class="visually-hidden">: {{ heading.title | striptags | safe }}</span></summary>
+<details class="toc-group"><summary><span class="toc-count">{{ heading.children | length }} subsection{% if heading.children | length > 1 %}s{% endif %}</span><span class="visually-hidden">: {{ label | striptags | safe }}</span></summary>
 {%- endif %}
 <ul>
 {% for child in heading.children %}<li><a href="#{{ child.id }}">{{ child.title }}</a></li>

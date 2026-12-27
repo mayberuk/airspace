@@ -1,6 +1,6 @@
 .doc { padding-block: clamp(1.25rem, .25rem + 3.5vw, 3.5rem) var(--section); }
 
-.doc-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2rem; }
+.doc-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
 .side, .toc { display: none; }
 .menus { display: grid; }
 .menus details { border-bottom: 1px solid var(--line); }
@@ -27,18 +27,20 @@
   .doc-grid { grid-template-columns: 11.5rem minmax(0, 1fr) 13rem; column-gap: clamp(2rem, 4vw, 3.5rem); align-items: start; }
   .menus { display: none; }
   .side, .toc { display: block; position: sticky; top: 1.5rem; max-height: calc(100vh - 3rem); overflow-y: auto; overscroll-behavior: contain; padding: 3px; margin: -3px; }
-  .side { grid-column: 1; grid-row: 1; }
-  .prose { grid-column: 2; grid-row: 1; }
-  .toc { grid-column: 3; grid-row: 1; }
-  .unlisted .prose { grid-column: 2 / -1; }
+  .side { grid-column: 1; grid-row: 1 / span 2; }
+  .doc-title { grid-column: 2; grid-row: 1; }
+  .doc-grid > .prose { grid-column: 2; grid-row: 2; }
+  .toc { grid-column: 3; grid-row: 1 / span 2; }
+  .unlisted > :is(.doc-title, .prose) { grid-column: 2 / -1; }
 }
 
 .prose { min-width: 0; overflow-wrap: break-word; }
 .prose > * { max-width: var(--measure); }
 .prose > :is(pre, .command, .capture, .scroll) { max-width: 60rem; }
 .prose > * + * { margin-top: 1.125rem; }
-.prose h1 { font-size: clamp(1.875rem, 1.5rem + 1.6vw, 2.5rem); }
+.doc-title, .prose h1 { max-width: var(--measure); font-size: clamp(1.875rem, 1.5rem + 1.6vw, 2.5rem); }
 .prose > h1 + * { margin-top: 1.5rem; }
+.doc-grid .prose > :first-child { margin-top: 0; }
 .prose > h2 { margin-top: 3rem; }
 .prose > h3 { margin-top: 2.25rem; }
 .prose > h4 { margin-top: 1.75rem; }
@@ -92,11 +94,13 @@
 .prose td { color: var(--ink-2); min-width: 11rem; }
 .prose td:first-child { min-width: 6rem; }
 .prose td code { overflow-wrap: break-word; }
+[data-page="compare"] .prose table :is(th, td):first-child { width: 8.5rem; }
 @media (max-width: 39.99em) {
   .prose :is(th, td) { padding-right: .625rem; overflow-wrap: break-word; }
   .prose td, .prose td:first-child { min-width: 0; }
   .prose td code { overflow-wrap: anywhere; }
   .prose td .whole { white-space: normal; }
+  [data-page="compare"] .prose table :is(th, td):first-child { width: 30%; }
 }
 
 .page-files { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; font-size: var(--text-small); color: var(--ink-2); }
@@ -111,6 +115,7 @@
   .site-header, .site-footer, .skip, .side, .toc, .menus, .pager, .page-files, .command button { display: none; }
   .doc { padding-block: 0; }
   .doc-grid { display: block; }
+  .doc-title { margin-bottom: 1.5rem; }
   .prose > * { max-width: none; }
   .prose pre, .prose pre code, .capture pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
   .scroll { overflow: visible; }
