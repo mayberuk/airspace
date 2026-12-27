@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead as _, BufReader, IoSliceMut, Read as _, Write as _};
 use std::mem::MaybeUninit;
-use std::os::fd::{FromRawFd as _, OwnedFd};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
@@ -421,6 +421,11 @@ impl Fixture {
 
     /// Starts setup as the leader of a new terminal, and gives the other end of it.
     fn on_new_terminal(&self, args: &[&str]) -> (Child, fs::File) {
+        self.on_new_terminal_with(args, None)
+    }
+
+    /// The same with stderr going elsewhere than to the terminal.
+    fn on_new_terminal_with(&self, args: &[&str], stderr: Option<Stdio>) -> (Child, fs::File) {
         let (mut master, mut slave) = (-1, -1);
         let (master, slave) = unsafe {
             assert_eq!(
@@ -436,16 +441,19 @@ impl Fixture {
             (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
         };
         // A copy in the child would keep the terminal alive.
-        rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).unwrap();
+        for end in [&master, &slave] {
+            rustix::io::fcntl_setfd(end, rustix::io::FdFlags::CLOEXEC).unwrap();
+        }
+        let terminal = slave.as_raw_fd();
         let mut command = self.command(&self.bundled(), args);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(slave);
+            .stderr(stderr.unwrap_or_else(|| slave.try_clone().unwrap().into()));
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 rustix::process::setsid()?;
-                if libc::ioctl(2, libc::TIOCSCTTY, 0) < 0 {
+                if libc::ioctl(terminal, libc::TIOCSCTTY, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -552,6 +560,32 @@ impl Fixture {
         let wants = self.path("units/default.target.wants");
         fs::create_dir_all(&wants).unwrap();
         symlink("../airspace.service", wants.join(UNIT)).unwrap();
+    }
+
+    /// A machine that acts and runs an install from before version folders, whose `aspc` knows no
+    /// `import`.
+    fn serving_plain(&self) {
+        self.acting();
+        for (name, text) in [
+            (
+                "aspc",
+                "#!/bin/sh\necho \"error: unrecognized subcommand '$1'\" >&2\nexit 64\n",
+            ),
+            ("airspaced", "old\n"),
+        ] {
+            let path = self.path("prefix/bin").join(name);
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        symlink("daemon.sock", self.run_file(SOCKET)).unwrap();
+        fs::write(self.run_file("commit"), "plain\n").unwrap();
+        let wants = self.path("units/default.target.wants");
+        fs::create_dir_all(&wants).unwrap();
+        symlink("../airspace.service", wants.join(UNIT)).unwrap();
+        for unit in [UNIT, "airspace-jobs.service"] {
+            let from = self.path("dist/bundle/units").join(unit);
+            fs::copy(from, self.path("units").join(unit)).unwrap();
+        }
     }
 
     /// Version `version` at commit [`OLD`], installed and not running.
@@ -698,6 +732,7 @@ fn serve(mut stream: &UnixStream, run: &Path, state: &Path) {
                 note(&run.join("requests"), &format!("set {key} {value}"));
                 applied()
             }
+            "doctor" if run.join("doctor-lost").exists() => return,
             "doctor" => json!({"type":"doctor","checks":[
                 {"name":"delegation","ok":!run.join("doctor-fails").exists(),
                     "detail":"scripted"}]}),
@@ -1651,6 +1686,12 @@ const SWITCH_CALLS: [&str; 3] = [
     "systemctl --user reset-failed -- airspace.service",
     "systemctl --user restart -- airspace.service",
 ];
+const STOP_AND_START: [&str; 4] = [
+    "systemctl --user stop -- airspace.service",
+    "systemctl --user daemon-reload",
+    "systemctl --user reset-failed -- airspace.service",
+    "systemctl --user start -- airspace.service",
+];
 
 /// A clean machine that acts, with a release and its license files.
 fn clean() -> Fixture {
@@ -2032,6 +2073,64 @@ fn a_failed_installer_ends_setup_and_leaves_no_link() {
 }
 
 #[test]
+fn an_install_that_cannot_be_enabled_is_said_to_run() {
+    for (file, text, code, why) in [
+        (
+            "refuse",
+            "--user enable\n",
+            1,
+            "refused: --user enable airspace.service",
+        ),
+        (
+            "during",
+            "--user enable\nkill -s INT 0\n",
+            130,
+            "signal: 2 (SIGINT)",
+        ),
+    ] {
+        let fixture = clean();
+        fs::write(fixture.run_file(file), text).unwrap();
+
+        let (status, stdout, stderr) = fixture.apply(&fixture.bundled(), &["--yes"]);
+
+        assert_eq!(status, Some(code), "{stdout}{stderr}");
+        assert!(
+            stderr.ends_with(&format!(
+                "aspc: airspace 0.1.0 is installed and running but not enabled at login: {why}; to \
+                 start it at each login, run: systemctl --user enable airspace.service\ndone before \
+                 that:\n  Install airspace 0.1.0 and start it\nrunning setup again is safe\n"
+            )),
+            "{stderr}"
+        );
+        assert_eq!(fixture.links(), fixture.links_to(NEW));
+        assert_eq!(fixture.running().unwrap().0, NEW);
+        assert_eq!(fixture.requests(), [""; 0]);
+        assert!(!stdout.contains(NEXT), "{stdout}");
+    }
+}
+
+#[test]
+fn a_limit_is_set_when_nobody_reads_stderr() {
+    let fixture = clean();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let (child, mut terminal) = fixture.on_new_terminal_with(&[], Some(writer.into()));
+    terminal.write_all(b"2\n\n\ny\n").unwrap();
+
+    let (code, stdout, _) = parts(&child.wait_with_output().unwrap());
+
+    assert_eq!(code, Some(0), "{stdout}");
+    let half = (threads() / 2).max(1);
+    let config = fs::read_to_string(fixture.path("machine.toml")).unwrap();
+    assert!(
+        config.contains(&format!("max_threads = {half}\n")),
+        "{config}"
+    );
+    assert_eq!(fixture.links(), fixture.links_to(NEW));
+    assert_eq!(fixture.requests(), [RUN_FIRST_JOB]);
+}
+
+#[test]
 fn an_installer_that_links_nothing_is_not_taken_for_an_install() {
     let fixture = clean();
     fs::write(fixture.path("dist/bundle/install.sh"), "exit 0\n").unwrap();
@@ -2045,12 +2144,21 @@ fn an_installer_that_links_nothing_is_not_taken_for_an_install() {
 
 #[test]
 fn an_existing_install_is_switched_by_the_upgrade_alone() {
-    for (fence, flags) in [
-        (true, &["--yes"][..]),
-        (true, &["--yes", "--no-ci-fence"]),
-        (false, &["--yes", "--no-ci-fence"]),
+    for (plain, fence, flags) in [
+        (false, true, &["--yes"][..]),
+        (false, true, &["--yes", "--no-ci-fence"]),
+        (false, false, &["--yes", "--no-ci-fence"]),
+        (true, false, &["--yes", "--no-ci-fence"]),
     ] {
-        let fixture = serving();
+        let fixture = if plain {
+            let fixture = Fixture::new();
+            fixture.bundle("0.1.0");
+            fixture.licenses();
+            fixture.serving_plain();
+            fixture
+        } else {
+            serving()
+        };
         if fence {
             fixture.fence();
             let program = fixture.path("xdg/airspace/upgrade.d/ci");
@@ -2067,15 +2175,24 @@ fn an_existing_install_is_switched_by_the_upgrade_alone() {
 
         assert_eq!(code, Some(0), "{stdout}{stderr}");
         assert_eq!(fixture.links(), fixture.links_to(NEW));
-        assert_eq!(
-            fs::read_link(fixture.path("lib/previous")).unwrap(),
-            Path::new(OLD)
-        );
+        let previous = fs::read_link(fixture.path("lib/previous")).unwrap();
+        let previous = previous.to_str().unwrap();
+        if plain {
+            assert!(previous.starts_with("legacy-"), "{previous}");
+        } else {
+            assert_eq!(previous, OLD);
+        }
         let (commit, pid) = fixture.running().unwrap();
         assert_eq!(commit, NEW);
         assert_ne!(pid, before);
         let linger = "loginctl enable-linger --no-ask-password";
-        assert_eq!(fixture.changes(), [&SWITCH_CALLS[..], &[linger]].concat());
+        let calls = if plain {
+            // Its running jobs are not known to survive a restart.
+            &STOP_AND_START[..]
+        } else {
+            &SWITCH_CALLS
+        };
+        assert_eq!(fixture.changes(), [calls, &[linger]].concat());
         let fenced = fs::read_to_string(fixture.run_file("fence-calls")).unwrap_or_default();
         let expected = if fence && flags.len() == 1 {
             "fence\nstatus\n"
@@ -2086,7 +2203,7 @@ fn an_existing_install_is_switched_by_the_upgrade_alone() {
         assert_eq!(fenced.is_empty(), expected.is_empty(), "{fenced}");
         assert_eq!(fixture.files_in(&format!("lib/licenses/{NEW}")).len(), 2);
         assert!(
-            stdout.contains(&format!("✓ switch switched from {OLD} to {NEW}\n")),
+            stdout.contains(&format!("✓ switch switched from {previous} to {NEW}\n")),
             "{stdout}"
         );
         assert!(!stdout.contains("\n+ "), "{stdout}");
@@ -2358,6 +2475,24 @@ fn a_failed_doctor_check_is_named_and_skips_the_first_job() {
     );
     assert_eq!(fixture.requests(), [""; 0]);
     assert_eq!(fixture.links(), fixture.links_to(NEW));
+}
+
+#[test]
+fn a_doctor_that_loses_the_daemon_skips_the_first_job() {
+    let fixture = clean();
+    fs::write(fixture.run_file("doctor-lost"), "").unwrap();
+
+    let (code, stdout, stderr) = fixture.apply(&fixture.bundled(), &["--yes"]);
+
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("aspc: aspc doctor failed: exit "),
+        "{stdout}{stderr}"
+    );
+    assert!(!stdout.contains(JOB_OUTPUT), "{stdout}");
+    assert!(!stdout.contains("first-job"), "{stdout}");
+    assert!(!stdout.contains(NEXT), "{stdout}");
+    assert_eq!(fixture.requests(), [""; 0]);
 }
 
 #[test]
@@ -2636,6 +2771,30 @@ fn an_active_unit_is_never_enabled_or_started() {
         stdout.contains(&format!("… start airspace runs already; {enable}")),
         "{stdout}"
     );
+}
+
+#[test]
+fn an_active_unit_that_does_not_answer_is_left_alone() {
+    let fixture = Fixture::new();
+    fixture.acting();
+    fixture.stopped("0.0.9");
+    // The unit counts as active, and a connection to this file is refused.
+    fs::write(fixture.run_file(SOCKET), "").unwrap();
+
+    let (code, stdout, stderr) = fixture.apply(&fixture.path("prefix/bin/aspc"), &["--yes"]);
+
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    let socket = fixture.run_file(SOCKET);
+    assert!(
+        stderr.contains(&format!(
+            "aspc: airspace.service is active, but airspace is unreachable at {}; ",
+            socket.display()
+        )),
+        "{stderr}"
+    );
+    assert_eq!(fixture.changes(), [""; 0]);
+    assert_eq!(fixture.requests(), [""; 0]);
+    assert_eq!(fixture.links(), fixture.links_to(OLD));
 }
 
 #[test]
