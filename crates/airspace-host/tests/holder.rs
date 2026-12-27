@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -565,6 +565,34 @@ fn a_stopped_daemon_frees_the_holder_while_systemd_is_still_silent() {
     drop(lock);
     setup.script.be_silent(false);
     assert_eq!(setup.open().holder(), HolderState::Ready(setup.id()));
+}
+
+#[test]
+fn dropping_the_holder_unlocks_even_with_a_duplicate_descriptor_open() {
+    let setup = Setup::new();
+    let groups = setup.open();
+    assert_eq!(groups.holder(), HolderState::Ready(setup.id()));
+    let path = setup.path("run/airspace-jobs.lock").canonicalize().unwrap();
+    let descriptor = fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| fs::read_link(entry.path()).is_ok_and(|target| target == path))
+        .expect("holder lock descriptor");
+    let number = descriptor.file_name().to_str().unwrap().parse().unwrap();
+    // Only this holder opened the test's private lock file, and it keeps the descriptor until drop.
+    let duplicate = unsafe { BorrowedFd::borrow_raw(number) }
+        .try_clone_to_owned()
+        .unwrap();
+
+    let contender = fs::File::open(path).unwrap();
+    let exclusive = rustix::fs::FlockOperation::NonBlockingLockExclusive;
+    assert_eq!(
+        rustix::fs::flock(&contender, exclusive),
+        Err(rustix::io::Errno::WOULDBLOCK)
+    );
+    drop(groups);
+    rustix::fs::flock(&contender, exclusive).expect("holder lock released on drop");
+    drop(duplicate);
 }
 
 #[test]
