@@ -1,14 +1,25 @@
 # Airspace dashboard
 
+On the Linux machine running airspace, open `http://127.0.0.1:7461` and sign in with the token from `aspc dashboard token` to view jobs and waits. From another device, use one of these routes:
+
 | From | Open |
 | --- | --- |
-| Daemon host | `http://127.0.0.1:7461` |
-| SSH | Run `ssh -N -L 7461:127.0.0.1:7461 user@host`, then open `http://127.0.0.1:7461` locally. |
-| Tailnet | On the daemon host, run `tailscale serve --bg http://127.0.0.1:7461`. List the tailnet name it prints in `hosts`, then open its HTTPS address. |
-| Reverse proxy | Point the proxy at `http://127.0.0.1:7461`, list the name browsers use in `hosts`, then open `https://` with that name. |
-| LAN | Set `lan = "192.168.1.10:7461"` under `[dashboard]` using the host's LAN address, then open `http://192.168.1.10:7461`. LAN access is off by default. It uses plain HTTP, so the token and session cookie cross the LAN unencrypted. |
+| Private Tailscale network | On the Linux machine, run `tailscale serve --bg http://127.0.0.1:7461`. Add the host name it prints to [`hosts`](#tailscale-serve-and-reverse-proxies), then open its HTTPS address. |
+| SSH tunnel | Run `ssh -N -L 7461:127.0.0.1:7461 user@host`, then open `http://127.0.0.1:7461` locally. |
+| Reverse proxy | Point the proxy at `http://127.0.0.1:7461`, add the name browsers use to [`hosts`](#tailscale-serve-and-reverse-proxies), then open its HTTPS address. |
+| Same local network | Follow the [LAN setup](#lan-setup) below. |
 
 `[dashboard]` changes take effect on the next daemon restart.
+
+## LAN setup
+
+Set `lan = "192.168.1.10:7461"` under `[dashboard]` in `machine.toml` using the host's LAN address. Run this on the host:
+
+```sh
+systemctl --user restart airspace.service
+```
+
+Open `http://192.168.1.10:7461`, using the same address. LAN access is off by default. It uses plain HTTP, so the token and session cookie cross the network unencrypted.
 
 ## Tailscale serve and reverse proxies
 
@@ -27,13 +38,21 @@ The daemon does not serve TLS, so the proxy ends it and forwards plain HTTP. The
 
 A listed name grants no access by itself: every view still needs the token or a signed-in session.
 
-## Signing in
+<a id="signing-in"></a>
 
-Run `aspc dashboard token` on the daemon host to mint and print the token. Paste it into the sign-in page and select **Unlock**. The browser then holds a session cookie, not the token. The cookie is `HttpOnly` and `SameSite=Strict`, and also `Secure` when you sign in over HTTPS.
+## Unlock controls
+
+On the Linux machine running airspace, print the dashboard token:
+
+```sh
+aspc dashboard token
+```
+
+Paste it into the sign-in page and select **Unlock** to view the dashboard and use its controls. The browser stores a session cookie marked `HttpOnly` and `SameSite=Strict`, plus `Secure` when you sign in over HTTPS.
 
 A session ends after `session_idle_timeout` (default 1 hour) without a request, after `session_absolute_timeout` (default 12 hours), or when the daemon restarts. Run `aspc dashboard token --rotate` to replace the token and end every session.
 
-A remote caller can never submit a run, gate, or repro, attach to a request, mint or rotate a token, or change any `dashboard.*` setting, even with a valid token.
+From the browser, you can prove that a serial-lane entry runs in parallel again. Submitting arbitrary jobs, gates or shard reruns, attaching to a request, creating or rotating a token, and changing dashboard settings all require the local client.
 
 ## Demo
 

@@ -1,0 +1,78 @@
+:root {
+  color-scheme: dark;
+  --ground: #141B17;
+  --surface: #19221D;
+  --raised: #202B25;
+  --well: #0F1512;
+  --line: #2A3730;
+  --line-2: #37473E;
+  --ink: #DDF0D8;
+  --ink-2: #A9BEAC;
+  --ink-3: #8A9F90;
+  --log-dim: #76897B;
+  --sage: #A8D5A2;
+  --sage-ink: #10190F;
+  --run: #8FD08A;
+  --pass: #B9E4B0;
+  --wait: #E9CF8A;
+  --pre: #E8B08C;
+  --fail: #E08C84;
+  --cushion: #86C3BA;
+  --idle: #2C3C33;
+
+  /* Fills for marks only. The text greens for running and passed are too close to tell apart as areas. */
+  --mark-other: #4C7A4A;
+  --mark-pass: var(--pass);
+  --mark-pass-edge: transparent;
+
+  --sans: "Inter", system-ui, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", monospace;
+
+  --text-display: clamp(2.125rem, 1.35rem + 3.3vw, 3.5rem);
+  --text-section: clamp(1.625rem, 1.4rem + 1vw, 2.125rem);
+  --text-lead: clamp(1.125rem, 1.06rem + .3vw, 1.25rem);
+  --text-item: 1.1875rem;
+  --text-body: 1.0625rem;
+  --text-small: .9375rem;
+  --text-caption: .875rem;
+  --text-log: .8125rem;
+
+  --gutter: clamp(1rem, 4vw, 2rem);
+  --page: 72rem;
+  --measure: 35rem;
+  --section: clamp(4.5rem, 3rem + 6vw, 7.5rem);
+
+  --radius-chip: 6px;
+  --radius-control: 8px;
+  --radius-well: 10px;
+  --radius-panel: 12px;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --ground: #EEF3EC;
+    --surface: #F7FAF5;
+    --raised: #E3EBE1;
+    --well: #E6EDE4;
+    --line: #D3DDD1;
+    --line-2: #B5C4B5;
+    --ink: #1E3326;
+    --ink-2: #3F5647;
+    --ink-3: #53695A;
+    --log-dim: #5A6E60;
+    --sage: #3E6B50;
+    --sage-ink: #F7FAF5;
+    --run: #2C6E3A;
+    --pass: #3A6B36;
+    --wait: #7A5600;
+    --pre: #8A4B1C;
+    --fail: #A03A32;
+    --cushion: #22655E;
+    --idle: #CFDACD;
+    --mark-other: #788E79;
+    --mark-pass: #B7DDAE;
+    --mark-pass-edge: var(--pass);
+  }
+}

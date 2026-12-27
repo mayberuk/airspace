@@ -1,15 +1,10 @@
 # Contract
 
-This is the published reference for airspace. Tools that build on airspace rely on it.
-Anything not stated here is not part of the contract. Human-readable output is for
-people and may change; scripts use `--json` or `--report`.
-
-Where this document and the code disagree, the difference is noted in place. The code is the
-authority until the note is resolved.
+This reference covers the commands, configuration and interfaces used by tools and scripts that
+call airspace. Use `--json` or `--report` for scripts. Human-readable output may change.
 
 ## Names, paths and environment
-- Binaries: `aspc` (CLI) and `airspaced` (daemon). Both accept the hidden `__shim` subcommand,
-  which is internal.
+- Binaries: `aspc` (command-line client) and `airspaced` (daemon).
 - Repo declaration: `airspace.toml` at the repository root (hand-written) and
   `airspace.serial.toml` beside it (tool-written, committed).
 - Machine config: `${AIRSPACE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/airspace/machine.toml}`.
@@ -89,14 +84,15 @@ authority until the note is resolved.
 - A conflict is active when its `socket` accepts a connection. The default list is empty.
 - The daemon rechecks every `[enforcement] recheck` (30 s) and upgrades advisory to cgroup for new
   jobs when the conflict clears; it never downgrades running jobs. airspace reads and writes job
-  groups only under the `jobs/` group of its own verified holder unit (`agents.slice` and its
-  children are never touched).
+  groups only under the `jobs/` group of its own verified holder unit.
 - Cutover order from another scheduler: list its socket in `[[enforcement.conflicts]]`; run
   `packaging/install.sh --enable` (daemon starts advisory because the other scheduler answers);
   switch its clients to `aspc`; stop and disable `other-scheduler.service`; `aspc doctor` then reports
   `enforcement: cgroup` within one recheck interval.
 
-## aspc verbs
+<a id="aspc-verbs"></a>
+
+## Commands
 Global flags on every verb: `--json`, `--socket <path>`. Durations use jiff's friendly format with
 units up to hours (`90s`, `10m`, `1h30m`, `250ms`); sizes accept `512MiB`, `4GiB`, `1.5GiB`, `4G`
 or a byte count, and refuse `KB`, `MB`, `GB` and `TB`. A TIME for `--until` is `HH:MM` (local time today, or tomorrow when already past) or an
@@ -471,7 +467,7 @@ the current attempt. A prior attempt with the same token could still be running.
     sent with exactly three file descriptors (stdin, stdout, stderr) as SCM_RIGHTS ancillary data on
     the same `sendmsg` (SCM_RIGHTS is the Unix mechanism for passing open file descriptors over a socket).
     A request wrapped as `{"type":"with_options","options":{"follow":true},"request":{…}}` carries none.
-  - `{"type":"submit_gate","submission_token":"…","repo":"/abs","gate":"unit","steps":[],"base":null,"env":{},"fallback_argv":null,"fail_fast":false,"deadline_ms":null,"guard":"write","label":null,"client":"dp"}`
+  - `{"type":"submit_gate","submission_token":"…","repo":"/abs","gate":"unit","steps":[],"base":null,"env":{},"fallback_argv":null,"fail_fast":false,"deadline_ms":null,"guard":"report","label":null,"client":"ci"}`
     The optional `id` on gate submissions must be an unused `g-` id. Omitting it lets the daemon
     assign one.
   - `{"type":"attach","id":"…"}`. A client may send three descriptors with any attach, and a
@@ -626,7 +622,8 @@ reply, and with `result_truncated` when that reply would be over 1 MiB.
   that hour recorded them, which is not the same as zero.
 
 ## Wait reasons
-`cpu` (measured idle threads below the job's minimum), `memory` (model D in enforce mode only),
+`cpu` (measured idle threads below the job's minimum), `memory` (an enforced memory decision or a
+requested memory limit that cannot be set),
 `resource:<name>` (pool, capacity or port block full), `profile` (the active profile's kept CPUs,
 thread cap or `new_work` policy holds it), `hold` (new starts are held), `held` (it would fit
 without the threads held for a named purpose), `gate_limit` (its gate's thread limit is reached),
@@ -635,7 +632,9 @@ still unobserved), `age_limit` (held so an older entry past `backfill_age_limit`
 `reconciling` (daemon restart reconcile), `engine_busy` (in-process engine lock held),
 `not_attached`. A step waiting for its `needs` is not a queue wait and is not recorded.
 
-## Durable logs read by other parts
+<a id="durable-logs-read-by-other-parts"></a>
+
+## Durable logs
 - `waits.jsonl`, one object per change of a request's wait state:
   `{"ts":"…","event":"wait|admit|leave","id","job","kind","repo","gate","step","shard","reason","detail","position","queue_depth","busy_threads","threads","mem_available","mode","waited_ms"}`.
   `waited_ms` is set on `admit` and `leave`. Appended and flushed per line, never rewritten.
@@ -643,7 +642,7 @@ still unobserved), `age_limit` (held so an older entry past `backfill_age_limit`
   `{"ts","threads","busy_avg","busy_max","mem_total","mem_available_min","psi_mem_some_avg60","running","queued","mode","enforcement","idle_waiting_ms","idle_waiting_thread_ms"}`.
   `idle_waiting_ms` is the time a thread was idle and allowed while a request waited only for a
   thread; `idle_waiting_thread_ms` is the same in thread-time.
-- `decisions.jsonl` (memory model D trace):
+- `decisions.jsonl` (memory decisions):
   `{"ts","kind":"admit|pause|resume|stop|cap","job","would":"admit|wait|pause|resume|stop","enforced":false,"mem_available","cushion","growth_sum","estimate","psi_some","psi_full","detail"}`.
   `enforced` repeats `memory.mode`; the `cap` row of a `run` with `--mem`, and a row whose `detail` begins
   `ceiling`, are applied in either mode.
@@ -864,7 +863,7 @@ capacity = 2                      # fallback: at most N concurrent users, no iso
 [steps.unit]                      # id: [a-z0-9][a-z0-9_-]{0,63}
 run     = "bun test --timeout 30000 {units}"   # required; run by /bin/sh -c in dir
 needs   = ["install"]
-units   = ["scripts/**/*.test.ts", "go:./plugins/dispatch/dp/..."]
+units   = ["scripts/**/*.test.ts", "go:./internal/..."]
 uses    = ["mysql", "e2e-ports"]
 threads = "2..6"                  # per shard; the scheduler picks from measured idle
 mem     = "2GiB"                  # optional prior for the estimate; a step with it has no memory ceiling
@@ -942,16 +941,16 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   exit status. When the daemon was down as the run ended, the run left no exit record, and its cgroup
   cannot be read at restart, it exits 70 with a `reason` beginning `lost:` that names the limit and
   SIZE. A run without `--mem` gets the ceiling below. `--mem` limits
-  nothing when
-  enforcement is `advisory` (see `status`; no warning is printed), when no daemon answers, or in a
-  `run` nested inside an airspace job; the last two warn on stderr. Processes CMD moves to another
+  nothing when no daemon answers or in a `run` nested inside an airspace job. Both warn on stderr.
+  A managed run with `--mem` waits until its limit can be set. Processes CMD moves to another
   cgroup (`systemd-run --scope`) leave the limit.
 - Ceiling for jobs that state no size: under cgroup enforcement, a run without `--mem` and a shard
-  whose step has no `mem` get `memory.max` = `[memory] unstated_ceiling` (36 GiB; `"off"` for none),
+  whose step has no `mem` get `memory.max` = `[memory] unstated_ceiling` (60% of RAM by default,
+  `"off"` for no ceiling),
   never above RAM minus the active profile's `margin` (a margin that leaves nothing does not cut it),
-  with `memory.swap.max` = 8 GiB and `memory.oom.group = 1`. A stated size gets no swap; with the
-  ceiling `"off"`, swap is left as it was. In enforce mode the lower of this and the limit from the
-  estimate applies; a job limited by its estimate gets no swap.
+  with `memory.swap.max` = 8 GiB and `memory.oom.group = 1`. In enforce mode, a lower estimate-based
+  limit takes precedence and allows no swap. In shadow mode with the ceiling `"off"`, a job with no
+  stated size gets no memory or swap limit from airspace.
   The ceiling is per job: each run and each shard has its own, and nothing adds them up, so two such
   jobs can together use more than the machine has. A job stopped at the ceiling exits 71 and reports
   a `reason` beginning `memory_cap:` with the ceiling, the swap beyond it, the peak it used (swap not
@@ -1041,10 +1040,6 @@ Each reason in `guard_skips` is one of these:
 | `global-chdir` | warning | `os.Chdir` or `process.chdir` in tests. |
 | `sleep-sync` | warning | A sleep of one second or more used for synchronisation (`time.Sleep`, `setTimeout`, `Bun.sleep`). |
 
-These six ids are the stable public names of the rules, listed in
-`crates/airspace-lint/rule-ids.txt`. A test fails, naming the rule, when a rule in the code is not
-listed or a listed id is not a rule in the code.
-
 - Test files by default: `**/*_test.go`, `**/*.{test,spec}.{ts,tsx,js,jsx,mjs,cjs}`,
   `**/test_*.py`, `**/*_test.py`, `**/tests/**/*.rs`, `**/tests/**/*.sh`.
 - A line is exempt when it, or the line above it, carries `airspace-lint: allow <rule> <reason>`.
@@ -1065,17 +1060,18 @@ listed or a listed id is not a rule in the code.
 - A profile is a named bundle of dials under `[profiles.<name>]` in machine.toml. `desk` is built in
   and is the default (`[profile] default`); `[profiles.desk]` keys override its built-in values; any
   other name is defined by writing its table (or `aspc config set profiles.<name>.<dial> …`). There
-  is no built-in gaming profile and no automatic switching.
+  is no built-in gaming profile and no automatic switching. After a manual edit, run
+  `systemctl --user restart airspace.service`.
 - Dials, each optional (an unset dial takes desk's built-in value):
   `keep_cpus` (CPU list kept free of airspace work by affinity and left out of the idle count;
   default `""`), `max_threads` (most threads airspace work may hold together; `auto` = host threads
   minus `headroom_threads`, 30 on 32), `margin` (memory kept free for the desktop; `auto` =
-  `memory.desktop_cushion`, 4.2 GiB on 60 GiB; it is the cushion memory model D uses),
+  `memory.desktop_cushion`, about 4.2 GiB on 60 GiB),
   `new_work` (`start`; `hold-heavy` holds new jobs whose memory estimate is at least `large_cutoff`
   or whose maximum threads is at least a quarter of the host; `hold-all` holds every new start),
   `priority` (a map from a client name or a repo directory's base name to `low`, `normal` or `high`;
   higher classes are ordered first within the round-robin; nothing is stopped for priority).
-- Example a user writes (from the design): `[profiles.gaming] keep_cpus = "0-7,16-23"`,
+- Example profile: `[profiles.gaming] keep_cpus = "0-7,16-23"`,
   `max_threads = 12`, `margin = "8GiB"`, `new_work = "hold-heavy"`, `priority = { api = "low" }`.
 - `aspc profile use NAME --for DUR` or `--until TIME` returns to `[profile] default` when the time
   passes; the active profile, its source and its end time are durable across daemon restarts.
@@ -1097,24 +1093,29 @@ listed or a listed id is not a rule in the code.
 - Callers: a Unix-socket peer with the daemon's uid is `local`. The dashboard's HTTP front end
   uses `airspace_server::dispatch` as `remote` and forwards the dashboard token with writes.
 - Dashboard pages, log downloads, and event streams require the dashboard token. Browsers submit it
-  at the sign-in form and receive a host-only session cookie with `HttpOnly` and `SameSite=Strict`.
+  at the sign-in form and receive a host-only session cookie with `HttpOnly`, `SameSite=Strict` and,
+  over HTTPS, `Secure`.
   HTTP clients can use `Authorization: Bearer <token>`. Socket reads still follow the peer UID rule.
-- HTTP requests accept the loopback names at the listen port and the configured LAN address when
-  enabled. Browser writes require the origin of the trusted request authority.
+- HTTP requests accept the loopback names at the listen port, the configured LAN address when
+  enabled, and names listed in `[dashboard] hosts`. Browser writes require the origin of the trusted
+  request authority.
 - Remote writes (`cancel`, `limit`, `hold_starts`, `release_starts`, `hold_threads`,
   `release_threads`, `profile_use`, `serial_add`, `serial_remove`, `serial_dismiss`, `serial_prove`,
   `config_set`) need a token equal to the token file's current content, compared in constant time;
   no token answers `token_required`, a wrong one `forbidden`. The file is read on every check, so
   `--rotate` takes effect at once.
 - Never allowed remotely, token or not (`forbidden`): `submit_run`, `submit_gate`, `submit_repro`,
-  `attach`, `dashboard_token`, and `config_set` of any `dashboard.*` key, so a remote caller can
-  neither run commands nor widen the dashboard's own reach.
+  `attach`, `dashboard_token`, and `config_set` of any `dashboard.*` key. Remote callers can use
+  `serial_prove` for an existing serial-lane entry.
 - The token is 32 bytes from the kernel's random source, written as 64 lowercase hex characters to
   `[dashboard] token_file` (default `$AIRSPACE_STATE_DIR/dashboard.token`), mode 0600, created only
   by `aspc dashboard token`.
 
-## Rust surface for the dashboard part
-The dashboard part adds `crates/airspace-web/` and mounts it in `airspaced`; it relies on:
+<a id="rust-surface-for-the-dashboard-part"></a>
+
+## Dashboard API for Rust
+
+The dashboard uses these Rust interfaces:
 - `airspace_server::start(ServerConfig, Engine) -> Result<Running, ServeError>`, where `Running`
   has `handle: EngineHandle` and `fn wait(self)`; `airspaced` calls `start`, hands the handle to
   the front end, then waits.
@@ -1123,8 +1124,8 @@ The dashboard part adds `crates/airspace-web/` and mounts it in `airspaced`; it 
   a socket client would read, ending after the terminal or single reply.
 - `enum Caller { Local, Remote { token: Option<String> } }`; the token rule above is applied inside
   `dispatch`.
-- `airspace_model::MachineConfig::dashboard` (`DashboardConfig { enabled, listen, lan, token_file }`)
-  and `airspace_proto::Message` with every document above as a serde type.
+- `airspace_model::MachineConfig::dashboard` has type `DashboardConfig`.
+  `airspace_proto::Message` is the serde type for socket messages.
 
 ## Terminal output
 - Colour is on text only; a background is never painted. Levels: none when `NO_COLOR` is set and
@@ -1153,7 +1154,7 @@ The dashboard part adds `crates/airspace-web/` and mounts it in `airspaced`; it 
 `#DDF5D6`) and `airspace-{16,32,128}-light.svg` and `.png` (rim `#3E6B50`, highlight `#24432F`),
 drawn per size as the identity sheet specifies (128: rim, inner ring, sweep, two blips, centre; 32:
 rim, sweep, one blip, centre; 16: rim and a solid sweep), transparent background, PNG at exactly its
-size. The dashboard part embeds these as its favicon and mark. See `docs/identity.md`.
+size. The dashboard embeds these as its favicon and mark. See `docs/identity.md`.
 
 ## Doctor checks
 `socket` (reachable), `versions` (client, daemon, protocol), `state-dir` (writable, 0700),

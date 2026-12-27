@@ -1,0 +1,422 @@
+[[command]]
+id = "status"
+run = "aspc status"
+verb = "status"
+status = "available"
+
+[[command]]
+id = "top"
+run = "aspc top"
+verb = "top"
+status = "available"
+
+[[command]]
+id = "queue"
+run = "aspc queue"
+verb = "queue"
+status = "available"
+
+[[command]]
+id = "report"
+run = "aspc report"
+verb = "report"
+status = "available"
+
+[[command]]
+id = "check"
+run = "aspc check"
+verb = "check"
+status = "available"
+
+[[command]]
+id = "lint"
+run = "aspc lint"
+verb = "lint"
+status = "available"
+
+[[command]]
+id = "doctor"
+run = "aspc doctor"
+verb = "doctor"
+status = "available"
+
+[[command]]
+id = "version"
+run = "aspc version"
+verb = "version"
+status = "available"
+
+[[command]]
+id = "why"
+run = "aspc why ID"
+verb = "why"
+status = "available"
+
+[[command]]
+id = "cancel"
+run = "aspc cancel ID"
+verb = "cancel"
+status = "available"
+
+[[command]]
+id = "attach"
+run = "aspc attach ID"
+verb = "attach"
+status = "available"
+
+[[command]]
+id = "run-test"
+run = "aspc run -- cargo test"
+verb = "run"
+status = "available"
+
+[[command]]
+id = "run-pytest"
+run = "aspc run -- pytest"
+verb = "run"
+status = "available"
+
+[[command]]
+id = "run-mem"
+run = "aspc run --mem 8GiB -- cargo build"
+verb = "run"
+status = "available"
+
+[[command]]
+id = "run-threads"
+run = "aspc run --threads 2..6 -- make"
+verb = "run"
+status = "available"
+
+[[command]]
+id = "gate-unit"
+run = "aspc gate unit"
+verb = "gate"
+status = "available"
+
+[[command]]
+id = "gate-fallback"
+run = "aspc gate tests -- pytest"
+verb = "gate"
+status = "available"
+
+[[command]]
+id = "gate-base"
+run = "aspc gate unit --base main"
+verb = "gate"
+status = "available"
+
+[[command]]
+id = "gate-guard-report"
+run = "aspc gate unit --guard report"
+verb = "gate"
+status = "available"
+
+[[command]]
+id = "gate-guard-write"
+run = "aspc gate unit --guard write"
+verb = "gate"
+status = "available"
+
+[[command]]
+id = "gate-logs"
+run = "aspc gate unit --print-logs all"
+verb = "gate"
+status = "available"
+
+[[command]]
+id = "repro"
+run = "aspc repro ID --shard 3"
+verb = "repro"
+status = "available"
+
+[[command]]
+id = "serial-list"
+run = "aspc serial list"
+verb = "serial list"
+status = "available"
+
+[[command]]
+id = "serial-prove"
+run = "aspc serial prove --step unit --unit tests/orders.test.ts"
+verb = "serial prove"
+status = "available"
+
+[[command]]
+id = "profile-list"
+run = "aspc profile list"
+verb = "profile list"
+status = "available"
+
+[[command]]
+id = "profile-use"
+run = "aspc profile use NAME"
+verb = "profile use"
+status = "available"
+
+[[command]]
+id = "profile-for"
+run = "aspc profile use NAME --for 2h"
+verb = "profile use"
+status = "available"
+
+[[command]]
+id = "hold-threads"
+run = "aspc hold threads 8 --purpose build --for 1h"
+verb = "hold threads"
+status = "available"
+
+[[command]]
+id = "hold-starts"
+run = "aspc hold starts --for 30m"
+verb = "hold starts"
+status = "available"
+
+[[command]]
+id = "release-starts"
+run = "aspc release starts"
+verb = "release starts"
+status = "available"
+
+[[command]]
+id = "memory-enforce"
+run = "aspc config set memory.mode enforce"
+verb = "config set"
+status = "available"
+
+[[command]]
+id = "memory-shadow"
+run = "aspc config set memory.mode shadow"
+verb = "config set"
+status = "available"
+
+[[command]]
+id = "memory-ceiling"
+run = "aspc config set memory.unstated_ceiling 24GiB"
+verb = "config set"
+status = "available"
+
+[[command]]
+id = "dashboard-token"
+run = "aspc dashboard token"
+verb = "dashboard token"
+status = "available"
+
+[[command]]
+id = "upgrade"
+run = "aspc upgrade --when-safe"
+verb = "upgrade"
+status = "available"
+
+[[command]]
+id = "upgrade-no-ci"
+run = "aspc upgrade --when-safe --no-ci-fence"
+verb = "upgrade"
+status = "available"
+
+[[command]]
+id = "source-download"
+run = "git clone https://github.com/mayberuk/airspace.git && cd airspace"
+status = "available"
+
+[[command]]
+id = "source-read"
+run = "less packaging/install.sh packaging/bundle.sh"
+status = "available"
+
+[[command]]
+id = "source-revision"
+run = "git rev-parse HEAD"
+status = "available"
+
+[[command]]
+id = "source-install"
+run = "packaging/install.sh --enable"
+status = "available"
+
+[[command]]
+id = "claude-local-plugin"
+run = "claude --plugin-dir ./plugin"
+status = "available"
+
+[[command]]
+id = "install"
+run = "curl -fsSL {base_url}install.sh | sh"
+status = "planned"
+
+[[command]]
+id = "install-download"
+run = "curl -fsSLO https://github.com/mayberuk/airspace/releases/latest/download/install.sh"
+status = "planned"
+
+[[command]]
+id = "install-verify"
+run = "gh release verify-asset install.sh --repo mayberuk/airspace"
+status = "planned"
+
+[[command]]
+id = "install-run"
+run = "sh install.sh"
+status = "planned"
+
+[[command]]
+id = "setup"
+run = "aspc setup"
+verb = "setup"
+status = "planned"
+
+[[command]]
+id = "setup-dry-run"
+run = "aspc setup --dry-run"
+verb = "setup"
+status = "planned"
+
+[[command]]
+id = "setup-yes"
+run = "aspc setup --yes"
+verb = "setup"
+status = "planned"
+
+[[command]]
+id = "setup-no-ci"
+run = "aspc setup --no-ci-fence"
+verb = "setup"
+status = "planned"
+
+[[command]]
+id = "mcp"
+run = "aspc mcp"
+verb = "mcp"
+status = "planned"
+
+[[command]]
+id = "mcp-submit"
+run = "aspc mcp --allow-submit"
+verb = "mcp"
+status = "planned"
+
+[[command]]
+id = "mcp-root"
+run = "aspc mcp --root DIR"
+verb = "mcp"
+status = "planned"
+
+[[command]]
+id = "claude-mcp"
+run = "claude mcp add airspace -- aspc mcp"
+verb = "mcp"
+status = "planned"
+
+[[command]]
+id = "codex-mcp"
+run = "codex mcp add airspace -- aspc mcp"
+verb = "mcp"
+status = "planned"
+
+[[command]]
+id = "claude-marketplace"
+run = "claude plugin marketplace add mayberuk/airspace"
+status = "planned"
+
+[[command]]
+id = "claude-plugin"
+run = "claude plugin install airspace@airspace"
+status = "planned"
+
+[[command]]
+id = "run-any"
+run = "aspc run -- COMMAND"
+verb = "run"
+status = "available"
+
+[[command]]
+id = "run-strict"
+run = "aspc run --no-fallback -- cargo test"
+verb = "run"
+status = "available"
+
+[[command]]
+id = "gate-fail-fast"
+run = "aspc gate unit --fail-fast"
+verb = "gate"
+status = "available"
+
+[[command]]
+id = "gate-client"
+run = "aspc gate unit --client codex"
+verb = "gate"
+status = "available"
+
+[[command]]
+id = "priority-set"
+run = "aspc config set profiles.desk.priority.codex high"
+verb = "config set"
+status = "available"
+
+[[command]]
+id = "status-line"
+run = "aspc status --line"
+verb = "status"
+status = "available"
+
+[[command]]
+id = "service-status"
+run = "systemctl --user status airspace.service"
+status = "available"
+
+[[command]]
+id = "service-start"
+run = "systemctl --user start airspace.service"
+status = "available"
+
+[[command]]
+id = "hook-off"
+run = "AIRSPACE_NO_ROUTE=1 cargo test"
+status = "available"
+
+[[command]]
+id = "install-read"
+run = "less install.sh"
+status = "planned"
+
+[[command]]
+id = "claude-mcp-submit"
+run = "claude mcp add airspace -- aspc mcp --allow-submit"
+verb = "mcp"
+status = "planned"
+
+[[command]]
+id = "codex-mcp-submit"
+run = "codex mcp add airspace -- aspc mcp --allow-submit"
+verb = "mcp"
+status = "planned"
+
+[[command]]
+id = "limit-gate"
+run = "aspc limit ID --threads 8"
+verb = "limit"
+status = "available"
+
+[[command]]
+id = "release-hold"
+run = "aspc release threads PURPOSE"
+verb = "release threads"
+status = "available"
+
+[[command]]
+id = "gate-deadline"
+run = "aspc gate unit --deadline 30m"
+verb = "gate"
+status = "available"
+
+[[command]]
+id = "memory-ceiling-off"
+run = "aspc config set memory.unstated_ceiling off"
+verb = "config set"
+status = "available"
+
+[[command]]
+id = "first-run"
+run = "aspc run --no-fallback -- printf 'Hello from airspace\\n'"
+verb = "run"
+status = "available"

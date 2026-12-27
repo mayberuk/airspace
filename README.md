@@ -44,11 +44,8 @@ this unit alone.
 
 ### Install
 
-On a machine without airspace:
-
-```sh
-packaging/install.sh --enable
-```
+See [Names, paths and environment](docs/contract.md#names-paths-and-environment) for installation
+from a source checkout.
 
 ### Import
 

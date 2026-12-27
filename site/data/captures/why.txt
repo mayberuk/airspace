@@ -1,0 +1,2 @@
+1 wait records
+2026-12-27T06:10:59.889081428Z wait j-20261227T061059-0013 resource:database · position 1/1 · 8.7 busy · 28.6G available · database: need 1, 0 free

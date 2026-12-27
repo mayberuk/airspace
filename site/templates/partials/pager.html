@@ -1,0 +1,10 @@
+{%- set_global previous = none %}{% set_global following = none %}{% set_global last = none %}{% set_global found = false %}
+{%- for item in site.pages %}
+{%- if item.id == meta.extra.id %}{% set_global previous = last %}{% set_global found = true %}
+{%- elif found %}{% set_global following = item %}{% set_global found = false %}
+{%- endif %}{% set_global last = item %}
+{%- endfor %}
+<nav class="pager" aria-label="Previous and next pages">
+{% if previous %}<a class="previous" href="{{ previous.url }}" rel="prev"><span>Previous</span> {{ previous.nav }}</a>
+{% endif %}{% if following %}<a class="next" href="{{ following.url }}" rel="next"><span>Next</span> {{ following.nav }}</a>
+{% endif %}</nav>

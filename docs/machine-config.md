@@ -2,10 +2,15 @@
 
 The machine config is `${AIRSPACE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/airspace/machine.toml}`.
 Every key is optional. A missing file means every default below. `aspc config set KEY VALUE` edits one
-key and keeps the file's comments.
+key and keeps the file's comments. To apply an edit made by hand, run:
+
+```sh
+systemctl --user restart airspace.service
+```
 
 A key the running version does not know makes it refuse the file. Before rolling back to an older
-version, remove every key that version does not have, and a table that is then empty. airspace adds no key to the file by itself.
+version, remove every key it does not support and any table left empty by those removals. airspace
+adds no keys to the file on its own.
 
 A size is a byte count (`1048576`), or a number with a unit: `K`, `M`, `G`, `T`, `KiB`, `MiB`, `GiB`
 or `TiB`, all powers of 1024. A decimal fraction such as `1.5GiB` needs a unit. `KB`, `MB`, `GB` and
@@ -92,8 +97,8 @@ enabled = true
 listen = "127.0.0.1:7461"
 lan = ""
 token_file = "$AIRSPACE_STATE_DIR/dashboard.token"
-session_absolute_timeout = "12h"
-session_idle_timeout = "1h"
+session_absolute_timeout = "43200s"
+session_idle_timeout = "3600s"
 hosts = []
 
 [ports]
@@ -148,7 +153,7 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `start_charge`: how long a started job's threads count against idle before its usage is measured.
 
 ### `[memory]`
-- `mode`: `shadow` records memory decisions only; `enforce` makes them and adds `memory.max` caps to every job. In both modes `aspc run --mem SIZE` limits that run, and `unstated_ceiling` limits jobs that state no size, under cgroup enforcement.
+- `mode`: `shadow` records whole-machine memory decisions. `enforce` also acts on them. With cgroup enforcement, a run with `--mem` keeps its stated-size cap. Other jobs get an estimate-based cap in enforce mode, bounded by `unstated_ceiling` where it applies.
 - `desktop_cushion`: memory kept free for the desktop; `auto` is `max(7% of RAM, min(2 GiB, RAM / 8))`.
 - `growth_horizon`: how far ahead memory growth is forecast when deciding a start.
 - `sample_interval`: memory sampling period while jobs start or run.
@@ -165,7 +170,7 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `cap_margin_min`: smallest margin added to a memory cap.
 - `retry_factor`: multiplier applied to a cap when a shard is retried after hitting it.
 - `cap_retries`: how many times a shard may be retried after hitting its memory cap.
-- `unstated_ceiling`: 60% of RAM unless set. It is the most memory a run without `--mem`, or a shard whose step has no `mem`, may use under cgroup enforcement; `"off"` removes it. It is cut to RAM minus the profile's `margin`, and a job under it may also use 8 GiB of swap. `aspc config set memory.unstated_ceiling 24GiB` applies to jobs started afterwards; an edit of the file by hand needs a daemon restart. Programs from before this key refuse a file that contains it, so remove it before going back to them.
+- `unstated_ceiling`: the most memory a run without `--mem`, or a shard whose step has no `mem`, may use under cgroup enforcement. It defaults to 60% of RAM, and `"off"` removes it. If RAM minus the profile's `margin` leaves a smaller positive amount, the ceiling drops to that amount. A job may also use up to 8 GiB of swap when the ceiling sets its limit, including when it ties the estimate-based cap. With the ceiling off, an estimate-based cap in enforce mode still sets swap to zero. `aspc config set memory.unstated_ceiling 24GiB` applies to jobs started afterwards. An edit by hand takes effect after a daemon restart.
 
 ### `[pressure]`
 - `window`: length of one pressure reading window.

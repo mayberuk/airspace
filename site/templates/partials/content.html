@@ -1,0 +1,55 @@
+{#- Zola labels each heading link with its slug, which a screen reader would read instead of the heading. #}
+{%- set body %}
+{%- for chunk in meta.content | split(pat=' aria-label="Anchor link for: ') %}
+{%- if loop.first %}{{ chunk | safe }}
+{%- else %}
+{%- for piece in chunk | split(pat='">') %}{% if loop.index0 == 1 %}>{{ piece | safe }}{% elif loop.index0 > 1 %}">{{ piece | safe }}{% endif %}{% endfor %}
+{%- endif %}
+{%- endfor %}
+{%- endset %}
+{#- Tables get their own scrolling region, and shell blocks the box and language name that the copy button looks for. #}
+{#- A browser can break an identifier after punctuation even when emergency wrapping is disabled. #}
+{%- set marked %}
+{%- for chunk in body | split(pat="<code>") %}
+{%- if loop.first %}{{ chunk | safe }}
+{%- else %}<code>
+{%- for piece in chunk | split(pat="</code>") %}
+{#- Captured output is marked up inside its code element, and splitting it would break its tags. #}
+{%- if loop.first and piece is containing(pat="<") %}{{ piece | safe }}
+{%- elif loop.first %}
+{%- for word in piece | split(pat=" ") %}
+{%- if not loop.first %} {% endif %}
+{%- if word | length > 24 %}
+{%- set breakable = word
+    | replace(from="/", to="/<wbr>")
+    | replace(from=",", to=",<wbr>")
+    | replace(from="|", to="|<wbr>")
+    | replace(from="::", to="::<wbr>")
+    | replace(from=":-", to=":-<wbr>")
+    | replace(from='":', to='":<wbr>') %}
+{%- else %}{% set breakable = word %}{% endif %}
+{%- for segment in breakable | split(pat="<wbr>") %}
+{%- if not loop.first %}<wbr>{% endif %}
+{%- if segment %}<span class="whole">{{ segment | safe }}</span>{% endif %}
+{%- endfor %}
+{%- endfor %}
+{%- else %}</code>{{ piece | safe }}
+{%- endif %}
+{%- endfor %}
+{%- endif %}
+{%- endfor %}
+{%- endset %}
+{%- for chunk in marked | split(pat="<table>") %}
+{%- if not loop.first %}
+{%- set columns = chunk | split(pat="</thead>") | first | replace(from="</th></tr>", to="</tr>") | replace(from="</th>", to=", </th>") | striptags | trim %}<section class="scroll" aria-label="Table {{ loop.index0 }}: {{ columns | safe }}" tabindex="0"><table>{% endif %}
+{%- set table_number = loop.index0 %}
+{%- for part in chunk | replace(from="</table>", to="</table></section>") | split(pat='<pre class="giallo') %}
+{%- if loop.first %}{{ part | safe }}
+{%- elif part is containing(pat='data-lang="shellscript"') %}
+{%- for piece in part | replace(from='data-lang="shellscript"', to='data-lang="sh"') | split(pat="</pre>") %}
+{%- if loop.first %}<div class="command"><pre class="giallo{{ piece | safe }}</pre></div>{% else %}{% if loop.index0 > 1 %}</pre>{% endif %}{{ piece | safe }}{% endif %}
+{%- endfor %}
+{%- else %}<pre tabindex="0" class="giallo{{ part | safe }}
+{%- endif %}
+{%- endfor %}
+{%- endfor %}
