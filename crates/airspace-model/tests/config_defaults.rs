@@ -607,7 +607,7 @@ margin = "8GiB"
 
     let configured = MachineConfig::resolve(
         Some(&format!(
-            "{input}new_work = \"hold-heavy\"\npriority = {{ rucode = \"low\" }}"
+            "{input}new_work = \"hold-heavy\"\npriority = {{ webapp = \"low\" }}"
         )),
         host(32, 64_424_509_440),
     )
@@ -616,7 +616,7 @@ margin = "8GiB"
     assert_eq!(gaming.new_work, NewWork::HoldHeavy);
     assert_eq!(
         gaming.priority,
-        BTreeMap::from([("rucode".into(), Priority::Low)])
+        BTreeMap::from([("webapp".into(), Priority::Low)])
     );
 }
 
