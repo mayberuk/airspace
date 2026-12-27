@@ -4,7 +4,7 @@
 - systemd 254 or later, with a working user manager (the part of systemd that runs services for your own account). Ubuntu 22.04 and Debian 12 ship an older systemd.
 - cgroup (control group) v2, the kernel's process groups with limits, delegated to your user so that airspace can create its own groups.
 - `~/.local/bin` on your `PATH`.
-- For a source build, Git and Rust 1.88 or newer, including Cargo.
+- For a source build, Git, Rust 1.88 or newer with Cargo, and a C compiler and linker (the `build-essential` package on Debian and Ubuntu, `gcc` on Fedora).
 
 macOS and Windows are not supported.
 
@@ -134,7 +134,7 @@ A gate is a named set of checks that runs as a unit. To try one, go to a Python 
 
 @cmd(gate-fallback)
 
-This runs as a single step, with no shared resources. To declare a gate in `airspace.toml` and split a slow suite into parallel parts, read [test gates](page:gates).
+In a project that declares no gate named `tests`, this runs as a single step, with no shared resources. To declare a gate in `airspace.toml` and split a slow suite into parallel parts, read [test gates](page:gates).
 
 ## Memory limits
 

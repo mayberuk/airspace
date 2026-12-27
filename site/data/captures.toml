@@ -38,4 +38,4 @@ file = "img/now-phone.webp"
 width = 780
 height = 1688
 caption = "Dashboard with demo data."
-alt = "The dashboard's Now page at phone width: the orders-api and storefront gates running, one orders-api shard waiting for the database, 20 of 32 threads free and 4 held for video-call."
+alt = "The dashboard's Now page at phone width: the orders-api and storefront gates running, one orders-api shard waiting for the database, 19 of 32 threads free and 4 held for video-call."
