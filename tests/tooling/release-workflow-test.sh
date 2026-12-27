@@ -46,6 +46,11 @@ same 'triggers: v* tags, by hand, and pull requests that touch the release' "$(b
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      baseline_run:
+        description: Id of an earlier run of this workflow, to upgrade from on a clean machine
+        type: string
+        required: false
   pull_request:
     paths:
       - .github/workflows/release.yml
@@ -62,7 +67,8 @@ jobs=$(awk '
   /^[a-z]/ { inside = /^jobs:/ }
   inside && /^  [A-Za-z0-9_-]+:/ { sub(/:.*/, ""); print substr($0, 3) }
 ' "$file" | paste -sd ' ' -)
-same 'the jobs are check, build, smoke, assets and draft' "$jobs" 'check build smoke assets draft'
+same 'the jobs are check, build, smoke, assets, clean-machine and draft' "$jobs" \
+  'check build smoke assets clean-machine draft'
 
 same 'only draft has contents write: the default is read' "$(block 0 permissions)" \
   'permissions:
@@ -79,11 +85,23 @@ same 'only draft has contents write: draft has it' \
   '    permissions:
       contents: write'
 
-same 'draft has exactly the tag push guard, and nothing else is conditional' \
+by_hand="    if: github.event_name == 'workflow_dispatch' && inputs.baseline_run != ''"
+same 'draft has exactly the tag push guard, and only clean-machine has another condition' \
   "$(grep -E '^ *(- )?if:' "$file" || true)" \
-  "    if: github.event_name == 'push' && github.ref_type == 'tag'"
+  "$by_hand
+    if: github.event_name == 'push' && github.ref_type == 'tag'"
 has 'draft has exactly the tag push guard: on the draft job' "$draft" \
   "    if: github.event_name == 'push' && github.ref_type == 'tag'"
+
+clean=$(block 2 clean-machine)
+has 'clean-machine runs only when started by hand with a baseline' "$clean" "$by_hand"
+same 'clean-machine has no write permission' \
+  "$(printf '%s\n' "$clean" | awk '/^    [^ ]/ { inside = /^    permissions:/ } inside')" \
+  '    permissions:
+      contents: read
+      actions: read'
+has 'clean-machine runs on the ARM runner' "$clean" '    runs-on: ubuntu-24.04-arm'
+! printf '%s\n' "$draft" | grep -q 'clean-machine' || fail 'draft does not wait for clean-machine'
 ! grep -v '^ *#' "$file" | grep -q 'continue-on-error' ||
   fail 'a failed job stops the release: continue-on-error'
 
@@ -118,6 +136,7 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
   pull_request:
     paths:
 permissions:
@@ -143,6 +162,13 @@ jobs:
   assets:
     needs: [check, smoke]
     runs-on: ubuntu-24.04
+    steps:
+  clean-machine:
+    needs: [check, assets]
+    if: github.event_name == 'workflow_dispatch' && inputs.baseline_run != ''
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
     steps:
   draft:
     needs: [check, assets]
@@ -223,6 +249,30 @@ same 'no step but the reviewed ones' "$(awk '
           path: release-assets
           if-no-files-found: error
           overwrite: true
+    steps:
+      - env:
+          BASELINE_RUN: ${{ inputs.baseline_run }}
+        run: |
+          case $BASELINE_RUN in
+            *[!0-9]*)
+              echo "baseline_run must be a run id, which is digits only" >&2
+              exit 1
+              ;;
+          esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-assets
+          path: new
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-assets
+          path: old
+          run-id: ${{ inputs.baseline_run }}
+          github-token: ${{ github.token }}
+      - run: bash packaging/tests/clean-machine.sh docker.io/library/ubuntu:24.04 old new
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -317,12 +367,30 @@ same 'any other run does not check a tag' "$status/$calls" '0/'
 same 'any other run outputs the workspace version and commit' "$output" "version=1.2.3
 commit=$head"
 
+printf '%s\n' "$clean" | awk 'inside && /^      - / { exit }
+  inside { print substr($0, 11) }
+  /^        run: \|$/ { inside = 1 }' >"$tmp/baseline.sh"
+
+# baseline VALUE: the exit status of the clean-machine job's first script for that baseline_run.
+baseline() {
+  status=0
+  BASELINE_RUN=$1 bash -e "$tmp/baseline.sh" >"$tmp/log" 2>&1 || status=$?
+  printf '%s' "$status"
+}
+
+same 'clean-machine goes on with a run id' "$(baseline 17423086519)" 0
+newline='
+'
+for value in abc 12a a12 -1 1.5 '1 2' '1;true' "12${newline}13"; do
+  same "clean-machine refuses a baseline that is not a number: $value" "$(baseline "$value")" 1
+done
+
 [ "$#" -eq 0 ] || exit "$failed"
 
 # broken NAME FAILURE PROGRAM: the awk program's copy of release.yml must be refused for FAILURE.
 broken() {
   copy=$(mktemp -d "$tmp/broken.XXXXXX")
-  awk '/^  [a-z]+:$/ { job = substr($1, 1, length($1) - 1) }'"$3" \
+  awk '/^  [a-z-]+:$/ { job = substr($1, 1, length($1) - 1) }'"$3" \
     "$file" >"$copy/release.yml"
   if cmp -s "$file" "$copy/release.yml"; then
     fail "broken copy '$1' changes nothing"
@@ -354,6 +422,17 @@ broken 'a shell of its own for every step' 'no key but the reviewed ones' \
   '{ print } /^  draft:$/ { print "    defaults:\n      run:\n        shell: gh release create {0}" }'
 broken 'a job under a quoted name' 'no key but the reviewed ones' \
   '{ print } END { print "  \"publish\":\n    uses: ./.github/workflows/publish.yml" }'
+broken 'clean machine without a baseline' \
+  'clean-machine runs only when started by hand with a baseline' \
+  'job == "clean-machine" && /^    if:/ { sub(/ && inputs.*/, "") } { print }'
+broken 'clean machine that may write' 'clean-machine has no write permission' \
+  'job == "clean-machine" && /actions: read/ { sub(/read/, "write") } { print }'
+broken 'clean machine on x86' 'clean-machine runs on the ARM runner' \
+  'job == "clean-machine" { sub(/ubuntu-24.04-arm/, "ubuntu-24.04") } { print }'
+broken 'draft after the clean machine' 'draft does not wait for clean-machine' \
+  'job == "draft" && /needs:/ { sub(/assets/, "assets, clean-machine") } { print }'
+broken 'a baseline that is not refused' 'clean-machine refuses a baseline that is not a number' \
+  'job == "clean-machine" { sub(/exit 1/, "exit 0") } { print }'
 broken 'no guard' 'draft has exactly the tag push guard' \
   '!/^    if:/ { print }'
 broken 'guard that lets a manual run on a tag make a draft' 'draft has exactly the tag push guard' \

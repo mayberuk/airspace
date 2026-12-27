@@ -4,6 +4,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      baseline_run:
+        description: Id of an earlier run of this workflow, to upgrade from on a clean machine
+        type: string
+        required: false
   # A new workflow cannot be started by hand until it is on main, so a pull request rehearses it.
   pull_request:
     paths:
@@ -129,6 +134,43 @@ jobs:
           path: release-assets
           if-no-files-found: error
           overwrite: true
+
+  clean-machine:
+    needs: [check, assets]
+    if: github.event_name == 'workflow_dispatch' && inputs.baseline_run != ''
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - env:
+          BASELINE_RUN: ${{ inputs.baseline_run }}
+        run: |
+          case $BASELINE_RUN in
+            *[!0-9]*)
+              echo "baseline_run must be a run id, which is digits only" >&2
+              exit 1
+              ;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-assets
+          path: new
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-assets
+          path: old
+          run-id: ${{ inputs.baseline_run }}
+          github-token: ${{ github.token }}
+
+      - run: bash packaging/tests/clean-machine.sh docker.io/library/ubuntu:24.04 old new
 
   draft:
     needs: [check, assets]
