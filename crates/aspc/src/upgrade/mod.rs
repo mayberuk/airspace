@@ -618,14 +618,11 @@ impl<'a> Switch<'a> {
         Ok(())
     }
 
-    /// The groups that must hold no process before `to` can take over from `from`. A version
-    /// without the holder would look for the holder's jobs in its own group and exit when it does
-    /// not find them.
-    fn groups(&self, from: &Version, to: &Version) -> Vec<String> {
+    fn groups(&self, from: &Version) -> Vec<String> {
         let own = self.journal.own_jobs.clone().filter(|_| !from.has_holder());
-        let holder = self.journal.holder_jobs.clone();
-        let holder = holder.filter(|_| from.is_legacy() || from.has_holder() || !to.has_holder());
-        own.into_iter().chain(holder).collect()
+        own.into_iter()
+            .chain(self.journal.holder_jobs.clone())
+            .collect()
     }
 
     /// Names the processes left in the job groups. A finished job can leave some behind.
@@ -648,7 +645,7 @@ impl<'a> Switch<'a> {
     }
 
     fn leftovers(&self) -> Option<String> {
-        self.left_in(&self.groups(&self.from, &self.to))
+        self.left_in(&self.groups(&self.from))
     }
 
     /// Waits after a stop, whatever signal arrives.
@@ -783,7 +780,7 @@ impl<'a> Switch<'a> {
             if let Err(failure) = self.show_socket() {
                 self.note(&failure.message);
             }
-            if let Some(left) = self.wait_empty(&self.groups(&self.from, &self.to)) {
+            if let Some(left) = self.wait_empty(&self.groups(&self.from)) {
                 return Err(self.stay(&left));
             }
         }
@@ -868,8 +865,12 @@ impl<'a> Switch<'a> {
             return Err(self.go_back(&format!("{step} {} failed", to.name), &why));
         }
         self.record_or_note(Step::Replace, true);
+        self.start_and_judge()
+    }
+
+    fn start_and_judge(&mut self) -> Result<String, Failure> {
         self.record_or_note(Step::Start, false);
-        self.start(&to);
+        self.start(&self.to);
         self.record_or_note(Step::Start, true);
         self.judge()
     }
@@ -972,7 +973,7 @@ impl<'a> Switch<'a> {
             self.note(&error);
         }
         if !self.journal.safe {
-            let groups = self.groups(&self.to, &self.from);
+            let groups = self.groups(&self.to);
             if let Some(left) = self.wait_empty(&groups) {
                 return self.give_up(&format!("{failed}; {left}"));
             }
@@ -1061,15 +1062,22 @@ impl<'a> Switch<'a> {
                 return Ok(None);
             }
             None => {
-                if !self.journal.safe
-                    && let Some(left) = self.wait_empty(&self.groups(&self.from, &self.to))
+                let may_have_started = self.journal.step >= Step::Start;
+                if !may_have_started
+                    && !self.journal.safe
+                    && let Some(left) = self.wait_empty(&self.groups(&self.from))
                 {
                     return Err(self.give_up(&left));
                 }
                 if let Err(why) = self.write_block() {
                     self.note(&why);
                 }
-                self.replace()
+                if may_have_started {
+                    // Recording Replace again would make the next recovery wait for the target's jobs.
+                    self.start_and_judge()
+                } else {
+                    self.replace()
+                }
             }
         };
         match result {
@@ -1089,7 +1097,7 @@ impl<'a> Switch<'a> {
             return Ok(self.judge_back(&failed, None));
         }
         // Its block may have run out since, and work it took must not be stranded by a stop.
-        let groups = self.groups(&self.to, &self.from);
+        let groups = self.groups(&self.to);
         if !self.journal.safe
             && let Some(left) = self.left_in(&groups)
         {
