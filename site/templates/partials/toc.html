@@ -4,7 +4,7 @@
 {% for heading in headings %}<li><a href="#{{ heading.id }}">{{ heading.title }}</a>
 {%- if heading.children %}
 {#- A long page starts with its groups closed, so the top level stays in view. #}
-<details class="toc-group"{% if subheadings <= 8 %} open{% endif %}><summary>{{ heading.children | length }} more in this part<span class="visually-hidden">: {{ heading.title | striptags | safe }}</span></summary>
+<details class="toc-group"{% if subheadings <= 8 %} open{% endif %}><summary>{{ heading.children | length }} subsection{% if heading.children | length > 1 %}s{% endif %}<span class="visually-hidden">: {{ heading.title | striptags | safe }}</span></summary>
 <ul>
 {% for child in heading.children %}<li><a href="#{{ child.id }}">{{ child.title }}</a></li>
 {% endfor %}</ul>

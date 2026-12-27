@@ -18,7 +18,7 @@ uname -m
 systemctl --version
 ```
 
-This lists the environment of your user manager. An error means no user manager is answering:
+This lists the environment of your user manager. An error means no user manager is answering, or your shell could not connect to it:
 
 ```sh
 systemctl --user show-environment
@@ -31,7 +31,7 @@ stat -fc %T /sys/fs/cgroup
 printf '%s\n' "$PATH" | tr ':' '\n' | grep -Fx "$HOME/.local/bin"
 ```
 
-Delegation means your account's service manager may create control groups and set resource limits on them, which lets airspace limit its own jobs. Setup checks it for you, and reports a failed check with its fix before it changes anything.
+Delegation means your account's service manager may create control groups and set resource limits on them, which lets airspace limit its own jobs. Setup checks it for you, and reports a failed check with its fix before it changes anything. After install, the doctor command reports a delegation problem under its `delegation` check.
 
 ## Install
 

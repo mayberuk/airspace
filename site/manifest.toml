@@ -124,4 +124,4 @@ From another device, choose by how you reach that machine:
 - **SSH access:** open an SSH tunnel.
 - **The same local network:** turn on local network access. It is off by default and uses plain HTTP, so the token crosses the network unencrypted.
 
-The table below has the exact step for each. With the token, another device can view and use controls such as holds and cancel, but it can never start work."""
+The table below has the exact step for each. With the token, a browser on another device can view, use controls such as holds and cancel, and start a serial-lane proof, which re-runs tests to check whether one can run in parallel again. It cannot run commands or gates, rerun a shard or change dashboard settings."""

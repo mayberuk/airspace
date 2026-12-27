@@ -50,11 +50,10 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .legend .only-moving { display: inline-flex; }
-  .pause { display: inline-flex; align-items: center; gap: .4375rem; min-height: 1.75rem; color: var(--ink-2); cursor: pointer; }
-  .pause input { appearance: none; width: 1rem; height: 1rem; margin: 0; border: 1px solid var(--ink-3); border-radius: 3px; display: grid; place-content: center; cursor: pointer; }
-  .pause input::before { content: ""; width: .625rem; height: .625rem; clip-path: polygon(12% 48%, 0 62%, 40% 98%, 100% 22%, 86% 8%, 38% 70%); }
-  .pause input:checked { background: var(--sage); border-color: var(--sage); }
-  .pause input:checked::before { background: var(--sage-ink); }
+  .pause { display: inline-flex; align-items: center; position: relative; padding: 7px 11px; border: 1px solid var(--line-2); border-radius: var(--radius-control); color: var(--ink); font-weight: 500; line-height: 1.25; cursor: pointer; }
+  .pause:hover, .pause:has(input:checked) { background: var(--raised); }
+  .pause:has(input:checked) { box-shadow: inset 0 0 0 1px var(--ink-3); }
+  .pause input { appearance: none; position: absolute; inset: -1px; margin: 0; border-radius: var(--radius-control); cursor: pointer; }
   .scope-art { --cycle: 12s linear infinite; }
   /* The names come from the drawing's own style element, which a more specific rule here would reset. */
   .pair, .track, .shard, :where(.scope-art) .live, :where(.scope-art) .done { animation: 12s linear infinite; }
