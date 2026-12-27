@@ -4,9 +4,10 @@ use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 
 use airspace_engine::{CallerInfo, CallerKind, Engine};
-use airspace_host::fake::FakeSpawner;
+use airspace_host::fake::{FakeSpawner, fake_holder_id};
 use airspace_host::{
-    CgroupSupport, CgroupUsage, Cgroups as _, Controllers, ExitRecord, SessionUsage, Signal,
+    CgroupSupport, CgroupUsage, Cgroups as _, Controllers, ExitRecord, HolderState, SessionUsage,
+    Signal,
 };
 use airspace_model::{PressureLine, RequestId};
 use airspace_proto::{Finish, Guard, Message, Outcome, Request, Response, WaitRecord};
@@ -37,6 +38,7 @@ fn end(sim: &Sim, pid: u32, exit_code: Option<i32>, signal: Option<i32>) {
             signal,
             ended_at: sim_support::EPOCH.parse().unwrap(),
             max_rss_kib: 128,
+            launch_error: None,
             not_launched: false,
             output_lost: false,
         }
@@ -526,7 +528,7 @@ fn a_failed_shard_is_explained_by_its_own_job_not_by_its_guard_re_run() {
              [gates]\ndefault = ['unit']\n",
             Guard::Report,
         );
-        end(&sim, 1000, None, Some(9));
+        end(&sim, 1000, Some(7), None);
         sim.tick(&mut engine, 1);
         end(&sim, 1001, Some(0), None);
         sim.tick(&mut engine, 1);
@@ -540,7 +542,7 @@ fn a_failed_shard_is_explained_by_its_own_job_not_by_its_guard_re_run() {
         let own = &found.shards[0];
         assert_eq!(
             (own.cause.as_str(), own.signal, own.exit_code),
-            ("killed by SIGKILL", Some(9), Some(137))
+            ("the command exited with code 7", None, Some(7))
         );
         assert!(own.log.as_ref().unwrap().ends_with("unit-1.log"));
         assert_eq!(
@@ -548,6 +550,56 @@ fn a_failed_shard_is_explained_by_its_own_job_not_by_its_guard_re_run() {
             guard_cause
         );
     }
+}
+
+/// The first part is started twice, the second time after its sibling, so the order of the jobs is
+/// not the order of the parts.
+#[test]
+fn each_part_of_a_split_shard_is_explained_by_its_own_job() {
+    let sim = Sim::new("", Some(CGROUPS));
+    let groups = sim.groups.clone().unwrap();
+    groups.set_holder(HolderState::Ready(fake_holder_id()));
+    for unit in ["one.case", "two.case"] {
+        fs::write(sim.repo.join(unit), "").unwrap();
+    }
+    let (mut engine, id) = gate_of(
+        &sim,
+        "version = 1\n[steps.unit]\nrun = 'test {units}'\nunits = ['*.case']\nshards = 1\n\
+         rerunnable = true\n[gates]\ndefault = ['unit']\n",
+        Guard::Report,
+    );
+    end(&sim, 1000, Some(5), None);
+    sim.tick(&mut engine, 1);
+    let lost = sim.spawner.spawns().remove(1).cgroup_procs.unwrap();
+    groups.set_leaf_populated(&groups.leaf_of(&lost).unwrap(), Some(false));
+    assert!(sim.spawner.lose_shim(1001));
+    sim.host.set_start_token(1001, None);
+    sim.tick(&mut engine, 1);
+    let commands: Vec<_> = sim
+        .spawner
+        .spawns()
+        .into_iter()
+        .map(|spawn| spawn.command)
+        .collect();
+    assert_eq!(
+        commands[1..],
+        ["test 'one.case'", "test 'two.case'", "test 'one.case'"]
+    );
+    end(&sim, 1003, Some(6), None);
+    end(&sim, 1002, Some(7), None);
+    for alone in [1004, 1005] {
+        sim.tick(&mut engine, 1);
+        end(&sim, alone, Some(0), None);
+    }
+    sim.tick(&mut engine, 1);
+
+    let causes: Vec<_> = finish(&mut engine, &id)
+        .shards
+        .into_iter()
+        .map(|shard| (shard.cause, shard.exit_code))
+        .collect();
+    let exited = |code| (format!("the command exited with code {code}"), Some(code));
+    assert_eq!(causes, [exited(5), exited(6), exited(7)]);
 }
 
 #[test]
@@ -967,4 +1019,78 @@ fn a_cancel_inside_the_calling_process_names_that_process() {
         finish(&mut engine, &id).cause,
         format!("cancelled by aspc (pid {pid})")
     );
+}
+
+type Page = (Vec<WaitRecord>, Option<Finish>, Option<String>);
+
+fn why_page(engine: &mut Engine, id: &str, after: Option<&str>, limit: u32) -> Option<Page> {
+    let request = Request::WhyPage {
+        id: id.into(),
+        after: after.map(Into::into),
+        limit,
+    };
+    let Message::Response(Response::WhyPage {
+        waits,
+        finish,
+        next,
+        ..
+    }) = engine
+        .control(Message::Request(request), CallerKind::Local)
+        .ok()?
+    else {
+        return None;
+    };
+    Some((waits, finish.map(|finish| *finish), next))
+}
+
+#[test]
+fn why_pages_follow_one_another_and_carry_the_finish_once() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let hold = Request::HoldStarts {
+        for_ms: Some(60_000),
+        until: None,
+    };
+    engine
+        .control(Message::Request(hold), CallerKind::Local)
+        .unwrap();
+    let (id, _) = sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    engine
+        .control(
+            Message::Request(Request::ReleaseStarts {}),
+            CallerKind::Local,
+        )
+        .unwrap();
+    sim.tick(&mut engine, 1);
+    end(&sim, sim.spawner.running()[0], Some(0), None);
+    sim.tick(&mut engine, 1);
+
+    let (all, finish) = why(&mut engine, &id);
+    assert!(all.len() >= 2, "{all:?}");
+    let finish = finish.expect("a finished request");
+
+    let mut seen = Vec::new();
+    let mut finishes = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..all.len() {
+        let (waits, finish, next) =
+            why_page(&mut engine, &id.to_string(), after.as_deref(), 1).expect("a page");
+        assert_eq!(waits.len(), 1);
+        seen.extend(waits);
+        finishes.push(finish);
+        after = next;
+    }
+    assert_eq!(after, None);
+    assert_eq!(seen, all);
+    let mut expected = vec![None; all.len()];
+    expected[0] = Some(finish.clone());
+    assert_eq!(finishes, expected);
+
+    let whole = why_page(&mut engine, &id.to_string(), None, 200).expect("a page");
+    assert_eq!(whole, (all.clone(), Some(finish), None));
+    let past = why_page(&mut engine, &id.to_string(), Some("999"), 1).expect("a page");
+    assert_eq!(past, (Vec::new(), None, None));
+    assert!(why_page(&mut engine, &id.to_string(), Some("x"), 1).is_none());
+    assert!(why_page(&mut engine, "r-unknown", None, 1).is_none());
 }

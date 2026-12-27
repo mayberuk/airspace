@@ -61,7 +61,7 @@ impl Sessions {
         });
     }
 
-    fn create(&self, backend: &dyn Backend, token: &str) -> Response<'static> {
+    fn create(&self, backend: &dyn Backend, token: &str, secure: &str) -> Response<'static> {
         let mut table = loop {
             let previous = Arc::clone(&self.lock().token);
             if !backend.dashboard_token_matches(token) {
@@ -90,7 +90,7 @@ impl Sessions {
         if table.sessions.len() == SESSION_LIMIT {
             table.sessions.pop_front();
         }
-        let cookie = format!("{COOKIE}={id}; Path=/; HttpOnly; SameSite=Strict");
+        let cookie = format!("{COOKIE}={id}; Path=/; HttpOnly; SameSite=Strict{secure}");
         table.sessions.push_back(Session {
             id,
             created: now,
@@ -158,8 +158,9 @@ impl Sessions {
                 table.sessions.remove(index);
             }
         }
+        let secure = secure_attribute(request);
         Response::redirect_with_cookie(format!(
-            "{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+            "{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}"
         ))
     }
 }
@@ -218,21 +219,41 @@ pub(crate) fn cookie(request: &Request) -> Option<&str> {
     })
 }
 
+/// `trusted_host` is the request's Host. `//host` stands for a listed one, behind a proxy that may
+/// end TLS, so only it accepts an `https://` Origin.
 pub(crate) fn same_origin(request: &Request, trusted_host: &str) -> bool {
-    request
+    let Some(origin) = request.header("origin") else {
+        return false;
+    };
+    let listed = trusted_host.strip_prefix("//");
+    let host = listed.unwrap_or(trusted_host);
+    if let Some(authority) = origin.strip_prefix("http://") {
+        return same_authority(authority, host);
+    }
+    listed.is_some()
+        && origin
+            .strip_prefix("https://")
+            .is_some_and(|authority| same_without_port(authority, host, ":443"))
+}
+
+fn secure_attribute(request: &Request) -> &'static str {
+    let https = request
         .header("origin")
-        .and_then(|origin| origin.strip_prefix("http://"))
-        .is_some_and(|authority| same_authority(authority, trusted_host))
+        .is_some_and(|origin| origin.starts_with("https://"));
+    if https { "; Secure" } else { "" }
 }
 
 pub(crate) fn same_authority(left: &str, right: &str) -> bool {
-    fn without_http_port(authority: &str) -> &str {
-        authority
-            .strip_suffix(":80")
+    same_without_port(left, right, ":80")
+}
+
+fn same_without_port(left: &str, right: &str, default_port: &str) -> bool {
+    let strip = |authority| {
+        str::strip_suffix(authority, default_port)
             .filter(|host| !host.contains(':') || (host.starts_with('[') && host.ends_with(']')))
             .unwrap_or(authority)
-    }
-    without_http_port(left).eq_ignore_ascii_case(without_http_port(right))
+    };
+    strip(left).eq_ignore_ascii_case(strip(right))
 }
 
 pub(crate) fn login(
@@ -259,7 +280,7 @@ pub(crate) fn login(
         });
     token.map_or_else(
         || Response::html(401, shell::login(true)),
-        |token| sessions.create(backend, token),
+        |token| sessions.create(backend, token, secure_attribute(request)),
     )
 }
 
@@ -296,6 +317,7 @@ mod tests {
             session_absolute_timeout: Duration::from_secs(7200),
             session_idle_timeout: Duration::from_secs(3600),
             config_path: "unused".into(),
+            hosts: Vec::new(),
             zone: jiff::tz::TimeZone::UTC,
         };
         let reach = Reach {
@@ -304,7 +326,7 @@ mod tests {
         };
         let backend: Arc<dyn Backend> = Arc::new(TokenReader);
         let sessions = Sessions::new(config.session_absolute_timeout, config.session_idle_timeout);
-        sessions.create(backend.as_ref(), "synthetic bearer");
+        sessions.create(backend.as_ref(), "synthetic bearer", "");
         let (cookie, idle_since) = {
             let mut table = sessions.table.lock().unwrap();
             let session = table.sessions.front_mut().unwrap();

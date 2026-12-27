@@ -309,7 +309,8 @@ impl Engine {
         log: PathBuf,
     ) -> Result<(JobStdio, Exports, Option<Arc<ProtectedFile>>), EngineError> {
         let HookAction::Setup { job, instance } = action else {
-            return Ok((JobStdio::Log(log), Exports::None, None));
+            let stdio = JobStdio::log(log, self.deps.config.logs.max_bytes);
+            return Ok((stdio, Exports::None, None));
         };
         let request = self.jobs[job].spec.request.clone();
         let (stdout, exports, file) =
@@ -455,15 +456,26 @@ impl Engine {
     }
 
     /// The rest of the setup environment is the gate's own, which a teardown does not get.
+    /// A passed variable keeps the value the setup saw, so both act on the same target.
     fn teardown_env(&self, instance: &str) -> BTreeMap<String, String> {
         let known = self.pools.gate_env(instance).filter(|env| !env.is_empty());
         let setup_env = known
             .cloned()
             .or_else(|| self.stored_setup_env(instance))
             .unwrap_or_default();
+        // The owner can be forgotten while its instance is live, and the machine's list can be
+        // older than the client's, so either one naming a variable is enough.
+        let listed = &self.deps.config.client.pass_env;
+        let owner = self
+            .setup_owner(instance)
+            .and_then(|request| self.requests.get(&request));
         setup_env
             .into_iter()
-            .filter(|(name, _)| matches!(name.as_str(), "HOME" | "PATH"))
+            .filter(|(name, _)| {
+                matches!(name.as_str(), "HOME" | "PATH")
+                    || listed.contains(name)
+                    || owner.is_some_and(|owner| owner.caller_env.contains_key(name))
+            })
             .collect()
     }
 
@@ -735,12 +747,13 @@ impl Engine {
 mod tests {
     use std::collections::BTreeMap;
     use std::io::Write as _;
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use airspace_host::fake::{FakeSpawn, FakeSpawner};
-    use airspace_host::{CgroupSupport, Controllers, ProtectedFile};
+    use airspace_host::{CgroupSupport, Channel, Controllers, ProtectedFile, Spawner as _};
     use airspace_model::{JobId, RequestId};
-    use airspace_proto::{Guard, Outcome};
+    use airspace_proto::{Guard, Outcome, RequestOptions};
     use airspace_store::ledger::RequestResult;
 
     use super::{Exports, SetupCapture};
@@ -863,6 +876,119 @@ mod tests {
         command.split(' ').next().unwrap()
     }
 
+    const LOG_CONFIG: &str = "[logs]\nmax_bytes = '4KiB'\n";
+
+    fn assert_capped_log(world: &World, spawn: &FakeSpawn, path: &Path) {
+        let spawner = &world.sim.spawner;
+        assert!(spawn.capture.is_none());
+        assert!(spawner.push_output(spawn.pid, Channel::Stdout, b"out\n"));
+        assert!(!spawner.push_output(spawn.pid, Channel::Stderr, &[b'x'; 8192]));
+        assert!(!spawner.push_output(spawn.pid, Channel::Stdout, b"later"));
+        world.sim.finish(spawn.pid, 3);
+        let exit = spawner.read_exit(&spawn.exit_file).unwrap().unwrap();
+        assert_eq!(exit.exit_code, Some(3));
+        assert!(exit.output_lost);
+        let notice =
+            "\nairspace: log cut at 4KiB; the job keeps running and later output is dropped\n";
+        let expected = format!("out\n{}{notice}", "x".repeat(4092));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_teardown_gets_the_passed_variables_of_its_setup_also_after_a_restart() {
+        let declaration = "version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n";
+        for (restart, forgotten) in [(false, false), (true, false), (false, true)] {
+            let mut machine = "[resources]\nidle_teardown = '1ms'\n".to_owned();
+            if forgotten {
+                machine.push_str("[client]\npass_env = ['DOCKER_HOST']\n");
+            }
+            let mut world = World::new(&machine, declaration);
+            let caller_env = BTreeMap::from([
+                ("HOME".into(), "/homes/caller".into()),
+                ("DOCKER_HOST".into(), "tcp://caller.test:2375".into()),
+            ]);
+            let options = RequestOptions {
+                caller_env: caller_env.clone(),
+                ..RequestOptions::default()
+            };
+            let request = world.sim.gate(Guard::Off);
+            let id = world.engine.submit_gate_with(request, &options).unwrap();
+            world.pass(1);
+            world.succeed("make");
+            if restart {
+                world = world.restart();
+            }
+            world.succeed("unit");
+            if forgotten {
+                world.engine.jobs.retain(|_, job| job.spec.request != id);
+                world.engine.requests.remove(&id);
+            }
+            world.pass(1_000);
+            let spawns = world.sim.spawner.spawns();
+            let teardown = spawns.iter().find(|spawn| kind(&spawn.command) == "drop");
+            assert_eq!(
+                teardown.unwrap().env,
+                caller_env,
+                "restart: {restart}, forgotten: {forgotten}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gate_folder_record_stays_until_its_folder_is_gone() {
+        let declaration = "version = 1\n[steps.unit]\nrun = 'unit'\n[gates]\ndefault = ['unit']\n";
+        let mut world = World::new("", declaration);
+        let id = world.submit();
+        world.pass(1);
+        world.succeed("unit");
+        // Not a job temp folder, so it is left where it is.
+        let kept = world.sim.dir.path().join("kept");
+        std::fs::create_dir(&kept).unwrap();
+        let record = world.engine.run_dir(&id).join("gatedir.json");
+        std::fs::write(&record, serde_json::to_vec(&kept).unwrap()).unwrap();
+
+        world.engine.remove_gate_folder(&id);
+        assert!(record.exists());
+
+        std::fs::remove_dir(kept).unwrap();
+        world.engine.remove_gate_folder(&id);
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn a_gate_shard_log_stops_at_the_cap() {
+        let declaration = "version = 1\n[steps.unit]\nrun = 'unit'\n[gates]\ndefault = ['unit']\n";
+        let mut world = World::new(LOG_CONFIG, declaration);
+        world.submit();
+        world.pass(1);
+        let spawn = world.sim.spawner.spawns().pop().unwrap();
+        let log = world
+            .engine
+            .log_path(&world.engine.jobs[&world.job("unit")]);
+        assert_capped_log(&world, &spawn, &log);
+    }
+
+    #[test]
+    fn a_teardown_hook_log_stops_at_the_cap() {
+        let declaration = "version = 1\n[resources.db]\nsetup = 'make {name}'\n\
+             teardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n\
+             [gates]\ndefault = ['unit']\n";
+        let config = format!("{LOG_CONFIG}[resources]\nidle_teardown = '1ms'\n");
+        let mut world = World::new(&config, declaration);
+        world.submit();
+        world.pass(1);
+        world.succeed("make");
+        world.succeed("unit");
+        world.pass(2);
+        assert_eq!(world.running(), ["drop"]);
+        let spawn = world.sim.spawner.spawns().pop().unwrap();
+        let log = spawn
+            .exit_file
+            .with_extension("")
+            .with_extension("teardown.log");
+        assert_capped_log(&world, &spawn, &log);
+    }
+
     const PAGE: usize = 4096;
 
     // Linux gives small pipes to a user who holds many, so these tests force the smallest.
@@ -967,7 +1093,8 @@ mod tests {
         let general = |text: &str| text.replace(slug, "slug").replace(repo, "/repo");
         unit.command = general(&unit.command);
         unit.cwd = general(unit.cwd.to_str().unwrap()).into();
-        unit.env.retain(|name, _| !name.ends_with("TMPDIR"));
+        unit.env
+            .retain(|name, _| !name.ends_with("TMPDIR") && name != "AIRSPACE_GATEDIR");
         for value in unit.env.values_mut() {
             *value = general(value);
         }

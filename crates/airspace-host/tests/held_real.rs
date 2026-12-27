@@ -96,6 +96,7 @@ impl Job {
             log: self.path("job.log"),
             index: self.path("job.idx"),
             input: self.input(),
+            max_bytes: None,
         }
     }
 
@@ -104,7 +105,21 @@ impl Job {
             spawn: SpawnRequest {
                 command: command.into(),
                 cwd: self.dir.path().to_path_buf(),
-                env: BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
+                env: BTreeMap::from([
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    (
+                        "AIRSPACE_STATE_DIR".into(),
+                        self.path("state").display().to_string(),
+                    ),
+                    (
+                        "AIRSPACE_SOCKET".into(),
+                        self.path("airspace.sock").display().to_string(),
+                    ),
+                    (
+                        "AIRSPACE_CONFIG".into(),
+                        self.path("machine.toml").display().to_string(),
+                    ),
+                ]),
                 stdio: JobStdio::Log(self.path("plain.log")),
                 exit_file: self.exit_file(),
                 affinity: None,
@@ -203,6 +218,113 @@ fn frame(bytes: &[u8]) -> Vec<u8> {
 }
 
 const END_OF_INPUT: [u8; 4] = [0; 4];
+
+#[test]
+fn a_held_run_executes_a_script_without_a_shebang() {
+    for grouped in [false, true] {
+        let (host, job) = (host(), Job::new());
+        let script = job.path("script");
+        fs::write(&script, "printf '%s' \"$1\"; exit 23\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut request = job.captured("exec ./script 'two words'");
+        if grouped {
+            let procs: OwnedFd = File::create(job.path("cgroup.procs")).unwrap().into();
+            request.spawn.cgroup_procs = Some(procs.into());
+        }
+        host.hold_run(request, &["./script".into(), "two words".into()])
+            .unwrap()
+            .release(None)
+            .unwrap();
+        let record = job.wait(&host);
+        assert_eq!(record.exit_code, Some(23), "grouped={grouped}: {record:?}");
+        assert_eq!(record.launch_error, None);
+        assert_eq!(job.channel(1), "two words");
+        if grouped {
+            assert_eq!(fs::read(job.path("cgroup.procs")).unwrap(), b"0");
+        }
+    }
+}
+
+#[test]
+fn a_term_matched_by_job_argv_leaves_the_shim_to_record_the_signal() {
+    let (host, job) = (host(), Job::new());
+    let marker = "airspace-held-run-term-test";
+    let command = "echo $$ > command.pid; sleep 10; exit 0";
+    let argv = ["/bin/sh", "-c", command, marker].map(str::to_owned);
+    let held = host
+        .hold_run(
+            job.captured(&format!("exec /bin/sh -c '{command}' {marker}")),
+            &argv,
+        )
+        .unwrap();
+    let shim = held.spawned.pid;
+    held.release(None).unwrap();
+
+    let mut child = None;
+    wait_until("the command PID", || {
+        child = fs::read_to_string(job.path("command.pid"))
+            .ok()
+            .and_then(|pid| pid.strip_suffix('\n')?.parse::<u32>().ok());
+        child.is_some()
+    });
+    let child = child.unwrap();
+    let signal_match = |pid| {
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        let matched = cmdline
+            .split(|byte| *byte == 0)
+            .any(|arg| arg == marker.as_bytes());
+        if matched {
+            let pid = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+            rustix::process::kill_process(pid, Signal::TERM).unwrap();
+        }
+        matched
+    };
+    let shim_matched = signal_match(shim);
+    assert!(signal_match(child));
+    wait_until("the shim to exit", || {
+        host.read_exit(&job.exit_file()).unwrap();
+        host.start_token(shim).unwrap().is_none()
+    });
+    let status = host
+        .read_exit(&job.exit_file())
+        .unwrap()
+        .and_then(|record| {
+            record
+                .exit_code
+                .or(record.signal.map(|signal| 128 + signal))
+        });
+    assert_eq!((shim_matched, status), (false, Some(143)));
+}
+
+#[test]
+fn a_held_run_keeps_launch_errors_distinct_from_exit_codes_with_stderr_closed() {
+    for (argv, code, launch_failed) in [
+        (&["./loop"][..], 125, true),
+        (&["./blocked"][..], 126, true),
+        (&["./missing"][..], 127, true),
+        (&["/bin/sh", "-c", "exec 2>&-; exit 125"][..], 125, false),
+    ] {
+        let (host, job) = (host(), Job::new());
+        std::os::unix::fs::symlink("loop", job.path("loop")).unwrap();
+        fs::write(job.path("blocked"), "exit 0\n").unwrap();
+        let argv: Vec<_> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        let mut request = job.plain("");
+        let (reader, stderr) = rustix::pipe::pipe().unwrap();
+        drop(reader);
+        request.spawn.stdio = JobStdio::Handed {
+            stdin: File::open("/dev/null").unwrap().into(),
+            stdout: File::create(job.path("out")).unwrap().into(),
+            stderr,
+        };
+        host.hold_run(request, &argv)
+            .unwrap()
+            .release(None)
+            .unwrap();
+        let record = job.wait(&host);
+        assert_eq!(record.exit_code, Some(code), "{argv:?}: {record:?}");
+        assert_eq!(record.launch_error.is_some(), launch_failed, "{record:?}");
+    }
+}
 
 #[test]
 fn a_shim_released_in_time_runs_the_command_once_and_records_its_exit_code() {
@@ -490,6 +612,66 @@ fn a_log_that_cannot_be_written_loses_the_output_and_not_the_job() {
         let index = fs::metadata(job.path("job.idx")).map_or(0, |index| index.len());
         assert_eq!(index, 0, "{case}");
     }
+}
+
+#[test]
+fn a_command_past_its_log_cap_runs_to_its_own_end() {
+    let (host, job) = (host(), Job::new());
+    let mut request =
+        job.captured("timeout 10s head -c 300000 /dev/zero && echo x > ran && exit 4; exit 91");
+    request.capture.as_mut().unwrap().max_bytes = Some(10);
+    job.start(&host, request);
+    let record = job.wait(&host);
+    assert_eq!(
+        (record.exit_code, record.output_lost, record.not_launched),
+        (Some(4), true, false)
+    );
+    assert!(job.path("ran").exists());
+    let notice = "\nairspace: log cut at 10; the job keeps running and later output is dropped\n";
+    assert_eq!(job.log(), [&[0; 10][..], notice.as_bytes()].concat());
+}
+
+#[test]
+fn a_held_merged_log_is_capped_and_keeps_draining_both_outputs() {
+    let (host, job) = (host(), Job::new());
+    let log = job.path("plain.log");
+    let mut request = job.plain(
+        "printf 'out:' && printf 'err:' >&2 && \
+         timeout 10s head -c 300000 /dev/zero >&2 && exit 3; exit 91",
+    );
+    request.spawn.stdio = JobStdio::CappedLog {
+        path: log.clone(),
+        max_bytes: 10,
+    };
+    job.start(&host, request);
+    let record = job.wait(&host);
+    assert_eq!(
+        (record.exit_code, record.output_lost, record.not_launched),
+        (Some(3), true, false)
+    );
+    let notice = b"\nairspace: log cut at 10; the job keeps running and later output is dropped\n";
+    assert_eq!(
+        fs::read(log).unwrap(),
+        [&b"out:err:\0\0"[..], notice].concat()
+    );
+    assert!(!job.input().exists());
+    assert!(!job.path("job.idx").exists());
+}
+
+#[test]
+fn a_capture_without_a_cap_is_written_as_the_previous_version_wrote_it() {
+    let job = Job::new();
+    let mut capture = job.capture();
+    let previous = format!(
+        r#"{{"log":{},"index":{},"input":{}}}"#,
+        json!(capture.log),
+        json!(capture.index),
+        json!(capture.input)
+    );
+    assert_eq!(serde_json::to_string(&capture).unwrap(), previous);
+    assert_eq!(serde_json::from_str::<Capture>(&previous).unwrap(), capture);
+    capture.max_bytes = Some(4096);
+    assert_eq!(serde_json::to_value(&capture).unwrap()["max_bytes"], 4096);
 }
 
 #[test]
@@ -822,6 +1004,7 @@ fn a_fake_held_command_fills_its_slot_only_when_it_ends_well() {
             signal: None,
             ended_at: "2026-12-11T00:00:00Z".parse().unwrap(),
             max_rss_kib: 1,
+            launch_error: None,
             not_launched: false,
             output_lost: false,
         };
@@ -919,6 +1102,7 @@ fn a_fake_held_job_runs_only_once_released() {
         signal: None,
         ended_at: "2026-01-02T03:04:05Z".parse().unwrap(),
         max_rss_kib: 1,
+        launch_error: None,
         not_launched: false,
         output_lost: false,
     };

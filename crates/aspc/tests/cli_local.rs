@@ -324,26 +324,43 @@ run = \"sh check.sh {units}\"\n\
 units = [\"units/*.t\"]\nshards = 1\n\
 [gates]\ndefault = [\"unit\"]\n";
 
-fn parallel_only_repo(env: &Env) {
+/// The two units clash once, beside each other, and pass after that. The pipe holds each until the
+/// other has started, so they overlap on any machine.
+const CLASH: &str = "[ \"$#\" -eq 1 ] || exit 1\n[ ! -e \"$1.ran\" ] || exit 0\n: > \"$1.ran\"\n\
+     case $1 in *a.t) : > meet ;; *) : < meet ;; esac\necho clash\nexit 1\n";
+
+fn parallel_only_repo(env: &Env, script: &str) {
     env.declare(PARALLEL_ONLY);
     fs::create_dir(env.repo.join("units")).unwrap();
     fs::write(env.repo.join("units/a.t"), "").unwrap();
     fs::write(env.repo.join("units/b.t"), "").unwrap();
-    fs::write(
-        env.repo.join("check.sh"),
-        "if [ \"$#\" -gt 1 ]; then echo 'clash' ; exit 1; fi\n",
-    )
-    .unwrap();
+    fs::write(env.repo.join("check.sh"), script).unwrap();
+    let pipe = Command::new("mkfifo").arg(env.repo.join("meet")).status();
+    assert!(pipe.unwrap().success());
+}
+
+fn proposed_units(report: &Value) -> Vec<&str> {
+    let proposals = report["serial_proposals"].as_array().unwrap().iter();
+    proposals
+        .map(|item| item["unit"].as_str().unwrap())
+        .collect()
 }
 
 #[test]
 fn guard_write_appends_parallel_only_failures_keeping_comments() {
     let env = Env::new("");
-    parallel_only_repo(&env);
+    parallel_only_repo(&env, CLASH);
     let original = "# lane kept by hand\nversion = 1 # schema\n";
     fs::write(env.repo.join("airspace.serial.toml"), original).unwrap();
-    let output = env.aspc(&["gate", "--report", env.path("r.json").to_str().unwrap()]);
+    let output = env.aspc(&[
+        "gate",
+        "--guard",
+        "write",
+        "--report",
+        env.path("r.json").to_str().unwrap(),
+    ]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("aspc serial add"));
     let text = fs::read_to_string(env.repo.join("airspace.serial.toml")).unwrap();
     assert!(text.starts_with(original), "{text}");
     let lane: toml_like::Lane = toml_like::parse(&text);
@@ -356,31 +373,159 @@ fn guard_write_appends_parallel_only_failures_keeping_comments() {
     );
     let report = env.report("r.json");
     assert_eq!(report["serial_written"], true);
-    let proposed: Vec<_> = report["serial_proposals"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|item| item["unit"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(proposed, ["units/a.t", "units/b.t"]);
+    assert_eq!(proposed_units(&report), ["units/a.t", "units/b.t"]);
+}
+
+/// With no mode set anywhere the guard only reports, so the shard that failed stays failed.
+#[test]
+fn guard_report_is_the_default_and_lists_proposals_without_writing() {
+    let kept = "# lane kept by hand\nversion = 1 # schema\n";
+    for (mode, existing) in [
+        (&["--guard", "report"][..], None),
+        (&[], None),
+        (&["--guard", "report"], Some(kept)),
+        (&[], Some(kept)),
+    ] {
+        let env = Env::new("");
+        parallel_only_repo(&env, CLASH);
+        let lane = env.repo.join("airspace.serial.toml");
+        if let Some(text) = existing {
+            fs::write(&lane, text).unwrap();
+        }
+        let report = env.path("r.json");
+        let gate = ["gate", "--report", report.to_str().unwrap()];
+        let output = env.aspc(&[&gate[..], mode].concat());
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert_eq!(error_codes(&output), ["gate_failed"]);
+        assert_eq!(fs::read_to_string(&lane).ok().as_deref(), existing);
+        let report = env.report("r.json");
+        assert_eq!(report["outcome"], "failed");
+        assert_eq!(report["serial_written"], false);
+        assert_eq!(proposed_units(&report), ["units/a.t", "units/b.t"]);
+    }
 }
 
 #[test]
-fn guard_report_lists_proposals_without_writing() {
+fn the_printed_command_accepts_the_proposal() {
     let env = Env::new("");
-    parallel_only_repo(&env);
-    let output = env.aspc(&[
-        "gate",
-        "--guard",
-        "report",
-        "--report",
-        env.path("r.json").to_str().unwrap(),
-    ]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(!env.repo.join("airspace.serial.toml").exists());
-    let report = env.report("r.json");
-    assert_eq!(report["serial_written"], false);
-    assert_eq!(report["serial_proposals"].as_array().unwrap().len(), 2);
+    parallel_only_repo(&env, CLASH);
+    let output = env.aspc(&["gate"]);
+    let text = stderr(&output);
+    let lines: Vec<_> = text.lines().collect();
+    let heads: Vec<_> = lines
+        .iter()
+        .filter(|line| line.ends_with("To accept it:"))
+        .map(|line| line.split_once(" proposes ").unwrap().1)
+        .collect();
+    assert_eq!(
+        heads,
+        [
+            "unit units/a.t for the serial lane. To accept it:",
+            "unit units/b.t for the serial lane. To accept it:"
+        ]
+    );
+    let command = lines
+        .iter()
+        .find(|line| line.starts_with("  aspc serial add") && line.contains("units/b.t"))
+        .unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_aspc")).parent().unwrap();
+    let mut paths = vec![bin.to_path_buf()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let mut shell = Command::new("sh");
+    let accepted = shell
+        .args(["-c", command])
+        .current_dir(env.dir.path())
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("AIRSPACE_SOCKET", env.path("missing.sock"))
+        .env("AIRSPACE_STATE_DIR", env.path("state"))
+        .env("AIRSPACE_CONFIG", env.path("machine.toml"))
+        .output()
+        .unwrap();
+    assert_eq!(accepted.status.code(), Some(0), "{}", stderr(&accepted));
+    let lane = fs::read_to_string(env.repo.join("airspace.serial.toml")).unwrap();
+    assert_eq!(
+        toml_like::parse(&lane).entries,
+        [("unit".to_owned(), "units/b.t".to_owned())]
+    );
+    assert!(lane.contains("failed in parallel, passed alone"), "{lane}");
+}
+
+#[test]
+fn what_the_guard_left_unchecked_is_printed_and_in_the_gate_json() {
+    for (script, units, reason) in [
+        (
+            "[ \"$#\" -eq 1 ] || exit 1\n",
+            2,
+            "not reproduced: every part passed on the second run",
+        ),
+        (
+            "exit 127\n",
+            2,
+            "not re-run: the shard was stopped by signal or could not start (exit 127)",
+        ),
+    ] {
+        let env = Env::new("");
+        parallel_only_repo(&env, script);
+        let output = env.aspc(&["--json", "gate", "--guard", "write"]);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        let line = format!("guard: unit shard 1: {reason}");
+        let printed = stderr(&output);
+        assert_eq!(
+            printed.lines().filter(|text| *text == line).count(),
+            1,
+            "{printed}"
+        );
+        let json = stdout(&output);
+        let result: Value = serde_json::from_str(json.lines().last().unwrap()).unwrap();
+        assert_eq!(result["type"], "gate_result");
+        assert_eq!(
+            result["steps"][0]["guard_skips"],
+            serde_json::json!([{"shard": 1, "units": units, "reason": reason}])
+        );
+        assert_eq!(result["serial_proposals"], serde_json::json!([]));
+        assert!(!env.repo.join("airspace.serial.toml").exists());
+    }
+}
+
+#[test]
+fn every_skip_of_a_step_is_printed_with_or_without_json() {
+    const SIGNAL: &str = "not re-run: the shard was stopped by signal or could not start";
+    let skips = [
+        (1, format!("{SIGNAL} (exit 126)")),
+        (2, format!("{SIGNAL} (exit 127)")),
+    ];
+    for flags in [&["--json"][..], &[]] {
+        let env = Env::new("");
+        parallel_only_repo(&env, "case $1 in *a.t) exit 126 ;; *) exit 127 ;; esac\n");
+        env.declare(&PARALLEL_ONLY.replace("shards = 1", "shards = 2"));
+        let output = env.aspc(&[flags, &["gate"]].concat());
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+
+        let printed = stderr(&output);
+        let mut lines: Vec<_> = printed
+            .lines()
+            .filter(|line| line.starts_with("guard: "))
+            .collect();
+        lines.sort_unstable();
+        let expected = skips
+            .clone()
+            .map(|(shard, reason)| format!("guard: unit shard {shard}: {reason}"));
+        assert_eq!(lines, expected, "{flags:?}: {printed}");
+
+        if !flags.is_empty() {
+            let json = stdout(&output);
+            let result: Value = serde_json::from_str(json.lines().last().unwrap()).unwrap();
+            let mut listed = result["steps"][0]["guard_skips"]
+                .as_array()
+                .unwrap()
+                .clone();
+            listed.sort_by_key(|skip| skip["shard"].as_u64());
+            let expected = skips.clone().map(
+                |(shard, reason)| serde_json::json!({"shard": shard, "units": 1, "reason": reason}),
+            );
+            assert_eq!(listed, expected);
+        }
+    }
 }
 
 /// Reads `[[serial]]` step and unit pairs without a TOML dependency in this test crate.
@@ -582,8 +727,22 @@ fn repro_of_a_shard_the_gate_never_had_exits_64() {
 #[test]
 fn run_without_a_daemon_executes_directly_with_the_commands_status() {
     let env = Env::new("");
-    let output = env.aspc(&["run", "--", "sh", "-c", "printf direct; exit 7"]);
+    let report = env.path("direct.json");
+    let output = env.aspc(&[
+        "run",
+        "--report",
+        report.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        "printf direct; exit 7",
+    ]);
     assert_eq!(output.status.code(), Some(7));
+    let id = env.report("direct.json")["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        stderr(&output).lines().last(),
+        Some(format!("aspc: {id} exited 7").as_str())
+    );
     assert_eq!(stdout(&output), "direct");
     assert_eq!(
         error_codes(&output),
@@ -600,6 +759,26 @@ fn run_without_a_daemon_executes_directly_with_the_commands_status() {
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+fn an_unmanaged_run_refuses_an_impossible_thread_count() {
+    let env = Env::new("[cpu]\nheadroom_threads = 0\n[profiles.desk]\nmax_threads = 1\n");
+    let output = env.aspc(&["run", "--threads", "2", "--", "printf", "ran"]);
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(64), "{err}");
+    assert_eq!(error_codes(&output), ["usage"], "{err}");
+    assert!(
+        err.lines().any(|line| {
+            line == "aspc: 2 threads can never be free here: this machine gives a job at most 1"
+        }),
+        "{err}"
+    );
+    assert_eq!(stdout(&output), "");
+
+    let output = env.aspc(&["run", "--threads", "1", "--", "printf", "ran"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "ran");
 }
 
 #[test]
@@ -675,7 +854,11 @@ fn run_no_fallback_exits_69() {
 #[test]
 fn run_of_a_missing_program_exits_127() {
     let env = Env::new("");
-    let output = env.aspc(&["run", "--", "airspace-no-such-program"]);
+    let output = env
+        .command(&["run", "--", "airspace-no-such-program"])
+        .env("PATH", &env.repo)
+        .output()
+        .unwrap();
     assert_eq!(output.status.code(), Some(127));
     assert_eq!(error_codes(&output), ["not_found"]);
 }
@@ -1116,6 +1299,9 @@ fn a_folder_a_daemon_owns_is_refused_instead_of_opened() {
             "versions",
             "state-dir",
             "systemd-oomd",
+            "systemd",
+            "lingering",
+            "stored environments",
             "repo-declaration"
         ]
     );
@@ -1127,4 +1313,90 @@ fn a_folder_a_daemon_owns_is_refused_instead_of_opened() {
     assert_eq!(failed, ["socket", "state-dir"]);
     assert_eq!(checks[2]["detail"], message.as_str());
     assert_eq!(files(&state), before);
+}
+
+#[test]
+fn a_fallback_gate_gives_its_jobs_the_callers_variables_and_stores_none_of_them() {
+    let env = Env::new("[client]\npass_env = ['CALLER_MARK', 'CALLER_UNSET']\n");
+    env.declare(
+        r#"version = 1
+[steps.unit]
+run = 'printf "%s|%s|%s|%s" "$HOME" "$PATH" "$CALLER_MARK" "${{CALLER_UNSET-unset}}" > ../seen'
+[gates]
+default = ['unit']
+"#,
+    );
+    let home = "/nonexistent/fallback-home-417";
+    let path = "/usr/bin:/bin:/nonexistent/fallback-path-417";
+    let mark = "fallback-mark-417";
+    let output = env
+        .command(&["gate"])
+        .env("HOME", home)
+        .env("PATH", path)
+        .env("CALLER_MARK", mark)
+        .env_remove("CALLER_UNSET")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(env.path("seen")).unwrap(),
+        format!("{home}|{path}|{mark}|unset")
+    );
+    let stored = every_file(&env.path("state"));
+    assert!(!stored.is_empty(), "nothing was stored");
+    for (file, bytes) in stored {
+        for value in [mark, "fallback-home-417", "fallback-path-417"] {
+            assert!(
+                !bytes
+                    .windows(value.len())
+                    .any(|window| window == value.as_bytes()),
+                "{value} in {}",
+                file.display()
+            );
+        }
+    }
+}
+
+fn every_file(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            found.extend(every_file(&entry.path()));
+        } else if kind.is_file() {
+            found.push((entry.path(), fs::read(entry.path()).unwrap()));
+        }
+    }
+    found
+}
+
+#[test]
+fn go_units_are_refused_when_go_is_not_in_the_callers_path() {
+    let env = Env::new("");
+    env.declare(
+        "version = 1\n[steps.unit]\nrun = 't {units}'\nunits = ['go:./...']\n[gates]\ndefault = ['unit']\n",
+    );
+    let bare = env.path("bare");
+    fs::create_dir(&bare).unwrap();
+    let output = env.command(&["gate"]).env("PATH", &bare).output().unwrap();
+    assert_eq!(output.status.code(), Some(65), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("go was not found in your PATH"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn run_refuses_the_gate_folder_placeholder_and_starts_nothing() {
+    let env = Env::new("");
+    let output = env.aspc(&["run", "--", "touch", "../ran", "{gatedir}"]);
+    assert_eq!(output.status.code(), Some(64), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("{gatedir} is only available to gate steps"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!env.path("ran").exists());
 }

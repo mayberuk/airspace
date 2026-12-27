@@ -1,6 +1,4 @@
-use airspace_model::{
-    HostSnapshot, JobId, MemoryConfig, MemoryMode, PressureConfig, PressureLine, format_size,
-};
+use airspace_model::{HostSnapshot, JobId, MemoryConfig, MemoryMode, PressureConfig, format_size};
 
 use crate::{Decision, DecisionKind, Would, ratio};
 
@@ -44,13 +42,12 @@ struct Reading {
 }
 
 impl Reading {
-    fn of(host: &HostSnapshot, now_ms: u64) -> Self {
-        let total = |line: Option<PressureLine>| line.map_or(0, |line| line.total_us);
-        Self {
+    fn of(host: &HostSnapshot, now_ms: u64) -> Option<Self> {
+        Some(Self {
             at_ms: now_ms,
-            some_us: total(host.psi_memory.some),
-            full_us: total(host.psi_memory.full),
-        }
+            some_us: host.psi_memory.some?.total_us,
+            full_us: host.psi_memory.full?.total_us,
+        })
     }
 }
 
@@ -113,10 +110,16 @@ impl PressureGate {
     /// Stall fractions come from the PSI totals across each `pressure.window`, not the kernel's
     /// ten-second average, which lags the two-second windows the thresholds are tuned for.
     pub fn update(&mut self, host: &HostSnapshot, now_ms: u64) -> PressureUpdate {
-        let reading = Reading::of(host, now_ms);
         let unchanged = PressureUpdate {
             state: self.state,
             decision: None,
+        };
+        // A gap in the readings is not calm, and no run of windows continues across it.
+        let Some(reading) = Reading::of(host, now_ms) else {
+            self.baseline = None;
+            self.calm_windows = 0;
+            self.high_some_windows = 0;
+            return unchanged;
         };
         let Some(base) = self.baseline else {
             self.baseline = Some(reading);
@@ -130,9 +133,8 @@ impl PressureGate {
         self.baseline = Some(reading);
 
         let wall_us = elapsed_ms.saturating_mul(1000);
-        let full_us = reading.full_us.saturating_sub(base.full_us);
         let some = ratio(reading.some_us.saturating_sub(base.some_us), wall_us);
-        let full = ratio(full_us, wall_us);
+        let full = ratio(reading.full_us.saturating_sub(base.full_us), wall_us);
         self.some_pct = some * 100.0;
         self.full_pct = full * 100.0;
         self.mem_available = host.mem_available;
@@ -141,7 +143,7 @@ impl PressureGate {
         } else {
             0
         };
-        self.calm_windows = if some < self.config.resume_some && full_us == 0 {
+        self.calm_windows = if some < self.config.resume_some && full < self.config.resume_full {
             self.calm_windows.saturating_add(1)
         } else {
             0

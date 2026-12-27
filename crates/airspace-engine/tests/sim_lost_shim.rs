@@ -497,7 +497,16 @@ fn a_shard_lost_between_term_and_kill_is_not_started_again() {
             sim.tick(&mut engine, 100);
         }
         assert_eq!(sim.spawner.signals(), [(1000, Signal::TERM)]);
-        sim.host.set_snapshot(Sim::snapshot(0, 16 * GIB));
+        let mut calm = Sim::snapshot(0, 16 * GIB);
+        let line = |total_us| {
+            Some(PressureLine {
+                avg10: 0.0,
+                total_us,
+            })
+        };
+        calm.psi_memory.some = line(100_000);
+        calm.psi_memory.full = line(0);
+        sim.host.set_snapshot(calm);
         if killed {
             sim.tick(&mut engine, 100);
             assert_eq!(sim.spawner.signals()[1], (1000, Signal::KILL));

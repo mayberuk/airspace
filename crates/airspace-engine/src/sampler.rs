@@ -33,7 +33,8 @@ impl Sampler {
     ) -> Result<(HostSnapshot, Pressure), EngineError> {
         let counters = deps.host.cpu_times()?;
         let mem = deps.host.meminfo()?;
-        let pressure = deps.host.pressure()?;
+        // Unreadable pressure counts as missing, so the gate restarts its calm count.
+        let pressure = deps.host.pressure().unwrap_or_default();
         let cutoff = time.ms.saturating_sub(millis(deps.config.cpu.window));
         while self.cpu.get(1).is_some_and(|(at, _)| *at <= cutoff) {
             self.cpu.pop_front();

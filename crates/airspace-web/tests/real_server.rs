@@ -37,7 +37,12 @@ max_threads = 4
 struct NoGo;
 
 impl GoLister for NoGo {
-    fn list(&self, _dir: &Path, pattern: &str) -> io::Result<Vec<PathBuf>> {
+    fn list(
+        &self,
+        _dir: &Path,
+        pattern: &str,
+        _env: &std::collections::BTreeMap<String, String>,
+    ) -> io::Result<Vec<PathBuf>> {
         Err(io::Error::other(format!(
             "unexpected go list for {pattern}"
         )))
@@ -109,6 +114,7 @@ impl Daemon {
                 session_absolute_timeout: dashboard.session_absolute_timeout,
                 session_idle_timeout: dashboard.session_idle_timeout,
                 config_path: config.clone(),
+                hosts: dashboard.hosts.clone(),
                 zone: TimeZone::UTC,
             },
             running.handle.clone(),

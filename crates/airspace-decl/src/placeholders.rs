@@ -17,6 +17,8 @@ pub struct Substitution {
     pub port_bases: BTreeMap<String, u16>,
     pub name: Option<String>,
     pub tmpdir: Option<PathBuf>,
+    /// One folder for all the shards of a gate. `None` wherever no gate step is being rendered.
+    pub gatedir: Option<String>,
     pub repo: Option<PathBuf>,
     pub seed: Option<u64>,
 }
@@ -30,6 +32,7 @@ pub(crate) enum Placeholder<'a> {
     PortBase(Option<&'a str>),
     Name,
     Tmpdir,
+    Gatedir,
     Repo,
     Seed,
 }
@@ -109,9 +112,33 @@ pub fn render(template: &str, substitution: &Substitution) -> Result<String, Dec
             Placeholder::Tmpdir => out.push_str(utf8(substitution.tmpdir.as_deref(), text)?),
             Placeholder::Repo => out.push_str(utf8(substitution.repo.as_deref(), text)?),
             Placeholder::Seed => push_number(&mut out, substitution.seed.ok_or_else(missing)?),
+            Placeholder::Gatedir => {
+                out.push_str(substitution.gatedir.as_deref().ok_or_else(|| {
+                    error(text, "{gatedir} is only available to gate steps".into())
+                })?);
+            }
         }
     }
     Ok(out)
+}
+
+/// Whether `text`, which need not be a valid template, has the `{gatedir}` placeholder. An
+/// escaped `{{gatedir}}` and the shell's `${gatedir}` are not it.
+pub fn names_gatedir(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find('{') {
+        let shell = rest[..at].ends_with('$');
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("{{") {
+            rest = after;
+            continue;
+        }
+        if !shell && rest.starts_with("{gatedir}") {
+            return true;
+        }
+        rest = &rest[1..];
+    }
+    false
 }
 
 /// One POSIX shell word for `text`: single-quoted, each embedded `'` written as `'\''`.
@@ -167,7 +194,7 @@ fn parse(template: &str) -> Result<Vec<Piece<'_>>, String> {
                 let field = placeholder(text).ok_or_else(|| {
                     format!(
                         "unknown placeholder {{{text}}} (known: units, shard, shards, threads, \
-                         port_base, port_base:<resource>, name, tmpdir, repo, seed)"
+                         port_base, port_base:<resource>, name, tmpdir, gatedir, repo, seed)"
                     )
                 })?;
                 pieces.push(Piece::Field(text, field));
@@ -191,6 +218,7 @@ fn placeholder(text: &str) -> Option<Placeholder<'_>> {
         "port_base" => Placeholder::PortBase(None),
         "name" => Placeholder::Name,
         "tmpdir" => Placeholder::Tmpdir,
+        "gatedir" => Placeholder::Gatedir,
         "repo" => Placeholder::Repo,
         "seed" => Placeholder::Seed,
         _ => {
@@ -198,4 +226,30 @@ fn placeholder(text: &str) -> Option<Placeholder<'_>> {
             (!resource.is_empty()).then_some(Placeholder::PortBase(Some(resource)))?
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_gatedir;
+
+    #[test]
+    fn only_the_placeholder_names_the_gate_folder() {
+        for text in [
+            "{gatedir}",
+            "--out={gatedir}/x",
+            "{{{gatedir}}}",
+            "{ {gatedir}",
+        ] {
+            assert!(names_gatedir(text), "{text}");
+        }
+        for text in [
+            "${gatedir}",
+            "{{gatedir}}",
+            "${{gatedir}}",
+            "gatedir",
+            "{gatedirs}",
+        ] {
+            assert!(!names_gatedir(text), "{text}");
+        }
+    }
 }

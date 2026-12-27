@@ -4,6 +4,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
+use airspace_model::format_size;
 use rustix::io::Errno;
 
 use crate::traits::HostError;
@@ -53,22 +54,33 @@ impl IndexRecord {
     }
 }
 
-/// Appends output to a log and its index, until the first failure. Everything after that is
-/// dropped, because a gap in the middle could not be told from output the command never wrote.
+/// Appends output to a log and its optional index. It stops at the cap or first failure, because a
+/// gap in the middle could not be told from output the command never wrote.
 #[derive(Debug)]
 pub(crate) struct LogWriter {
     files: Option<Files>,
+    /// Bytes of output the log may hold; the line that says it was cut comes on top.
+    max_bytes: Option<u64>,
+    cut: bool,
 }
 
 #[derive(Debug)]
 struct Files {
     log: File,
-    index: File,
+    index: Option<File>,
     end: u64,
 }
 
 impl LogWriter {
-    pub(crate) fn open(log: &Path, index: &Path) -> Self {
+    pub(crate) fn open(log: &Path, index: &Path, max_bytes: Option<u64>) -> Self {
+        Self::open_files(log, Some(index), max_bytes)
+    }
+
+    pub(crate) fn open_merged(log: &Path, max_bytes: u64) -> Self {
+        Self::open_files(log, None, Some(max_bytes))
+    }
+
+    fn open_files(log: &Path, index: Option<&Path>, max_bytes: Option<u64>) -> Self {
         let append = |path: &Path| {
             OpenOptions::new()
                 .read(true)
@@ -78,23 +90,48 @@ impl LogWriter {
                 .open(path)
         };
         let open = || -> io::Result<Files> {
-            let (log, index) = (append(log)?, append(index)?);
-            let end = cut_to_last_record(&log, &index)?;
+            let log = append(log)?;
+            let index = index.map(append).transpose()?;
+            let end = match &index {
+                Some(index) => cut_to_last_record(&log, index)?,
+                None => log.metadata()?.len(),
+            };
             Ok(Files { log, index, end })
         };
-        Self { files: open().ok() }
+        let files = open().ok();
+        // A log already past the cap includes the notice from an earlier writer.
+        let cut = max_bytes.is_some_and(|max| files.as_ref().is_some_and(|files| files.end > max));
+        Self {
+            files,
+            max_bytes,
+            cut,
+        }
     }
 
     pub(crate) fn append(&mut self, channel: Channel, bytes: &[u8]) {
-        if let Some(files) = &mut self.files
-            && files.append(channel, bytes).is_err()
-        {
+        let Some(files) = self.files.as_mut().filter(|_| !self.cut) else {
+            return;
+        };
+        let stored = match self.max_bytes {
+            None => files.append(channel, bytes),
+            Some(max) => {
+                let room = max - files.end;
+                if bytes.len() as u64 <= room {
+                    files.append(channel, bytes)
+                } else {
+                    self.cut = true;
+                    let fits = usize::try_from(room).unwrap_or(bytes.len());
+                    files.cut(channel, &bytes[..fits], max)
+                }
+            }
+        };
+        if stored.is_err() {
             self.files = None;
         }
     }
 
     pub(crate) fn lost(&self) -> bool {
-        self.files.is_none()
+        self.cut || self.files.is_none()
     }
 }
 
@@ -128,6 +165,21 @@ fn cut_to_last_record(log: &File, index: &File) -> io::Result<u64> {
 }
 
 impl Files {
+    /// Stores the part that still fits, then says on a line of its own that the log ends here.
+    fn cut(&mut self, channel: Channel, head: &[u8], max: u64) -> io::Result<()> {
+        self.append(channel, head)?;
+        let mut last = *b"\n";
+        if let Some(before) = self.end.checked_sub(1) {
+            self.log.read_exact_at(&mut last, before)?;
+        }
+        let newline = if last == *b"\n" { "" } else { "\n" };
+        let notice = format!(
+            "{newline}airspace: log cut at {}; the job keeps running and later output is dropped\n",
+            format_size(max)
+        );
+        self.append(Channel::Stderr, notice.as_bytes())
+    }
+
     /// The data goes first, so that no index record ever points past it.
     fn append(&mut self, channel: Channel, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
@@ -138,11 +190,13 @@ impl Files {
                 Err(err) => return Err(err),
             };
             self.end += written as u64;
-            let record = IndexRecord {
-                channel,
-                end: self.end,
-            };
-            self.index.write_all(&record.encode())?;
+            if let Some(index) = &mut self.index {
+                let record = IndexRecord {
+                    channel,
+                    end: self.end,
+                };
+                index.write_all(&record.encode())?;
+            }
             bytes = &bytes[written..];
         }
         Ok(())

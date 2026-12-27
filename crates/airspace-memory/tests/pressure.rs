@@ -81,6 +81,27 @@ impl Feed {
         self.window(some_bp, full_bp, mem_available).state
     }
 
+    fn missing(&mut self, absent: (bool, bool), mem_available: u64) -> PressureState {
+        self.at_ms += WINDOW_MS;
+        self.missing_at(self.at_ms, absent, mem_available)
+    }
+
+    fn missing_at(
+        &mut self,
+        at_ms: u64,
+        (some, full): (bool, bool),
+        mem_available: u64,
+    ) -> PressureState {
+        let mut host = snapshot(mem_available, self.some_us, self.full_us);
+        if some {
+            host.psi_memory.some = None;
+        }
+        if full {
+            host.psi_memory.full = None;
+        }
+        self.gate.update(&host, at_ms).state
+    }
+
     fn paused() -> Self {
         let mut feed = Self::new();
         assert_eq!(feed.state(600, 0, PLENTY), PressureState::Paused);
@@ -194,12 +215,73 @@ fn resumes_after_resume_windows_calm_windows() {
 }
 
 #[test]
-fn any_full_stall_resets_the_calm_count() {
+fn full_stall_at_resume_full_resets_the_calm_count() {
     let mut feed = Feed::paused();
-    assert_eq!(feed.state(100, 0, PLENTY), PressureState::Paused);
-    assert_eq!(feed.state(100, 1, PLENTY), PressureState::Paused);
-    assert_eq!(feed.state(100, 0, PLENTY), PressureState::Paused);
-    assert_eq!(feed.state(100, 0, PLENTY), PressureState::Open);
+    assert_eq!(feed.state(100, 99, PLENTY), PressureState::Paused);
+    assert_eq!(feed.state(100, 100, PLENTY), PressureState::Paused);
+    assert_eq!(feed.state(100, 99, PLENTY), PressureState::Paused);
+    assert_eq!(feed.state(100, 99, PLENTY), PressureState::Open);
+}
+
+/// Which lines of a memory pressure reading are absent.
+const ABSENT: [(bool, bool); 3] = [(true, false), (false, true), (true, true)];
+
+#[test]
+fn a_missing_reading_restarts_the_calm_count_from_a_fresh_baseline() {
+    for absent in ABSENT {
+        let mut feed = Feed::paused();
+        assert_eq!(feed.state(100, 0, PLENTY), PressureState::Paused);
+        assert_eq!(feed.missing(absent, PLENTY), PressureState::Paused);
+        assert_eq!(
+            feed.state(100, 0, PLENTY),
+            PressureState::Paused,
+            "baseline"
+        );
+        assert_eq!(
+            feed.state(100, 0, PLENTY),
+            PressureState::Paused,
+            "one calm"
+        );
+        assert_eq!(
+            feed.state(100, 0, PLENTY),
+            PressureState::Open,
+            "{absent:?}"
+        );
+
+        let mut feed = Feed::paused();
+        assert_eq!(feed.state(100, 0, PLENTY), PressureState::Paused);
+        assert_eq!(
+            feed.missing_at(feed.at_ms + 250, absent, PLENTY),
+            PressureState::Paused
+        );
+        assert_eq!(
+            feed.state(100, 0, PLENTY),
+            PressureState::Paused,
+            "baseline after a gap inside a window, {absent:?}"
+        );
+        assert_eq!(
+            feed.state(100, 0, PLENTY),
+            PressureState::Paused,
+            "one calm"
+        );
+        assert_eq!(
+            feed.state(100, 0, PLENTY),
+            PressureState::Open,
+            "{absent:?}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_reading_breaks_a_run_of_high_windows() {
+    for absent in ABSENT {
+        let mut feed = Feed::new();
+        assert_eq!(feed.state(1000, 0, SCARCE), PressureState::Paused);
+        assert_eq!(feed.missing(absent, SCARCE), PressureState::Paused);
+        assert_eq!(feed.state(1000, 0, SCARCE), PressureState::Paused);
+        assert_eq!(feed.state(1000, 0, SCARCE), PressureState::Paused);
+        assert_eq!(feed.state(1000, 0, SCARCE), PressureState::Stopping);
+    }
 }
 
 #[test]

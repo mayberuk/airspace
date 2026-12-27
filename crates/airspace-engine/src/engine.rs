@@ -22,7 +22,7 @@ use crate::inputs::{InputStore, Keeping};
 use crate::maintenance::UPGRADING;
 use crate::prune::{Pruning, mark_pruned};
 use crate::reconcile::{WAIT_LOG, load_waits};
-use crate::requests::RequestState;
+use crate::requests::{Forgotten, RequestState};
 use crate::sampler::Sampler;
 use crate::{EngineDeps, EngineError};
 
@@ -56,8 +56,8 @@ pub struct Engine {
     pub(crate) waits: BTreeMap<RequestId, Vec<WaitRecord>>,
     corrupt_wait_lines: u64,
     pub(crate) submissions: BTreeMap<String, RequestId>,
-    pub(crate) used_ids: BTreeSet<RequestId>,
-    pub(crate) used_jobs: BTreeSet<JobId>,
+    /// Requests that ended and that `requests` does not hold any more.
+    pub(crate) forgotten: BTreeMap<RequestId, Forgotten>,
     pub(crate) reconciling_until: u64,
     pub(crate) replaying: bool,
     /// Set while a restart settles work: what becomes ready then may have been ready for a while.
@@ -236,8 +236,7 @@ impl Engine {
             waits,
             corrupt_wait_lines,
             submissions: BTreeMap::new(),
-            used_ids: BTreeSet::new(),
-            used_jobs: BTreeSet::new(),
+            forgotten: BTreeMap::new(),
             reconciling_until: 0,
             replaying: false,
             recovering: false,
@@ -252,6 +251,7 @@ impl Engine {
         engine.settle_pruned(&pruned);
         engine.quarantine_legacy_hooks();
         engine.reclaim_inputs();
+        engine.forget_requests();
         engine.expire_controls()?;
         engine.recheck_enforcement();
         engine.append(LedgerRecord::DaemonStarted {
@@ -290,7 +290,7 @@ impl Engine {
         self.admit(stopped)?;
         self.record_utilisation()?;
         self.release_inputs();
-        self.prune_runs();
+        self.clean_up();
         Ok(())
     }
 

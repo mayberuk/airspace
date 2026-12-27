@@ -11,8 +11,8 @@ pub mod token;
 pub use estimates::Estimates;
 pub use history::summarise;
 pub use ledger::{
-    JobStartToken, Ledger, LedgerRecord, RequestResult, StateDirLock, lock_state_dir,
-    lock_state_dir_blocking,
+    JobStartToken, Ledger, LedgerRecord, RequestResult, StateDirLock, clear_stored_environments,
+    lock_state_dir, lock_state_dir_blocking, stored_environments,
 };
 pub use logs::AppendLog;
 pub use manifest::RunManifest;
@@ -115,12 +115,16 @@ impl PendingFile {
             if path.file_name() == destination.file_name() {
                 continue;
             }
-            match private_file().append(true).create_new(true).open(&path) {
-                Ok(file) => return Ok(Self { path, file }),
+            match Self::at(path) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
+                result => return result,
             }
         }
+    }
+
+    fn at(path: PathBuf) -> io::Result<Self> {
+        let file = private_file().append(true).create_new(true).open(&path)?;
+        Ok(Self { path, file })
     }
 
     fn replace(&self, destination: &Path) -> io::Result<()> {
@@ -138,28 +142,33 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     File::open(parent_dir(path))?.sync_all()
 }
 
-pub fn record_bytes(value: &impl Serialize) -> serde_json::Result<Vec<u8>> {
-    fn omit_environments(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Array(items) => items.iter_mut().for_each(omit_environments),
-            serde_json::Value::Object(fields) => {
-                for (name, field) in fields {
-                    if name == "env"
-                        && let Some(map) = field.as_object_mut()
-                        && map.values().all(serde_json::Value::is_string)
-                    {
-                        map.clear();
-                    } else {
-                        omit_environments(field);
-                    }
+/// Empties every `env` map of values in `value`, and says whether one held any.
+fn clear_environments(value: &mut serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |held, item| clear_environments(item) | held),
+        serde_json::Value::Object(fields) => {
+            fields.iter_mut().fold(false, |held, (name, field)| {
+                if name == "env"
+                    && let Some(map) = field.as_object_mut()
+                    && map.values().all(serde_json::Value::is_string)
+                {
+                    let values = !map.is_empty();
+                    map.clear();
+                    values | held
+                } else {
+                    clear_environments(field) | held
                 }
-            }
-            _ => {}
+            })
         }
+        _ => false,
     }
+}
 
+pub fn record_bytes(value: &impl Serialize) -> serde_json::Result<Vec<u8>> {
     let mut record = serde_json::to_value(value)?;
-    omit_environments(&mut record);
+    clear_environments(&mut record);
     serde_json::to_vec(&record)
 }
 

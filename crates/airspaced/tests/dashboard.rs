@@ -302,6 +302,63 @@ fn the_daemon_serves_the_dashboard_and_applies_a_tokened_write() {
 }
 
 #[test]
+fn hosts_from_machine_toml_reach_the_dashboard() {
+    let fixture = Fixture::new("listen = '127.0.0.1:0'\nhosts = ['dash.example']\n");
+    let mut daemon = fixture.daemon();
+    let addr = daemon.dashboard_addrs(1)[0];
+    for (host, status) in [("dash.example", "401"), ("other.example", "421")] {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        write!(stream, "GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        assert_eq!(line.split(' ').nth(1), Some(status), "{host}");
+    }
+}
+
+fn assert_refused_at_start(dashboard: &str, entry: &str) {
+    let fixture = Fixture::new(dashboard);
+    let mut child = fixture
+        .command(Path::new(env!("CARGO_BIN_EXE_airspaced")), &[])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(65), "{stderr}");
+    let refusal = format!("dashboard.hosts: \"{entry}\" must be a host name or host:port");
+    assert!(stderr.contains(&refusal), "{stderr}");
+    assert!(!fixture.dir.join("aspc.sock").exists(), "{stderr}");
+}
+
+#[test]
+fn a_hosts_entry_with_a_scheme_stops_the_daemon_from_starting() {
+    assert_refused_at_start(
+        "listen = '127.0.0.1:0'\nhosts = ['https://dash.example']\n",
+        "https://dash.example",
+    );
+}
+
+#[test]
+fn any_hosts_entry_that_is_not_a_host_stops_the_daemon_from_starting() {
+    for entry in ["dash.example/path", "*.example", "dash.example "] {
+        assert_refused_at_start(
+            &format!("listen = '127.0.0.1:0'\nhosts = ['{entry}']\n"),
+            entry,
+        );
+    }
+    assert_refused_at_start("enabled = false\nhosts = ['*']\n", "*");
+}
+
+#[test]
 fn a_disabled_dashboard_binds_no_tcp_listener_and_prints_no_dashboard_line() {
     let fixture = Fixture::new("enabled = false\nlisten = '127.0.0.1:0'\n");
     let mut daemon = fixture.daemon();

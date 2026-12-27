@@ -123,6 +123,7 @@ if [ "$installed" -eq 1 ]; then
   if [ ! -L "$libdir/current" ]; then
     client=$libdir/$version/bin/aspc
   fi
+  echo "no CI on this machine? add --no-ci-fence"
   echo "imported $version; to switch to it, run: $client upgrade --when-safe"
   exit 0
 fi

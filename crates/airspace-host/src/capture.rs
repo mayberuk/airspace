@@ -370,8 +370,17 @@ impl Relay {
             Ok(socket) => (Some(socket), None),
             Err(err) => (None, Some(err)),
         };
+        let log = LogWriter::open(&capture.log, &capture.index, capture.max_bytes);
+        Self::new(log, socket, refusal)
+    }
+
+    pub(crate) fn open_merged(log: &Path, max_bytes: u64) -> Self {
+        Self::new(LogWriter::open_merged(log, max_bytes), None, None)
+    }
+
+    fn new(log: LogWriter, socket: Option<InputSocket>, refusal: Option<io::Error>) -> Self {
         Self {
-            log: LogWriter::open(&capture.log, &capture.index),
+            log,
             socket,
             refusal,
             owner: None,
@@ -388,15 +397,21 @@ impl Relay {
             return Err(refusal);
         }
         let pipe = || rustix::pipe::pipe_with(PipeFlags::CLOEXEC);
-        let ((stdin, to_stdin), (from_stdout, stdout), (from_stderr, stderr)) =
-            (pipe()?, pipe()?, pipe()?);
-        // Each end of a pipe has its own flags, so the command's ends still block as it expects.
-        for ours in [&to_stdin, &from_stdout, &from_stderr] {
-            rustix::io::ioctl_fionbio(ours, true)?;
+        let (from_stdout, stdout) = pipe()?;
+        rustix::io::ioctl_fionbio(&from_stdout, true)?;
+        if self.socket.is_none() {
+            // A shared pipe keeps stdout and stderr in write order in the merged log.
+            command.stderr(stdout.try_clone()?).stdout(stdout);
+            self.outputs[0] = Some(from_stdout);
+        } else {
+            let ((stdin, to_stdin), (from_stderr, stderr)) = (pipe()?, pipe()?);
+            // Each end has its own flags, so the command's ends still block.
+            rustix::io::ioctl_fionbio(&to_stdin, true)?;
+            rustix::io::ioctl_fionbio(&from_stderr, true)?;
+            command.stdin(stdin).stdout(stdout).stderr(stderr);
+            self.stdin = Some(to_stdin);
+            self.outputs = [Some(from_stdout), Some(from_stderr)];
         }
-        command.stdin(stdin).stdout(stdout).stderr(stderr);
-        self.stdin = Some(to_stdin);
-        self.outputs = [Some(from_stdout), Some(from_stderr)];
         Ok(())
     }
 
@@ -546,11 +561,41 @@ impl Relay {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
-    use super::{ExportSlot, Exports, MAX_EXPORTS, ProtectedFile, Sink};
+    use super::{ExportSlot, Exports, MAX_EXPORTS, ProtectedFile, Relay, Sink};
 
     const PRINTER: &str = "AIRSPACE_TEST_PRINTER";
+
+    #[test]
+    fn merged_output_keeps_write_order_and_drains_past_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("job.log");
+        std::fs::write(&log, b"previous\n").unwrap();
+        let mut sink = Sink::Log(Relay::open_merged(&log, 16).into());
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .args([
+                "-c",
+                "if read -r line; then exit 99; fi; printf out; printf err >&2; printf Z; \
+                 head -c 65536 /dev/zero; exit 3",
+            ])
+            .stdin(Stdio::null())
+            .env("AIRSPACE_STATE_DIR", dir.path().join("state"))
+            .env("AIRSPACE_SOCKET", dir.path().join("socket"))
+            .env("AIRSPACE_CONFIG", dir.path().join("machine.toml"));
+        sink.connect(&mut shell).unwrap();
+        let mut child = shell.spawn().unwrap();
+        drop(shell);
+        let status = sink.wait(&mut child).unwrap();
+        assert_eq!(status.code(), Some(3));
+        assert!(sink.finish(status.success()));
+        assert_eq!(
+            std::fs::read(&log).unwrap(),
+            b"previous\nouterrZ\nairspace: log cut at 16; the job keeps running and later output is dropped\n"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn a_failed_setup_does_not_show_what_it_printed() {

@@ -14,7 +14,12 @@ use airspace_model::{GateConfig, Guard};
 struct FakeGo(usize);
 
 impl GoLister for FakeGo {
-    fn list(&self, dir: &Path, pattern: &str) -> io::Result<Vec<PathBuf>> {
+    fn list(
+        &self,
+        dir: &Path,
+        pattern: &str,
+        _env: &std::collections::BTreeMap<String, String>,
+    ) -> io::Result<Vec<PathBuf>> {
         assert_eq!(pattern, "./...", "unexpected go list pattern");
         Ok((0..self.0)
             .map(|index| dir.join(format!("u{index}")))
@@ -71,6 +76,7 @@ fn label(spec: &ShardSpec) -> String {
         ShardKind::Parallel => format!("{}#{}", spec.step, spec.shard),
         ShardKind::Serial => format!("{}#serial", spec.step),
         ShardKind::Guard => format!("{}#guard:{}", spec.step, spec.units.join(",")),
+        ShardKind::Split => format!("{}#split:{}", spec.step, spec.units.join(",")),
     }
 }
 
@@ -329,6 +335,33 @@ fn a_failing_serial_shard_fails_its_step_without_a_guard_rerun() {
     assert_eq!(ready(&mut run, &mut out), ["e2e#1"]);
     let followups = finish(&mut run, &out, "e2e#1", ShardOutcome::Passed);
     assert_eq!(followups.finished, Some(Outcome::Failed));
+}
+
+/// `u2` holds the only shard besides the serial one, so its failure is split first.
+#[test]
+fn the_serial_lane_waits_for_the_parts_of_a_failed_shard_and_goes_before_what_runs_alone() {
+    let text = SERIAL_STEP.replace(
+        "units = [\"go:./...\"]",
+        "units = [\"go:./...\"]\nshards = 1",
+    );
+    let mut run = GateRun::new(plan(&text, "all", 3, SERIAL_U2), context(3));
+    let mut out = BTreeMap::new();
+    assert_eq!(ready(&mut run, &mut out), ["unit#1", "lint#1"]);
+    finish(&mut run, &out, "unit#1", ShardOutcome::Failed(1));
+    assert_eq!(
+        ready(&mut run, &mut out),
+        ["unit#split:./u0", "unit#split:./u1"]
+    );
+    finish(&mut run, &out, "lint#1", ShardOutcome::Passed);
+    finish(&mut run, &out, "unit#split:./u0", ShardOutcome::Failed(1));
+    assert_eq!(ready(&mut run, &mut out).len(), 0, "a part is still out");
+
+    let followups = finish(&mut run, &out, "unit#split:./u1", ShardOutcome::Passed);
+
+    assert_eq!(followups.steps, []);
+    assert_eq!(ready(&mut run, &mut out), ["unit#serial"]);
+    finish(&mut run, &out, "unit#serial", ShardOutcome::Passed);
+    assert_eq!(ready(&mut run, &mut out), ["unit#guard:./u0"]);
 }
 
 const ONE_STEP: &str = r#"

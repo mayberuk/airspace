@@ -6,7 +6,7 @@ mod run;
 mod split;
 mod variants;
 
-pub use guard::{GuardResult, RACE_NOTE, SERIAL_REASON, SerialProposal};
+pub use guard::{GuardResult, GuardRule, GuardSkip, RACE_NOTE, SERIAL_REASON, SerialProposal};
 pub use plan::{
     DurationLookup, GateOptions, GatePlan, GateSource, PlanError, PortLease, Program, ShardEnv,
     ShardId, ShardKind, ShardSpec, StepPlan,

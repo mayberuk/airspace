@@ -157,7 +157,7 @@ keep_cpus = "0-7,16-23"
 max_threads = 12
 margin = "8GiB"
 new_work = "hold-heavy"
-priority = { rucode = "low" }
+priority = { api = "low" }
 
 [profiles.away]
 new_work = "hold-all"

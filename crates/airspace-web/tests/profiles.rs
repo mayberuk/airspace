@@ -546,21 +546,21 @@ fn new_work_is_a_three_way_control_with_the_current_choice_pressed() {
 fn each_client_in_priority_gets_a_low_normal_high_control() {
     let html = region(&render(Some("gaming")), "editor");
     assert_eq!(
-        values(&html, "profiles.gaming.priority.rucode"),
+        values(&html, "profiles.gaming.priority.api"),
         ["low", "normal", "high"]
     );
-    let states: Vec<_> = writes_to(&html, "profiles.gaming.priority.rucode")
+    let states: Vec<_> = writes_to(&html, "profiles.gaming.priority.api")
         .iter()
         .map(|tag| attribute(tag, "aria-pressed"))
         .collect();
     assert_eq!(states, ["true", "false", "false"]);
-    assert!(words(&html).contains("rucode priority"));
+    assert!(words(&html).contains("api priority"));
     assert_eq!(
         attribute(
-            writes_to(&html, "profiles.gaming.priority.rucode")[2],
+            writes_to(&html, "profiles.gaming.priority.api")[2],
             "data-cmd"
         ),
-        "aspc config set profiles.gaming.priority.rucode high"
+        "aspc config set profiles.gaming.priority.api high"
     );
 
     let two = region(
@@ -573,7 +573,7 @@ fn each_client_in_priority_gets_a_low_normal_high_control() {
         "editor",
     );
     assert_eq!(values(&two, "profiles.gaming.priority.cargo").len(), 3);
-    assert_eq!(values(&two, "profiles.gaming.priority.rucode").len(), 3);
+    assert_eq!(values(&two, "profiles.gaming.priority.api").len(), 3);
     let cargo: Vec<_> = writes_to(&two, "profiles.gaming.priority.cargo")
         .iter()
         .map(|tag| attribute(tag, "aria-pressed"))
@@ -698,7 +698,7 @@ fn the_toml_block_shows_the_resolved_dials_under_the_config_path() {
             "max_threads = 12",
             r#"margin = "8GiB""#,
             r#"new_work = "hold-heavy""#,
-            r#"priority = { rucode = "low" }"#,
+            r#"priority = { api = "low" }"#,
         ]
     );
 }
@@ -818,18 +818,18 @@ fn reach_chips_show_each_bound_address_and_whether_lan_is_on() {
 #[test]
 fn the_tailscale_chip_is_active_only_for_a_ts_net_host() {
     for (host, active) in [
-        (Some("devbox.example.ts.net"), true),
-        (Some("devbox.example.ts.net:443"), true),
-        (Some("DevBox.Example.TS.NET"), true),
-        (Some("devbox.example.ts.net."), true),
+        (Some("workstation.example.ts.net"), true),
+        (Some("workstation.example.ts.net:443"), true),
+        (Some("WorkStation.Example.TS.NET"), true),
+        (Some("workstation.example.ts.net."), true),
         (Some("localhost"), false),
         (Some("localhost:7878"), false),
         (Some("127.0.0.1:7878"), false),
         (Some("[::1]:7878"), false),
         (Some("ts.net"), false),
         (Some("notts.net"), false),
-        (Some("devbox.ts.net.example.com"), false),
-        (Some("devbox.ts.net:evil"), false),
+        (Some("workstation.ts.net.example.com"), false),
+        (Some("workstation.ts.net:evil"), false),
         (Some(""), false),
         (None, false),
     ] {
@@ -925,7 +925,7 @@ fn only_configured_authorities_reach_the_profiles_page() {
         );
         exchange(addr, request.as_bytes())
     };
-    assert_eq!(read("devbox.example.ts.net").status, 421);
+    assert_eq!(read("workstation.example.ts.net").status, 421);
     let response = read("localhost");
     assert_eq!(response.status, 200);
     let html = region_of(response.text(), "machine");

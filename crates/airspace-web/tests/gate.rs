@@ -201,7 +201,7 @@ fn title_chain_and_shard_header_read_like_the_mock() {
 
     assert_eq!(
         text(&region(&page, "title")),
-        "Nowcc-plugins · unitg-t1running · 2m 31sCancel gate"
+        "Nowtools · unitg-t1running · 2m 31sCancel gate"
     );
     assert_eq!(
         text(&region(&page, "chain")),

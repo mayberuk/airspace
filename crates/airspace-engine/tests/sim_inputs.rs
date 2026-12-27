@@ -588,6 +588,7 @@ fn slots_are_the_smaller_of_each_hooked_pool_and_the_shards_that_use_it() {
         gate: "default".into(),
         seed: 1,
         guard: airspace_model::Guard::Off,
+        guard_rule: airspace_gate::GuardRule::Halves,
         guard_max_units: 0,
         steps: Vec::new(),
     };
@@ -660,7 +661,7 @@ fn a_start_releases_entries_that_no_unfinished_request_of_this_boot_and_folder_o
         sim.tick(&mut engine, 1);
         let pid = sim.spawner.spawns()[0].pid;
         let cancelled = engine
-            .submit_run(with_secret(sim.run(8, 8, false, false)), sim.stdio())
+            .submit_run(with_secret(sim.run(7, 7, false, false)), sim.stdio())
             .unwrap();
         // Cancelled between two ticks, so only the next start can release its file.
         control(

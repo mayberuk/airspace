@@ -140,9 +140,9 @@ fn a_high_priority_client_is_ordered_before_an_earlier_normal_entry() {
 
 #[test]
 fn a_low_priority_repo_is_ordered_after_a_later_normal_entry() {
-    let (mut sched, controls) = scheduler("[profiles.desk]\npriority = { rucode = \"low\" }\n");
+    let (mut sched, controls) = scheduler("[profiles.desk]\npriority = { api = \"low\" }\n");
     let mut low = shard("l1", "gl", 1, 4, 4);
-    low.repo_name = Some("rucode".into());
+    low.repo_name = Some("api".into());
     sched.enqueue(low, vec![], 0);
     sched.enqueue(shard("n1", "gn", 1, 4, 4), vec![], 100);
 
@@ -155,11 +155,11 @@ fn a_low_priority_repo_is_ordered_after_a_later_normal_entry() {
 #[test]
 fn the_client_priority_wins_over_the_repo_priority() {
     let (mut sched, controls) =
-        scheduler("[profiles.desk]\npriority = { dp = \"high\", rucode = \"low\" }\n");
+        scheduler("[profiles.desk]\npriority = { dp = \"high\", api = \"low\" }\n");
     sched.enqueue(shard("n1", "gn", 1, 4, 4), vec![], 0);
     let mut both = shard("x1", "gx", 1, 4, 4);
     both.client = Some("dp".into());
-    both.repo_name = Some("rucode".into());
+    both.repo_name = Some("api".into());
     sched.enqueue(both, vec![], 100);
 
     let plan = plan(&mut sched, 24, 200, &controls);

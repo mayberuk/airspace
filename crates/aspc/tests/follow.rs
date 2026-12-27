@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead as _, BufReader, IoSlice, Read as _, Write as _};
+use std::io::{self, BufRead as _, BufReader, IoSlice, Read as _, Write as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -146,9 +146,13 @@ impl Peer {
     }
 
     fn send(&mut self, value: &Value) {
+        self.try_send(value).unwrap();
+    }
+
+    fn try_send(&mut self, value: &Value) -> io::Result<()> {
         let mut line = serde_json::to_vec(value).unwrap();
         line.push(b'\n');
-        self.stream.write_all(&line).unwrap();
+        self.stream.write_all(&line)
     }
 
     fn accepted(&mut self) {
@@ -290,7 +294,7 @@ fn a_run_asks_to_follow_sends_no_descriptors_and_prints_the_log_in_order() {
     peer.finished("failed", 3);
     assert_eq!(aspc.exit(), 3);
     assert_eq!(aspc.stdout(), "before\nafter\n");
-    assert_eq!(aspc.stderr(), "warning\n");
+    assert_eq!(aspc.stderr(), "warning\naspc: r-1 exited 3\n");
 }
 
 #[test]
@@ -385,7 +389,7 @@ fn a_rejoin_keeps_printing_while_the_daemon_is_down_and_continues_at_the_next_by
     assert_eq!(aspc.stdout(), "one\ntwo\nthree\n");
     assert_eq!(
         aspc.stderr(),
-        "aspc: r-1 lost the daemon; reattaching\naspc: r-1 reattached\n"
+        "aspc: r-1 lost the daemon; reattaching\naspc: r-1 reattached\naspc: r-1 exited 0\n"
     );
 }
 
@@ -422,7 +426,13 @@ fn files_that_change_across_a_rejoin_exit_72_without_printing_them() {
         let (mut peer, _) = fixture.request();
         peer.accepted();
         peer.output(&other, None);
-        peer.finished("passed", 0);
+        if let Err(error) = peer.try_send(&finished("passed", 0)) {
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe,
+                "{changed}: {error}"
+            );
+        }
         assert_eq!(aspc.exit(), 72, "{changed}");
         assert_eq!(aspc.stdout(), "mine\n", "{changed}");
         assert!(
@@ -467,10 +477,18 @@ fn a_daemon_that_stays_away_past_the_rejoin_time_exits_72_with_the_token() {
         drop(peer);
         assert_eq!(aspc.exit(), 72);
         assert!(lost.elapsed() >= Duration::from_millis(900));
+        let closing = if verb == run {
+            "aspc: r-1 exited 72 (outcome_unknown)\n"
+        } else {
+            ""
+        };
         assert_eq!(
             aspc.stderr(),
-            "aspc: r-1 lost the daemon; reattaching\nSUBMISSION_TOKEN=tok\n\
-             aspc: could not confirm reattach with the daemon\nERROR_CODE=outcome_unknown\n"
+            format!(
+                "aspc: r-1 lost the daemon; reattaching\nSUBMISSION_TOKEN=tok\n\
+                 aspc: could not confirm reattach with the daemon\nERROR_CODE=outcome_unknown\n\
+                 {closing}"
+            )
         );
         assert_eq!(
             fixture.report().unwrap(),
@@ -815,7 +833,8 @@ fn a_lost_part_of_the_log_is_warned_about_and_keeps_the_exit_code() {
     assert_eq!(aspc.stdout(), "kept\n");
     assert_eq!(
         aspc.stderr(),
-        "aspc: the output log is incomplete: job j-1 could not store all of it\n"
+        "aspc: the output log is incomplete: job j-1 could not store all of it\n\
+         aspc: r-1 exited 4\n"
     );
 }
 
@@ -841,7 +860,7 @@ fn a_closed_reader_loses_its_channel_and_nothing_else() {
     assert_eq!(child.wait().unwrap().code(), Some(5));
     assert_eq!(
         fs::read_to_string(fixture.path("stderr")).unwrap(),
-        "still here\n"
+        "still here\naspc: r-1 exited 5\n"
     );
 }
 
@@ -1254,4 +1273,169 @@ fn a_run_whose_output_never_arrived_is_not_rejoined_without_follow() {
         assert_eq!(sent, "", "attached without the files it needs");
     }
     assert_eq!(aspc.exit(), 72, "{}", aspc.stderr());
+}
+
+#[test]
+fn a_commands_own_125_through_127_have_no_airspace_reason() {
+    for args in [&RUN[..], &["attach", "r-1"]] {
+        for code in [125, 126, 127] {
+            let fixture = Fixture::new();
+            let mut aspc = fixture.launch(args);
+            let (mut peer, _) = fixture.request();
+            peer.send(&run_accepted());
+            peer.send(&finished("failed", code));
+            assert_eq!(aspc.exit(), code, "{args:?}: {}", aspc.stderr());
+            let stderr = aspc.stderr();
+            let expected = format!("aspc: r-1 exited {code}");
+            assert_eq!(stderr.lines().last(), Some(expected.as_str()), "{args:?}");
+            assert!(!stderr.contains("ERROR_CODE="), "{args:?}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn a_closed_stderr_pipe_preserves_the_run_attach_and_gate_exit_statuses() {
+    let gate_accepted = json!({"type": "accepted", "id": "g-1", "state": "running"});
+    let mut interrupted = finished("error", 70);
+    interrupted["reason"] = json!("launch inputs were lost");
+    for (args, accepted, result, expected) in [
+        (&RUN[..], run_accepted(), finished("failed", 23), 23),
+        (BY_ID, run_accepted(), interrupted, 70),
+        (REPORTED_GATE, gate_accepted, gate_finished("failed", 1), 1),
+    ] {
+        let fixture = Fixture::new();
+        let mut child = fixture
+            .command(args)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take().unwrap());
+        let (mut peer, _) = fixture.request();
+        peer.send(&accepted);
+        peer.send(&result);
+        assert_eq!(child.wait().unwrap().code(), Some(expected), "{args:?}");
+    }
+}
+
+#[test]
+fn a_run_error_at_70_has_an_internal_reason_but_a_command_status_at_70_has_none() {
+    for args in [REPORTED_RUN, BY_ID] {
+        for (outcome, closing) in [
+            ("error", "aspc: r-1 exited 70 (internal)"),
+            ("failed", "aspc: r-1 exited 70"),
+        ] {
+            let fixture = Fixture::new();
+            let mut aspc = fixture.launch(args);
+            let (mut peer, _) = fixture.request();
+            peer.send(&run_accepted());
+            peer.send(&finished(outcome, 70));
+            assert_eq!(aspc.exit(), 70, "{}", aspc.stderr());
+            let stderr = aspc.stderr();
+            assert_eq!(stderr.lines().last(), Some(closing), "{stderr}");
+            assert_eq!(stderr.contains("ERROR_CODE=internal"), outcome == "error");
+        }
+    }
+}
+
+#[test]
+fn a_report_write_failure_supplies_the_closing_reason() {
+    for args in [REPORTED_RUN, BY_ID] {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.path("report.json")).unwrap();
+        let mut aspc = fixture.launch(args);
+        let (mut peer, _) = fixture.request();
+        peer.send(&run_accepted());
+        peer.send(&finished("resource_interrupted", 71));
+
+        assert_eq!(aspc.exit(), 70, "{}", aspc.stderr());
+        let stderr = aspc.stderr();
+        assert!(
+            stderr.lines().any(|line| line == "ERROR_CODE=internal"),
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.lines().last(),
+            Some("aspc: r-1 exited 70 (internal)"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn the_last_line_on_stderr_says_how_a_run_or_attach_ended() {
+    let ran = |outcome: &str, code: i32| vec![run_accepted(), finished(outcome, code)];
+    let by_id: &[&str] = &["attach", "r-1"];
+    let rows: [(&[&str], Vec<Value>, i32, &str); 11] = [
+        (&RUN, ran("passed", 0), 0, "aspc: r-1 exited 0"),
+        (&RUN, ran("failed", 3), 3, "aspc: r-1 exited 3"),
+        (
+            &RUN,
+            ran("deadline", 124),
+            124,
+            "aspc: r-1 exited 124 (deadline)",
+        ),
+        (
+            &RUN,
+            ran("cancelled", 130),
+            130,
+            "aspc: r-1 exited 130 (cancelled)",
+        ),
+        (
+            &RUN,
+            ran("preempted", 76),
+            76,
+            "aspc: r-1 exited 76 (preempted)",
+        ),
+        (
+            &RUN,
+            ran("resource_interrupted", 71),
+            71,
+            "aspc: r-1 exited 71 (resource_interrupted)",
+        ),
+        (
+            &RUN,
+            vec![finished("queued", 0)],
+            75,
+            "aspc: r-1 exited 75 (queued)",
+        ),
+        (
+            &["attach", "g-1"],
+            vec![
+                json!({"type": "accepted", "id": "g-1", "state": "running"}),
+                gate_finished("failed", 1),
+            ],
+            1,
+            "aspc: g-1 exited 1",
+        ),
+        (
+            by_id,
+            vec![error("unknown_id")],
+            64,
+            "aspc: r-1 exited 64 (unknown_id)",
+        ),
+        (
+            by_id,
+            vec![error("forbidden")],
+            77,
+            "aspc: r-1 exited 77 (forbidden)",
+        ),
+        // Nothing was accepted, so there is no id to name.
+        (
+            &RUN,
+            vec![error("inputs_full")],
+            75,
+            "ERROR_CODE=inputs_full",
+        ),
+    ];
+    for (args, replies, exit, last) in rows {
+        let fixture = Fixture::new();
+        let mut aspc = fixture.launch(args);
+        let (mut peer, _) = fixture.request();
+        for reply in &replies {
+            peer.send(reply);
+        }
+        assert_eq!(aspc.exit(), exit, "{args:?} {replies:?}: {}", aspc.stderr());
+        let stderr = aspc.stderr();
+        assert_eq!(stderr.lines().last(), Some(last), "{args:?}: {stderr}");
+    }
 }

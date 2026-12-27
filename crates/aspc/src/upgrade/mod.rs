@@ -17,7 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use airspace_engine::{MaintenanceMark, read_mark, write_mark};
 use airspace_host::Clock;
-use airspace_proto::{BlockLevel, ExitCode, MAX_BLOCK_MS, MaintenanceAction, Request, Response};
+use airspace_proto::{
+    BlockLevel, ExitCode, MAX_BLOCK_MS, MaintenanceAction, Request, Response, StatusDoc,
+};
 use rustix::fs::{CWD, FlockOperation, RenameFlags, flock, renameat_with};
 
 use crate::Failure;
@@ -324,11 +326,15 @@ impl<'a> Switch<'a> {
     /// Writes the journal, then says so. The journal is what a later command goes by, so a switch
     /// that cannot write it does not begin.
     fn record(&mut self, step: Step, done: bool) -> Result<(), Failure> {
-        self.journal.step = step;
-        self.journal.done = done;
-        journal::write(self.world.state_dir, &self.journal)?;
+        self.write_step(step, done)?;
         (self.world.tell)(Event::Step { step, done });
         Ok(())
+    }
+
+    fn write_step(&mut self, step: Step, done: bool) -> Result<(), Failure> {
+        self.journal.step = step;
+        self.journal.done = done;
+        journal::write(self.world.state_dir, &self.journal)
     }
 
     /// As [`Switch::record`] once the service is touched, when stopping half-way would be worse
@@ -337,6 +343,15 @@ impl<'a> Switch<'a> {
         if let Err(failure) = self.record(step, done) {
             self.note(&failure.message);
         }
+    }
+
+    fn record_forward(&mut self, step: Step, done: bool) {
+        if (step, done) >= (self.journal.step, self.journal.done)
+            && let Err(failure) = self.write_step(step, done)
+        {
+            self.note(&failure.message);
+        }
+        (self.world.tell)(Event::Step { step, done });
     }
 
     fn run(&mut self) -> Result<String, Failure> {
@@ -529,17 +544,13 @@ impl<'a> Switch<'a> {
             Ok(doc) => doc,
             Err(why) => return Some(why),
         };
-        let (running, queued, gates) = (doc.running.len(), doc.queued.len(), doc.gates.len());
-        if running + queued + gates > 0 {
-            return Some(format!(
-                "{running} jobs running, {queued} queued, {gates} gates open"
-            ));
+        if let Some(why) = waiting_for(&doc) {
+            return Some(why);
         }
         // No list shows a teardown hook, and without job groups its process is the only trace.
-        self.world
-            .processes
-            .has_children(pid)
-            .then(|| "airspaced still runs a command of its own".into())
+        self.world.processes.child(pid).map(|(child, program)| {
+            format!("airspaced still runs a command of its own: {child} {program}")
+        })
     }
 
     fn fences_wait(&mut self) -> Option<String> {
@@ -620,14 +631,11 @@ impl<'a> Switch<'a> {
         Ok(())
     }
 
-    /// The groups that must hold no process before `to` can take over from `from`. A version
-    /// without the holder would look for the holder's jobs in its own group and exit when it does
-    /// not find them.
-    fn groups(&self, from: &Version, to: &Version) -> Vec<String> {
+    fn groups(&self, from: &Version) -> Vec<String> {
         let own = self.journal.own_jobs.clone().filter(|_| !from.has_holder());
-        let holder = self.journal.holder_jobs.clone();
-        let holder = holder.filter(|_| from.has_holder() || !to.has_holder());
-        own.into_iter().chain(holder).collect()
+        own.into_iter()
+            .chain(self.journal.holder_jobs.clone())
+            .collect()
     }
 
     /// Names the processes left in the job groups. A finished job can leave some behind.
@@ -650,7 +658,7 @@ impl<'a> Switch<'a> {
     }
 
     fn leftovers(&self) -> Option<String> {
-        self.left_in(&self.groups(&self.from, &self.to))
+        self.left_in(&self.groups(&self.from))
     }
 
     /// Waits after a stop, whatever signal arrives.
@@ -785,7 +793,7 @@ impl<'a> Switch<'a> {
             if let Err(failure) = self.show_socket() {
                 self.note(&failure.message);
             }
-            if let Some(left) = self.wait_empty(&self.groups(&self.from, &self.to)) {
+            if let Some(left) = self.wait_empty(&self.groups(&self.from)) {
                 return Err(self.stay(&left));
             }
         }
@@ -846,7 +854,7 @@ impl<'a> Switch<'a> {
 
     /// Moves the files and links and starts the new version from them.
     fn replace(&mut self) -> Result<String, Failure> {
-        self.record_or_note(Step::Replace, false);
+        self.record_forward(Step::Replace, false);
         let to = self.to.clone();
         let layout = self.world.layout;
         let previous = if to.name == self.from.name {
@@ -869,10 +877,10 @@ impl<'a> Switch<'a> {
         if let Err((step, why)) = replaced {
             return Err(self.go_back(&format!("{step} {} failed", to.name), &why));
         }
-        self.record_or_note(Step::Replace, true);
-        self.record_or_note(Step::Start, false);
+        self.record_forward(Step::Replace, true);
+        self.record_forward(Step::Start, false);
         self.start(&to);
-        self.record_or_note(Step::Start, true);
+        self.record_forward(Step::Start, true);
         self.judge()
     }
 
@@ -927,17 +935,17 @@ impl<'a> Switch<'a> {
 
     /// Opens the new version if it is healthy, and goes back if it is not.
     fn judge(&mut self) -> Result<String, Failure> {
-        self.record_or_note(Step::Health, false);
+        self.record_forward(Step::Health, false);
         let to = self.to.clone();
         if let Err(why) = self.wait_healthy(false, self.old_pid()) {
             let failed = format!("{} failed its health check", to.name);
             return Err(self.go_back(&failed, &why));
         }
-        self.record_or_note(Step::Health, true);
+        self.record_forward(Step::Health, true);
         for why in self.fences.not_idle(self.world.timer.wall()) {
             self.note(&format!("{} is serving, although {why}", to.name));
         }
-        self.record_or_note(Step::Open, false);
+        self.record_forward(Step::Open, false);
         self.close(&to);
         Ok(format!("switched from {} to {}", self.from.name, to.name))
     }
@@ -974,7 +982,7 @@ impl<'a> Switch<'a> {
             self.note(&error);
         }
         if !self.journal.safe {
-            let groups = self.groups(&self.to, &self.from);
+            let groups = self.groups(&self.to);
             if let Some(left) = self.wait_empty(&groups) {
                 return self.give_up(&format!("{failed}; {left}"));
             }
@@ -1034,6 +1042,20 @@ impl<'a> Switch<'a> {
                 })
     }
 
+    fn replacement_may_have_run(&self) -> bool {
+        let step = self.journal.step;
+        let rebooted = self
+            .world
+            .processes
+            .boot_id()
+            .is_some_and(|boot_id| boot_id != self.journal.boot_id);
+        // A reboot can launch the installed target before the completion record was written.
+        let launchable =
+            step > Step::Replace || (step == Step::Replace && (self.journal.done || rebooted));
+        // An interrupted recovery can have put the old files back under a later journal step.
+        launchable && self.world.layout.has_daemon_files(&self.to)
+    }
+
     /// Ends what an earlier command left, going by what runs now. Returns why the new version was
     /// taken back, if it was.
     fn recover(&mut self) -> Result<Option<Failure>, Failure> {
@@ -1056,6 +1078,7 @@ impl<'a> Switch<'a> {
             Some(pid) if self.old_pid() != Some(pid) && self.runs(&self.to, pid) => self.judge(),
             Some(_) => {
                 if self.journal.step >= Step::Replace {
+                    self.record(Step::Replace, false)?;
                     self.restore()
                         .map_err(|why| Failure::new(ExitCode::Internal, why))?;
                 }
@@ -1064,9 +1087,14 @@ impl<'a> Switch<'a> {
             }
             None => {
                 if !self.journal.safe
-                    && let Some(left) = self.wait_empty(&self.groups(&self.from, &self.to))
+                    && !self.replacement_may_have_run()
+                    && let Some(left) = self.wait_empty(&self.groups(&self.from))
                 {
                     return Err(self.give_up(&left));
+                }
+                // The renewed block would make a discarded job snapshot look current again.
+                if let Err(failure) = journal::write(self.world.state_dir, &self.journal) {
+                    self.note(&failure.message);
                 }
                 if let Err(why) = self.write_block() {
                     self.note(&why);
@@ -1091,7 +1119,7 @@ impl<'a> Switch<'a> {
             return Ok(self.judge_back(&failed, None));
         }
         // Its block may have run out since, and work it took must not be stranded by a stop.
-        let groups = self.groups(&self.to, &self.from);
+        let groups = self.groups(&self.to);
         if !self.journal.safe
             && let Some(left) = self.left_in(&groups)
         {
@@ -1112,4 +1140,106 @@ fn not_safe(why: String) -> Failure {
 /// Renames a socket file and never over another one, which a second daemon may have bound.
 fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
+}
+
+/// The work a daemon still has, with enough names for a person to find it.
+fn waiting_for(doc: &StatusDoc) -> Option<String> {
+    const NAMED: usize = 3;
+    let (running, queued, gates) = (doc.running.len(), doc.queued.len(), doc.gates.len());
+    let all = running + queued + gates;
+    if all == 0 {
+        return None;
+    }
+    let jobs = doc.running.iter().take(NAMED).map(|row| match &row.label {
+        Some(label) => format!("{} ({label})", row.job),
+        None => row.job.clone(),
+    });
+    let waiting = doc.queued.iter().take(NAMED);
+    let open = doc.gates.iter().take(NAMED);
+    let names: Vec<String> = jobs
+        .chain(waiting.map(|row| format!("queued {}", row.job)))
+        .chain(open.map(|row| format!("gate {}", row.id)))
+        .collect();
+    let more = match all - names.len() {
+        0 => String::new(),
+        left => format!(" and {left} more"),
+    };
+    Some(format!(
+        "{running} jobs running, {queued} queued, {gates} gates open: {}{more}",
+        names.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::waiting_for;
+
+    fn doc(running: &[Value], queued: &[&str], gates: &[&str]) -> airspace_proto::StatusDoc {
+        let queued: Vec<Value> = queued
+            .iter()
+            .map(|job| {
+                json!({"position": 1, "id": "r", "job": job, "kind": "run", "repo": null,
+                    "gate": null, "step": null, "shard": null, "since": "", "reason": "threads",
+                    "detail": "", "need": {"kind": "threads", "name": null, "need": 1, "free": 0,
+                    "total": 1, "holder": null, "eta_ms": null}})
+            })
+            .collect();
+        let gates: Vec<Value> = gates
+            .iter()
+            .map(|id| {
+                json!({"id": id, "repo": "/r", "gate": "default", "label": null, "client": null,
+                    "state": "running", "submitted_at": "", "started_at": null, "threads": 1,
+                    "limit": null, "mem_current": 0, "steps": []})
+            })
+            .collect();
+        serde_json::from_value(
+            json!({"type": "status", "server_version": "0.1.0", "proto": 1,
+            "mode": "day", "enforcement": {"state": "cgroup", "reason": ""},
+            "memory_model": "shadow", "pressure": "open",
+            "host": {"name": "h", "threads": 4, "busy_threads": 0.0, "mem_total": 1,
+                "mem_available": 1, "mem_used": 0, "psi_mem_some_avg10": null,
+                "psi_mem_full_avg10": null},
+            "running": running, "queued": queued, "conflicts": [], "sampled_at": "",
+            "free_threads": 4, "kept_threads": 0, "margin_bytes": 0,
+            "profile": {"name": "day", "source": "default", "until": null},
+            "holds": {"starts": null, "threads": []}, "gates": gates, "serial": []}),
+        )
+        .unwrap()
+    }
+
+    fn running(job: &str, label: Option<&str>) -> Value {
+        json!({"id": "r", "job": job, "kind": "run", "repo": null, "gate": null, "step": null,
+            "shard": null, "of": null, "threads": 1, "started_at": "", "mem_current": 0,
+            "label": label, "argv": ["sh", "-c", "TOKEN=s3cret"]})
+    }
+
+    #[test]
+    fn what_holds_a_switch_back_is_named_up_to_three_of_each_kind() {
+        let jobs = [
+            running("j-1", Some("unit tests")),
+            running("j-2", None),
+            running("j-3", None),
+            running("j-4", Some("lint")),
+        ];
+        for (name, doc, expected) in [
+            ("idle", doc(&[], &[], &[]), None),
+            (
+                "one gate",
+                doc(&[], &[], &["g-1"]),
+                Some("0 jobs running, 0 queued, 1 gates open: gate g-1"),
+            ),
+            (
+                "too many to name",
+                doc(&jobs, &["q-1", "q-2", "q-3", "q-4", "q-5"], &["g-1"]),
+                Some(
+                    "4 jobs running, 5 queued, 1 gates open: j-1 (unit tests), j-2, j-3, \
+                     queued q-1, queued q-2, queued q-3, gate g-1 and 3 more",
+                ),
+            ),
+        ] {
+            assert_eq!(waiting_for(&doc).as_deref(), expected, "{name}");
+        }
+    }
 }

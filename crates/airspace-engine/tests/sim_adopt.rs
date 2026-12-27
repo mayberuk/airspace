@@ -225,6 +225,7 @@ impl Spawner for OneExit {
             signal: None,
             ended_at: sim_support::EPOCH.parse().unwrap(),
             max_rss_kib: 1,
+            launch_error: None,
             not_launched: false,
             output_lost: false,
         }))

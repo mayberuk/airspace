@@ -85,6 +85,7 @@ fn refuse_command(sim: &Sim, pid: u32) {
         signal: None,
         ended_at: sim_support::EPOCH.parse().unwrap(),
         max_rss_kib: 0,
+        launch_error: None,
         not_launched: true,
         output_lost: false,
     };

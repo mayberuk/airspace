@@ -202,7 +202,7 @@ fn first_reading_is_full_then_only_changed_regions_are_sent() {
         first["regions"][0]["html"]
             .as_str()
             .unwrap()
-            .contains(">devbox<")
+            .contains(">workstation<")
     );
     backend.wait_for_calls(4);
     stream.silent(Duration::from_millis(180));
@@ -236,7 +236,7 @@ fn idle_reading_keeps_the_header_and_exact_empty_regions() {
         reading["regions"][0]["html"]
             .as_str()
             .unwrap()
-            .contains(">devbox<")
+            .contains(">workstation<")
     );
     assert!(
         reading["regions"][0]["html"]

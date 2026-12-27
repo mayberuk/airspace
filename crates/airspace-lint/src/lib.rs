@@ -1,5 +1,4 @@
-//! These rules are a declared subset of dp test-policy's catalog, listed in `rule-ids.txt`.
-//! A new rule enters dp's catalog first.
+//! `rule-ids.txt` lists the stable public names of the rules.
 
 #![deny(unsafe_code)]
 

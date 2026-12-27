@@ -23,9 +23,16 @@ impl Drop for Killed {
     }
 }
 
-// Runs one gate on a daemon that was started with a soft open-file limit of 512 and finds a
-// stand-in for `program` on its own `PATH`. Returns what each run of the stand-in was given.
-fn inherited_by(program: &str, declaration: &str, gate: &[&str]) -> Vec<String> {
+#[derive(Clone, Copy, PartialEq)]
+enum FoundOn {
+    DaemonPath,
+    CallerPath,
+}
+
+// Runs one gate on a daemon that was started with a soft open-file limit of 512, with a stand-in
+// for `program` on the `PATH` the daemon looks it up in. Returns what each run of the stand-in was
+// given.
+fn inherited_by(program: &str, found_on: FoundOn, declaration: &str, gate: &[&str]) -> Vec<String> {
     let scope = Scope::new();
     fs::write(scope.repo().join("airspace.toml"), declaration).unwrap();
     let stand_ins = scope.path("daemon-bin");
@@ -53,11 +60,13 @@ fn inherited_by(program: &str, declaration: &str, gate: &[&str]) -> Vec<String> 
             .find_map(|(name, value)| value.filter(|_| name == "PATH"))
             .unwrap(),
     );
+    if found_on == FoundOn::DaemonPath {
+        daemon.env("PATH", &path);
+    }
     let _daemon = Killed(
         daemon
             .args(["-c", r#"ulimit -Sn 512 && exec "$0""#])
             .arg(env!("CARGO_BIN_EXE_airspaced"))
-            .env("PATH", path)
             .env("NOTIFY_SOCKET", &notify)
             .env_remove("FDSTORE")
             .stdout(Stdio::null())
@@ -70,8 +79,11 @@ fn inherited_by(program: &str, declaration: &str, gate: &[&str]) -> Vec<String> 
     assert_eq!(&message[..length], b"READY=1");
 
     let aspc = Path::new(env!("CARGO_BIN_EXE_airspaced")).with_file_name("aspc");
-    let output = scope
-        .command(aspc)
+    let mut caller = scope.command(aspc);
+    if found_on == FoundOn::CallerPath {
+        caller.env("PATH", &path);
+    }
+    let output = caller
         .args(["--no-local", "gate", "--guard", "off"])
         .args(gate)
         .output()
@@ -88,7 +100,7 @@ fn inherited_by(program: &str, declaration: &str, gate: &[&str]) -> Vec<String> 
 fn the_git_that_finds_changed_files_to_lint_is_given_nothing_of_the_daemons() {
     let declaration = "version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n";
 
-    let seen = inherited_by("git", declaration, &["--base", "HEAD"]);
+    let seen = inherited_by("git", FoundOn::DaemonPath, declaration, &["--base", "HEAD"]);
 
     assert_eq!(seen, ["512 unset", "512 unset"]);
 }
@@ -98,7 +110,7 @@ fn the_go_that_lists_packages_is_given_nothing_of_the_daemons() {
     let declaration = "version = 1\n[steps.unit]\nrun = 'true {units}'\nunits = ['go:./...']\n\
                        [gates]\ndefault = ['unit']\n";
 
-    let seen = inherited_by("go", declaration, &[]);
+    let seen = inherited_by("go", FoundOn::CallerPath, declaration, &[]);
 
     assert_eq!(seen, ["512 unset"]);
 }

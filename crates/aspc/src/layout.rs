@@ -252,9 +252,25 @@ impl Layout {
         self.write_unit(&saved, &self.unit)
     }
 
+    pub fn has_daemon_files(&self, version: &Version) -> bool {
+        let daemon = self.bin.join("airspaced").canonicalize();
+        let expected = version.dir.join(DAEMON_FILE).canonicalize();
+        if !matches!((daemon, expected), (Ok(daemon), Ok(expected)) if daemon == expected) {
+            return false;
+        }
+        let unit = fs::read_to_string(self.units.join(&self.unit));
+        let source = version.dir.join("units").join(DEFAULT_UNIT);
+        matches!((unit, self.render_unit(&source)), (Ok(unit), Ok(expected)) if unit == expected)
+    }
+
+    fn render_unit(&self, from: &Path) -> Result<String, Failure> {
+        fs::read_to_string(from)
+            .map(|text| text.replace(DEFAULT_HOLDER, &self.holder_unit()))
+            .map_err(|error| io_failure(from, &error))
+    }
+
     fn write_unit(&self, from: &Path, name: &str) -> Result<(), Failure> {
-        let text = fs::read_to_string(from).map_err(|error| io_failure(from, &error))?;
-        let text = text.replace(DEFAULT_HOLDER, &self.holder_unit());
+        let text = self.render_unit(from)?;
         let path = self.units.join(name);
         fs::create_dir_all(&self.units)
             .and_then(|()| replace_file(&path, text.as_bytes(), 0o644))

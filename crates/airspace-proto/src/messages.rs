@@ -4,6 +4,8 @@ use std::marker::PhantomData;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 
+pub const PARENT_JOB_OP: &str = "parent_job";
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Message {
@@ -210,6 +212,14 @@ pub enum Request {
         after: Option<String>,
         limit: u32,
     },
+    /// The wait records of one request that follow `after`, for a history too long for one
+    /// reply.
+    WhyPage {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+        limit: u32,
+    },
     /// Stops new work for an upgrade. Only a local caller may send it.
     Maintenance {
         action: MaintenanceAction,
@@ -281,6 +291,9 @@ pub struct RequestOptions {
     pub follow: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejoin_ms: Option<u64>,
+    /// The job that the submitting client runs inside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_job: Option<String>,
 }
 
 impl RequestOptions {
@@ -314,6 +327,8 @@ pub struct ServerFacts {
     pub status_pages: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub maintenance: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub why_pages: bool,
 }
 
 impl ServerFacts {
@@ -396,6 +411,9 @@ impl Request {
             }
             Self::StatusPage { limit, .. } if !(1..=MAX_STATUS_PAGE).contains(limit) => {
                 Err("status_page takes a limit of 1 to 200")
+            }
+            Self::WhyPage { limit, .. } if !(1..=MAX_STATUS_PAGE).contains(limit) => {
+                Err("why_page takes a limit of 1 to 200")
             }
             Self::Maintenance {
                 action: MaintenanceAction::Block | MaintenanceAction::Open,
@@ -502,7 +520,8 @@ pub fn remote_allowed(message: &Message) -> bool {
         | Request::GateDetail { .. }
         | Request::Log { .. }
         | Request::History { .. }
-        | Request::StatusPage { .. } => true,
+        | Request::StatusPage { .. }
+        | Request::WhyPage { .. } => true,
     }
 }
 
@@ -544,6 +563,15 @@ pub enum Response {
         section: StatusSection,
         rows: Vec<serde_json::Value>,
         /// The `after` of the next page; none on the last.
+        next: Option<String>,
+    },
+    WhyPage {
+        id: String,
+        waits: Vec<WaitRecord>,
+        /// On the first page of a finished run or gate only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish: Option<Box<Finish>>,
+        /// Pass as `after` for the records that follow; none on the last page.
         next: Option<String>,
     },
     Doctor(DoctorDoc),
@@ -838,6 +866,16 @@ pub struct StepResult {
     pub wall_ms: u64,
     pub shards: Vec<ShardResult>,
     pub guard: Vec<GuardResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard_skips: Vec<GuardSkip>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GuardSkip {
+    pub shard: u32,
+    /// How many units the reason applies to.
+    pub units: u32,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1182,6 +1220,9 @@ pub struct GateDetail {
     pub lint: Vec<LintFinding>,
     pub proposals: Vec<PendingProposal>,
     pub result: Option<GateResult>,
+    /// The mode the gate was submitted with. Absent from daemons that do not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<Guard>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

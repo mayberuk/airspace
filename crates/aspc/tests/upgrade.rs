@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use airspace_host::Clock;
 use airspace_host::fake::FakeClock;
-use airspace_proto::ExitCode;
+use airspace_proto::{ExitCode, MAX_BLOCK_MS};
 use serde_json::{Value, json};
 
 /// The crate has no library, so the modules are compiled in here with what they use of it.
@@ -66,10 +66,11 @@ use upgrade::{Ended, Event, Timer, Wanted, World};
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const UNIT: &str = "airspace.service";
-const HOLDER: &str = "airspace-jobs.service";
-const OWN_GROUP: &str = "/slice/airspace.service";
-const HOLDER_GROUP: &str = "/slice/airspace-jobs.service";
+const BUNDLE_UNIT: &str = "units/airspace.service";
+const UNIT: &str = "airspace-test.service";
+const HOLDER: &str = "airspace-test-jobs.service";
+const OWN_GROUP: &str = "/slice/airspace-test.service";
+const HOLDER_GROUP: &str = "/slice/airspace-test-jobs.service";
 const START: u64 = 1_800_000_000;
 const SECOND: u64 = 1_000;
 const MINUTE: u64 = 60 * SECOND;
@@ -113,6 +114,7 @@ struct State {
     next_pid: u32,
     running: Vec<Running>,
     queued: Vec<Work>,
+    open_gates: Vec<&'static str>,
     /// Starts are held by a person.
     hold: Option<String>,
     own_group: Vec<(u32, String)>,
@@ -122,6 +124,7 @@ struct State {
     panic_on_reload: bool,
     /// Fails the next reload only.
     refuse_reload: bool,
+    after_reload: Option<Hook>,
     /// Runs this file at the next start in place of the installed one.
     start_instead: Option<PathBuf>,
     log: Vec<String>,
@@ -203,6 +206,9 @@ impl Machine {
             .unwrap();
         let root = dir.path().to_path_buf();
         let layout = Layout::from_env(|name| {
+            if name == "AIRSPACE_UNIT" {
+                return Some(UNIT.into());
+            }
             let path = match name {
                 "HOME" => "home",
                 "AIRSPACE_LIB_DIR" => "lib",
@@ -260,7 +266,7 @@ impl Machine {
         write(&machine.layout.bin.join("aspc"), "old aspc\n");
         write(&machine.layout.units.join(UNIT), LEGACY_UNIT);
         write(
-            &machine.layout.units.join("airspace.service.d/10.conf"),
+            &machine.layout.units.join(format!("{UNIT}.d/10.conf")),
             "[Service]\nNice=5\n",
         );
         machine.layout.capture_legacy().unwrap().unwrap();
@@ -305,7 +311,7 @@ impl Machine {
             ),
             ("bin/aspc", format!("aspc {commit}\n")),
             (
-                "units/airspace.service",
+                BUNDLE_UNIT,
                 format!("[Unit]\nWants=airspace-jobs.service\n# {commit}\n"),
             ),
             (
@@ -611,6 +617,15 @@ impl Machine {
             .filter(|_| fault != "jobs")
             .map(|running| row(&running.work))
             .collect();
+        let gates: Vec<_> = state
+            .open_gates
+            .iter()
+            .map(|id| {
+                json!({"id": id, "repo": "/r", "gate": "default", "label": null, "client": null,
+                "state": "running", "submitted_at": "", "started_at": null, "threads": 1,
+                "limit": null, "mem_current": 0, "steps": []})
+            })
+            .collect();
         let mut doc = json!({"type": "status", "server_version": "0.1.0", "proto": 1,
             "mode": "day", "enforcement": {"state": limits, "reason": "scripted"},
             "memory_model": "shadow", "pressure": "open",
@@ -621,7 +636,7 @@ impl Machine {
             "queued": state.queued.iter().map(waiting).collect::<Vec<_>>(),
             "conflicts": [], "sampled_at": "", "free_threads": 4, "kept_threads": 0,
             "margin_bytes": 0, "profile": {"name": "day", "source": "default", "until": null},
-            "holds": {"starts": null, "threads": []}, "gates": [], "serial": []});
+            "holds": {"starts": null, "threads": []}, "gates": gates, "serial": []});
         if !program.starts_with("legacy") {
             doc["facts"] = json!({"queued_survives_restart":
                 {"ok": fault != "store", "reason": "no secret memory"}});
@@ -744,6 +759,10 @@ impl Machine {
             state.events = 0;
             state.kill_at = Some(at);
         }
+        self.upgrade_until_killed(to)
+    }
+
+    fn upgrade_until_killed(self: &Arc<Self>, to: Option<&str>) -> bool {
         let result = catch_unwind(AssertUnwindSafe(|| self.upgrade_to(to)));
         let mut state = self.state();
         state.kill_at = None;
@@ -754,6 +773,11 @@ impl Machine {
             result => assert_eq!(result.is_err(), killed),
         }
         killed
+    }
+
+    fn kill_upgrade(&self) {
+        self.state().dead = true;
+        resume_unwind(Box::new(Killed));
     }
 
     /// The version whose program the daemon runs, by its folder's name.
@@ -977,6 +1001,10 @@ impl Service for Scripted<'_> {
                 return Err("the reload was refused".into());
             }
             machine.reload();
+            let after_reload = machine.state().after_reload.take();
+            if let Some(hook) = after_reload {
+                hook(machine);
+            }
             Ok(())
         })
     }
@@ -1008,9 +1036,9 @@ impl Service for Scripted<'_> {
 
     fn processes(&self, group: &str) -> Vec<(u32, String)> {
         let state = self.0.state();
-        match group {
-            "/slice/airspace.service/jobs" => state.own_group.clone(),
-            "/slice/airspace-jobs.service/jobs" => state.holder_group.clone(),
+        match group.strip_suffix("/jobs") {
+            Some(OWN_GROUP) => state.own_group.clone(),
+            Some(HOLDER_GROUP) => state.holder_group.clone(),
             _ => panic!("{group} is no job group"),
         }
     }
@@ -1093,13 +1121,13 @@ fn the_first_switch_stops_the_old_daemon_and_starts_the_new_one_from_the_links()
     assert!(read(&layout.units.join(UNIT)).contains(A));
     assert_eq!(read(&layout.units.join(HOLDER)), format!("# holder {A}\n"));
     assert_eq!(
-        read(&layout.units.join("airspace.service.d/10.conf")),
+        read(&layout.units.join(format!("{UNIT}.d/10.conf"))),
         "[Service]\nNice=5\n"
     );
     let saved = layout.lib.join(&legacy).join("saved");
     assert_eq!(read(&saved.join(UNIT)), LEGACY_UNIT);
     assert_eq!(
-        read(&saved.join("airspace.service.d/10.conf")),
+        read(&saved.join(format!("{UNIT}.d/10.conf"))),
         "[Service]\nNice=5\n"
     );
     assert_eq!(
@@ -1308,6 +1336,68 @@ fn a_runner_that_is_busy_once_the_new_version_serves_is_only_mentioned() {
 }
 
 #[test]
+fn the_first_wait_message_names_what_must_finish() {
+    type Prepare = fn(&Machine);
+    let cases: [(Prepare, &str); 5] = [
+        (
+            |machine| machine.submit("running", 1, 5 * SECOND),
+            "1 jobs running, 0 queued, 0 gates open: j-running",
+        ),
+        (
+            |machine| {
+                machine.state().hold = Some("ana".into());
+                machine.submit("queued", 1, SECOND);
+                machine.after(5 * SECOND, |machine| machine.state().hold = None);
+            },
+            "0 jobs running, 1 queued, 0 gates open: queued j-queued",
+        ),
+        (
+            |machine| {
+                machine.state().open_gates.push("g-open");
+                machine.after(5 * SECOND, |machine| machine.state().open_gates.clear());
+            },
+            "0 jobs running, 0 queued, 1 gates open: gate g-open",
+        ),
+        (
+            |machine| {
+                let daemon = machine.state().daemon.as_ref().unwrap().pid;
+                machine.proc_entry(60, daemon, &["sh", "-c", "TOKEN=s3cret"], "sh", "/x");
+                machine.after(5 * SECOND, |machine| machine.end_process(60));
+            },
+            "airspaced still runs a command of its own: 60 sh",
+        ),
+        (
+            |machine| {
+                machine.submit("running", 1, 2 * SECOND);
+                for id in ["one", "two", "three", "four"] {
+                    machine.submit(id, 1, SECOND);
+                }
+                machine.state().open_gates.push("g-open");
+                machine.after(5 * SECOND, |machine| machine.state().open_gates.clear());
+            },
+            "1 jobs running, 4 queued, 1 gates open: j-running, queued j-one, \
+             queued j-two, queued j-three, gate g-open and 1 more",
+        ),
+    ];
+
+    for (prepare, expected) in cases {
+        let machine = Machine::legacy();
+        machine.import(A, "");
+        prepare(&machine);
+
+        assert_code(&machine.upgrade(), 0);
+
+        let state = machine.state();
+        let first = state
+            .notes
+            .iter()
+            .find(|note| note.starts_with("waiting until "));
+        let expected = format!("waiting until accepted work has finished: {expected}");
+        assert_eq!(first, Some(&expected), "{:?}", state.notes);
+    }
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn a_switch_that_is_not_safe_in_15_minutes_exits_75_and_changes_nothing() {
     type Prepare = fn(&Fixture);
@@ -1334,7 +1424,7 @@ fn a_switch_that_is_not_safe_in_15_minutes_exits_75_and_changes_nothing() {
             "work that never ends",
             false,
             |machine| machine.submit("long", 1, 60 * MINUTE),
-            "1 jobs running, 0 queued",
+            "1 jobs running, 0 queued, 0 gates open: j-long",
         ),
         (
             "work that a person holds",
@@ -1343,7 +1433,7 @@ fn a_switch_that_is_not_safe_in_15_minutes_exits_75_and_changes_nothing() {
                 machine.state().hold = Some("ana".into());
                 machine.submit("held", 1, SECOND);
             },
-            "0 jobs running, 1 queued",
+            "0 jobs running, 1 queued, 0 gates open: queued j-held",
         ),
         (
             "a process left in the old group",
@@ -1359,9 +1449,10 @@ fn a_switch_that_is_not_safe_in_15_minutes_exits_75_and_changes_nothing() {
             false,
             |machine| {
                 let daemon = machine.state().daemon.as_ref().unwrap().pid;
-                machine.proc_entry(60, daemon, &["airspaced", "__shim"], "airspaced", "/x");
+                let args = ["sh", "-c", "TOKEN=s3cret teardown"];
+                machine.proc_entry(60, daemon, &args, "sh", "/x");
             },
-            "still runs a command of its own",
+            "airspaced still runs a command of its own: 60 sh",
         ),
         (
             "an unsafe pair with work that never ends",
@@ -1417,6 +1508,8 @@ fn a_switch_that_is_not_safe_in_15_minutes_exits_75_and_changes_nothing() {
 
         assert_code(&ended, 75);
         assert!(message(&ended).contains(expected), "{name}: {ended:?}");
+        let notes = machine.state().notes.join("\n");
+        assert!(!format!("{ended:?} {notes}").contains("s3cret"), "{name}");
         assert_eq!(machine.picture(), before, "{name}");
         assert!(!machine.path("fenced").exists(), "{name}");
         assert_eq!(machine.fence_calls().last().unwrap().0, "release");
@@ -1703,6 +1796,32 @@ fn a_silent_connection_is_waited_out_before_the_stop() {
 }
 
 #[test]
+fn a_plain_install_waits_for_processes_left_in_the_holder_before_switching() {
+    let machine = Machine::legacy();
+    machine.import(A, "");
+    {
+        let mut state = machine.state();
+        state.holder_active = true;
+        state.holder_group.push((4_321, "postgres".into()));
+    }
+    machine.after(30 * SECOND, |machine| {
+        let mut state = machine.state();
+        assert!(state.log.is_empty(), "{:?}", state.log);
+        state.holder_group.clear();
+    });
+
+    assert_code(&machine.upgrade(), 0);
+
+    let notes = machine.state().notes.join("\n");
+    assert!(
+        notes.contains("processes left in the job group: 4321 (postgres)"),
+        "the switch did not name the process left in the holder, notes: {notes:?}"
+    );
+    assert_eq!(machine.state().holder_group, []);
+    machine.assert_settled(A);
+}
+
+#[test]
 fn a_process_left_after_the_stop_is_waited_for() {
     let machine = Machine::legacy();
     machine.import(A, "");
@@ -1732,7 +1851,7 @@ fn a_process_that_never_leaves_the_old_group_needs_a_person_and_the_next_upgrade
     let lib = &machine.layout.lib;
     for part in [
         "4321 (postgres)".to_owned(),
-        "systemctl --user start airspace.service".to_owned(),
+        format!("systemctl --user start {UNIT}"),
         lib.join(&legacy).display().to_string(),
         lib.join(A).display().to_string(),
         machine.layout.units.join(UNIT).display().to_string(),
@@ -1751,6 +1870,36 @@ fn a_process_that_never_leaves_the_old_group_needs_a_person_and_the_next_upgrade
     assert_code(&machine.upgrade(), 70);
     assert!(machine.state().daemon.is_none());
     machine.state().own_group.clear();
+    assert_code(&machine.upgrade(), 0);
+    machine.assert_settled(A);
+}
+
+#[test]
+fn a_plain_install_cannot_switch_while_its_holder_is_populated_after_stop() {
+    let machine = Machine::legacy();
+    machine.import(A, "");
+    write(
+        &machine.layout.units.join(UNIT),
+        &format!("{LEGACY_UNIT}\n[Unit]\nWants={HOLDER}\n"),
+    );
+    machine.reload();
+    let job = (4_321, "postgres".to_owned());
+    {
+        let mut state = machine.state();
+        state.holder_active = true;
+        state.leave_on_stop.push(job.clone());
+    }
+
+    let ended = machine.upgrade();
+    assert_code(&ended, 70);
+    assert!(message(&ended).contains("4321 (postgres)"), "{ended:?}");
+    assert_eq!(machine.state().log, ["stop", "start"]);
+    assert_eq!(machine.state().holder_group, [job]);
+
+    assert_code(&machine.upgrade(), 70);
+    assert!(machine.state().daemon.is_none());
+
+    machine.state().holder_group.clear();
     assert_code(&machine.upgrade(), 0);
     machine.assert_settled(A);
 }
@@ -1788,7 +1937,7 @@ fn a_service_that_does_not_stop_is_kept() {
 #[test]
 fn a_new_version_that_is_not_healthy_is_replaced_by_the_old_one() {
     for (fault, expected, waits) in [
-        ("broken", "airspace.service is failed", false),
+        ("broken", "airspace-test.service is failed", false),
         ("fault=commit", "reports commit 0000", true),
         ("fault=folder", "another state folder", true),
         ("fault=pid", "not the main process", true),
@@ -1952,7 +2101,7 @@ fn a_switch_that_cannot_be_put_in_place_names_the_step_that_failed() {
         (
             |machine| {
                 machine.on_step(Step::Replace, false, |machine| {
-                    fs::remove_file(machine.layout.lib.join(B).join("units").join(UNIT)).unwrap();
+                    fs::remove_file(machine.layout.lib.join(B).join(BUNDLE_UNIT)).unwrap();
                 });
             },
             format!("installing the units of {B} failed: "),
@@ -2102,7 +2251,7 @@ fn a_captured_version_with_the_wrong_program_or_folder_is_not_healthy() {
         (
             "folder in a drop-in",
             |machine| {
-                let file = "airspace.service.d/20.conf";
+                let file = format!("{UNIT}.d/20.conf");
                 let text = "[Service]\nEnvironment=X=1 \"AIRSPACE_STATE_DIR=/srv/else where\"\n";
                 write(&machine.layout.units.join(file), text);
             },
@@ -2111,7 +2260,7 @@ fn a_captured_version_with_the_wrong_program_or_folder_is_not_healthy() {
         (
             "folder on the command line",
             |machine| {
-                let file = "airspace.service.d/20.conf";
+                let file = format!("{UNIT}.d/20.conf");
                 let text = "[Service]\nExecStart=\nExecStart=airspaced --state-dir %h/other\n";
                 write(&machine.layout.units.join(file), text);
             },
@@ -2175,7 +2324,7 @@ fn when_both_versions_fail_a_person_is_told_how_to_start_the_old_one() {
         machine.layout.lib.join(A).display().to_string(),
         machine.layout.lib.join(B).display().to_string(),
         machine.layout.units.join(UNIT).display().to_string(),
-        "systemctl --user start airspace.service".to_owned(),
+        format!("systemctl --user start {UNIT}"),
     ] {
         assert!(message(&ended).contains(&part), "{part}: {ended:?}");
     }
@@ -2299,6 +2448,173 @@ fn a_first_switch_killed_at_any_moment_is_ended_by_the_next_one() {
 }
 
 #[test]
+fn recovery_preserves_holder_jobs_started_by_a_reboot_before_start() {
+    for recorded in [true, false] {
+        let machine = Machine::legacy();
+        machine.import(A, "");
+        if recorded {
+            machine.on_step(Step::Replace, true, Machine::kill_upgrade);
+        } else {
+            machine.state().after_reload = Some(Box::new(Machine::kill_upgrade));
+        }
+        assert!(machine.upgrade_until_killed(None));
+        let saved = upgrade::journal::read(&machine.path("state"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((saved.step, saved.done), (Step::Replace, recorded));
+
+        write(&machine.path("proc/sys/kernel/random/boot_id"), "boot-2\n");
+        fs::remove_file(machine.path("state/maintenance.json")).unwrap();
+        machine.boot();
+        assert_eq!(machine.running_version(), A);
+        let job = stop_with_holder_job(&machine);
+
+        assert_code(&machine.upgrade(), 0);
+        assert_holder_job_survived(&machine, job);
+    }
+}
+
+#[test]
+fn recovery_waits_for_old_holder_jobs_when_only_the_target_unit_was_installed() {
+    let machine = Machine::versioned();
+    machine.import_with(B, "", 2);
+    machine.on_step(Step::Replace, false, |machine| {
+        let target = machine.layout.version(B).unwrap();
+        machine.layout.install_units(&target).unwrap();
+        machine.kill_upgrade();
+    });
+    assert!(machine.upgrade_until_killed(None));
+
+    write(&machine.path("proc/sys/kernel/random/boot_id"), "boot-2\n");
+    fs::remove_file(machine.path("state/maintenance.json")).unwrap();
+    machine.boot();
+    assert_eq!(machine.running_version(), A);
+    let job = stop_with_holder_job(&machine);
+
+    let ended = machine.upgrade();
+    assert_code(&ended, 70);
+    assert!(message(&ended).contains("4321 (make)"), "{ended:?}");
+    assert_eq!(machine.state().log, Vec::<String>::new());
+    assert_eq!(machine.state().holder_group, [job]);
+    assert_eq!(machine.layout.current().unwrap().unwrap().name, A);
+}
+
+#[test]
+fn recovery_reinstalls_the_target_after_a_restore_left_the_start_record() {
+    let machine = Machine::versioned();
+    machine.import_with(B, "", 2);
+    machine.on_step(Step::Start, false, Machine::kill_upgrade);
+    assert!(machine.upgrade_until_killed(None));
+
+    let old = machine.layout.version(A).unwrap();
+    machine.layout.restore_unit(&old).unwrap();
+    machine.layout.activate(A, None).unwrap();
+    fs::remove_file(machine.path("state/maintenance.json")).unwrap();
+    machine.boot();
+    assert_eq!(machine.running_version(), A);
+    let job = stop_with_holder_job(&machine);
+
+    let ended = machine.upgrade();
+    assert_code(&ended, 70);
+    assert!(message(&ended).contains("4321 (make)"), "{ended:?}");
+    assert_eq!(machine.state().log, Vec::<String>::new());
+    assert_eq!(machine.state().holder_group, [job]);
+    assert_eq!(machine.layout.current().unwrap().unwrap().name, A);
+
+    {
+        let mut state = machine.state();
+        state.holder_group.clear();
+        state.running.clear();
+    }
+    assert_code(&machine.upgrade(), 0);
+    machine.assert_settled(B);
+}
+
+#[test]
+fn recovery_reports_repeated_steps_without_rewinding_the_journal() {
+    let machine = Machine::versioned();
+    machine.import(B, "");
+    machine.on_step(Step::Open, false, Machine::kill_upgrade);
+    assert!(machine.upgrade_until_killed(None));
+    machine.stop().unwrap();
+    machine.state().steps.clear();
+    machine.on_step(Step::Replace, false, |machine| {
+        let saved = upgrade::journal::read(&machine.path("state"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((saved.step, saved.done), (Step::Open, false));
+    });
+
+    assert_code(&machine.upgrade(), 0);
+
+    assert_eq!(
+        machine.state().steps,
+        [
+            (Step::Replace, false),
+            (Step::Replace, true),
+            (Step::Start, false),
+            (Step::Start, true),
+            (Step::Health, false),
+            (Step::Health, true),
+            (Step::Open, false),
+        ]
+    );
+    machine.assert_settled(B);
+}
+
+#[test]
+fn a_second_recovery_preserves_holder_jobs_if_the_first_is_killed_during_reload() {
+    let machine = Machine::legacy();
+    machine.import(A, "");
+    machine.on_step(Step::Open, false, Machine::kill_upgrade);
+    assert!(machine.upgrade_until_killed(None));
+    assert_eq!(machine.running_version(), A);
+
+    machine.clock.advance(Duration::from_millis(MAX_BLOCK_MS));
+    let job = stop_with_holder_job(&machine);
+    machine.state().after_reload = Some(Box::new(Machine::kill_upgrade));
+    assert!(machine.upgrade_until_killed(None));
+
+    assert_code(&machine.upgrade(), 0);
+    assert_holder_job_survived(&machine, job);
+}
+
+#[test]
+fn a_second_recovery_accepts_jobs_that_ended_after_the_first_block_expired() {
+    let machine = Machine::versioned();
+    machine.import(B, "");
+    machine.submit("run@1", 1, MINUTE);
+    machine.on_step(Step::Open, false, Machine::kill_upgrade);
+    assert!(machine.upgrade_until_killed(None));
+    assert_eq!(machine.running_version(), B);
+
+    machine.clock.advance(Duration::from_millis(MAX_BLOCK_MS));
+    machine.lose_running_jobs();
+    machine.stop().unwrap();
+    machine.state().after_reload = Some(Box::new(Machine::kill_upgrade));
+    assert!(machine.upgrade_until_killed(None));
+
+    assert_code(&machine.upgrade(), 0);
+    machine.assert_settled(B);
+}
+
+fn stop_with_holder_job(machine: &Machine) -> (u32, String) {
+    machine.submit("run@1", 1, MINUTE);
+    let job = (4_321, "make".to_owned());
+    machine.state().leave_on_stop.push(job.clone());
+    machine.stop().unwrap();
+    job
+}
+
+fn assert_holder_job_survived(machine: &Machine, job: (u32, String)) {
+    machine.assert_settled(A);
+    let state = machine.state();
+    assert_eq!(state.holder_group, [job]);
+    assert_eq!(state.running.len(), 1);
+    assert_eq!(state.running[0].work.id, "run@1");
+}
+
+#[test]
 fn a_first_switch_to_a_broken_version_killed_at_any_moment_is_taken_back() {
     assert_ends_when_killed(None, &[1], || {
         let machine = Machine::legacy();
@@ -2403,7 +2719,7 @@ fn a_service_that_is_down_is_started_from_the_target() {
     let before = machine.picture();
     let ended = machine.upgrade();
     assert_code(&ended, 75);
-    assert!(message(&ended).contains("systemctl --user start airspace.service"));
+    assert!(message(&ended).contains(&format!("systemctl --user start {UNIT}")));
     assert_eq!(machine.picture(), before);
 }
 
@@ -2426,7 +2742,7 @@ fn commands_started_outside_airspace_are_listed_without_their_arguments() {
     let add = |pid, parent, args: &[&str], name: &str, group: &str| {
         machine.proc_entry(pid, parent, args, name, group);
     };
-    let job = "/slice/airspace-jobs.service/jobs/req-1/j-1";
+    let job = format!("{HOLDER_GROUP}/jobs/req-1/j-1");
     let shell = "/slice/session.scope";
     // Under a terminal, a direct run has an observer beside its command.
     add(
@@ -2454,14 +2770,14 @@ fn commands_started_outside_airspace_are_listed_without_their_arguments() {
     add(511, 510, &["cc"], "cc", shell);
     // A client that a daemon serves, and runs nested in jobs of the new and the old layout.
     add(520, 1, &["aspc", "run", "--", "make"], "aspc", shell);
-    add(530, 1, &["aspc", "run", "--", "sh"], "aspc", job);
-    add(531, 530, &["sh"], "sh", job);
+    add(530, 1, &["aspc", "run", "--", "sh"], "aspc", &job);
+    add(531, 530, &["sh"], "sh", &job);
     add(
         540,
         1,
         &["aspc", "run", "--", "sh"],
         "aspc",
-        "/slice/airspace.service/jobs/j-2",
+        &format!("{OWN_GROUP}/jobs/j-2"),
     );
     add(541, 540, &["sh"], "sh", shell);
     // Other commands, also one that only names a run.
@@ -2488,11 +2804,11 @@ fn a_job_group_is_empty_only_when_the_kernel_says_so() {
     let systemd = Systemd {
         mount: dir.path().to_path_buf(),
     };
-    let group = "/slice/airspace.service/jobs";
+    let group = &format!("{OWN_GROUP}/jobs");
     assert_eq!(systemd.populated(group), Ok(false));
     assert_eq!(systemd.processes(group), Vec::new());
 
-    let folder = dir.path().join("slice/airspace.service/jobs");
+    let folder = dir.path().join(group.trim_start_matches('/'));
     let events = folder.join("cgroup.events");
     write(&events, "populated 1\nfrozen 0\n");
     assert_eq!(systemd.populated(group), Ok(true));
@@ -2566,6 +2882,7 @@ fn command(root: &Path) -> Command {
         .env("AIRSPACE_LIB_DIR", root.join("lib"))
         .env("PREFIX", root.join("prefix"))
         .env("SYSTEMD_USER_DIR", root.join("units"))
+        .env("AIRSPACE_UNIT", UNIT)
         .stdin(Stdio::null());
     command
 }

@@ -5,6 +5,7 @@
 mod support;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use serde_json::Value;
@@ -121,6 +122,52 @@ fn a_gate_and_its_repro_after_a_restart_see_their_callers_home_and_path() {
         ],
         &mut read,
     );
+    assert_eq!(found, Vec::<String>::new());
+    assert!(read > 0, "nothing was stored under the state folder");
+}
+
+#[test]
+fn go_is_found_through_the_callers_path_and_passed_variables_reach_the_steps() {
+    let scope = Scope::new();
+    let machine = scope.path("machine.toml");
+    let mut config = fs::read_to_string(&machine).unwrap();
+    config.push_str("[client]\npass_env = ['CALLER_MARK', 'CALLER_UNSET']\n");
+    fs::write(&machine, config).unwrap();
+    fs::write(
+        scope.repo().join("airspace.toml"),
+        r#"version = 1
+[steps.unit]
+run = 'printf "%s|%s|%s\n" {units} "$CALLER_MARK" "${{CALLER_UNSET-unset}}" >> ../seen'
+units = ['go:./...']
+[gates]
+default = ['unit']
+"#,
+    )
+    .unwrap();
+    // A `go` in a folder only the caller's PATH names, listing one package.
+    let tools = scope.path("caller-tools");
+    fs::create_dir(&tools).unwrap();
+    fs::write(tools.join("go"), "#!/bin/sh\nprintf '%s\\n' \"$PWD/pkg\"\n").unwrap();
+    fs::set_permissions(tools.join("go"), fs::Permissions::from_mode(0o755)).unwrap();
+    let daemon = TestDaemon::start(&scope);
+
+    let output = daemon
+        .aspc(&["gate"])
+        .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+        .env("CALLER_MARK", "passed-marker-318")
+        .env_remove("CALLER_UNSET")
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(seen(&scope), ["./pkg|passed-marker-318|unset"]);
+
+    let mut read = 0;
+    let found = holding(daemon.state(), &["passed-marker-318"], &mut read);
     assert_eq!(found, Vec::<String>::new());
     assert!(read > 0, "nothing was stored under the state folder");
 }

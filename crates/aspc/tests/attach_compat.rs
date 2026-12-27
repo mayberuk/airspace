@@ -245,7 +245,9 @@ fn any_other_answer_is_reported_and_not_tried_again() {
         });
         assert_eq!(output.status.code(), Some(exit), "{}", stderr(&output));
         assert!(
-            stderr(&output).ends_with(&format!("ERROR_CODE={code}\n")),
+            stderr(&output).ends_with(&format!(
+                "ERROR_CODE={code}\naspc: g-1 exited {exit} ({code})\n"
+            )),
             "{}",
             stderr(&output)
         );
@@ -273,7 +275,11 @@ fn a_second_refusal_is_reported_and_ends_the_attach() {
         }
     });
     assert_eq!(output.status.code(), Some(64), "{}", stderr(&output));
-    assert!(stderr(&output).ends_with("gate attach takes no stdio\nERROR_CODE=usage\n"));
+    assert!(
+        stderr(&output).ends_with(
+            "gate attach takes no stdio\nERROR_CODE=usage\naspc: g-1 exited 64 (usage)\n"
+        )
+    );
 }
 
 #[test]
@@ -303,7 +309,10 @@ fn a_daemon_gone_between_the_two_tries_leaves_the_outcome_unknown() {
     peer.send(&old_refusal());
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(72), "{}", stderr(&output));
-    assert!(stderr(&output).ends_with("ERROR_CODE=outcome_unknown\n"));
+    assert!(
+        stderr(&output)
+            .ends_with("ERROR_CODE=outcome_unknown\naspc: g-1 exited 72 (outcome_unknown)\n")
+    );
 }
 
 #[test]

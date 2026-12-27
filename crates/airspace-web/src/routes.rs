@@ -7,7 +7,7 @@ use crate::http::{IncomingRequest, Request, Response};
 use crate::pages::{
     Ctx, Page, PageError, PageRequest, Reach, Snapshot, gate, history, now, profiles, shell, states,
 };
-use crate::server::WebConfig;
+use crate::server::{WebConfig, names_host};
 use crate::{api, assets, auth, events};
 
 pub(crate) type Render = fn(&PageRequest<'_>) -> Result<Page, PageError>;
@@ -54,6 +54,21 @@ pub(crate) fn read_snapshot(backend: &Arc<dyn Backend>) -> Result<Snapshot, Quer
     })
 }
 
+/// The host `auth::same_origin` compares against. A listed host is marked `//host` so that it also
+/// takes `https://`; no listed entry holds a `/`, so a client cannot send the mark itself.
+fn trusted_host(host: &str, authorities: &[String], listed: &[String]) -> Option<String> {
+    if authorities
+        .iter()
+        .any(|authority| auth::same_authority(host, authority))
+    {
+        return Some(host.to_owned());
+    }
+    listed
+        .iter()
+        .any(|entry| names_host(entry, host))
+        .then(|| format!("//{host}"))
+}
+
 pub(crate) fn route<'a>(
     incoming: IncomingRequest,
     backend: &'a Arc<dyn Backend>,
@@ -66,23 +81,21 @@ pub(crate) fn route<'a>(
         request,
         event_peer,
     } = incoming;
-    let Some(host) = request.header("host").filter(|host| {
-        authorities
-            .iter()
-            .any(|authority| auth::same_authority(host, authority))
+    let Some((host, trusted)) = request.header("host").and_then(|host| {
+        trusted_host(host, authorities, &config.hosts).map(|trusted| (host, trusted))
     }) else {
         return Response::text(421, "Unrecognized dashboard host");
     };
     let not_found = || Response::html(404, states::not_found(&request.path));
     if request.method == "POST" {
         if request.path == "/login" {
-            return auth::login(&request, backend.as_ref(), sessions, host);
+            return auth::login(&request, backend.as_ref(), sessions, &trusted);
         }
         if request.path == "/logout" {
-            return sessions.logout(&request, host);
+            return sessions.logout(&request, &trusted);
         }
         if request.path.starts_with("/api/") {
-            return api::handle(&request, backend, sessions, host);
+            return api::handle(&request, backend, sessions, &trusted);
         }
     }
     if request.method != "GET" {
@@ -227,6 +240,7 @@ mod tests {
             session_absolute_timeout: Duration::from_secs(12 * 3600),
             session_idle_timeout: Duration::from_secs(3600),
             config_path: "unused".into(),
+            hosts: vec!["localhost:80".into()],
             zone: jiff::tz::TimeZone::UTC,
         };
         let reach = Reach {
@@ -242,6 +256,8 @@ mod tests {
             ("localhost", "http://localhost", 7461, 421),
             ("localhost:7461:80", "http://localhost:7461", 7461, 421),
             ("localhost:7461", "http://localhost:7461:80", 7461, 403),
+            // Loopback keeps its own rule even when it is also listed.
+            ("localhost:80", "https://localhost:80", 80, 403),
         ] {
             let incoming = IncomingRequest {
                 request: Request {

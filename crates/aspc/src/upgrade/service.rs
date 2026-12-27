@@ -217,8 +217,16 @@ impl Processes {
             .collect()
     }
 
-    pub fn has_children(&self, pid: u32) -> bool {
-        self.parents().iter().any(|(_, parent)| *parent == pid)
+    /// One live child of `pid` with its program name, never its arguments, which can hold secrets.
+    pub fn child(&self, pid: u32) -> Option<(u32, String)> {
+        let parents = self.parents();
+        let child = parents
+            .iter()
+            .filter(|(_, parent)| *parent == pid)
+            .map(|(child, _)| *child)
+            .min()?;
+        let name = fs::read_to_string(self.folder(child).join("comm")).unwrap_or_default();
+        Some((child, name.trim_end().to_owned()))
     }
 
     /// The connections of the daemon that bound `socket`, accepted or still waiting, or `None`

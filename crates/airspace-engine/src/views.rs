@@ -9,11 +9,11 @@ use airspace_host::{ExitRecord, NOT_LAUNCHED};
 use airspace_model::{JobId, Priority, ProfileSource, RequestId, WaitReason};
 use airspace_proto::{
     DoctorCheck, DoctorDoc, Finish, GateDetail, GateResult, GateState, GateSummary, GuardResult,
-    HeldBy, HoldsStatus, HostStatus, JobKind, LogChunk, MemoryMode, Need, NeedKind, Outcome,
-    PressureState, ProfileStatus, QueueEntry, ResourceInterruption, Response, RunningEntry,
-    SerialProposal, SerialSummary, ShardResult, ShardState, ShardSummary, ShardTimeline, ShardWait,
-    StartsHold, StatusDoc, StatusFacts, StatusSection, StatusTotals, StepDetail, StepResult,
-    StepState, StepSummary, ThreadsHold, WaitEvent, WaitRecord,
+    GuardSkip, HeldBy, HoldsStatus, HostStatus, JobKind, LogChunk, MemoryMode, Need, NeedKind,
+    Outcome, PressureState, ProfileStatus, QueueEntry, ResourceInterruption, Response,
+    RunningEntry, SerialProposal, SerialSummary, ShardResult, ShardState, ShardSummary,
+    ShardTimeline, ShardWait, StartsHold, StatusDoc, StatusFacts, StatusSection, StatusTotals,
+    StepDetail, StepResult, StepState, StepSummary, ThreadsHold, WaitEvent, WaitRecord,
 };
 use airspace_store::{LedgerRecord, RequestResult};
 use jiff::Timestamp;
@@ -22,7 +22,7 @@ use crate::control::{STARTS_TARGET, profile_source};
 use crate::engine::{count, elapsed};
 use crate::exec::{HookAction, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, TIMEOUT};
 use crate::maintenance::UPGRADING;
-use crate::requests::{Gate, RequestState, bad, proto_outcome};
+use crate::requests::{Forgotten, Gate, RequestState, bad, proto_outcome};
 use crate::{Engine, EngineError};
 
 impl Engine {
@@ -128,14 +128,23 @@ impl Engine {
 
     /// How a finished request ended, from the ledger and its run folder, so it survives a restart.
     pub(crate) fn finish_of(&self, id: &RequestId) -> Result<Option<Box<Finish>>, EngineError> {
-        let Some(result) = self
-            .requests
-            .get(id)
-            .and_then(|request| request.result.as_ref())
-        else {
+        let held = self.requests.get(id);
+        if held.is_some_and(|request| request.result.is_none()) {
+            return Ok(None);
+        }
+        let (trails, recorded) = self.trails_of(id)?;
+        let result = match (held, self.forgotten.get(id)) {
+            (Some(request), _) => request.result.as_ref(),
+            (None, Some(request)) if trails.is_empty() => {
+                return Ok(Some(Box::new(self.finish_without_jobs(id, request))));
+            }
+            (None, Some(_)) => recorded.as_ref().map(|(_, result)| result),
+            (None, None) => None,
+        };
+        let Some(result) = result else {
             return Ok(None);
         };
-        let (trails, ended) = self.trails_of(id)?;
+        let ended = recorded.as_ref().map(|(ts, _)| *ts);
 
         let run_dir = self.run_dir(id);
         let cancelled_by = self.canceller(id);
@@ -193,8 +202,41 @@ impl Engine {
         Ok(Some(Box::new(finish)))
     }
 
-    /// The request's jobs in submission order, and when the request ended.
-    fn trails_of(&self, id: &RequestId) -> Result<(Trails, Option<Timestamp>), EngineError> {
+    /// For a request whose job records are not in the ledger any more.
+    fn finish_without_jobs(&self, id: &RequestId, request: &Forgotten) -> Finish {
+        let run_dir = self.run_dir(id);
+        let cause = match request.outcome {
+            Outcome::Cancelled => cancelled_cause(self.canceller(id).as_deref()),
+            Outcome::Deadline => DEADLINE.into(),
+            _ => {
+                let waited = request.profile.as_ref().map_or_else(String::new, |name| {
+                    format!(" after a wait under profile {name}")
+                });
+                format!(
+                    "ended with code {}{waited}; the ledger and its archives hold what else is known",
+                    request.exit_code
+                )
+            }
+        };
+        Finish {
+            step: None,
+            shard: None,
+            outcome: request.outcome,
+            cause,
+            exit_code: Some(request.exit_code),
+            signal: None,
+            log: None,
+            run_dir_gone: !run_dir.is_dir(),
+            run_dir: run_dir.display().to_string(),
+            started_at: None,
+            ended_at: Some(request.finished.to_string()),
+            shards: Vec::new(),
+            more_shards: 0,
+        }
+    }
+
+    /// The request's jobs in submission order, and its recorded end.
+    fn trails_of(&self, id: &RequestId) -> Result<(Trails, Option<Recorded>), EngineError> {
         let mut trails = Trails::new();
         let mut ended = None;
         for record in self.ledger.request_records(id)? {
@@ -233,7 +275,7 @@ impl Engine {
                         trail.finished = Some((outcome, exit_code));
                     }
                 }
-                LedgerRecord::RequestFinished { ts, .. } => ended = Some(ts),
+                LedgerRecord::RequestFinished { ts, result } => ended = Some((ts, result)),
                 _ => {}
             }
         }
@@ -484,7 +526,7 @@ impl Engine {
     }
 
     pub fn why(&self, id: RequestId) -> Result<Vec<WaitRecord>, EngineError> {
-        if !self.used_ids.contains(&id) {
+        if !self.requests.contains_key(&id) && !self.forgotten.contains_key(&id) {
             return Err(EngineError::UnknownId(id));
         }
         let mut waits = self.waits.get(&id).cloned().unwrap_or_default();
@@ -499,6 +541,43 @@ impl Engine {
             }
         }
         Ok(waits)
+    }
+
+    /// The finish rides on the first page, so that joined pages carry it once.
+    pub(crate) fn why_page(
+        &self,
+        id: String,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Response, EngineError> {
+        let request = RequestId(id.clone());
+        let mut waits = self.why(request.clone())?;
+        // Records are only ever appended, so a record's position is a stable cursor.
+        let from = match after {
+            None => 0,
+            Some(after) => after
+                .parse::<usize>()
+                .map_err(|_| bad(format!("after: no wait record {after}")))?,
+        };
+        let finish = match after {
+            None => self.finish_of(&request)?,
+            Some(_) => None,
+        };
+        let carried = match &finish {
+            Some(finish) => serde_json::to_vec(finish)?.len(),
+            None => 0,
+        };
+        let mut rest = waits.split_off(from.min(waits.len()));
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let fits = fitting(&rest, limit, carried)?.len();
+        let next = (fits < rest.len()).then(|| (from + fits).to_string());
+        rest.truncate(fits);
+        Ok(Response::WhyPage {
+            id,
+            waits: rest,
+            finish,
+            next,
+        })
     }
 
     pub fn doctor_facts(&self) -> DoctorDoc {
@@ -635,6 +714,10 @@ impl Engine {
                 .cloned()
                 .collect(),
             result,
+            guard: match request.request {
+                airspace_proto::Request::SubmitGate { guard, .. } => Some(guard),
+                _ => None,
+            },
         };
         for step in gate.run.result().steps {
             let shards: Vec<_> = step
@@ -689,7 +772,7 @@ impl Engine {
             job_state(job)
         } else if let Some(outcome) = shard.outcome {
             shard_state(proto_outcome(outcome))
-        } else if shard.kind == ShardKind::Guard {
+        } else if shard.kind.is_guard_work() {
             ShardState::Guard
         } else {
             ShardState::Queued
@@ -699,7 +782,7 @@ impl Engine {
             shard: shard.shard,
             of: shard.of,
             serial: shard.kind == ShardKind::Serial,
-            guard: shard.kind == ShardKind::Guard,
+            guard: shard.kind.is_guard_work(),
             units: shard.units.clone(),
             state,
             threads: job.and_then(|job| job.granted_threads),
@@ -835,6 +918,7 @@ impl Engine {
                             passed_alone: item.passed_alone,
                         })
                         .collect(),
+                    guard_skips: step.guard_skips.into_iter().map(wire_skip).collect(),
                     shards: step
                         .shards
                         .into_iter()
@@ -966,6 +1050,14 @@ impl Engine {
     }
 }
 
+fn wire_skip(skip: airspace_gate::GuardSkip) -> GuardSkip {
+    GuardSkip {
+        shard: skip.shard,
+        units: skip.units,
+        reason: skip.reason,
+    }
+}
+
 fn request_labels(request: &airspace_proto::Request) -> (Option<String>, Option<String>) {
     use airspace_proto::Request;
     match request {
@@ -1035,7 +1127,7 @@ fn job_state(job: &Job) -> ShardState {
     } else if job
         .shard
         .as_ref()
-        .is_some_and(|shard| shard.kind == ShardKind::Guard)
+        .is_some_and(|shard| shard.kind.is_guard_work())
     {
         ShardState::Guard
     } else {
@@ -1358,15 +1450,15 @@ fn cut_argv(argv: &mut Vec<String>) {
 
 type Page = (Vec<serde_json::Value>, Option<String>);
 
-/// Ends a page early rather than let it outgrow a frame.
-fn page<T: serde::Serialize>(
+/// The first rows of `all` for a reply that already carries `bytes`; it ends early rather than
+/// let the reply outgrow a frame.
+fn fitting<T: serde::Serialize>(
     all: &[T],
     limit: usize,
-    cursor: impl Fn(&T) -> &String,
-) -> Result<Page, EngineError> {
+    mut bytes: usize,
+) -> Result<Vec<serde_json::Value>, EngineError> {
     const PAGE_BYTES: usize = 768 * 1024;
     let mut rows = Vec::new();
-    let mut bytes = 0;
     for row in all.iter().take(limit) {
         let value = serde_json::to_value(row)?;
         bytes += serde_json::to_vec(&value)?.len();
@@ -1375,6 +1467,15 @@ fn page<T: serde::Serialize>(
         }
         rows.push(value);
     }
+    Ok(rows)
+}
+
+fn page<T: serde::Serialize>(
+    all: &[T],
+    limit: usize,
+    cursor: impl Fn(&T) -> &String,
+) -> Result<Page, EngineError> {
+    let rows = fitting(all, limit, 0)?;
     let next = (rows.len() < all.len()).then(|| cursor(&all[rows.len() - 1]).clone());
     Ok((rows, next))
 }
@@ -1425,6 +1526,7 @@ impl Trail {
     }
 }
 
+type Recorded = (Timestamp, RequestResult);
 type Trails = BTreeMap<(usize, String), Trail>;
 type JobTrail<'a> = Option<(&'a (usize, String), &'a Trail)>;
 
@@ -1485,20 +1587,31 @@ fn gate_finish(
         .map(|&(step, index)| {
             let shard = &step.shards[index];
             let same = |other: &&ShardResult| other.shard == shard.shard;
-            // Guard re-runs carry the shard's step and number and are queued after all of its own
-            // attempts, so the shard's own job is found by counting back over theirs.
+            let of_shard = |trail: &Trail| {
+                trail.step.as_ref() == Some(&step.step) && trail.shard == Some(shard.shard)
+            };
+            // Guard re-runs carry the shard's step and number. Their logs are named after their
+            // jobs, which parts of one shard that ran side by side cannot be told apart without.
+            let named = Path::new(&shard.log)
+                .file_stem()
+                .map(|name| id_order(&JobId(name.to_string_lossy().into_owned())))
+                .and_then(|key| trails.get_key_value(&key))
+                .filter(|(_, trail)| of_shard(trail));
+            // They are queued after all of the shard's own attempts, so its own last job is found
+            // by counting back over theirs.
             let later: u32 = step.shards[index + 1..]
                 .iter()
                 .filter(same)
                 .map(|other| other.attempts)
                 .sum();
-            let job = trails
-                .iter()
-                .rev()
-                .filter(|(_, trail)| {
-                    trail.step.as_ref() == Some(&step.step) && trail.shard == Some(shard.shard)
+            let job = named
+                .or_else(|| {
+                    trails
+                        .iter()
+                        .rev()
+                        .filter(|(_, trail)| of_shard(trail))
+                        .nth(usize::try_from(later).unwrap_or(usize::MAX))
                 })
-                .nth(usize::try_from(later).unwrap_or(usize::MAX))
                 .filter(|_| shard.attempts > 0);
             let mut finish = part(job, shard.outcome, shard.exit_code, Some(shard.log.clone()));
             finish.step = Some(step.step.clone());
@@ -1553,10 +1666,14 @@ fn cause(end: &Ending<'_>) -> String {
         Outcome::Failed if reason == Some(TIMEOUT) => return TIME_LIMIT.into(),
         _ => {}
     }
-    if let Some(reason) = reason.filter(|_| !end.started) {
+    let launch_failed = end.outcome == Outcome::Error
+        && end
+            .exit_code
+            .is_some_and(|code| (125..=127).contains(&code));
+    if let Some(reason) = reason.filter(|_| !end.started || launch_failed) {
         return format!("refused before it started: {reason}");
     }
-    if end.unlaunched {
+    if end.unlaunched || launch_failed {
         return "refused before it started: it could not be launched, and the record does not \
                 hold the error"
             .into();

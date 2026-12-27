@@ -382,6 +382,7 @@ fn exit_record(output_lost: bool) -> ExitRecord {
         signal: None,
         ended_at: sim_support::EPOCH.parse().unwrap(),
         max_rss_kib: 1,
+        launch_error: None,
         not_launched: false,
         output_lost,
     }
@@ -885,6 +886,7 @@ fn every_row_of_a_request_with_new_options_is_read_by_the_installed_version() {
         reason: Some("release".into()),
         follow: true,
         rejoin_ms: Some(250),
+        ..RequestOptions::default()
     };
     let mut engine = sim.open();
     sim_support::control(

@@ -13,13 +13,13 @@ use std::path::{Path, PathBuf};
 use toml_edit::{Item, TableLike, Value};
 
 pub use machine_edit::set_machine_key;
-pub use placeholders::{Substitution, render, shell_quote};
+pub use placeholders::{Substitution, names_gatedir, render, shell_quote};
 pub use repo::{
     LintDecl, LintGate, REPO_FILE, RepoDecl, RepoDefaults, ResourceDecl, Shards, StepDecl,
     UnitPattern, load_repo, parse_repo,
 };
 pub use serial::{SERIAL_FILE, SerialEntry, SerialFile};
-pub use units::{GoList, GoLister, PreparedGoList, expand_units};
+pub use units::{CallerGo, GoList, GoLister, PreparedGoList, expand_units};
 
 /// A declaration problem located in its file; `line` is 1-based and absent when no line applies.
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -9,7 +9,7 @@
   "memory_model": "shadow",
   "pressure": "open",
   "host": {
-    "name": "devbox",
+    "name": "workstation",
     "threads": 32,
     "busy_threads": 21.0,
     "mem_total": 64424509440,
@@ -23,7 +23,7 @@
       "id": "g-91c0",
       "job": "g-91c0/go/5",
       "kind": "shard",
-      "repo": "/home/biruk/dev/cc-plugins",
+      "repo": "/home/sam/dev/tools",
       "gate": "unit",
       "step": "go",
       "shard": 5,
@@ -38,7 +38,7 @@
       "id": "g-7f3a",
       "job": "g-7f3a/e2e/2",
       "kind": "shard",
-      "repo": "/home/biruk/dev/reviewdesk",
+      "repo": "/home/sam/dev/webapp",
       "gate": "final",
       "step": "e2e",
       "shard": 2,
@@ -53,7 +53,7 @@
       "id": "g-7f3a",
       "job": "g-7f3a/system/1",
       "kind": "shard",
-      "repo": "/home/biruk/dev/reviewdesk",
+      "repo": "/home/sam/dev/webapp",
       "gate": "final",
       "step": "system",
       "shard": 1,
@@ -68,7 +68,7 @@
       "id": "r-0c22",
       "job": "r-0c22",
       "kind": "run",
-      "repo": "/home/biruk/dev/rucode",
+      "repo": "/home/sam/dev/api",
       "gate": null,
       "step": null,
       "shard": null,
@@ -90,7 +90,7 @@
       "id": "g-91c0",
       "job": "g-91c0/go/7",
       "kind": "shard",
-      "repo": "/home/biruk/dev/cc-plugins",
+      "repo": "/home/sam/dev/tools",
       "gate": "unit",
       "step": "go",
       "shard": 7,
@@ -112,7 +112,7 @@
       "id": "g-91c0",
       "job": "g-91c0/go/8",
       "kind": "shard",
-      "repo": "/home/biruk/dev/cc-plugins",
+      "repo": "/home/sam/dev/tools",
       "gate": "unit",
       "step": "go",
       "shard": 8,
@@ -134,7 +134,7 @@
       "id": "g-91c0",
       "job": "g-91c0/go/9",
       "kind": "shard",
-      "repo": "/home/biruk/dev/cc-plugins",
+      "repo": "/home/sam/dev/tools",
       "gate": "unit",
       "step": "go",
       "shard": 9,
@@ -156,7 +156,7 @@
       "id": "g-a210",
       "job": "g-a210/e2e/1",
       "kind": "shard",
-      "repo": "/home/biruk/dev/reviewdesk",
+      "repo": "/home/sam/dev/webapp",
       "gate": "check",
       "step": "e2e",
       "shard": 1,
@@ -197,7 +197,7 @@
   "gates": [
     {
       "id": "g-91c0",
-      "repo": "/home/biruk/dev/cc-plugins",
+      "repo": "/home/sam/dev/tools",
       "gate": "unit",
       "label": null,
       "client": null,
@@ -264,7 +264,7 @@
     },
     {
       "id": "g-7f3a",
-      "repo": "/home/biruk/dev/reviewdesk",
+      "repo": "/home/sam/dev/webapp",
       "gate": "final",
       "label": null,
       "client": null,
@@ -323,7 +323,7 @@
     },
     {
       "id": "g-a210",
-      "repo": "/home/biruk/dev/reviewdesk",
+      "repo": "/home/sam/dev/webapp",
       "gate": "check",
       "label": null,
       "client": null,
@@ -338,7 +338,7 @@
   ],
   "serial": [
     {
-      "repo": "/home/biruk/dev/cc-plugins",
+      "repo": "/home/sam/dev/tools",
       "entries": 0,
       "proposals": [
         {
@@ -352,7 +352,7 @@
       ]
     },
     {
-      "repo": "/home/biruk/dev/reviewdesk",
+      "repo": "/home/sam/dev/webapp",
       "entries": 2,
       "proposals": []
     }
