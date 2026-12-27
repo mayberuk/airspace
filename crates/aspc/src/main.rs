@@ -2109,24 +2109,20 @@ fn attach(ctx: &Ctx, args: cli::AttachArgs) -> Done {
         Err(failure) if failure.code == ExitCode::Maintenance => return Err(absent()),
         Err(failure) => return Err(failure),
     };
-    let (request, json_events) = if let Some(submission_token) = args.submission_token {
-        (
-            Request::AttachSubmission {
-                submission_token,
-                fingerprint: None,
-            },
-            true,
-        )
+    let request = if let Some(submission_token) = args.submission_token {
+        Request::AttachSubmission {
+            submission_token,
+            fingerprint: None,
+        }
     } else {
         let id = args.id.unwrap();
-        let run = id.starts_with("r-");
-        (Request::Attach { id }, run.then(StdHandles::new), !run)
+        Request::Attach { id }
     };
     let options = Follow {
         serial: SerialWrite::Unclaimed,
-        json_events,
         ..Follow::plain(PrintLogs::Failed, args.report)
     };
+    // A run can have any id, even one like a gate's, so the daemon decides whether stdio is used.
     follow_daemon(ctx, conn, &request, &options, true)
 }
 
