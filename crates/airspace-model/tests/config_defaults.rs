@@ -921,7 +921,11 @@ use_try_shorthand = true
                 .iter()
                 .find(|package| package["name"].as_str() == Some(name))
                 .unwrap_or_else(|| panic!("{name} missing from Cargo.lock"));
-            assert_eq!(package["version"].as_str(), Some(env!("CARGO_PKG_VERSION")), "{name}");
+            assert_eq!(
+                package["version"].as_str(),
+                Some(env!("CARGO_PKG_VERSION")),
+                "{name}"
+            );
             let dependencies: BTreeSet<_> = package["dependencies"]
                 .as_array()
                 .unwrap()
