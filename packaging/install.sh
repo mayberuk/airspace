@@ -177,6 +177,15 @@ daemon_answers() {
   return 1
 }
 
+# Identical means an interrupted first install of this release left it, so a rerun may replace it.
+if [ "$dry_run" -eq 0 ] && { [ -e "$unitdir/$unit" ] || [ -L "$unitdir/$unit" ]; }; then
+  if [ ! -f "$unitdir/$unit" ] || [ "$(sha256sum <"$unitdir/$unit")" != \
+    "$(sed "s/airspace-jobs\.service/$holder/g" "$libdir/$version/units/airspace.service" | sha256sum)" ]; then
+    echo "install.sh: $unitdir/$unit is not from this release. Version $version was imported, but the file was not changed and nothing was linked or started. If it belongs to another program, leave it alone." >&2
+    exit 1
+  fi
+fi
+
 install_unit airspace.service "$unit"
 # Running jobs live in this unit, so a changed file could only take effect at the next boot.
 if [ ! -e "$unitdir/$holder" ]; then

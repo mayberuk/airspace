@@ -29,7 +29,7 @@ echo 'case "$*" in *is-active*) exit 3 ;; esac' >>"$work/stubs/systemctl"
 tools=$work/tools
 mkdir -p "$tools"
 for tool in bash env sh cp mkdir ln mv rm readlink dirname basename install sed touch mktemp cat \
-  id grep wc find realpath; do
+  id grep wc find realpath sha256sum; do
   ln -s "$(command -v "$tool")" "$tools/$tool"
 done
 stub() {
@@ -180,6 +180,7 @@ make_bundle() {
     [ -z "$STUB_IMPORT_STATUS" ] || exit "$STUB_IMPORT_STATUS"
     mkdir -p "$AIRSPACE_LIB_DIR"
     cp -r "$2" "$AIRSPACE_LIB_DIR/COMMIT"
+    [ -z "$STUB_FOREIGN" ] || { mkdir -p "${STUB_FOREIGN%/*}" && echo foreign >"$STUB_FOREIGN"; }
     echo COMMIT ;;
   *)
     echo "aspc $*" >>"$STUB_CALLS"
@@ -299,6 +300,55 @@ ln -s OLDER "$machine/lib/.current.new"
 install_on_machine --bundle "$machine/bundle"
 expect_eq "an install interrupted between links is finished" 0 "$status"
 expect_eq "the finished install has every link" "$(all_links)" "$(links_of)"
+
+# Another program's unit: refused, left byte for byte, and nothing linked, stopped or started.
+expect_refused() {
+  local name=$1 file=$machine/units/airspace.service
+  expect_eq "$name: exits 1" 1 "$status"
+  expect_eq "$name: links nothing and calls no systemctl" "" "$(links_of)$(calls)"
+  [ ! -e "$machine/units/airspace-jobs.service" ] || fail "$name: wrote the holder unit"
+  expect_eq "$name: says why" \
+    "install.sh: $file is not from this release. Version COMMIT was imported, but the file was not changed and nothing was linked or started. If it belongs to another program, leave it alone." \
+    "$(<"$work/err")"
+}
+foreign_sum=$(echo foreign | sha256sum)
+
+new_machine
+stub_env=(STUB_FOREIGN="$machine/units/airspace.service")
+install_on_machine --bundle "$machine/bundle"
+expect_refused "a unit written during the import"
+expect_eq "a unit written during the import is kept" "$foreign_sum" \
+  "$(sha256sum <"$machine/units/airspace.service")"
+
+new_machine
+mkdir "$machine/units"
+echo foreign >"$machine/units/airspace.service"
+install_on_machine --bundle "$machine/bundle"
+expect_refused "a foreign unit"
+expect_eq "a foreign unit is kept" "$foreign_sum" "$(sha256sum <"$machine/units/airspace.service")"
+
+for target in absent other; do
+  new_machine
+  mkdir "$machine/units"
+  [ "$target" = absent ] || echo foreign >"$machine/other"
+  ln -s "$machine/$target" "$machine/units/airspace.service"
+  install_on_machine --bundle "$machine/bundle"
+  expect_refused "a link to an $target file"
+  expect_eq "a link to an $target file is kept" "$machine/$target" \
+    "$(readlink "$machine/units/airspace.service")"
+  [ "$target" = other ] || [ ! -e "$machine/$target" ] || fail "wrote through a dangling link"
+done
+
+for unit in airspace.service trial.service; do
+  new_machine
+  stub_env=(AIRSPACE_UNIT="$unit")
+  stub_daemon=69 install_on_machine --bundle "$machine/bundle"
+  expect_eq "an interrupted first install ($unit) leaves its unit" "1 yes" \
+    "$status $([ -f "$machine/units/$unit" ] && echo yes)"
+  install_on_machine --bundle "$machine/bundle"
+  expect_eq "a rerun over an identical $unit exits 0" 0 "$status"
+  expect_eq "a rerun over an identical $unit links the version" "$(all_links)" "$(links_of)"
+done
 
 new_machine
 mkdir "$machine/no-systemctl"
