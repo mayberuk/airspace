@@ -42,6 +42,14 @@ impl Fixture {
         Self { dir, repo }
     }
 
+    fn configure(&self, tables: &str) {
+        std::fs::write(
+            self.dir.path().join("machine.toml"),
+            format!("[enforcement]\nconflicts = []\n{tables}"),
+        )
+        .unwrap();
+    }
+
     fn daemon(&self, options: &[&str], replies: Vec<Value>) -> Daemon {
         let listener = UnixListener::bind(self.dir.path().join("aspc.sock")).unwrap();
         let mut hello = json!({"type": "hello", "proto": 1, "min_proto": 1,
@@ -138,12 +146,21 @@ fn each_planned_submission_carries_home_and_path_beside_the_request() {
         ),
     ] {
         let fixture = Fixture::new();
+        fixture.configure("[client]\npass_env = [\"GOPRIVATE\", \"EMPTY\", \"NOT_SET\"]\n");
         let mut command = args.map_or_else(|| fixture.gate(), |args| fixture.aspc(args));
+        command
+            .env("GOPRIVATE", "git.example.test")
+            .env("EMPTY", "");
         let (frame, output) = fixture.sent(&["caller_env"], &mut command);
         assert_eq!(frame["type"], "with_options", "{kind}: {}", stderr(&output));
         assert_eq!(
             frame["options"],
-            caller_env(&[("HOME", HOME), ("PATH", PATH)]),
+            caller_env(&[
+                ("HOME", HOME),
+                ("PATH", PATH),
+                ("GOPRIVATE", "git.example.test"),
+                ("EMPTY", ""),
+            ]),
             "{kind}"
         );
         assert_eq!(frame["request"]["type"], kind);
@@ -173,21 +190,35 @@ fn a_run_sends_no_options() {
 
 #[test]
 fn a_value_that_is_not_utf8_is_left_out_with_one_warning_naming_only_the_variable() {
-    for (name, kept, kept_value) in [("PATH", "HOME", HOME), ("HOME", "PATH", PATH)] {
+    for (name, kept) in [
+        ("PATH", &[("HOME", HOME)][..]),
+        ("HOME", &[("PATH", PATH)][..]),
+        ("GOPRIVATE", &[("HOME", HOME), ("PATH", PATH)][..]),
+    ] {
         let fixture = Fixture::new();
+        fixture.configure("[client]\npass_env = [\"GOPRIVATE\"]\n");
         let mut command = fixture.gate();
         command.env(name, OsStr::from_bytes(b"/usr/bin:/bin:/hidden-\xff-value"));
         let (frame, output) = fixture.sent(&["caller_env"], &mut command);
-        assert_eq!(
-            frame["options"],
-            caller_env(&[(kept, kept_value)]),
-            "{name}"
-        );
+        assert_eq!(frame["options"], caller_env(kept), "{name}");
         let text = stderr(&output);
         let warnings: Vec<&str> = text.lines().filter(|line| line.contains(name)).collect();
         assert_eq!(warnings.len(), 1, "{name}: {text}");
         assert!(!text.contains("hidden-"), "{text}");
     }
+}
+
+#[test]
+fn a_broken_machine_config_still_sends_home_and_path_and_says_what_is_left_out() {
+    let fixture = Fixture::new();
+    fixture.configure("[client]\nunknown_key = 1\n");
+    // With the guard given, nothing else of a gate submission needs the config.
+    let (frame, output) = fixture.sent(&["caller_env"], fixture.gate().args(["--guard", "off"]));
+    assert_eq!(
+        frame["options"],
+        caller_env(&[("HOME", HOME), ("PATH", PATH)])
+    );
+    assert!(stderr(&output).contains("pass_env"), "{}", stderr(&output));
 }
 
 #[test]
@@ -203,6 +234,7 @@ fn an_unset_variable_is_left_out_without_a_warning() {
 #[test]
 fn a_reattach_names_the_fingerprint_that_covers_the_callers_environment() {
     let fixture = Fixture::new();
+    fixture.configure("[client]\npass_env = [\"GOPRIVATE\"]\n");
     let daemon = fixture.daemon(
         &["caller_env"],
         vec![
@@ -210,7 +242,11 @@ fn a_reattach_names_the_fingerprint_that_covers_the_callers_environment() {
             refusal(),
         ],
     );
-    let output = fixture.gate().output().unwrap();
+    let output = fixture
+        .gate()
+        .env("GOPRIVATE", "git.example.test")
+        .output()
+        .unwrap();
     let received = daemon.0.join().unwrap();
     let request: Request = serde_json::from_value(received[0]["request"].clone()).unwrap();
     let options: RequestOptions = serde_json::from_value(received[0]["options"].clone()).unwrap();
@@ -224,5 +260,11 @@ fn a_reattach_names_the_fingerprint_that_covers_the_callers_environment() {
     assert_ne!(
         request.fingerprint_with(&options),
         request.submission_fingerprint()
+    );
+    let mut without = options.clone();
+    without.caller_env.remove("GOPRIVATE").unwrap();
+    assert_ne!(
+        request.fingerprint_with(&options),
+        request.fingerprint_with(&without)
     );
 }

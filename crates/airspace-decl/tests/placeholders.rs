@@ -15,6 +15,7 @@ fn full() -> Substitution {
         port_bases: BTreeMap::from([("db-ports".to_owned(), 21_000), ("web".to_owned(), 22_000)]),
         name: Some("airspace_g1_unit_3".into()),
         tmpdir: Some(PathBuf::from("/run/airspace/tmp/x")),
+        gatedir: Some("/run/airspace/tmp/gate".into()),
         repo: Some(PathBuf::from("/home/me/repo")),
         seed: Some(u64::MAX),
     }
@@ -24,14 +25,14 @@ fn full() -> Substitution {
 fn every_placeholder_renders_its_value() {
     let rendered = render(
         "t {units} s={shard}/{shards} n={threads} p={port_base} d={port_base:db-ports} \
-         w={port_base:web} name={name} tmp={tmpdir} repo={repo} seed={seed}",
+         w={port_base:web} name={name} tmp={tmpdir} gate={gatedir} repo={repo} seed={seed}",
         &full(),
     )
     .unwrap();
     assert_eq!(
         rendered,
         "t 'a/x.test.ts' './pkg' s=3/7 n=4 p=20100 d=21000 w=22000 name=airspace_g1_unit_3 \
-         tmp=/run/airspace/tmp/x repo=/home/me/repo seed=18446744073709551615"
+         tmp=/run/airspace/tmp/x gate=/run/airspace/tmp/gate repo=/home/me/repo seed=18446744073709551615"
     );
 }
 
@@ -98,6 +99,13 @@ fn shell_quote_escapes_single_quotes() {
 fn unknown_placeholder_is_an_error() {
     let error = render("go test {unit}", &full()).unwrap_err();
     assert!(error.message.contains("{unit}"), "{error}");
+    assert!(
+        error.message.contains(
+            "(known: units, shard, shards, threads, port_base, port_base:<resource>, name, \
+             tmpdir, gatedir, repo, seed)"
+        ),
+        "{error}"
+    );
     assert!(render("{port_base:}", &full()).is_err());
     assert!(render("{ units }", &full()).is_err());
 }
@@ -128,6 +136,13 @@ fn placeholder_without_a_value_names_it() {
         let error = render(&format!("{{{field}}}"), &Substitution::default()).unwrap_err();
         assert_eq!(error.key, field);
     }
+}
+
+#[test]
+fn a_gate_folder_outside_a_gate_step_is_refused_by_name() {
+    let error = render("cp out {gatedir}/out", &Substitution::default()).unwrap_err();
+    assert_eq!(error.key, "gatedir");
+    assert_eq!(error.message, "{gatedir} is only available to gate steps");
 }
 
 // The words a real POSIX shell splits `{units}` into, one NUL-terminated argument each.

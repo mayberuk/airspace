@@ -20,10 +20,10 @@ use airspace_host::{
     SpawnRequest, Spawned, Spawner, StartToken,
 };
 use airspace_memory::{
-    CapVerdict, Estimate, Growth, Usage, cap_for, estimate, retry_allowed, retry_estimate,
+    CapVerdict, Decision, Estimate, Growth, Usage, cap_for, estimate, retry_allowed, retry_estimate,
 };
 use airspace_model::{
-    JobId, JobKind, JobSpec, MemoryMode, class_key_for, fingerprint, format_size,
+    JobId, JobKind, JobSpec, MemoryMode, RequestId, class_key_for, fingerprint, format_size,
 };
 use airspace_proto::{EnforcementState, Outcome, ShardState};
 use airspace_provision::{Acquire, Hook};
@@ -64,6 +64,9 @@ const JOB_TMP_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 const JOB_TMP_RETRIES: u32 = 16;
 /// 80 random bits.
 const NONCE: usize = 16;
+/// Names the folder a gate's shards share, in the gate's run folder.
+const GATE_DIR_RECORD: &str = "gatedir.json";
+const GATE_DIR_VAR: &str = "AIRSPACE_GATEDIR";
 /// How long new output or a new input socket can go unnoticed, since neither wakes a poll.
 const OUTPUT_CHECK: Duration = Duration::from_millis(20);
 /// Swap for a job under the ceiling. With none, its memory cannot be swapped out and the pressure
@@ -769,12 +772,20 @@ impl Engine {
         private_dir(&dir)?;
         let tmpdir = create_job_tmpdir(&std::env::temp_dir(), random_tmp_name)?;
         let mut unrecorded = UnrecordedTmpdir(Some(tmpdir.clone()));
+        let gatedir = job.shard.is_some().then(|| gate_folder(&dir)).transpose()?;
         let log = self.log_path(job);
         let nonce = random_name(NONCE)?;
         let exit = format!("{id}.{nonce}.{EXIT}");
         let mut env = job.spec.env.clone();
         let caller_env = &self.requests[&job.spec.request].caller_env;
-        let (command, ports) = job_command(job, &tmpdir, candidate, caller_env, &mut env)?;
+        let (command, ports) = job_command(
+            job,
+            &tmpdir,
+            gatedir.as_deref(),
+            candidate,
+            caller_env,
+            &mut env,
+        )?;
         let dur = job
             .shard
             .as_ref()
@@ -847,24 +858,36 @@ impl Engine {
         )?;
         unrecorded.0 = None;
         if let Some((threads, memory)) = leaf_settings {
-            if let Some((_, decision)) = &memory {
-                self.record_decision(decision)?;
-            }
-            let settings = LeafSettings {
-                threads,
-                memory: memory.map(|(limits, _)| limits),
-            };
-            let placement = self
-                .place(request.as_str(), id, &settings)
-                .map_err(|error| LaunchError::NotLaunched(error.to_string()))?;
-            // An earlier try can have left the same name to remove.
-            self.retired_leaves.remove(&placement.leaf.name);
-            launch.spawn.cgroup_procs = Some(placement.leaf.procs);
-            launch.spawn.shim_procs = Some(placement.shims);
-            launch.leaf = Some(placement.leaf.name);
-            launch.group = Some(placement.group);
+            self.place_leaf(&mut launch, &request, id, threads, memory)?;
         }
         Ok(launch)
+    }
+
+    fn place_leaf(
+        &mut self,
+        launch: &mut Launch,
+        request: &RequestId,
+        id: &JobId,
+        threads: u32,
+        memory: Option<(MemoryLimits, Decision)>,
+    ) -> Result<(), LaunchError> {
+        if let Some((_, decision)) = &memory {
+            self.record_decision(decision)?;
+        }
+        let settings = LeafSettings {
+            threads,
+            memory: memory.map(|(limits, _)| limits),
+        };
+        let placement = self
+            .place(request.as_str(), id, &settings)
+            .map_err(|error| LaunchError::NotLaunched(error.to_string()))?;
+        // An earlier try can have left the same name to remove.
+        self.retired_leaves.remove(&placement.leaf.name);
+        launch.spawn.cgroup_procs = Some(placement.leaf.procs);
+        launch.spawn.shim_procs = Some(placement.shims);
+        launch.leaf = Some(placement.leaf.name);
+        launch.group = Some(placement.group);
+        Ok(())
     }
 
     fn refresh_holder(&self) {
@@ -1151,6 +1174,35 @@ impl Engine {
         std::env::temp_dir().join(format!("airspace-{uid}-{daemon:08x}"))
     }
 
+    /// Removes the folder a gate's shards shared, once the gate has ended and none of its jobs
+    /// still runs.
+    pub(crate) fn remove_gate_folder(&self, id: &airspace_model::RequestId) {
+        let ended = self
+            .requests
+            .get(id)
+            .is_some_and(|request| request.result.is_some());
+        let running = self
+            .jobs
+            .values()
+            .any(|job| job.spec.request == *id && job.running.is_some());
+        if !ended || running {
+            return;
+        }
+        let record = self.run_dir(id).join(GATE_DIR_RECORD);
+        let Ok(bytes) = fs::read(&record) else {
+            return;
+        };
+        if let Ok(dir) = serde_json::from_slice::<PathBuf>(&bytes) {
+            remove_recorded_tmpdir(&dir);
+        }
+        if let Err(error) = fs::remove_file(&record) {
+            eprintln!(
+                "airspace: warning: could not remove {}: {error}",
+                record.display()
+            );
+        }
+    }
+
     fn remove_job_tmpdir(&self, job: &Job) {
         let id = &job.spec.id;
         let record = self
@@ -1244,12 +1296,13 @@ fn argv_command(argv: &[String]) -> String {
 fn job_command(
     job: &Job,
     tmpdir: &Path,
+    gatedir: Option<&str>,
     candidate: &Candidate,
     caller_env: &BTreeMap<String, String>,
     env: &mut BTreeMap<String, String>,
 ) -> Result<(String, BTreeMap<String, u16>), EngineError> {
-    if let Some(shard) = &job.shard {
-        return shard_command(job, shard, tmpdir, candidate, caller_env, env);
+    if let (Some(shard), Some(gatedir)) = (&job.shard, gatedir) {
+        return shard_command(job, shard, tmpdir, gatedir, candidate, caller_env, env);
     }
     env.insert("AIRSPACE_JOB_ID".into(), job.spec.id.to_string());
     env.entry("AIRSPACE_THREADS".into())
@@ -1261,6 +1314,7 @@ fn shard_command(
     job: &Job,
     shard: &ShardSpec,
     tmpdir: &Path,
+    gatedir: &str,
     candidate: &Candidate,
     caller_env: &BTreeMap<String, String>,
     env: &mut BTreeMap<String, String>,
@@ -1269,6 +1323,7 @@ fn shard_command(
     let mut sub = shard.substitution(repo);
     sub.threads = Some(candidate.threads);
     sub.tmpdir = Some(tmpdir.to_path_buf());
+    sub.gatedir = Some(gatedir.to_owned());
     sub.name = Some(
         job.instances
             .first()
@@ -1296,7 +1351,18 @@ fn shard_command(
             env.extend(job.hook_env.clone());
         }
         ShardEnv::Recorded(values) => {
-            *env = over_caller_env(caller_env, values);
+            let mut values = values.clone();
+            // Recorded values were rendered with the folder of the gate being repeated.
+            if let Some(old) = values
+                .get(GATE_DIR_VAR)
+                .cloned()
+                .filter(|old| !old.is_empty())
+            {
+                for value in values.values_mut() {
+                    *value = value.replace(&old, gatedir);
+                }
+            }
+            *env = over_caller_env(caller_env, &values);
         }
     }
     for (key, value) in [
@@ -1310,6 +1376,7 @@ fn shard_command(
         ("AIRSPACE_SEED", shard.seed.to_string()),
         ("AIRSPACE_TMPDIR", tmpdir.display().to_string()),
         ("TMPDIR", tmpdir.display().to_string()),
+        (GATE_DIR_VAR, gatedir.to_owned()),
     ] {
         env.insert(key.into(), value);
     }
@@ -1451,6 +1518,32 @@ fn create_job_tmpdir(
         io::ErrorKind::AlreadyExists,
         format!("no unused temp folder name in {}", root.display()),
     ))
+}
+
+/// The folder every shard of the gate with run folder `run` shares, made on first use.
+fn gate_folder(run: &Path) -> io::Result<String> {
+    let root = std::env::temp_dir();
+    let record = run.join(GATE_DIR_RECORD);
+    match fs::read(&record) {
+        Ok(bytes) => {
+            let dir: String = serde_json::from_slice(&bytes)?;
+            let ours = is_job_tmpdir(Path::new(&dir), &root, airspace_host::user_id());
+            if matches!(ours, Ok(true)) {
+                return Ok(dir);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let made = create_job_tmpdir(&root, random_tmp_name)?;
+    let mut unrecorded = UnrecordedTmpdir(Some(made.clone()));
+    let dir = made
+        .into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::other("the temp folder's path is not UTF-8"))?;
+    atomic_write(&record, &serde_json::to_vec(&dir)?)?;
+    unrecorded.0 = None;
+    Ok(dir)
 }
 
 /// Removes a folder no launch record names yet: cleanup would never find it.
@@ -2124,6 +2217,7 @@ impl Engine {
             self.learn_job(&job, duration, peak)?;
         }
         self.jobs.insert(id.clone(), job);
+        self.remove_gate_folder(&request_id);
         self.dispatch_finish(id, &request_id, shard_outcome, reason)
     }
 

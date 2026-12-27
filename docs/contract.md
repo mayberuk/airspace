@@ -149,6 +149,8 @@ running a command directly. The state directory stays unchanged. Local-only comm
 A gate runs its listed steps plus every step they transitively `need`; `--step` narrows to those
 steps and their needs. Only a missing socket or a refused connection permits fallback.
 In that case, `aspc gate` runs the engine in-process (advisory enforcement, same state directory).
+It submits with the same options as to a daemon, so its jobs get the caller's `HOME`, `PATH` and
+`client.pass_env` variables, and none of their values is written to the state folder.
 If the lock is busy it reports `engine_busy` and retries the daemon before each local attempt.
 `aspc run` checks an explicit thread request against the configured ceiling when it can read the
 machine configuration. It runs CMD directly and unmanaged with a one-line stderr note.
@@ -430,8 +432,9 @@ the current attempt. A prior attempt with the same token could still be running.
 - Options travel beside a request, never inside it:
   `{"type":"with_options","options":{…},"request":{…}}`. A request with no options is sent as is.
   Every option is optional and an unknown one is `bad_request`:
-  - `caller_env`: the caller's `HOME` and `PATH`, for `submit_gate`, `submit_repro` and
-    `serial_prove`.
+  - `caller_env`: the caller's `HOME` and `PATH` and each variable named in the client's
+    `client.pass_env` that the caller has set, for `submit_gate`, `submit_repro` and
+    `serial_prove`. A name is exact: there are no wildcards, and no file of variables is read.
   - `reason`: why a control was made, 1 to 200 characters.
   - `follow`: true when the client prints output from the log.
   - `rejoin_ms`: how long to keep the request while its client is away.
@@ -862,23 +865,33 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
 - `units`: entries are globs relative to `dir` (globset syntax, `**` crosses directories, `*` does
   not cross `/`, `{a,b}` alternation); an entry starting with `go:` is a Go package pattern expanded
   with `go list` in `dir` into `./relative/package` paths. A unit is one file or one Go package.
+  `go` is looked up in the absolute entries of the submitting caller's `PATH` and runs with their
+  `HOME` and `PATH`, in the daemon and in the client; a caller that sent no `PATH` is listed with
+  that of the listing process. When it is not there the step is `decl_invalid` (65):
+  `go was not found in your PATH`.
   A step without `units` runs as one shard.
 - Placeholders in `run`, `env` values, `setup` and `teardown`: `{units}` (shell-quoted, space
   separated), `{shard}` (1-based), `{shards}`, `{threads}`, `{port_base}` (the first ports resource
   the step uses; `{port_base:<resource>}` for a named one), `{name}` (unique instance or job name,
-  `[a-z0-9_]`, at most 48 characters, safe as a database name), `{tmpdir}`, `{repo}`, `{seed}` (the
-  gate's seed, decimal). `{{` and `}}` are literal braces. `{units}` in `run` on a step without
-  `units` is an error.
+  `[a-z0-9_]`, at most 48 characters, safe as a database name), `{tmpdir}`, `{gatedir}` (the gate's
+  shared folder, below), `{repo}`, `{seed}` (the gate's seed, decimal). `{{` and `}}` are literal
+  braces. `{units}` in `run` on a step without `units` is an error. `{gatedir}` in an `aspc run`
+  command or in `setup` or `teardown` is refused, since a resource instance can outlive a gate:
+  `{gatedir} is only available to gate steps`.
 - Gates with no `airspace.toml`, or a gate name it does not declare: the fallback CMD runs as one
   step whose id is the gate name, with `threads = "1..<host threads>"`, no resources.
 
 ## What a shard receives
-- Environment: the submitting caller's `HOME` and `PATH` (the gate's environment and the step's
-  `env` override them; the daemonless local fallback sends neither), the step's `env`, then
-  `AIRSPACE_JOB_ID`, `AIRSPACE_GATE_ID`,
+- Environment: the submitting caller's `HOME`, `PATH` and set `client.pass_env` variables (the
+  gate's environment and the step's `env` override them; the daemonless local fallback sends the
+  same), the step's `env`, then `AIRSPACE_JOB_ID`, `AIRSPACE_GATE_ID`,
   `AIRSPACE_STEP`, `AIRSPACE_SHARD`, `AIRSPACE_SHARDS`, `AIRSPACE_THREADS` (threads granted at
   start), `AIRSPACE_TMPDIR` and `TMPDIR` (a fresh empty directory per attempt, removed after it
   ends, named `as-<8 random characters>` directly in the daemon's temp directory, mode 0711),
+  `AIRSPACE_GATEDIR` (one folder shared by every shard of the gate, including guard re-runs, and by
+  no other gate or repro; named, placed and permitted like the temp directory; made when the first
+  shard starts and removed once the gate has ended and its last job has, or at the next daemon
+  start if it could not be then),
   `AIRSPACE_NAME`, `AIRSPACE_PORT_BASE` and `AIRSPACE_PORT_COUNT` (first ports resource),
   `AIRSPACE_PORT_BASE_<RESOURCE>` (resource name upper-cased, `-` to `_`), `AIRSPACE_SEED` (the
   gate's seed: random per gate, the prove seed under `serial prove`, the original under `repro`;
@@ -928,8 +941,8 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   to another cgroup, or resource setup and teardown hooks.
 - Setup hooks run once per instance, before the first shard leasing it, with `{name}` set to the
   instance name; a pooled instance is reused by later shards of any gate of the same repo with the
-  same gate environment (`--env`, `--env-file`) and caller `HOME` and `PATH`, since its setup ran
-  with that environment. Its teardown gets that `HOME` and `PATH`, except after a daemon restart,
+  same gate environment (`--env`, `--env-file`) and caller variables, since its setup ran
+  with that environment. Its teardown gets those variables, except after a daemon restart,
   which does not keep them. An idle
   instance set up under another environment is kept while `pool` has room for a new one. When it has
   none, such instances are torn down, longest idle first, until the new one fits; one being torn down

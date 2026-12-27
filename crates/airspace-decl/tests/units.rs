@@ -1,9 +1,11 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-use airspace_decl::{GoLister, REPO_FILE, StepDecl, expand_units, load_repo};
+use airspace_decl::{CallerGo, GoList, GoLister, REPO_FILE, StepDecl, expand_units, load_repo};
 use tempfile::TempDir;
 
 #[derive(Default)]
@@ -14,7 +16,12 @@ struct FakeGo {
 }
 
 impl GoLister for FakeGo {
-    fn list(&self, dir: &Path, pattern: &str) -> io::Result<Vec<PathBuf>> {
+    fn list(
+        &self,
+        dir: &Path,
+        pattern: &str,
+        _env: &std::collections::BTreeMap<String, String>,
+    ) -> io::Result<Vec<PathBuf>> {
         self.calls
             .borrow_mut()
             .push((dir.to_path_buf(), pattern.to_owned()));
@@ -237,4 +244,59 @@ fn missing_step_dir_is_an_error() {
     let (root, step) = repo(&[], r#"["*.ts"]"#, Some("absent"));
     let error = expand_units(&step, root.path(), &FakeGo::default()).unwrap_err();
     assert_eq!(error.key, "steps.unit.dir");
+}
+
+/// A stand-in `go` that reports what it was run with, one line.
+fn fake_go(path: &Path, mode: u32) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        path,
+        "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$HOME\" \"$PATH\" \"$*\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn caller(path: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("HOME".to_owned(), "/caller/home".to_owned()),
+        ("PATH".to_owned(), path.to_owned()),
+    ])
+}
+
+#[test]
+fn go_runs_from_the_callers_path_with_the_callers_home() {
+    let root = tempfile::tempdir().unwrap();
+    let at = |name: &str| root.path().join(name);
+    fake_go(&at("plain/go"), 0o644);
+    fs::create_dir_all(at("folder/go")).unwrap();
+    fake_go(&at("real/go"), 0o755);
+    let path = ["plain", "folder", "real"]
+        .map(|name| at(name).display().to_string())
+        .join(":");
+
+    let listed = GoList.list(root.path(), "./...", &caller(&path)).unwrap();
+
+    let line = format!("/caller/home|{path}|list -f {{{{.Dir}}}} ./...");
+    assert_eq!(listed, [PathBuf::from(line)]);
+}
+
+#[test]
+fn a_go_outside_the_callers_path_is_not_run() {
+    let (root, step) = repo(&[], r#"["go:./..."]"#, None);
+    // Relative to the step's folder, where a relative PATH entry would resolve.
+    fake_go(&root.path().join("tools/go"), 0o755);
+    fake_go(&root.path().join("go"), 0o755);
+    fake_go(&root.path().join("plain/go"), 0o644);
+    let plain = root.path().join("plain").display().to_string();
+    for path in [String::new(), format!("tools::.:{plain}")] {
+        let env = caller(&path);
+        let go = CallerGo {
+            go: &GoList,
+            env: &env,
+        };
+        let error = expand_units(&step, root.path(), &go).unwrap_err();
+        assert_eq!(error.key, "steps.unit.units", "{path}");
+        assert_eq!(error.message, "go was not found in your PATH", "{path}");
+    }
 }

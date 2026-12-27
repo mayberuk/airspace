@@ -47,7 +47,12 @@ max_threads = 4
 struct NoGo;
 
 impl GoLister for NoGo {
-    fn list(&self, _dir: &Path, pattern: &str) -> io::Result<Vec<PathBuf>> {
+    fn list(
+        &self,
+        _dir: &Path,
+        pattern: &str,
+        _env: &std::collections::BTreeMap<String, String>,
+    ) -> io::Result<Vec<PathBuf>> {
         Err(io::Error::other(format!(
             "unexpected go list for {pattern}"
         )))

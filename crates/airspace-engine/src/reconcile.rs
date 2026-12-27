@@ -184,6 +184,11 @@ impl Engine {
         for id in self.active_requests() {
             self.await_client(&id);
         }
+        // A daemon that died after a gate ended did not get to its folder.
+        let ids: Vec<RequestId> = self.requests.keys().cloned().collect();
+        for id in ids {
+            self.remove_gate_folder(&id);
+        }
         self.expire_requests()
     }
 
@@ -401,7 +406,11 @@ impl Engine {
         {
             None
         } else {
-            self.restore_gate(id, &request, ts, finished)?
+            let caller_env = match replay.inputs.get(id) {
+                Some(Ok(stored)) => stored.options.caller_env.clone(),
+                _ => BTreeMap::new(),
+            };
+            self.restore_gate(id, &request, ts, finished, &caller_env)?
         };
         let mut inputs = replay
             .inputs
@@ -783,6 +792,7 @@ impl Engine {
         request: &airspace_proto::Request,
         submitted: Timestamp,
         finished: bool,
+        caller_env: &BTreeMap<String, String>,
     ) -> Result<Option<crate::requests::Gate>, EngineError> {
         let saved = RunManifest::read(&self.deps.state_dir, id)?;
         if let Some(manifest) = &saved
@@ -791,7 +801,7 @@ impl Engine {
             return Ok(Some(gate));
         }
         let seed = saved.as_ref().map_or(0, |manifest| manifest.seed);
-        match self.build_gate(id, request, seed, submitted, None) {
+        match self.build_gate(id, request, seed, submitted, None, caller_env) {
             Ok(mut gate) => {
                 if let Some(manifest) = saved {
                     gate.manifest = manifest;

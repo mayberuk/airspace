@@ -12,7 +12,7 @@ use airspace_host::{HostProbe as _, LinuxHost};
 use airspace_model::{
     EnforcementMode, HostFacts, MachineConfig, RequestId, StateDirError, WallIds, resolve_state_dir,
 };
-use airspace_proto::{ExitCode, Message, Request, Response};
+use airspace_proto::{ExitCode, Message, Request, RequestOptions, Response};
 use airspace_store::StoreError;
 use jiff::tz::TimeZone;
 
@@ -227,11 +227,17 @@ pub fn control(engine: &mut Engine, request: Request) -> Result<Response, Failur
 }
 
 /// Submits a streaming gate-like request in-process and returns its event stream.
-pub fn submit(engine: &mut Engine, request: Request) -> Result<LocalEvents<'_>, Failure> {
+pub fn submit<'a>(
+    engine: &'a mut Engine,
+    request: Request,
+    options: &RequestOptions,
+) -> Result<LocalEvents<'a>, Failure> {
     let id = match &request {
-        Request::SubmitGate { .. } => engine.submit_gate(request),
-        Request::SubmitRepro { .. } => engine.submit_repro(request),
-        Request::SerialProve { .. } => engine.submit_prove(request),
+        Request::SubmitGate { .. } => engine.submit_gate_with(request, options),
+        Request::SubmitRepro { .. } => engine.submit_repro_with(request, options),
+        Request::SerialProve { .. } => {
+            engine.submit_prove_as_with(request, options, CallerKind::Local)
+        }
         _ => {
             return Err(Failure::new(
                 ExitCode::Internal,

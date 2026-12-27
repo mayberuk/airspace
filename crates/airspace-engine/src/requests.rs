@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use airspace_decl::{LintGate, ResourceDecl, SerialFile, load_repo};
+use airspace_decl::{CallerGo, LintGate, ResourceDecl, SerialFile, load_repo};
 use airspace_gate::{
     CancelReason, GateOptions, GatePlan, GateRun, GateSource, PortLease, Program, Prove,
     RunContext, ShardId, ShardKind, ShardOutcome, ShardSpec, SplitMix64, plan_prove, plan_repro,
@@ -676,12 +676,6 @@ impl Engine {
             self.request_id(RequestKind::Gate)
         };
         let seed = SplitMix64::new(fingerprint(id.as_str(), &[])).next_u64();
-        let gate = self.build_gate(&id, &request, seed, self.time.wall, lint)?;
-        let parent = options.parent_job.as_ref().map(|job| JobId(job.clone()));
-        let parent = parent.filter(|job| self.unfinished_job(job).is_some());
-        if let Some(parent) = &parent {
-            self.refuse_nested(parent, &gate)?;
-        }
         let original = match &request {
             Request::SubmitRepro { id, .. } => self
                 .root_request(&RequestId(id.clone()))
@@ -690,6 +684,12 @@ impl Engine {
             _ => None,
         };
         let caller_env = original.unwrap_or(&options.caller_env).clone();
+        let gate = self.build_gate(&id, &request, seed, self.time.wall, lint, &caller_env)?;
+        let parent = options.parent_job.as_ref().map(|job| JobId(job.clone()));
+        let parent = parent.filter(|job| self.unfinished_job(job).is_some());
+        if let Some(parent) = &parent {
+            self.refuse_nested(parent, &gate)?;
+        }
         // Launch inputs refuse unknown fields, so an installed daemon could not read this one.
         let kept = RequestOptions {
             parent_job: None,
@@ -998,6 +998,7 @@ impl Engine {
         seed: u64,
         submitted: Timestamp,
         lint: Option<GateLint>,
+        caller_env: &BTreeMap<String, String>,
     ) -> Result<Gate, EngineError> {
         let GateLocation {
             repo,
@@ -1013,7 +1014,10 @@ impl Engine {
             repo_root: &repo,
             decl: declaration.as_ref(),
             fallback_argv: fallback,
-            go: self.deps.go.as_ref(),
+            go: &CallerGo {
+                go: self.deps.go.as_ref(),
+                env: caller_env,
+            },
         };
         let (plan, prove) =
             self.plan_gate(request, seed, &source, &serial, original_manifest.as_ref())?;
@@ -2116,6 +2120,7 @@ impl Engine {
             result: result.clone(),
         })?;
         self.mark_finished(id, result);
+        self.remove_gate_folder(id);
         self.deliver_result(id)
     }
 

@@ -969,6 +969,10 @@ fn caller(home: &str, path: &str) -> RequestOptions {
     }
 }
 
+/// A name the machine's `client.pass_env` would add beside HOME and PATH.
+const PASSED: &str = "GOPRIVATE";
+const PASSED_VALUE: &str = "git.example.test/private-882";
+
 fn gate_with_env(sim: &Sim, pairs: &[(&str, &str)]) -> Request {
     let mut request = sim.gate(Guard::Off);
     let Request::SubmitGate { env, .. } = &mut request else {
@@ -992,7 +996,13 @@ fn assert_not_stored(dir: &Path) {
             assert_not_stored(&path);
         } else {
             let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
-            for needle in [CALLER_HOME, CALLER_PATH, OTHER_HOME, OTHER_PATH] {
+            for needle in [
+                CALLER_HOME,
+                CALLER_PATH,
+                OTHER_HOME,
+                OTHER_PATH,
+                PASSED_VALUE,
+            ] {
                 assert!(!text.contains(needle), "{needle} in {}", path.display());
             }
         }
@@ -1027,11 +1037,12 @@ fn gate_steps_get_the_callers_home_and_path_beneath_the_request_env_and_the_step
             "version = 1\n[steps.unit]\nrun = 'true'\n{step}[gates]\ndefault = ['unit']\n"
         ));
         let mut engine = sim.open();
+        let mut options = caller(CALLER_HOME, CALLER_PATH);
+        options
+            .caller_env
+            .insert(PASSED.into(), PASSED_VALUE.into());
         engine
-            .submit_gate_with(
-                gate_with_env(&sim, request),
-                &caller(CALLER_HOME, CALLER_PATH),
-            )
+            .submit_gate_with(gate_with_env(&sim, request), &options)
             .unwrap();
         sim.tick(&mut engine, 1);
         let spawned = sim.spawner.spawns().pop().unwrap();
@@ -1040,6 +1051,7 @@ fn gate_steps_get_the_callers_home_and_path_beneath_the_request_env_and_the_step
             (Some(home), Some(path)),
             "{step:?} {request:?}"
         );
+        assert_eq!(spawned.env[PASSED], PASSED_VALUE);
         assert_not_stored(&sim.state);
     }
 

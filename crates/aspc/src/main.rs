@@ -21,7 +21,7 @@ mod top;
 mod upgrade;
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
@@ -1379,7 +1379,8 @@ pub fn submit_streaming(ctx: &Ctx, request: Request, options: &Follow) -> Done {
                 .refuse_during_maintenance()
                 .and_then(|()| engine.refuse_pruned_repro(&request))
                 .map_err(|error| local::engine_failure(&error))?;
-            let mut stream = Stream::Local(local::submit(&mut engine, request)?);
+            let beside = caller_options(ctx, |_| true, &request);
+            let mut stream = Stream::Local(local::submit(&mut engine, request, &beside)?);
             follow(ctx, &mut stream, options, false, None)
         }
     }
@@ -1461,6 +1462,10 @@ fn default_run_threads(available: u32) -> ThreadRange {
 }
 
 fn run(ctx: &Ctx, args: RunArgs) -> Done {
+    // An instance can outlive a gate, so only a gate's own steps are given its folder.
+    if args.command.iter().any(|word| word.contains("{gatedir}")) {
+        return Err(Failure::usage("{gatedir} is only available to gate steps"));
+    }
     let threads = match &args.threads {
         Some(text) => text
             .parse::<ThreadRange>()
@@ -1750,7 +1755,7 @@ fn follow_once(
 ) -> Result<Sent, Failure> {
     let observer = is_attach(request);
     let stdio = stdio.then(StdHandles::new);
-    let mut beside = caller_options(&conn, request);
+    let mut beside = caller_options(ctx, |option| conn.supports(option), request);
     // Only a run or an attach comes with descriptors, and only those have output to follow.
     let follower = (stdio.is_some() && conn.supports("follow")).then(Box::<Follower>::default);
     let stdio = stdio.filter(|_| follower.is_none());
@@ -1827,14 +1832,15 @@ fn take_confirmed_parent(nested_in: &mut Option<String>, message: &Message) -> O
     }
 }
 
-/// HOME and PATH for the submissions whose steps would otherwise get the daemon's, and the job
-/// that a gate or repro is submitted from inside. Nothing else of this environment is sent.
-fn caller_options(conn: &Conn, request: &Request) -> RequestOptions {
+/// HOME, PATH and the machine's `client.pass_env` names for the submissions whose steps would
+/// otherwise get the daemon's, and the job that a gate or repro is submitted from inside. Nothing
+/// else of this environment is sent.
+fn caller_options(ctx: &Ctx, supports: impl Fn(&str) -> bool, request: &Request) -> RequestOptions {
     let mut options = RequestOptions::default();
     if matches!(
         request,
         Request::SubmitGate { .. } | Request::SubmitRepro { .. }
-    ) && conn.supports("parent_job")
+    ) && supports("parent_job")
     {
         options.parent_job = env_var("AIRSPACE_JOB_ID")
             .and_then(|id| id.into_string().ok())
@@ -1844,10 +1850,25 @@ fn caller_options(conn: &Conn, request: &Request) -> RequestOptions {
         request,
         Request::SubmitGate { .. } | Request::SubmitRepro { .. } | Request::SerialProve { .. }
     );
-    if !planned || !conn.supports("caller_env") {
+    if !planned || !supports("caller_env") {
         return options;
     }
-    for name in ["HOME", "PATH"] {
+    // A broken machine config must not stop a submission that needed nothing else from it.
+    let passed = ctx.config().map_or_else(
+        |failure| {
+            eprintln!(
+                "aspc: client.pass_env cannot be read, so only HOME and PATH are sent: {}",
+                failure.message
+            );
+            Vec::new()
+        },
+        |config| config.client.pass_env,
+    );
+    let names: BTreeSet<&str> = ["HOME", "PATH"]
+        .into_iter()
+        .chain(passed.iter().map(String::as_str))
+        .collect();
+    for name in names {
         match env_var(name).map(OsString::into_string) {
             Some(Ok(value)) => {
                 options.caller_env.insert(name.into(), value);

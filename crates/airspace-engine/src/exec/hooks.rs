@@ -1021,7 +1021,8 @@ mod tests {
         let general = |text: &str| text.replace(slug, "slug").replace(repo, "/repo");
         unit.command = general(&unit.command);
         unit.cwd = general(unit.cwd.to_str().unwrap()).into();
-        unit.env.retain(|name, _| !name.ends_with("TMPDIR"));
+        unit.env
+            .retain(|name, _| !name.ends_with("TMPDIR") && name != "AIRSPACE_GATEDIR");
         for value in unit.env.values_mut() {
             *value = general(value);
         }

@@ -17,7 +17,12 @@ const NOTE: &str =
 struct FakeGo(usize);
 
 impl GoLister for FakeGo {
-    fn list(&self, dir: &Path, pattern: &str) -> io::Result<Vec<PathBuf>> {
+    fn list(
+        &self,
+        dir: &Path,
+        pattern: &str,
+        _env: &std::collections::BTreeMap<String, String>,
+    ) -> io::Result<Vec<PathBuf>> {
         assert_eq!(pattern, "./...", "unexpected go list pattern");
         Ok((0..self.0)
             .map(|index| dir.join(format!("u{index}")))

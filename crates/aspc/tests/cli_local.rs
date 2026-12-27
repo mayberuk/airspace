@@ -1300,3 +1300,89 @@ fn a_folder_a_daemon_owns_is_refused_instead_of_opened() {
     assert_eq!(checks[2]["detail"], message.as_str());
     assert_eq!(files(&state), before);
 }
+
+#[test]
+fn a_fallback_gate_gives_its_jobs_the_callers_variables_and_stores_none_of_them() {
+    let env = Env::new("[client]\npass_env = ['CALLER_MARK', 'CALLER_UNSET']\n");
+    env.declare(
+        r#"version = 1
+[steps.unit]
+run = 'printf "%s|%s|%s|%s" "$HOME" "$PATH" "$CALLER_MARK" "${{CALLER_UNSET-unset}}" > ../seen'
+[gates]
+default = ['unit']
+"#,
+    );
+    let home = "/nonexistent/fallback-home-417";
+    let path = "/usr/bin:/bin:/nonexistent/fallback-path-417";
+    let mark = "fallback-mark-417";
+    let output = env
+        .command(&["gate"])
+        .env("HOME", home)
+        .env("PATH", path)
+        .env("CALLER_MARK", mark)
+        .env_remove("CALLER_UNSET")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(env.path("seen")).unwrap(),
+        format!("{home}|{path}|{mark}|unset")
+    );
+    let stored = every_file(&env.path("state"));
+    assert!(!stored.is_empty(), "nothing was stored");
+    for (file, bytes) in stored {
+        for value in [mark, "fallback-home-417", "fallback-path-417"] {
+            assert!(
+                !bytes
+                    .windows(value.len())
+                    .any(|window| window == value.as_bytes()),
+                "{value} in {}",
+                file.display()
+            );
+        }
+    }
+}
+
+fn every_file(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            found.extend(every_file(&entry.path()));
+        } else if kind.is_file() {
+            found.push((entry.path(), fs::read(entry.path()).unwrap()));
+        }
+    }
+    found
+}
+
+#[test]
+fn go_units_are_refused_when_go_is_not_in_the_callers_path() {
+    let env = Env::new("");
+    env.declare(
+        "version = 1\n[steps.unit]\nrun = 't {units}'\nunits = ['go:./...']\n[gates]\ndefault = ['unit']\n",
+    );
+    let bare = env.path("bare");
+    fs::create_dir(&bare).unwrap();
+    let output = env.command(&["gate"]).env("PATH", &bare).output().unwrap();
+    assert_eq!(output.status.code(), Some(65), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("go was not found in your PATH"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn run_refuses_the_gate_folder_placeholder_and_starts_nothing() {
+    let env = Env::new("");
+    let output = env.aspc(&["run", "--", "touch", "../ran", "{gatedir}"]);
+    assert_eq!(output.status.code(), Some(64), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("{gatedir} is only available to gate steps"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!env.path("ran").exists());
+}

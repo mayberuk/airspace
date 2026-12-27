@@ -27,7 +27,12 @@ pub use host_support::socket_path;
 struct NoGo;
 
 impl GoLister for NoGo {
-    fn list(&self, dir: &Path, pattern: &str) -> std::io::Result<Vec<PathBuf>> {
+    fn list(
+        &self,
+        dir: &Path,
+        pattern: &str,
+        _env: &std::collections::BTreeMap<String, String>,
+    ) -> std::io::Result<Vec<PathBuf>> {
         panic!("unexpected go list in {} for {pattern}", dir.display())
     }
 }
