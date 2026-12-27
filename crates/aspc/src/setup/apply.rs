@@ -6,6 +6,7 @@ use std::io::{self, BufRead as _, BufReader, Read};
 use std::os::fd::AsFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
@@ -21,8 +22,9 @@ use super::plan::{Answers, Bundle, FIRST_JOB, FIRST_JOB_LABEL, Plan, Step, StepI
 use super::{CHANGED, REFUSED, enabled, licenses_folder, licenses_kept, user_name};
 use crate::layout::{Layout, copy_file, publish, sync_dir};
 use crate::output::{print_err, print_following};
+use crate::upgrade::service::{Service as _, Systemd};
 use crate::upgrade::{Timer, health};
-use crate::{Ctx, Done, Failure, SystemTimer, control_cmd, env_var, interrupt, render};
+use crate::{Ctx, Done, Failure, SystemTimer, env_var, interrupt, render};
 
 /// The new version is there, and nothing switched to it because CI jobs could be lost.
 pub const NOT_SWITCHED: ExitCode = ExitCode::Command(75);
@@ -66,8 +68,15 @@ pub fn apply(
         match work.carry_out(step) {
             Ok((state, detail)) => {
                 report(step.id, state, &detail);
-                if state == State::Done {
+                // An install that failed at its very end was made all the same.
+                let kept = step.id == StepId::Install && state == State::Failed;
+                if state == State::Done || kept {
                     done.push(step.title.as_str());
+                }
+                if kept {
+                    let code = interrupted().unwrap_or(REFUSED);
+                    let before = before_that(&done);
+                    return Err(Failure::new(code, format!("{detail}\n{before}")));
                 }
             }
             Err(failure) => {
@@ -163,8 +172,16 @@ impl Work<'_> {
         let Some(threads) = self.answers.max_threads else {
             return Ok((State::Skipped, "the present limit stays".to_owned()));
         };
-        let key = "profiles.desk.max_threads".to_owned();
-        control_cmd::config_set(self.ctx, key, threads.to_string())?;
+        let program = std::env::current_exe()
+            .map_err(|error| failed(format!("this program was not found: {error}")))?;
+        // `config set` panics when its stderr has no reader, so it gets one here. In its own
+        // group, Ctrl-C cannot cut it short.
+        let mut command = self.aspc(&program);
+        command
+            .args(["config", "set", "profiles.desk.max_threads"])
+            .arg(threads.to_string())
+            .process_group(0);
+        run(&mut command, "aspc config set", self.shown())?;
         Ok(done(format!("airspace may use {threads} threads")))
     }
 
@@ -179,7 +196,20 @@ impl Work<'_> {
             } else {
                 "--no-start"
             });
-        run(&mut command, "the install", self.shown())?;
+        if let Err(why) = run_to_end(&mut command, self.shown()) {
+            if !(self.answers.start && self.serves(bundle)) {
+                return Err(failed(format!("the install failed: {why}")));
+            }
+            // The installer enables the unit last, and keeps what it started when that fails.
+            if !enabled(&self.layout) {
+                let detail = format!(
+                    "airspace {} is installed and running but not enabled at login: {why}; {}",
+                    bundle.release.version,
+                    super::how_to_enable(&self.layout.unit)
+                );
+                return Ok((State::Failed, detail));
+            }
+        }
         // It only imports when it finds an install, which can have come since setup looked.
         let current = self.layout.current()?.map(|version| version.name);
         if current.as_ref() != Some(&bundle.release.commit) {
@@ -191,6 +221,15 @@ impl Work<'_> {
             "is installed and not started"
         };
         Ok(done(format!("airspace {} {how}", bundle.release.version)))
+    }
+
+    /// Whether the release is the installed version and answers.
+    fn serves(&self, bundle: &Bundle) -> bool {
+        let commit = &bundle.release.commit;
+        let current = self.layout.current().ok().flatten();
+        current.is_some_and(|version| version.name == *commit)
+            && health::hello(&self.ctx.socket)
+                .is_ok_and(|hello| hello.server.commit.as_ref() == Some(commit))
     }
 
     /// Where the output of a command goes: with `--json`, stdout holds only setup's own lines.
@@ -231,7 +270,7 @@ impl Work<'_> {
 
     fn start(&self) -> Outcome {
         let unit = &self.layout.unit;
-        // A switch starts the service too, and an active unit is left alone.
+        // A switch starts the service too.
         if UnixStream::connect(&self.ctx.socket).is_ok() {
             let mut detail = "airspace runs already".to_owned();
             if !enabled(&self.layout) {
@@ -239,6 +278,17 @@ impl Work<'_> {
                 detail.push_str(&super::how_to_enable(unit));
             }
             return Ok((State::Skipped, detail));
+        }
+        // It can serve another socket than the one setup was told of, so it is left alone.
+        let systemd = Systemd {
+            mount: "/sys/fs/cgroup".into(),
+        };
+        if systemd.show(unit, "ActiveState").as_deref() == Ok("active") {
+            return Err(failed(format!(
+                "{unit} is active, but airspace is unreachable at {}; see: \
+                 journalctl --user -u {unit}",
+                self.ctx.socket.display()
+            )));
         }
         for args in [&["daemon-reload"][..], &["enable", "--now", unit]] {
             let mut command = Command::new("systemctl");
@@ -345,16 +395,20 @@ impl Work<'_> {
     }
 }
 
-/// Runs a command to its end, passing on what it says. `what` names it when it fails, with the
-/// last thing it said on stderr.
+/// [`run_to_end`], where `what` names the command when it fails.
 fn run(command: &mut Command, what: &str, show: fn(&str)) -> Result<(), Failure> {
-    let wrong = |error: io::Error| failed(format!("{what} failed: {error}"));
+    run_to_end(command, show).map_err(|why| failed(format!("{what} failed: {why}")))
+}
+
+/// Runs a command to its end, passing on what it says. The error is the last thing it said on
+/// stderr.
+fn run_to_end(command: &mut Command, show: fn(&str)) -> Result<(), String> {
     // Read here and not inherited, so that a reader of setup that goes away cannot end it.
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(wrong)?;
+        .map_err(|error| error.to_string())?;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let mut last = None;
     thread::scope(|scope| {
@@ -366,12 +420,11 @@ fn run(command: &mut Command, what: &str, show: fn(&str)) -> Result<(), Failure>
             }
         });
     });
-    let status = child.wait().map_err(wrong)?;
+    let status = child.wait().map_err(|error| error.to_string())?;
     if status.success() {
         return Ok(());
     }
-    let why = last.unwrap_or_else(|| ending(status));
-    Err(failed(format!("{what} failed: {why}")))
+    Err(last.unwrap_or_else(|| ending(status)))
 }
 
 fn each_line(stream: Option<impl Read>, mut act: impl FnMut(&str)) {
@@ -470,7 +523,7 @@ fn keep_licenses(from: &Path, to: &Path) -> Result<bool, String> {
     };
     fs::create_dir_all(parent).map_err(|error| said(parent, &error))?;
     copy().map(|()| true).map_err(|error| {
-        // The staging folder is ours and holds only copies.
+        // Only this process uses the staging folder, so nothing but copies is lost.
         let _ = fs::remove_dir_all(&staging);
         said(to, &error)
     })

@@ -943,13 +943,16 @@ the plan:
 
 - `limit` sets `profiles.desk.max_threads` as `aspc config set` does.
 - `install` runs the release's `install.sh --enable`, or `install.sh --no-start` when starting was
-  declined. When it fails, no link to the new version is left.
+  declined. When it fails, no link to the new version is left, unless only its last command,
+  `systemctl --user enable`, failed: airspace then stays installed and running, and setup says that
+  it is not enabled at login, names the command that enables it, and exits 1.
 - `import` and `switch` are `aspc import` and `aspc upgrade --when-safe`. Setup itself writes no
   link and no unit of an existing install. A switch that waits is skipped, and setup prints the
   command to run later; the running version and its links stay as they are.
 - `start` runs `systemctl --user daemon-reload` and `systemctl --user enable --now UNIT`, then waits
   up to 30 s for an answer. It is skipped when airspace answers by then, for example after a switch.
-  Setup then names the command that starts it at login, and does not run it.
+  Setup then names the command that starts it at login, and does not run it. When the unit is active
+  and airspace is unreachable at the socket, the step fails and runs neither command.
 - `licenses` copies the regular files of the release's `licenses/` to
   `~/.local/lib/airspace/licenses/<commit>/`, all or none. A link among them is refused. A release
   without the folder gives a warning.
