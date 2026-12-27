@@ -1097,7 +1097,8 @@ mod tests {
 
     #[test]
     fn human_status_names_profile_counts_and_commands() {
-        let text = render_status(&doc(), Some("0.1.0"), None, Level::None);
+        let text = render_status(&doc(), Some("9.9.9"), None, Level::None)
+            .replace(env!("CARGO_PKG_VERSION"), "VERSION");
         insta::assert_snapshot!(text, @r"
         airspace · box · 8 threads · 16.0G · desk · advisory (in-process engine)
         cpu   1.5/8 busy · 4 idle · 0 kept
@@ -1106,7 +1107,7 @@ mod tests {
           ▶ r-1 cargo test · 2 threads · 0.0G
           ▶ r-2 j-r-2 · 2 threads · 0.0G
         queued 0
-        versions  client 0.1.0 · daemon 0.1.0 · protocol 1
+        versions  client VERSION · daemon 9.9.9 · protocol 1
         ");
     }
 
