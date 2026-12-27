@@ -1,4 +1,4 @@
-When several coding agents work on one machine, each starts builds and tests without knowing about the others. Send those commands through airspace and they share one queue. Agents with a shell can submit commands directly. Claude Code can also route commands through the plugin.
+When several coding agents work on one machine, each starts builds and tests without knowing about the others. Send those commands through airspace and they share one queue. Agents with a shell can submit commands directly. Claude Code can also route commands through the plugin. airspace is not tested with Cursor.
 
 ## Claude Code through the plugin
 

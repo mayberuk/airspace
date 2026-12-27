@@ -1,6 +1,6 @@
 # Airspace dashboard
 
-On the Linux machine running airspace, open `http://127.0.0.1:7461` to view jobs and waits. From another device, use one of these routes:
+On the Linux machine running airspace, open `http://127.0.0.1:7461` and sign in with the token from `aspc dashboard token` to view jobs and waits. From another device, use one of these routes:
 
 | From | Open |
 | --- | --- |

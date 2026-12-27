@@ -7,6 +7,7 @@ import html.parser
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -269,6 +270,17 @@ class WholeSite(unittest.TestCase):
         line = "Added line {{ units }} {% raw %} {# note #}."
         self.assertIn(line, "".join(self.parse("reference/contract/index.html").text))
         self.assertIn(line, (self.out / "reference/contract/index.md").read_text())
+
+    def test_hyphenated_command_words_are_kept_whole(self):
+        checked = set()
+        for page in self.out.rglob("index.html"):
+            html = page.read_text()
+            for code in re.findall(r'<div class="command"><pre[^>]*><code[^>]*>(.*?)</code>', html, re.DOTALL):
+                kept = re.findall(r'<span class="whole">([^<]*)</span>', code)
+                words = [word for word in re.split(r"[\s/]+", re.sub(r"<[^>]*>", "", code)) if "-" in word]
+                self.assertEqual(kept, words, page)
+                checked.update(words)
+        self.assertLessEqual({"--enable", "--no-ci-fence"}, checked)
 
     def test_command_reaches_page_and_copy(self):
         command = "aspc run --mem 8GiB -- cargo build"

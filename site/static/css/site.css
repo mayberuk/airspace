@@ -103,6 +103,8 @@ button:hover { background: var(--raised); border-color: var(--ink-3); }
 .command { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; background: var(--well); border: 1px solid var(--line-2); border-radius: var(--radius-well); padding: .5rem .5rem .5rem 1rem; }
 .command pre { flex: 1 1 min-content; min-width: 0; max-width: 100%; padding-block: .3125rem; white-space: pre-wrap; }
 .command code { display: block; color: var(--ink); overflow-wrap: break-word; }
+/* A hyphenated name moves down whole, and breaks only when it is wider than the line. */
+.command .whole { display: inline-block; white-space: inherit; }
 .command button { align-self: start; margin-left: auto; }
 .command .copy-note { flex-basis: 100%; padding-bottom: .25rem; font-size: var(--text-caption); color: var(--wait); }
 /* Not display: none, because a status region that appears along with its text may not be announced. */

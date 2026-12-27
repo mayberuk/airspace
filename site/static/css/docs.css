@@ -64,7 +64,7 @@
 .prose blockquote { margin-inline: 0; padding-left: 1rem; border-left: 1px solid var(--ink-3); color: var(--ink-2); }
 
 .prose pre.giallo { background: var(--well); color: var(--ink); border: 1px solid var(--line); border-radius: var(--radius-well); padding: .875rem 1rem; overflow-x: auto; }
-.prose .command pre.giallo { background: none; border: 0; border-radius: 0; padding: .3125rem 0; white-space: pre; }
+.prose .command pre.giallo { background: none; border: 0; border-radius: 0; padding: .3125rem 0; }
 .prose .command code { font-size: inherit; }
 
 /* The highlighter's classes are numbered from its own themes, whose stylesheets stay unlinked. */

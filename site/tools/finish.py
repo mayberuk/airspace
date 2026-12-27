@@ -3,6 +3,7 @@
 import argparse
 import json
 import pathlib
+import re
 import shutil
 import sys
 
@@ -14,6 +15,21 @@ PLATFORM_LIMITS = (
     "Where control group (cgroup) enforcement is not available, enforcement is advisory.",
     "By default memory decisions are recorded, not acted on.",
 )
+COMMAND = re.compile(r'(<div class="command"><pre[^>]*><code[^>]*>)(.*?)(</code>)', re.DOTALL)
+# The highlighter splits an option such as --enable across two spans of one class.
+SPLIT_SPAN = re.compile(r'(<span class="([^"<>]*)">[^<]*)</span><span class="\2">')
+# The lookahead skips matches inside a tag, such as a class name.
+HYPHENATED = re.compile(r"[^\s<>/]*-[^\s<>/]*(?![^<>]*>)")
+
+
+def keep_words_whole(html: str) -> str:
+    def wrap(block: re.Match) -> str:
+        code, merged = block[2], 1
+        while merged:
+            code, merged = SPLIT_SPAN.subn(r"\1", code)
+        return block[1] + HYPHENATED.sub(r'<span class="whole">\g<0></span>', code) + block[3]
+
+    return COMMAND.sub(wrap, html)
 
 
 def main() -> int:
@@ -38,6 +54,8 @@ def main() -> int:
     for page in pages:
         source = page.copy_file(args.stage / "copies")
         shutil.copyfile(source, page.copy_file(args.out))
+        rendered = page.copy_file(args.out).with_name("index.html")
+        write(rendered, keep_words_whole(rendered.read_text(encoding="utf-8")))
         full.append(f"{page.url(base_url)}\n\n{source.read_text(encoding='utf-8')}")
     write(args.out / "llms-full.txt", "\n".join(full))
 
