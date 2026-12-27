@@ -16,12 +16,6 @@ const LIMIT: Duration = Duration::from_secs(20);
 /// waits for `go`, so that a test can act while the gate is unfinished.
 fn scope() -> Scope {
     let scope = Scope::new();
-    let machine = fs::read_to_string(scope.path("machine.toml")).unwrap();
-    fs::write(
-        scope.path("machine.toml"),
-        format!("{machine}[queue]\nresult_retention = '2s'\n"),
-    )
-    .unwrap();
     let repo = scope.repo();
     fs::write(
         repo.join("airspace.toml"),
@@ -113,6 +107,9 @@ fn a_report_proposal_stays_dismissed_after_a_restart() {
 #[test]
 fn a_write_proposal_dismissed_after_its_client_was_cut_off_is_not_written_on_attach() {
     let scope = scope();
+    let machine = scope.path("machine.toml");
+    let contents = fs::read_to_string(&machine).unwrap();
+    fs::write(machine, contents + "[queue]\nresult_retention = '0s'\n").unwrap();
     let mut daemon = TestDaemon::start(&scope);
     let mut gate = daemon
         .aspc(&["gate", "--guard", "write"])

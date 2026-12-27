@@ -686,6 +686,101 @@ fn run_passes_the_commands_output_through_and_exits_with_its_status() {
 }
 
 #[test]
+fn run_and_attach_distinguish_launch_errors_from_command_statuses() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    fs::create_dir(repo.join("blocked")).unwrap();
+    fs::create_dir(repo.join("bin")).unwrap();
+    fs::write(repo.join("blocked/no-execute"), "exit 0\n").unwrap();
+    fs::write(repo.join("blocked/run-from-bin"), "exit 0\n").unwrap();
+    symlink("launch-loop", repo.join("launch-loop")).unwrap();
+    symlink("/bin/sh", repo.join("bin/run-from-bin")).unwrap();
+    symlink("/bin/sh", repo.join("run-from-cwd")).unwrap();
+    let _daemon = fixture.daemon();
+
+    let caller_path = Some("blocked:bin:");
+    for (args, path, code, slug) in [
+        (
+            &["./launch-loop"][..],
+            caller_path,
+            125,
+            Some("spawn_failed"),
+        ),
+        (
+            &["no-execute"][..],
+            caller_path,
+            126,
+            Some("not_executable"),
+        ),
+        (&["missing"][..], caller_path, 127, Some("not_found")),
+        (&["sh", "-c", "printf ran; exit 125"][..], None, 125, None),
+        (
+            &["run-from-bin", "-c", "printf ran; exit 126"][..],
+            caller_path,
+            126,
+            None,
+        ),
+        (
+            &["run-from-cwd", "-c", "printf ran; exit 127"][..],
+            caller_path,
+            127,
+            None,
+        ),
+    ] {
+        let outcome = if slug.is_some() { "error" } else { "failed" };
+        let id = format!("run-{code}-{outcome}");
+        let report = fixture.path("run.json");
+        let mut run = vec![
+            "run",
+            "--no-fallback",
+            "--threads",
+            "1",
+            "--id",
+            &id,
+            "--report",
+            report.to_str().unwrap(),
+            "--",
+        ];
+        run.extend_from_slice(args);
+        let mut client = fixture.command(&Fixture::aspc_bin(), &run);
+        match path {
+            Some(path) => client.env("PATH", path),
+            None => client.env_remove("PATH"),
+        };
+        let output = client.output().unwrap();
+        if slug.is_none() {
+            assert_eq!(stdout_of(&output), "ran");
+        }
+        let expected_close = match slug {
+            Some(slug) => format!("aspc: {id} exited {code} ({slug})"),
+            None => format!("aspc: {id} exited {code}"),
+        };
+        for output in [output, fixture.aspc(&["attach", &id])] {
+            let stderr = stderr_of(&output);
+            assert_eq!(output.status.code(), Some(code), "{stderr}");
+            assert_eq!(
+                error_codes(&output),
+                slug.into_iter().collect::<Vec<_>>(),
+                "{stderr}"
+            );
+            assert_eq!(
+                stderr.lines().last(),
+                Some(expected_close.as_str()),
+                "{stderr}"
+            );
+        }
+        let result = fixture.report("run.json");
+        assert_eq!(result["outcome"].text(), outcome);
+        assert_eq!(result["exit_code"].uint(), Some(code.try_into().unwrap()));
+        if slug.is_some() {
+            assert!(result["reason"].text().contains(args[0]), "{result:?}");
+        } else {
+            assert!(result["reason"].is_null(), "{result:?}");
+        }
+    }
+}
+
+#[test]
 fn gate_on_a_repo_returns_a_gate_result_as_the_last_json_line() {
     let fixture = Fixture::new();
     let _daemon = fixture.daemon();

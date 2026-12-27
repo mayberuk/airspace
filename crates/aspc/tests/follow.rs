@@ -1284,6 +1284,30 @@ fn a_commands_own_125_through_127_have_no_airspace_reason() {
 }
 
 #[test]
+fn a_report_write_failure_supplies_the_closing_reason() {
+    for args in [REPORTED_RUN, BY_ID] {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.path("report.json")).unwrap();
+        let mut aspc = fixture.launch(args);
+        let (mut peer, _) = fixture.request();
+        peer.send(&run_accepted());
+        peer.send(&finished("resource_interrupted", 71));
+
+        assert_eq!(aspc.exit(), 70, "{}", aspc.stderr());
+        let stderr = aspc.stderr();
+        assert!(
+            stderr.lines().any(|line| line == "ERROR_CODE=internal"),
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.lines().last(),
+            Some("aspc: r-1 exited 70 (internal)"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn the_last_line_on_stderr_says_how_a_run_or_attach_ended() {
     let ran = |outcome: &str, code: i32| vec![run_accepted(), finished(outcome, code)];
     let by_id: &[&str] = &["attach", "r-1"];

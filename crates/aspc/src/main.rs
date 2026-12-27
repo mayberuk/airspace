@@ -468,7 +468,7 @@ fn say_closing(closing: &Closing, status: i32, why: Option<ExitCode>) {
     let Some(id) = &closing.id else {
         return;
     };
-    let why = if closing.stopped_for_resources {
+    let why = if status == ExitCode::ResourceInterrupted.code() && closing.stopped_for_resources {
         ExitCode::ResourceInterrupted.slug()
     } else {
         why.filter(|code| *code != ExitCode::GateFailed)
