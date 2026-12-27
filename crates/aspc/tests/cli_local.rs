@@ -257,9 +257,18 @@ fn fail_fast_gate_that_cannot_start_exits_75_with_its_id() {
 
 #[test]
 fn fail_fast_gate_that_starts_at_once_runs_in_process() {
-    let env = Env::new("");
+    let env = Env::new("[cpu]\nheadroom_threads = 0\n");
     env.declare(TWO_STEPS);
-    let output = env.aspc(&["gate", "--fail-fast"]);
+    // The in-process engine reads this host's CPUs, so a busy runner rightly answers "queued".
+    let give_up = Instant::now() + Duration::from_secs(60);
+    let output = loop {
+        let output = env.aspc(&["gate", "--fail-fast"]);
+        let busy = output.status.code() == Some(75) && error_codes(&output) == ["queued"];
+        if !busy || Instant::now() >= give_up {
+            break output;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), "");
 }
