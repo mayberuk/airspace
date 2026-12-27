@@ -321,8 +321,10 @@ fn look_again(
     if plan.steps.iter().any(|step| !shown.steps.contains(step)) {
         return Err(changed());
     }
-    // An import checks the release before it writes anything, but the limit is written before it.
-    if plan.steps.iter().any(|step| step.id == StepId::Limit)
+    // An import checks the release before it writes anything. A plan that starts with any other
+    // step changes the machine without that check.
+    let imports_first = |step: &Step| matches!(step.id, StepId::Import | StepId::Switch);
+    if plan.steps.first().is_some_and(|step| !imports_first(step))
         && let Some(bundle) = &now.bundle
         && let Some(manifest) = now.manifest
     {

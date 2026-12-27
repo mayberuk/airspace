@@ -880,7 +880,7 @@ installed.
 | `user-manager` | `systemctl --user show -p ControlGroup --value` answers a path within 5 s. |
 | `cgroup` | cgroup v2 is mounted and the user manager's group has the `cpu` and `memory` controllers. |
 | `path` | `~/.local/bin` is on `PATH`. Not required: setup prints the line to add and edits no shell file. |
-| `install` | What is there is nothing, a version and commit, or an older install without version folders. Files that setup does not know fail. So does a service unit where nothing is installed, when it is running, or is neither the release's nor that of an imported version, as a failed first install leaves it. |
+| `install` | What is there is nothing, a version and commit, or an older install without version folders. Files that setup does not know fail. So does a service unit where nothing is installed, unless setup can show that it is its own: either there is no unit file in the user unit folder and systemd reports the unit `not-found`, or the file there is byte for byte the unit this release installs, the unit is inactive or failed, and systemd loads it from no other path. The second is what a failed first install of the same release leaves. A state that cannot be read fails. |
 
 All checks are shown, each with its fix when it fails. When a required one fails, setup exits 1
 with `nothing was changed`.
@@ -967,12 +967,13 @@ failed. `waits_for` is null, or says in words what the step still needs.
 
 Right before the first change setup checks everything again. When the installed version, the
 release's manifest or a step is no longer what the plan showed, it exits 1 with
-`the install changed while you were deciding; run setup again`. The steps are taken in the order of
-the plan:
+`the install changed while you were deciding; run setup again`. There is then one more check when
+setup runs from a release: its checksums are verified before any change, and setup exits 65 with
+nothing changed when one does not match. A plan that starts with `import` or `switch` leaves this to
+the import, which verifies them before it writes anything. The steps are taken in the order of the
+plan:
 
-- `limit` sets `profiles.desk.max_threads` as `aspc config set` does. It comes before the import,
-  so setup first checks the release's checksums, and exits 65 with nothing changed when one does
-  not match.
+- `limit` sets `profiles.desk.max_threads` as `aspc config set` does.
 - `install` runs the release's `install.sh --enable`, or `install.sh --no-start` when starting was
   declined. When it fails, no link to the new version is left, unless only its last command,
   `systemctl --user enable`, failed: airspace then stays installed and running, and setup says that
