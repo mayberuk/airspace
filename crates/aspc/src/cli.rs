@@ -55,6 +55,8 @@ pub enum Command {
     },
     /// The ordered queue.
     Queue,
+    /// Serve read-only Model Context Protocol tools over standard input and output.
+    Mcp,
     /// Every wait record of a request.
     Why {
         /// The id of the request

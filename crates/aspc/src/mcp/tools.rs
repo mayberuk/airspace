@@ -1,0 +1,115 @@
+use serde_json::{Value, json};
+
+use super::{Tool, read};
+
+pub const TOOLS: [Tool; 5] = [
+    Tool {
+        name: "status",
+        definition: || {
+            definition(
+                "status",
+                "Read the scheduler's current status.",
+                &json!({}),
+                &[],
+            )
+        },
+        call: read::status,
+    },
+    Tool {
+        name: "queue",
+        definition: || {
+            definition(
+                "queue",
+                "Read a page of the job queue.",
+                &json!({"after":{"type":"string"},"limit":integer(1, 200, 50)}),
+                &[],
+            )
+        },
+        call: read::queue,
+    },
+    Tool {
+        name: "why",
+        definition: || {
+            definition(
+                "why",
+                "Read the most recent waits and how the request ended.",
+                &json!({"id":id()}),
+                &["id"],
+            )
+        },
+        call: read::why,
+    },
+    Tool {
+        name: "result",
+        definition: || {
+            definition(
+                "result",
+                "Read the request's state and optionally wait for it to finish.",
+                &json!({"id":id(),"wait_seconds":integer(0, 50, 0)}),
+                &["id"],
+            )
+        },
+        call: read::result,
+    },
+    Tool {
+        name: "log",
+        definition: || {
+            definition(
+                "log",
+                "Read output bytes. Give the step for a gate.",
+                &json!({
+                    "id":id(),
+                    "step":{"type":"string","minLength":1},
+                    "shard":integer(0, u64::from(u32::MAX), 0),
+                    "offset":{"type":"integer","minimum":0},
+                    "max_bytes":integer(1, 65_536, 16_384),
+                }),
+                &["id"],
+            )
+        },
+        call: read::log,
+    },
+];
+
+fn definition(name: &str, description: &str, properties: &Value, required: &[&str]) -> Value {
+    json!({
+        "name":name,"description":description,
+        "inputSchema":{
+            "type":"object","properties":properties,"required":required,"additionalProperties":false,
+        },
+        "annotations":{"readOnlyHint":true,"openWorldHint":false},
+    })
+}
+
+fn id() -> Value {
+    json!({"type":"string","minLength":1})
+}
+
+fn integer(minimum: u64, maximum: u64, default: u64) -> Value {
+    json!({"type":"integer","minimum":minimum,"maximum":maximum,"default":default})
+}
+
+pub fn valid_arguments(tool: &Tool, arguments: &Value) -> bool {
+    let Some(arguments) = arguments.as_object() else {
+        return false;
+    };
+    let definition = (tool.definition)();
+    let schema = &definition["inputSchema"];
+    let required = schema["required"].as_array().expect("required fields");
+    required
+        .iter()
+        .all(|key| arguments.contains_key(key.as_str().expect("field name")))
+        && arguments.iter().all(|(name, value)| {
+            let field = &schema["properties"][name];
+            match field["type"].as_str() {
+                Some("string") => value.as_str().is_some_and(|value| {
+                    field["minLength"].as_u64().is_none() || !value.is_empty()
+                }),
+                Some("integer") => value.as_u64().is_some_and(|value| {
+                    value >= field["minimum"].as_u64().unwrap_or(0)
+                        && value <= field["maximum"].as_u64().unwrap_or(u64::MAX)
+                }),
+                _ => false,
+            }
+        })
+}

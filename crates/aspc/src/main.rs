@@ -10,6 +10,7 @@ mod interrupt;
 mod layout;
 mod lint_cmd;
 mod local;
+mod mcp;
 mod output;
 mod profile_cmd;
 mod render;
@@ -515,6 +516,7 @@ fn dispatch(ctx: &Ctx, command: Verb) -> Done {
         Verb::Status { line: true, .. } => render::status_line(ctx),
         Verb::Status { full, section, .. } => render::status(ctx, full, section),
         Verb::Queue => render::queue(ctx),
+        Verb::Mcp => mcp::serve(ctx),
         Verb::Why { id } => render::why(ctx, &id),
         Verb::Check(args) => render::check(ctx, args.repo.as_deref()),
         Verb::Lint(args) => lint_cmd::lint(ctx, &args),
