@@ -818,8 +818,17 @@ pub fn doctor(ctx: &Ctx) -> Done {
     let (ok, detail) = systemd_state();
     checks.push(check("systemd", ok, detail));
     checks.push(check("lingering", true, linger_state()));
-    let (ok, detail) = stored_environment_state(&ctx.paths.state_dir);
-    checks.push(check("stored environments", ok, detail));
+    let state_dir = &ctx.paths.state_dir;
+    let left: Vec<String> = local::stored_values(state_dir)
+        .into_iter()
+        .chain(local::quarantined_logs(state_dir))
+        .collect();
+    let detail = if left.is_empty() {
+        "none".into()
+    } else {
+        left.join("; ")
+    };
+    checks.push(check("stored environments", left.is_empty(), detail));
     if let Some(repo) = ctx
         .cwd
         .ancestors()
@@ -918,20 +927,6 @@ pub fn linger_state() -> String {
                               loginctl enable-linger"
             .into(),
         _ => "state unknown; informational".into(),
-    }
-}
-
-fn stored_environment_state(state_dir: &Path) -> (bool, String) {
-    match airspace_store::stored_environments(state_dir) {
-        Ok((0, _)) => (true, "none".into()),
-        Ok((records, files)) => (
-            false,
-            format!(
-                "{records} records in {files} files hold environment values in plain text; \
-                 remove them with: aspc state purge-legacy"
-            ),
-        ),
-        Err(error) => (false, error.to_string()),
     }
 }
 
