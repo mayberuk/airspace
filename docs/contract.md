@@ -880,7 +880,7 @@ installed.
 | `user-manager` | `systemctl --user show -p ControlGroup --value` answers a path within 5 s. |
 | `cgroup` | cgroup v2 is mounted and the user manager's group has the `cpu` and `memory` controllers. |
 | `path` | `~/.local/bin` is on `PATH`. Not required: setup prints the line to add and edits no shell file. |
-| `install` | What is there is nothing, a version and commit, or an older install without version folders. Files that setup does not know fail. So does a service unit where nothing is installed, unless setup can show that it is its own: either there is no unit file in the user unit folder and systemd reports the unit `not-found`, or the file there is byte for byte the unit this release installs, the unit is inactive or failed, and systemd loads it from no other path. The second is what a failed first install of the same release leaves. A state that cannot be read fails. |
+| `install` | What is there is nothing, a version and commit, or an older install without version folders. Files that setup does not know fail. Where nothing is installed, so does a held service name: setup goes ahead only when systemd reports the unit `not-found` and not active, and no file of its name is in the unit folder or in another user unit folder that systemd searches. The check says what it found and how to go on; a first setup that stopped halfway ends here until its service file is removed. A state that cannot be read fails. |
 
 All checks are shown, each with its fix when it fails. When a required one fails, setup exits 1
 with `nothing was changed`.
@@ -997,7 +997,8 @@ plan:
 - `first-job` runs a small command through airspace and shows its output.
 
 A step that fails ends setup, except `linger`, `claude`, `codex` and `cursor`. The message lists the steps done before it. Running
-setup again is safe: it plans only what is missing.
+setup again is safe: it plans only what is missing, or, after a first install that stopped halfway,
+refuses and says how to go on.
 
 A signal before the first change ends setup with `nothing was changed`, and ends an agent program
 that setup is reading from, with what that started in its process group. During a step, setup lets

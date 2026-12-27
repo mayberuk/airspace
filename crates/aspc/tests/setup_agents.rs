@@ -95,7 +95,11 @@ impl Fixture {
         fixture.stub(
             "systemctl",
             "case \"$*\" in\n'--user --version') echo 'systemd 257 (257.1)' ;;\n\
-             '--user show -p ControlGroup --value') echo / ;;\n*) exit 99 ;;\nesac",
+             '--user show -p ControlGroup --value') echo / ;;\n'--user show -p UnitPath --value') echo /absent ;;\n\
+             '--user show -p Id --value -- airspace.service') echo airspace.service ;;\n\
+             '--user show -p LoadState --value -- airspace.service') echo not-found ;;\n\
+             '--user show -p ActiveState --value -- airspace.service') echo inactive ;;\n\
+             '--user show -p FragmentPath --value -- airspace.service') echo ;;\n*) exit 99 ;;\nesac",
         );
         fixture.stub(
             "loginctl",

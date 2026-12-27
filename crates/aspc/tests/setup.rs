@@ -20,10 +20,13 @@ use tempfile::TempDir;
 
 const NEW: &str = "1111111111111111111111111111111111111111";
 const OLD: &str = "2222222222222222222222222222222222222222";
-const READS: [&str; 4] = [
+const READS: [&str; 7] = [
     "systemctl --user --version",
     "systemctl --user show -p ControlGroup --value",
+    "systemctl --user show -p UnitPath --value",
+    "systemctl --user show -p Id --value -- airspace.service",
     "systemctl --user show -p LoadState --value -- airspace.service",
+    "systemctl --user show -p ActiveState --value -- airspace.service",
     "systemctl --user show -p FragmentPath --value -- airspace.service",
 ];
 const WAITS: &str = "a program that pauses CI jobs";
@@ -110,12 +113,16 @@ impl Fixture {
     }
 
     fn systemctl(&self, version: &str, group: &str) {
+        let units = self.text("units");
         self.stub(
             "systemctl",
             &format!(
                 "case \"$*\" in\n'--user --version') {version} ;;\n\
                  '--user show -p ControlGroup --value') {group} ;;\n\
+                 '--user show -p UnitPath --value') echo '{units}' ;;\n\
+                 '--user show -p Id --value -- airspace.service') echo airspace.service ;;\n\
                  '--user show -p LoadState --value -- airspace.service') echo not-found ;;\n\
+                 '--user show -p ActiveState --value -- airspace.service') echo inactive ;;\n\
                  '--user show -p FragmentPath --value -- airspace.service') echo ;;\n*) exit 99 ;;\nesac"
             ),
         );
@@ -519,6 +526,8 @@ impl Fixture {
                  '--user --version') echo 'systemd 257 (257.1)' ;;\n\
                  'is-active systemd-oomd') echo active ;;\n\
                  '--user show -p ControlGroup --value') echo / ;;\n\
+                 '--user show -p UnitPath --value') echo '{units}' ;;\n\
+                 \"--user show -p Id --value -- $unit\") echo \"$unit\" ;;\n\
                  '--user daemon-reload'|\"--user reset-failed -- $unit\") ;;\n\
                  \"--user show -p ControlGroup --value -- $unit\") echo \"/airspace-absent/$unit\" ;;\n\
                  \"--user show -p ControlGroup --value -- $holder\") echo \"/airspace-absent/$holder\" ;;\n\
@@ -1268,6 +1277,79 @@ fn files_setup_does_not_know_stop_it() {
 }
 
 #[test]
+fn a_name_that_is_held_is_refused_with_what_to_do_next() {
+    let fixture = Fixture::new();
+    fixture.bundle("0.1.0");
+    let elsewhere = fixture.path("admin/airspace.service");
+    fs::create_dir(fixture.path("admin")).unwrap();
+    let ours = fixture.text("units/airspace.service");
+    // The fake systemctl answers from the files `id`, `load` and `active`.
+    fixture.stub(
+        "systemctl",
+        &format!(
+            "case \"$*\" in\n'--user --version') echo 'systemd 257 (x)' ;;\n\
+             '--user show -p ControlGroup --value') echo / ;;\n\
+             '--user show -p UnitPath --value') echo '{units} {admin}' ;;\n\
+             '--user show -p Id --value -- airspace.service') read -r word <'{id}'; echo \"$word\" ;;\n\
+             '--user show -p LoadState --value -- airspace.service') echo not-found ;;\n\
+             '--user show -p ActiveState --value -- airspace.service') read -r word <'{active}'; echo \"$word\" ;;\n\
+             '--user show -p FragmentPath --value -- airspace.service') echo ;;\n*) exit 99 ;;\nesac",
+            units = fixture.text("units"),
+            admin = fixture.text("admin"),
+            id = fixture.text("id"),
+            active = fixture.text("active"),
+        ),
+    );
+    let answers = |id: &str, active: &str| {
+        fs::write(fixture.path("id"), format!("{id}\n")).unwrap();
+        fs::write(fixture.path("active"), format!("{active}\n")).unwrap();
+    };
+    let held = |found: &str, fix: &str| {
+        let detail = format!("airspace is not installed, but {found}");
+        assert_eq!(refused(&fixture).0, [failed("install", &detail, fix)]);
+    };
+    let leave = "leave that service as it is, free the name airspace.service (see systemctl \
+                 --user cat airspace.service), then run setup again";
+
+    answers("airspace.service", "active");
+    held(
+        "airspace.service is running, but its file is gone",
+        "if a first setup that stopped halfway started it, run: systemctl --user stop \
+         airspace.service; then run setup again; otherwise airspace needs the name \
+         airspace.service free",
+    );
+
+    answers("other.service", "inactive");
+    held(
+        "the name airspace.service belongs to another service: other.service",
+        leave,
+    );
+
+    answers("airspace.service", "inactive");
+    fs::write(&elsewhere, "[Service]\n").unwrap();
+    held(
+        &format!("there is a service file at {}", elsewhere.display()),
+        leave,
+    );
+
+    fs::remove_file(&elsewhere).unwrap();
+    fs::create_dir_all(fixture.path("units")).unwrap();
+    fs::write(&ours, "[Service]\n").unwrap();
+    held(
+        &format!("there is a service file at {ours}"),
+        &format!(
+            "if a first setup that stopped halfway left it, run: systemctl --user stop \
+             airspace.service; remove {ours}; run systemctl --user daemon-reload; then run setup \
+             again; otherwise airspace needs the name airspace.service free"
+        ),
+    );
+
+    fs::remove_file(&ours).unwrap();
+    let (code, stdout, stderr) = fixture.run(&fixture.bundled(), &["--dry-run"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+}
+
+#[test]
 fn a_missing_path_entry_prints_the_line_and_goes_on() {
     let fixture = Fixture::new();
     fixture.bundle("0.1.0");
@@ -1798,15 +1880,15 @@ fn a_yes_installs_starts_checks_and_runs_a_first_job() {
     assert_eq!(code, 0, "{stdout}{seen}");
     assert_eq!(fixture.links(), fixture.links_to(NEW));
     assert_eq!(fixture.running().unwrap().0, NEW);
-    let look = [
-        READS[2].to_owned(),
-        READS[0].to_owned(),
-        READS[1].to_owned(),
-        format!(
-            "loginctl show-user {} --property=Linger",
-            airspace_host::user_id()
-        ),
-    ];
+    let linger = format!(
+        "loginctl show-user {} --property=Linger",
+        airspace_host::user_id()
+    );
+    // The unit is judged first, then the machine is checked.
+    let look: Vec<_> = (READS[2..].iter().chain(&READS[..2]))
+        .map(|&call| call.to_owned())
+        .chain([linger.clone()])
+        .collect();
     let changes = [
         DOWN_AND_UP[0],
         DOWN_AND_UP[1],
@@ -1816,8 +1898,8 @@ fn a_yes_installs_starts_checks_and_runs_a_first_job() {
     .map(str::to_owned);
     let doctor = [
         "systemctl is-active systemd-oomd".to_owned(),
-        look[1].clone(),
-        look[3].clone(),
+        READS[0].to_owned(),
+        linger,
     ];
     assert_eq!(
         fixture.calls(),
@@ -2103,18 +2185,16 @@ fn a_failed_installer_ends_setup_and_leaves_no_link() {
     assert!(!fixture.path("lib/licenses").exists());
     assert!(!stdout.contains(NEXT), "{stdout}");
 
-    let (code, stdout, stderr) = fixture.apply(&fixture.bundled(), &["--yes", "--json"]);
+    // The unit file that the failed install left now holds the name.
+    let unit = fixture.text("units/airspace.service");
+    let (code, stdout, stderr) = fixture.apply(&fixture.bundled(), &["--yes"]);
     assert_eq!(code, Some(1), "{stdout}{stderr}");
-    let failure = format!("the install failed: {why}");
-    assert_eq!(
-        lines(&stdout)[1..],
-        [
-            ended("install", "failed", &failure),
-            json!({"type":"result","exit_code":1,"message":format!(
-                "{failure}\nno step was done before that; running setup again is safe"
-            )}),
-        ]
+    assert!(
+        stdout.contains(&format!("there is a service file at {unit}")),
+        "{stdout}"
     );
+    assert_eq!(stderr, "aspc: nothing was changed\n");
+    assert_eq!(fixture.links(), [None, None, None]);
 }
 
 #[test]
@@ -2904,10 +2984,11 @@ fn next_commands_are_whole_paths_when_the_folder_is_not_on_path() {
 }
 
 #[test]
-fn a_service_unit_setup_cannot_account_for_is_left_alone() {
-    for (case, why) in [
-        ("another unit", "differs from the one in this release"),
-        ("a running unit", "is running"),
+fn a_unit_file_left_where_nothing_is_installed_stops_setup_and_is_left_alone() {
+    for case in [
+        "another unit",
+        "this release's, stopped",
+        "this release's, running",
     ] {
         let fixture = clean();
         let unit = fixture.path("units").join(UNIT);
@@ -2916,6 +2997,8 @@ fn a_service_unit_setup_cannot_account_for_is_left_alone() {
             fs::write(&unit, "[Service]\nExecStart=/opt/other\n").unwrap();
         } else {
             fs::copy(fixture.path("dist/bundle/units").join(UNIT), &unit).unwrap();
+        }
+        if case == "this release's, running" {
             symlink("daemon.sock", fixture.run_file(SOCKET)).unwrap();
         }
         let before = fixture.snapshot();
@@ -2924,50 +3007,13 @@ fn a_service_unit_setup_cannot_account_for_is_left_alone() {
 
         assert_eq!(code, Some(1), "{case}: {stdout}{stderr}");
         assert!(
-            stdout.contains(&format!("{} {why}", unit.display())),
+            stdout.contains(&format!("there is a service file at {}", unit.display())),
             "{case}: {stdout}"
         );
         assert_eq!(stderr, "aspc: nothing was changed\n", "{case}");
         assert_eq!(fixture.snapshot(), before, "{case}");
         assert_eq!(fixture.changes(), [""; 0], "{case}");
     }
-}
-
-#[test]
-fn a_unit_that_an_earlier_first_install_left_does_not_stop_setup() {
-    let fixture = clean();
-    fs::create_dir_all(fixture.path("units")).unwrap();
-    fs::copy(
-        fixture.path("dist/bundle/units").join(UNIT),
-        fixture.path("units").join(UNIT),
-    )
-    .unwrap();
-
-    let (code, stdout, stderr) = fixture.apply(&fixture.bundled(), &["--yes"]);
-
-    assert_eq!(code, Some(0), "{stdout}{stderr}");
-    assert_eq!(fixture.links(), fixture.links_to(NEW));
-}
-
-#[test]
-fn a_unit_that_differs_from_this_release_stops_setup_and_is_left_alone() {
-    let fixture = clean();
-    fs::create_dir_all(fixture.path("units")).unwrap();
-    let unit = fixture.path("units").join(UNIT);
-    fs::write(&unit, "[Service]\nExecStart=/older\n").unwrap();
-
-    let (code, stdout, stderr) = fixture.apply(&fixture.bundled(), &["--yes"]);
-
-    assert_ne!(code, Some(0), "{stdout}{stderr}");
-    assert!(
-        format!("{stdout}{stderr}").contains("differs from the one in this release"),
-        "{stdout}{stderr}"
-    );
-    assert_eq!(
-        fs::read_to_string(unit).unwrap(),
-        "[Service]\nExecStart=/older\n"
-    );
-    assert!(!fixture.path("lib/current").exists());
 }
 
 #[test]

@@ -176,6 +176,7 @@ A failed check, a missing answer or a damaged release stops setup before it chan
 | `cgroup v2 is not mounted` | Start the machine with `systemd.unified_cgroup_hierarchy=1`. |
 | `the user manager lacks these controllers` | Add `Delegate=cpu memory pids` in a drop-in for `user@.service`, then log in again. |
 | `setup does not know this file` | Move the named file away, then run setup again. |
+| `airspace is not installed, but` | Something holds the service name, perhaps left by a first setup that stopped halfway. Follow the `fix` line. |
 | `to make these changes without questions, add --yes` | There is no terminal. Add `--yes`. |
 | `no usable answer; nothing was changed` | Run setup again and answer the questions. |
 | It cannot run inside an airspace job | Run it from your own shell. |

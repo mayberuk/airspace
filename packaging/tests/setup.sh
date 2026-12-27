@@ -123,6 +123,8 @@ case "$*" in
   '--user show -p Environment' | "--user show -p Environment $unit") echo Environment= ;;
   "--user show -p NFileDescriptorStore --value $unit") echo 0 ;;
   '--user daemon-reload') ;;
+  '--user show -p UnitPath --value') echo "$t/units" ;;
+  "--user show -p Id --value -- $unit") echo "$unit" ;;
   "--user show -p LoadState --value -- $unit")
     if [ -e "$t/units/$unit" ]; then echo loaded; else echo not-found; fi
     ;;

@@ -130,8 +130,7 @@ impl Look {
         let mut installed = checks::installed(layout);
         let (bundle, manifest) = find_bundle(own, layout, &installed)?.unzip();
         if installed == Installed::Nothing {
-            let dir = bundle.as_ref().map(|bundle| bundle.dir.as_path());
-            installed = checks::unaccounted_unit(layout, dir).unwrap_or(installed);
+            installed = checks::unaccounted_unit(layout).unwrap_or(installed);
         }
         Ok(Self {
             installed,

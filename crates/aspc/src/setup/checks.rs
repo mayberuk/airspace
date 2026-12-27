@@ -36,20 +36,21 @@ pub enum Installed {
     Plain,
     /// The first thing found that no install of airspace leaves behind.
     Unknown(PathBuf),
-    /// A service unit, where nothing is installed, that setup cannot prove is its own.
+    /// A service of the unit's name, where nothing is installed.
     Unit {
         path: PathBuf,
         fault: UnitFault,
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UnitFault {
     Running,
-    /// Not byte for byte the unit that this release installs.
-    Different,
-    /// systemd takes the unit from a file other than the layout's.
+    /// A file at the path that install would write.
+    File,
+    /// A file anywhere else, which may be another service's.
     Elsewhere,
+    Alias(String),
     Unreadable,
 }
 
@@ -93,55 +94,45 @@ pub fn installed(layout: &Layout) -> Installed {
     }
 }
 
-/// `install.sh` overwrites and restarts the unit, so with nothing installed it has to be either
-/// absent everywhere, or the stopped one that a failed first install of this same release left.
-pub fn unaccounted_unit(layout: &Layout, bundle: Option<&Path>) -> Option<Installed> {
+/// `install.sh` overwrites and restarts the unit, so with nothing installed its name must be unused.
+pub fn unaccounted_unit(layout: &Layout) -> Option<Installed> {
     let systemd = Systemd {
         mount: "/sys/fs/cgroup".into(),
     };
-    judge_unit(layout, bundle, &systemd)
+    judge_unit(layout, manager_property("UnitPath").as_deref(), &systemd)
 }
 
-fn judge_unit(layout: &Layout, bundle: Option<&Path>, service: &dyn Service) -> Option<Installed> {
+fn judge_unit(layout: &Layout, search: Option<&str>, service: &dyn Service) -> Option<Installed> {
     let path = layout.units.join(&layout.unit);
     let refuse = |path: PathBuf, fault| Some(Installed::Unit { path, fault });
     let show = |property| service.show(&layout.unit, property);
-    let data = match path.symlink_metadata() {
-        Ok(data) => Some(data),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => return refuse(path, UnitFault::Unreadable),
+    let states = (show("Id"), show("LoadState"), show("ActiveState"));
+    let ((Ok(name), Ok(load), Ok(active)), Ok(loaded), Some(search)) =
+        (states, show("FragmentPath"), search)
+    else {
+        return refuse(path, UnitFault::Unreadable);
     };
-    let Some(data) = data else {
-        return match show("LoadState").as_deref() {
-            Ok("not-found") => None,
-            Ok(_) => match show("FragmentPath") {
-                Ok(loaded) if !loaded.is_empty() => refuse(loaded.into(), UnitFault::Elsewhere),
-                _ => refuse(path, UnitFault::Unreadable),
-            },
-            Err(_) => refuse(path, UnitFault::Unreadable),
-        };
-    };
-    match show("ActiveState").as_deref() {
-        Ok("inactive" | "failed") => {}
-        Ok(_) => return refuse(path, UnitFault::Running),
-        Err(_) => return refuse(path, UnitFault::Unreadable),
+    if name != layout.unit {
+        return refuse(path, UnitFault::Alias(name));
     }
-    let ours = data.is_file()
-        && bundle.is_some_and(|bundle| {
-            // As `install.sh` writes it under another unit name.
-            fs::read_to_string(bundle.join("units/airspace.service")).is_ok_and(|unit| {
-                let unit = unit.replace("airspace-jobs.service", &layout.holder_unit());
-                fs::read(&path).is_ok_and(|text| text == unit.as_bytes())
-            })
-        });
-    if !ours {
-        return refuse(path, UnitFault::Different);
+    let folders = search.split_whitespace().map(Path::new);
+    let files = [PathBuf::from(loaded), path.clone()]
+        .into_iter()
+        .chain(folders.map(|folder| folder.join(&layout.unit)));
+    // A mask reports /dev/null; its link is one of the other files.
+    for file in files.filter(|file| !file.starts_with("/dev/null")) {
+        match file.symlink_metadata() {
+            Ok(_) if file == path => return refuse(file, UnitFault::File),
+            Ok(_) => return refuse(file, UnitFault::Elsewhere),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return refuse(path, UnitFault::Unreadable),
+        }
     }
-    match show("FragmentPath") {
-        // Empty where the unit folder is not one that systemd searches.
-        Ok(loaded) if loaded.is_empty() || Path::new(&loaded) == path => None,
-        Ok(loaded) => refuse(loaded.into(), UnitFault::Elsewhere),
-        Err(_) => refuse(path, UnitFault::Unreadable),
+    match (load.as_str(), active.as_str()) {
+        ("not-found", "inactive" | "failed") => None,
+        // Loaded from a file that has gone, until the manager reloads.
+        (_, "inactive" | "failed") => refuse(path, UnitFault::Unreadable),
+        _ => refuse(path, UnitFault::Running),
     }
 }
 
@@ -168,7 +159,7 @@ impl Host {
             uid: airspace_host::user_id(),
             sudo: env_var("SUDO_USER").is_some_and(|user| !user.is_empty()),
             systemd,
-            manager: manager_group(),
+            manager: manager_property("ControlGroup"),
             booted_by_systemd: Path::new("/run/systemd/system").is_dir(),
             cgroup_root: "/sys/fs/cgroup".into(),
             path: env_var("PATH"),
@@ -177,9 +168,9 @@ impl Host {
     }
 }
 
-fn manager_group() -> Option<String> {
+fn manager_property(property: &str) -> Option<String> {
     let mut child = Command::new("systemctl")
-        .args(["--user", "show", "-p", "ControlGroup", "--value"])
+        .args(["--user", "show", "-p", property, "--value"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -201,7 +192,7 @@ fn manager_group() -> Option<String> {
         }
     };
     let mut text = String::new();
-    io::Read::take(child.stdout.take()?, 4096)
+    io::Read::take(child.stdout.take()?, 1 << 16)
         .read_to_string(&mut text)
         .ok()?;
     let group = text.trim();
@@ -364,36 +355,43 @@ fn install(installed: &Installed) -> Check {
             format!("setup does not know this file: {}", path.display()),
             "move it away, then run setup again",
         ),
-        Installed::Unit { path, fault } => unit_check(path, *fault),
+        Installed::Unit { path, fault } => unit_check(path, fault),
     }
 }
 
-fn unit_check(path: &Path, fault: UnitFault) -> Check {
+fn unit_check(path: &Path, fault: &UnitFault) -> Check {
     let unit = path.file_name().unwrap_or_default().to_string_lossy();
     let at = path.display();
-    let why = match fault {
-        UnitFault::Running => "is running",
-        UnitFault::Different => "differs from the one in this release",
-        UnitFault::Elsewhere => "is not the one that setup would install",
-        UnitFault::Unreadable => "cannot be checked",
+    let found = match fault {
+        UnitFault::Running => format!("{unit} is running, but its file is gone"),
+        UnitFault::File | UnitFault::Elsewhere => format!("there is a service file at {at}"),
+        UnitFault::Alias(name) => format!("the name {unit} belongs to another service: {name}"),
+        UnitFault::Unreadable => format!("{unit} cannot be checked"),
     };
+    let halfway = "if a first setup that stopped halfway";
+    let else_free = format!("otherwise airspace needs the name {unit} free");
     let fix = match fault {
-        UnitFault::Running | UnitFault::Different => format!(
-            "if it may be replaced, run: systemctl --user stop {unit}; move the file away, then \
-             run setup again"
+        UnitFault::Running => format!(
+            "{halfway} started it, run: systemctl --user stop {unit}; then run setup again; \
+             {else_free}"
         ),
-        UnitFault::Elsewhere => format!(
-            "if it may be replaced, run: systemctl --user stop {unit}; remove {at}, run \
-             systemctl --user daemon-reload, then run setup again"
+        UnitFault::File => format!(
+            "{halfway} left it, run: systemctl --user stop {unit}; remove {at}; run systemctl \
+             --user daemon-reload; then run setup again; {else_free}"
+        ),
+        UnitFault::Elsewhere | UnitFault::Alias(_) => format!(
+            "leave that service as it is, free the name {unit} (see systemctl --user cat {unit}), \
+             then run setup again"
         ),
         UnitFault::Unreadable => format!(
-            "make sure that this answers and that the file can be read, then run setup again: \
-             systemctl --user show -p LoadState -p ActiveState -p FragmentPath {unit}"
+            "run systemctl --user daemon-reload, make sure that the unit folders can be read and \
+             that these answer, then run setup again: systemctl --user show -p UnitPath; \
+             systemctl --user show -p Id -p LoadState -p ActiveState -p FragmentPath {unit}"
         ),
     };
     fail(
         "install",
-        format!("airspace is not installed, but the service unit {at} {why}"),
+        format!("airspace is not installed, but {found}"),
         fix,
     )
 }
@@ -522,6 +520,7 @@ mod tests {
     }
 
     struct Manager {
+        name: &'static str,
         load: &'static str,
         active: &'static str,
         fragment: String,
@@ -530,6 +529,7 @@ mod tests {
     impl Service for Manager {
         fn show(&self, _: &str, property: &str) -> Result<String, String> {
             let value = match property {
+                "Id" => self.name,
                 "LoadState" => self.load,
                 "ActiveState" => self.active,
                 "FragmentPath" => &self.fragment,
@@ -564,102 +564,171 @@ mod tests {
         }
     }
 
-    const UNIT_TEXT: &str = "[Unit]\nWants=airspace-jobs.service\n";
-
-    /// A home with a bundle, and no unit file yet.
+    /// A home with an empty unit folder, and a second folder that the manager searches.
     fn unit_home() -> (tempfile::TempDir, Layout, PathBuf) {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().to_owned();
         let layout = Layout::from_env(|name| (name == "HOME").then(|| home.clone().into()));
-        let bundle = root.path().join("bundle");
-        fs::create_dir_all(bundle.join("units")).unwrap();
-        fs::write(bundle.join("units/airspace.service"), UNIT_TEXT).unwrap();
+        let other = root.path().join("other");
         fs::create_dir_all(&layout.units).unwrap();
-        (root, layout, bundle)
+        fs::create_dir_all(&other).unwrap();
+        (root, layout, other)
     }
 
     fn manager(load: &'static str, active: &'static str, fragment: &Path) -> Manager {
         Manager {
+            name: "airspace.service",
             load,
             active,
             fragment: fragment.display().to_string(),
         }
     }
 
-    fn refused(path: &Path, fault: UnitFault) -> Installed {
-        Installed::Unit {
-            path: path.to_owned(),
-            fault,
+    fn judged(layout: &Layout, other: &Path, manager: &Manager) -> Option<(PathBuf, UnitFault)> {
+        let search = format!("{} {}", layout.units.display(), other.display());
+        judge_unit(layout, Some(&search), manager).map(|installed| match installed {
+            Installed::Unit { path, fault } => (path, fault),
+            other => panic!("{other:?}"),
+        })
+    }
+
+    #[test]
+    fn a_name_that_nothing_holds_is_fresh() {
+        let (_root, layout, other) = unit_home();
+        for active in ["inactive", "failed"] {
+            let unused = manager("not-found", active, Path::new(""));
+            assert_eq!(judged(&layout, &other, &unused), None, "{active}");
         }
     }
 
     #[test]
-    fn without_a_unit_file_only_a_unit_that_systemd_does_not_find_is_fresh() {
-        let (_root, layout, bundle) = unit_home();
+    fn a_unit_that_runs_or_is_still_loaded_without_its_file_is_refused() {
+        let (_root, layout, other) = unit_home();
         let path = layout.units.join(&layout.unit);
-        let other = Path::new("/etc/systemd/user/airspace.service");
-        let judge = |service| judge_unit(&layout, Some(&bundle), &service);
-
-        assert_eq!(judge(manager("not-found", "inactive", Path::new(""))), None);
-        for active in ["active", "inactive"] {
+        let gone = other.join("airspace.service");
+        for (load, active, fragment, fault) in [
+            ("not-found", "active", Path::new(""), UnitFault::Running),
+            ("not-found", "activating", Path::new(""), UnitFault::Running),
+            ("loaded", "active", &gone, UnitFault::Running),
+            ("loaded", "inactive", &gone, UnitFault::Unreadable),
+        ] {
             assert_eq!(
-                judge(manager("loaded", active, other)),
-                Some(refused(other, UnitFault::Elsewhere))
+                judged(&layout, &other, &manager(load, active, fragment)),
+                Some((path.clone(), fault)),
+                "{load} {active}"
             );
         }
+    }
+
+    #[test]
+    fn a_loaded_unit_and_a_file_left_on_disk_are_refused() {
+        let (_root, layout, other) = unit_home();
+        let path = layout.units.join(&layout.unit);
+        let theirs = other.join("airspace.service");
+        let unknown = manager("not-found", "inactive", Path::new(""));
+        let mask = Path::new("/dev/null");
+
+        fs::write(&theirs, "[Service]\n").unwrap();
+        for manager in [manager("loaded", "inactive", &theirs), unknown] {
+            assert_eq!(
+                judged(&layout, &other, &manager),
+                Some((theirs.clone(), UnitFault::Elsewhere))
+            );
+        }
+
+        fs::write(&path, "[Service]\n").unwrap();
         assert_eq!(
-            judge(manager("?", "inactive", Path::new(""))),
-            Some(refused(&path, UnitFault::Unreadable))
+            judged(&layout, &other, &manager("loaded", "active", &theirs)),
+            Some((theirs, UnitFault::Elsewhere)),
+            "the file that systemd loads is named first"
+        );
+        for fragment in [path.as_path(), mask, Path::new("")] {
+            assert_eq!(
+                judged(&layout, &other, &manager("loaded", "inactive", fragment)),
+                Some((path.clone(), UnitFault::File)),
+                "{fragment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_another_services_alias_is_refused_by_that_name() {
+        let (_root, layout, other) = unit_home();
+        let path = layout.units.join(&layout.unit);
+        fs::write(&path, "[Service]\n").unwrap();
+        let alias = Manager {
+            name: "other.service",
+            ..manager("loaded", "active", &path)
+        };
+        assert_eq!(
+            judged(&layout, &other, &alias),
+            Some((path, UnitFault::Alias("other.service".into())))
         );
     }
 
     #[test]
-    fn a_unit_file_is_fresh_only_when_it_is_this_releases_and_stopped() {
-        let (_root, layout, bundle) = unit_home();
+    fn an_answer_or_a_folder_that_cannot_be_read_is_refused() {
+        let (root, layout, other) = unit_home();
         let path = layout.units.join(&layout.unit);
-        let other = Path::new("/etc/systemd/user/airspace.service");
-        let judge = |service| judge_unit(&layout, Some(&bundle), &service);
-        fs::write(&path, UNIT_TEXT).unwrap();
-
-        for active in ["inactive", "failed"] {
-            assert_eq!(judge(manager("loaded", active, &path)), None);
+        let unreadable = Some((path.clone(), UnitFault::Unreadable));
+        let fine = || manager("not-found", "inactive", Path::new(""));
+        for broken in [
+            Manager {
+                name: "?",
+                ..fine()
+            },
+            Manager {
+                load: "?",
+                ..fine()
+            },
+            Manager {
+                active: "?",
+                ..fine()
+            },
+            Manager {
+                fragment: "?".into(),
+                ..fine()
+            },
+        ] {
+            assert_eq!(judged(&layout, &other, &broken), unreadable);
         }
         assert_eq!(
-            judge(manager("loaded", "active", &path)),
-            Some(refused(&path, UnitFault::Running))
+            judge_unit(&layout, None, &fine()),
+            Some(Installed::Unit {
+                path,
+                fault: UnitFault::Unreadable
+            })
         );
-        assert_eq!(
-            judge(manager("loaded", "?", &path)),
-            Some(refused(&path, UnitFault::Unreadable))
-        );
-        assert_eq!(
-            judge(manager("loaded", "inactive", other)),
-            Some(refused(other, UnitFault::Elsewhere))
-        );
-        assert_eq!(
-            judge(manager("loaded", "inactive", Path::new("?"))),
-            Some(refused(&path, UnitFault::Unreadable))
-        );
+        // Looking below a file fails with something other than "not found".
+        let not_a_folder = root.path().join("file");
+        fs::write(&not_a_folder, "").unwrap();
+        assert_eq!(judged(&layout, &not_a_folder, &fine()), unreadable);
     }
 
     #[test]
-    fn a_unit_under_the_library_folder_authorises_nothing() {
-        let (_root, layout, bundle) = unit_home();
-        let path = layout.units.join(&layout.unit);
-        let backup = layout.lib.join("older/units");
-        fs::create_dir_all(&backup).unwrap();
-        for file in [&path, &backup.join("airspace.service")] {
-            fs::write(file, "[Service]\nExecStart=/older\n").unwrap();
-        }
-
-        assert_eq!(
-            judge_unit(
-                &layout,
-                Some(&bundle),
-                &manager("loaded", "inactive", &path)
+    fn no_refusal_advises_touching_a_service_of_another_name_or_file() {
+        let at = Path::new("/etc/systemd/user/airspace.service");
+        for (fault, found) in [
+            (
+                UnitFault::Elsewhere,
+                "there is a service file at /etc/systemd/user/airspace.service",
             ),
-            Some(refused(&path, UnitFault::Different))
-        );
+            (
+                UnitFault::Alias("other.service".into()),
+                "the name airspace.service belongs to another service: other.service",
+            ),
+        ] {
+            let check = unit_check(at, &fault);
+            assert_eq!(
+                check.detail,
+                format!("airspace is not installed, but {found}")
+            );
+            assert_eq!(
+                check.fix.unwrap(),
+                "leave that service as it is, free the name airspace.service (see systemctl \
+                 --user cat airspace.service), then run setup again"
+            );
+        }
     }
 
     #[test]
