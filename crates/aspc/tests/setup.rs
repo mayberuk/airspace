@@ -20,9 +20,11 @@ use tempfile::TempDir;
 
 const NEW: &str = "1111111111111111111111111111111111111111";
 const OLD: &str = "2222222222222222222222222222222222222222";
-const READS: [&str; 2] = [
+const READS: [&str; 4] = [
     "systemctl --user --version",
     "systemctl --user show -p ControlGroup --value",
+    "systemctl --user show -p LoadState --value -- airspace.service",
+    "systemctl --user show -p FragmentPath --value -- airspace.service",
 ];
 const WAITS: &str = "a program that pauses CI jobs";
 const PATH_LINE: &str = "add this line to your shell's start-up file: \
@@ -112,7 +114,9 @@ impl Fixture {
             "systemctl",
             &format!(
                 "case \"$*\" in\n'--user --version') {version} ;;\n\
-                 '--user show -p ControlGroup --value') {group} ;;\n*) exit 99 ;;\nesac"
+                 '--user show -p ControlGroup --value') {group} ;;\n\
+                 '--user show -p LoadState --value -- airspace.service') echo not-found ;;\n\
+                 '--user show -p FragmentPath --value -- airspace.service') echo ;;\n*) exit 99 ;;\nesac"
             ),
         );
     }
@@ -521,6 +525,10 @@ impl Fixture {
                  \"--user show -p ActiveState --value -- $holder\") echo active ;;\n\
                  \"--user show -p ActiveState --value -- $unit\")\n\
                    if [ -e \"$run/{SOCKET}\" ]; then echo active; else echo failed; fi ;;\n\
+                 \"--user show -p LoadState --value -- $unit\")\n\
+                   if [ -e '{units}/'\"$unit\" ]; then echo loaded; else echo not-found; fi ;;\n\
+                 \"--user show -p FragmentPath --value -- $unit\")\n\
+                   if [ -e '{units}/'\"$unit\" ]; then echo '{units}/'\"$unit\"; else echo; fi ;;\n\
                  \"--user show -p MainPID --value -- $unit\")\n\
                    word pid; if [ -e \"$run/{SOCKET}\" ]; then echo \"$word\"; else echo 0; fi ;;\n\
                  \"--user restart $unit\"|\"--user restart -- $unit\"|\"--user start -- $unit\") start ;;\n\
@@ -1791,6 +1799,7 @@ fn a_yes_installs_starts_checks_and_runs_a_first_job() {
     assert_eq!(fixture.links(), fixture.links_to(NEW));
     assert_eq!(fixture.running().unwrap().0, NEW);
     let look = [
+        READS[2].to_owned(),
         READS[0].to_owned(),
         READS[1].to_owned(),
         format!(
@@ -1807,8 +1816,8 @@ fn a_yes_installs_starts_checks_and_runs_a_first_job() {
     .map(str::to_owned);
     let doctor = [
         "systemctl is-active systemd-oomd".to_owned(),
-        look[0].clone(),
-        look[2].clone(),
+        look[1].clone(),
+        look[3].clone(),
     ];
     assert_eq!(
         fixture.calls(),
@@ -2169,7 +2178,12 @@ fn a_limit_is_set_when_nobody_reads_stderr() {
 #[test]
 fn an_installer_that_links_nothing_is_not_taken_for_an_install() {
     let fixture = clean();
-    fs::write(fixture.path("dist/bundle/install.sh"), "exit 0\n").unwrap();
+    let script = fixture.path("dist/bundle/install.sh");
+    fs::write(&script, "exit 0\n").unwrap();
+    let path = fixture.path("dist/bundle/MANIFEST.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["files"]["install.sh"] = sum(&script).into();
+    fs::write(path, manifest.to_string()).unwrap();
 
     let (code, stdout, stderr) = fixture.apply(&fixture.bundled(), &["--yes"]);
 
@@ -2921,24 +2935,39 @@ fn a_service_unit_setup_cannot_account_for_is_left_alone() {
 
 #[test]
 fn a_unit_that_an_earlier_first_install_left_does_not_stop_setup() {
-    for left in ["dist/bundle/units", "lib/older"] {
-        let fixture = clean();
-        fs::create_dir_all(fixture.path("units")).unwrap();
-        let unit = fixture.path("units").join(UNIT);
-        if left == "lib/older" {
-            fixture.release(&format!("lib/{OLD}"), OLD, "0.0.9");
-            let imported = fixture.path(&format!("lib/{OLD}/units")).join(UNIT);
-            fs::write(&imported, "[Service]\nExecStart=/older\n").unwrap();
-            fs::copy(imported, &unit).unwrap();
-        } else {
-            fs::copy(fixture.path(left).join(UNIT), &unit).unwrap();
-        }
+    let fixture = clean();
+    fs::create_dir_all(fixture.path("units")).unwrap();
+    fs::copy(
+        fixture.path("dist/bundle/units").join(UNIT),
+        fixture.path("units").join(UNIT),
+    )
+    .unwrap();
 
-        let (code, stdout, stderr) = fixture.apply(&fixture.bundled(), &["--yes"]);
+    let (code, stdout, stderr) = fixture.apply(&fixture.bundled(), &["--yes"]);
 
-        assert_eq!(code, Some(0), "{left}: {stdout}{stderr}");
-        assert_eq!(fixture.links(), fixture.links_to(NEW), "{left}");
-    }
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert_eq!(fixture.links(), fixture.links_to(NEW));
+}
+
+#[test]
+fn a_unit_that_differs_from_this_release_stops_setup_and_is_left_alone() {
+    let fixture = clean();
+    fs::create_dir_all(fixture.path("units")).unwrap();
+    let unit = fixture.path("units").join(UNIT);
+    fs::write(&unit, "[Service]\nExecStart=/older\n").unwrap();
+
+    let (code, stdout, stderr) = fixture.apply(&fixture.bundled(), &["--yes"]);
+
+    assert_ne!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        format!("{stdout}{stderr}").contains("differs from the one in this release"),
+        "{stdout}{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(unit).unwrap(),
+        "[Service]\nExecStart=/older\n"
+    );
+    assert!(!fixture.path("lib/current").exists());
 }
 
 #[test]
