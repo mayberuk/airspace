@@ -240,7 +240,7 @@ release() {
   hash=$(sha256sum <"$out/$archive")
   printf '%s  airspace-%s-%s-unknown-linux-gnu.tar.gz\n' \
     "${hash%% *}" "$version" x86_64 "${hash%% *}" "$version" aarch64 >"$out/SHA256SUMS"
-  isolated sh "$repo/packaging/make-bootstrap.sh" "$version" "$out/SHA256SUMS" "$out/install.sh"
+  isolated bash "$repo/packaging/make-bootstrap.sh" "$version" "$out/SHA256SUMS" "$out/install.sh"
 }
 
 # The one-line install: the generated script on the stdin of sh.
