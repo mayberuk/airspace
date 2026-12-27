@@ -192,7 +192,13 @@ impl Engine {
                 shard,
                 offset,
                 max_bytes,
-            } => Response::Log(self.log_chunk(&RequestId(id), step, shard, offset, max_bytes)?),
+            } => {
+                let id = RequestId(id);
+                if caller == CallerKind::Remote && self.is_run(&id) {
+                    return Err(EngineError::UnknownId(id));
+                }
+                Response::Log(self.log_chunk(&id, step, shard, offset, max_bytes)?)
+            }
             Request::History { days } => Response::History(Box::new(read_history(
                 &self.deps.state_dir,
                 days,

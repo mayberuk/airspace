@@ -433,6 +433,7 @@ fn responses_and_events_round_trip_and_ignore_extensions() {
         json!({"type":"status_page","section":"gates","rows":[{"id":"g-1"}],"next":"g-1"}),
         json!({"type":"why_page","id":"g-1","waits":[wait],"next":"1"}),
         json!({"type":"why_page","id":"g-1","waits":[],"next":null}),
+        json!({"type":"why_page","id":"g-1","state":"ready","waits":[],"next":null}),
         json!({"type":"doctor","checks":[{"name":"psi","ok":false,"detail":"missing"}]}),
         json!({"type":"serial","repo":"/abs","entries":[serial_entry],"proposals":[proposal]}),
         json!({"type":"token","token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}),

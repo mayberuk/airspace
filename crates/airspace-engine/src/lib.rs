@@ -74,6 +74,10 @@ impl CallerKind {
 pub enum EngineError {
     EngineBusy,
     UnknownId(RequestId),
+    /// The request is known, but not the step or shard named with it; the text says which.
+    UnknownShard(String),
+    /// The log was written and its file has been removed since.
+    LogGone(RequestId),
     SubmissionConflict,
     LintUnknown,
     TooLate(Outcome),
@@ -105,6 +109,8 @@ impl EngineError {
         match self {
             Self::EngineBusy => "engine_busy",
             Self::UnknownId(_) => "unknown_id",
+            Self::UnknownShard(_) => "unknown_shard",
+            Self::LogGone(_) => "log_gone",
             Self::SubmissionConflict => "submission_conflict",
             Self::LintUnknown => "lint_unknown",
             Self::TooLate(_) => "too_late",
@@ -125,6 +131,8 @@ impl fmt::Display for EngineError {
         match self {
             Self::EngineBusy => f.write_str("another engine owns the state directory"),
             Self::UnknownId(id) => write!(f, "unknown request or shard {id}"),
+            Self::UnknownShard(what) => f.write_str(what),
+            Self::LogGone(id) => write!(f, "the log of {id} is gone; its file was removed"),
             Self::SubmissionConflict => {
                 f.write_str("submission token does not match the original request")
             }

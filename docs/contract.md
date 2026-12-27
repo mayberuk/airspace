@@ -509,7 +509,8 @@ the current attempt. A prior attempt with the same token could still be running.
   - `{"type":"dashboard_token","rotate":false}`.
   - Dashboard reads: `{"type":"gate_detail","id":"g-…"}`,
     `{"type":"log","id":"g-…","step":"unit","shard":6,"offset":0,"max_bytes":262144}` (`max_bytes`
-    at most 524288), `{"type":"history","days":7}`.
+    at most 524288), `{"type":"history","days":7}`. A `log` with an empty `step` and `shard` 0 reads
+    the log of a run, for a local caller only; a remote one gets `unknown_id`.
 - Streaming requests receive `{"type":"accepted","id":"…","state":"queued|running|ready|finished"}`
   followed by the events below. Run acknowledgements also include `"run":true`.
   A gate with a live parent receives `{"type":"applied","op":"parent_job","detail":"<parent job id>"}`
@@ -519,7 +520,8 @@ the current attempt. A prior attempt with the same token could still be running.
   `{"type":"applied","op":"<request type>","detail":"<short text>"}` (`maintenance` names its
   action, above); errors
   `{"type":"error","code":"<slug>","message":"…"}` with codes `version_skew`, `bad_request`,
-  `unknown_id`, `decl_invalid`, `forbidden`, `internal`, `token_required`, `too_late`,
+  `unknown_id`, `unknown_shard`, `log_gone`, `decl_invalid`, `forbidden`, `internal`,
+  `token_required`, `too_late`,
   `unknown_profile`, `submission_conflict`, `lint_unknown`, `outcome_unknown`, `result_truncated`,
   `inputs_full`, `maintenance`.
 - `profiles`: `{"type":"profiles","active":{"name","source":"default|set","until":null|"<ts>","set_at"},
@@ -595,8 +597,10 @@ On the socket, `status_page` takes `limit` from 1 to 200. With `section` null th
 null on the last page. A page can end before `limit` so that it fits one message.
 
 `why_page` takes `limit` from 1 to 200 and answers
-`{"type":"why_page","id","waits":[wait records],"finish","next"}`. It pages like `status_page`: pass
-`next` as the following `after`. `finish` comes on the first page only. `why` still answers in one
+`{"type":"why_page","id","state":"queued|running|ready|finished","waits":[wait records],"finish","next"}`.
+It pages like `status_page`: pass `next` as the following `after`. `finish` comes on the first page
+only. `state` is what `accepted` would say at that moment, and reading it attaches nothing. Older
+daemons leave it out; those do not serve the log of a run either. `why` still answers in one
 reply, and with `result_truncated` when that reply would be over 1 MiB.
 - `gate_detail`: `{"type":"gate_detail","id","repo","gate","label","client","state":"queued|running|finished",
   "outcome","submitted_at","started_at","finished_at","limit","seed",
@@ -611,7 +615,12 @@ reply, and with `result_truncated` when that reply would be over 1 MiB.
 - `log`: `{"type":"log","id","step","shard","path","offset","data","eof","size_bytes"}`; `data` is
   UTF-8 with invalid bytes replaced, starting at byte `offset` of the shard's log; `size_bytes` (an
   integer) is the log file's total size in bytes at the moment of the read, so a reader can compute
-  a tail offset.
+  a tail offset. The read took `size_bytes - offset` bytes, at least 0 and at most `max_bytes`;
+  replaced bytes make the length of `data` differ from that. A run or shard that has not been
+  launched, or ended before its launch, has an empty `path` and `data`, `size_bytes` 0 and `eof`
+  true. A step or shard that the gate does not have, or any step of a run, is `unknown_shard`; the
+  message says which. A log whose file was removed is `log_gone`. A gate with an empty `step` is
+  `bad_request`.
 - `history` (also what `aspc report --json` prints):
   `{"type":"history","from","to","days","gates":{"count","wall_ms","one_at_a_time_ms"},
   "hourly":[{"hour","threads","busy_avg","held_avg"}],
@@ -1209,28 +1218,30 @@ per-request version metadata. Replies use the older result format.
 | `queue` | Optional `after` cursor and `limit` from 1 to 200 (default 50) | Daemon queue page, including its next cursor. |
 | `why` | `id` | The finish record if available, the last 20 waits, and the total number of waits. |
 | `result` | `id` and optional `wait_seconds` from 0 to 50 (default 0) | The current state, plus the outcome, exit code, reason if available, and timing when finished. Gate results include failed shards and may report how many more were omitted from the daemon reply. Reaching the wait limit returns the current state successfully. |
-| `log` | `id`, `step` (required for gates), optional `shard` (default 0), byte `offset`, and `max_bytes` from 1 to 65536 (default 16384) | Lossy UTF-8 text, byte offset, next byte offset, total bytes when known, and whether the read reached the end of the available log. Without an offset, it returns the tail, using up to 64 daemon log reads for a gate. |
+| `log` | `id`, `step` (required for gates), optional `shard` (default 0; the shards of a gate count from 1), byte `offset`, and `max_bytes` from 1 to 65536 (default 16384) | Lossy UTF-8 `text`, `offset`, `next_offset`, `total_bytes`, the request's `state`, and `complete`, which is true when the request has finished and the read reached the end of the log. Without an offset, it returns the tail, using up to 64 daemon log reads. |
 
 An `id` can be a request ID or an `mcp-` submission handle. All tools advertise
 read-only access and reject undeclared arguments. A successful call returns an
 object in `structuredContent` and the same JSON as a single text item. A tool
 failure returns `isError: true` and one plain text item. If the daemon is
-unreachable, the text says how to start it. An unknown request ID reports the
-24-hour retention period.
+unreachable, or takes over 3 seconds to answer a read, the text says how to start
+it. For an unknown request ID, the text names it and the 24-hour retention period.
 
-For a request ID, `result` reads the daemon's paginated wait history and finish
-record. It reads status pages when the history cannot show whether the request
-started. An `mcp-` handle is resolved with one attachment by submission token,
-with no input or output streams. The connection closes after it yields the
-request ID, and the tool reads by that ID on a new connection.
+`result` takes the state and the finish record from the daemon's `why_page` reply.
+An `mcp-` handle is resolved with one attachment by submission token, with no
+input or output streams. The connection closes after it yields the request ID, and
+the tool reads by that ID on a new connection.
 
-Gate logs use the daemon's read-only shard log request. For an ended run, `log`
-reads the file named in its finish record. For a run that has not ended, it reads
-`runs/<request-id>/<job-id>.log` under the client's state directory, without
-following symlinks there and without attaching to the run. The reply then also
-carries `state` and always has `complete: false`, so call again from
-`next_offset`. While there is no log file, as for a queued run, `log` returns
-empty text, `complete: false`, the observed state and a message.
+`log` uses the daemon's `log` request for gates and runs. The client opens no log
+file, so its own state directory does not matter, and it does not attach to the
+request. A run or shard that has not started, or was cancelled before it did,
+returns empty text at the offset asked for. While `complete` is false, call again
+from `next_offset`. A step or shard that is not there and a log that was removed
+each give a tool failure that says so.
+
+With an older daemon, `result` for a request that has not ended and `log` for a run
+fail with a text that says to restart or upgrade airspace. `log` for a gate then
+leaves out `state`, and `complete` says only that the read reached the end of the log.
 
 | JSON-RPC code | Meaning |
 |---|---|

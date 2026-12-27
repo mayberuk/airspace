@@ -1,21 +1,21 @@
 use std::collections::VecDeque;
 use std::io::ErrorKind;
-use std::os::fd::OwnedFd;
-use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use airspace_proto::{
-    AcceptedState, ExitCode, Finish, JobKind, LogChunk, MAX_STATUS_PAGE, Message, Request,
-    Response, StatusSection, WaitEvent, WaitRecord,
+    AcceptedState, ExitCode, Finish, JobKind, MAX_STATUS_PAGE, Message, Request, Response,
+    StatusSection,
 };
 use serde_json::{Value, json};
 
 use super::{Call, Session, ToolFailure};
-use crate::client::{self, Conn, Connect, HELLO_TIMEOUT};
+use crate::client::{self, Conn, Connect};
 
 const WAIT_STEP: Duration = Duration::from_millis(200);
+/// Longer than the handshake allows, because the engine may be busy when it takes a request.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const WAIT_RECORDS: usize = 20;
 const MAX_LOG_REQUESTS: usize = 64;
 pub(super) const GATE_STEP_REQUIRED: &str = "Give the gate step to read its log.";
@@ -33,12 +33,10 @@ fn retry() -> ToolFailure {
     ToolFailure("Check that airspace is running and try again.".into())
 }
 
-fn daemon_error(code: &str) -> ToolFailure {
-    if code == "unknown_id" {
-        ToolFailure("airspace has no request ID; results are kept for 24 hours".into())
-    } else {
-        retry()
-    }
+fn too_old(what: &str) -> ToolFailure {
+    ToolFailure(format!(
+        "The running airspace is too old to {what}. Restart or upgrade airspace."
+    ))
 }
 
 fn connect(session: &Session) -> ReadResult<Conn> {
@@ -53,20 +51,27 @@ fn connect(session: &Session) -> ReadResult<Conn> {
     }
 }
 
-fn check(reply: Response) -> ReadResult<Response> {
+fn check(call: &Call, reply: Response) -> ReadResult<Response> {
     match reply {
-        Response::Error { code, .. } => Err(daemon_error(&code)),
+        Response::Error { code, .. } if code == "unknown_id" => Err(ToolFailure(format!(
+            "airspace has no request {}; results are kept for 24 hours",
+            id(call)
+        ))),
+        Response::Error { .. } => Err(retry()),
         reply => Ok(reply),
     }
 }
 
-fn request(session: &Session, request: Request) -> ReadResult<Response> {
-    check(client::round_trip(&mut connect(session)?, request).map_err(|_| retry())?)
+fn request(call: &Call, request: Request) -> ReadResult<Response> {
+    check(
+        call,
+        observe(call, request, None)?.ok_or_else(|| out_of_reach(&call.session))?,
+    )
 }
 
 pub fn status(call: &Call) -> ReadResult {
     let reply = request(
-        &call.session,
+        call,
         Request::StatusPage {
             section: None,
             after: None,
@@ -81,7 +86,7 @@ pub fn status(call: &Call) -> ReadResult {
 
 pub fn queue(call: &Call) -> ReadResult {
     let reply = request(
-        &call.session,
+        call,
         Request::StatusPage {
             section: Some(StatusSection::Queued),
             after: call.arguments["after"].as_str().map(str::to_owned),
@@ -99,68 +104,37 @@ pub fn queue(call: &Call) -> ReadResult {
 
 pub fn why(call: &Call) -> ReadResult {
     let id = resolve(call, None)?;
-    let history = history(call, &id, None)?.ok_or_else(retry)?;
-    Ok(json!({"finish":history.finish,"waits":history.waits,"waits_total":history.total}))
-}
-
-struct History {
-    finish: Option<Box<Finish>>,
-    waits: VecDeque<WaitRecord>,
-    total: usize,
-    gate: bool,
-    state: Option<AcceptedState>,
-    job: Option<String>,
-}
-
-fn history(call: &Call, id: &str, deadline: Option<Instant>) -> ReadResult<Option<History>> {
-    let mut history = History {
-        finish: None,
-        waits: VecDeque::with_capacity(WAIT_RECORDS),
-        total: 0,
-        gate: id.starts_with("g-"),
-        state: None,
-        job: None,
-    };
+    let mut last = VecDeque::with_capacity(WAIT_RECORDS);
+    let mut total = 0;
+    let mut ended = None;
     let mut after = None;
     loop {
-        let Some(reply) = observe(
-            call,
-            Request::WhyPage {
-                id: id.into(),
-                after: after.clone(),
-                limit: MAX_STATUS_PAGE,
-            },
-            deadline,
-        )?
-        else {
-            return Ok(after.is_some().then_some(history));
-        };
         let Response::WhyPage {
             waits,
             finish,
             next,
             ..
-        } = reply
+        } = request(
+            call,
+            Request::WhyPage {
+                id: id.clone(),
+                after: after.clone(),
+                limit: MAX_STATUS_PAGE,
+            },
+        )?
         else {
             return Err(retry());
         };
-        history.finish = history.finish.or(finish);
-        history.total += waits.len();
+        ended = ended.or(finish);
+        total += waits.len();
         for wait in waits {
-            history.gate |= wait.kind == JobKind::Shard;
-            match wait.event {
-                WaitEvent::Admit => history.state = Some(AcceptedState::Running),
-                WaitEvent::Wait if !history.gate => history.state = Some(AcceptedState::Queued),
-                _ => {}
+            if last.len() == WAIT_RECORDS {
+                last.pop_front();
             }
-            history.job = Some(wait.job.clone());
-            if history.waits.len() == WAIT_RECORDS {
-                history.waits.pop_front();
-            }
-            history.waits.push_back(wait);
+            last.push_back(wait);
         }
         if next.is_none() {
-            return Ok(Some(history));
+            return Ok(json!({"finish":ended,"waits":last,"waits_total":total}));
         }
         if next == after {
             return Err(retry());
@@ -169,45 +143,69 @@ fn history(call: &Call, id: &str, deadline: Option<Instant>) -> ReadResult<Optio
     }
 }
 
-fn resolve(call: &Call, deadline: Option<Instant>) -> ReadResult<String> {
-    let id = id(call);
-    if !id.starts_with("mcp-") {
-        return Ok(id.into());
-    }
-    match observe(
-        call,
-        Request::AttachSubmission {
-            submission_token: id.into(),
-            fingerprint: None,
-        },
-        deadline,
-    )? {
-        Some(Response::Accepted { id, .. }) => Ok(id),
+struct Progress {
+    /// `None` from a daemon that does not report it.
+    state: Option<AcceptedState>,
+    finish: Option<Box<Finish>>,
+    gate: bool,
+}
+
+/// `None` once `until` has passed.
+fn progress(call: &Call, id: &str, until: Option<Instant>) -> ReadResult<Option<Progress>> {
+    let first_page = Request::WhyPage {
+        id: id.into(),
+        after: None,
+        limit: 1,
+    };
+    let Some(reply) = observe(call, first_page, until)? else {
+        return Ok(None);
+    };
+    match check(call, reply)? {
+        Response::WhyPage {
+            state,
+            waits,
+            finish,
+            ..
+        } => Ok(Some(Progress {
+            state,
+            finish,
+            gate: id.starts_with("g-") || waits.iter().any(|wait| wait.kind == JobKind::Shard),
+        })),
         _ => Err(retry()),
     }
 }
 
-fn observe(
-    call: &Call,
-    request: Request,
-    deadline: Option<Instant>,
-) -> ReadResult<Option<Response>> {
-    if cancelled(call) {
-        return Err(retry());
+fn resolve(call: &Call, until: Option<Instant>) -> ReadResult<String> {
+    let id = id(call);
+    if !id.starts_with("mcp-") {
+        return Ok(id.into());
     }
-    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-        return Ok(None);
-    }
-    let Some(mut conn) = observation_connection(call, deadline)? else {
-        return Ok(None);
+    let attach = Request::AttachSubmission {
+        submission_token: id.into(),
+        fingerprint: None,
     };
-    let deadline = deadline.unwrap_or_else(|| Instant::now() + HELLO_TIMEOUT);
-    if cancelled(call) {
-        return Err(retry());
+    let reply = observe(call, attach, until)?.ok_or_else(|| out_of_reach(&call.session))?;
+    match check(call, reply)? {
+        Response::Accepted { id, .. } => Ok(id),
+        _ => Err(retry()),
     }
-    if Instant::now() >= deadline {
-        return Ok(None);
-    }
+}
+
+/// Sends one request on a connection of its own. Answers `None` once `until` has passed, and fails
+/// when the daemon takes longer than a reply may take.
+fn observe(call: &Call, request: Request, until: Option<Instant>) -> ReadResult<Option<Response>> {
+    let limit = Instant::now() + REPLY_TIMEOUT;
+    let deadline = until.map_or(limit, |until| until.min(limit));
+    let late = || {
+        if until == Some(deadline) {
+            Ok(None)
+        } else {
+            Err(out_of_reach(&call.session))
+        }
+    };
+    let Some(mut conn) = observation_connection(call, deadline)? else {
+        return late();
+    };
     conn.send(&Message::Request(request)).map_err(|_| retry())?;
     while !cancelled(call) {
         if let Some(reply) = try_response(&mut conn)? {
@@ -215,7 +213,7 @@ fn observe(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Ok(None);
+            return late();
         }
         let mut socket = [rustix::event::PollFd::from_borrowed_fd(
             conn.as_fd(),
@@ -228,10 +226,10 @@ fn observe(
     Err(retry())
 }
 
-fn observation_connection(call: &Call, deadline: Option<Instant>) -> ReadResult<Option<Conn>> {
-    let Some(deadline) = deadline else {
-        return connect(&call.session).map(Some);
-    };
+fn observation_connection(call: &Call, deadline: Instant) -> ReadResult<Option<Conn>> {
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
     let session = Arc::clone(&call.session);
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
@@ -255,7 +253,7 @@ fn observation_connection(call: &Call, deadline: Option<Instant>) -> ReadResult<
 
 fn try_response(conn: &mut Conn) -> ReadResult<Option<Response>> {
     match conn.try_recv() {
-        Ok(Some(Message::Response(reply))) => check(reply).map(Some),
+        Ok(Some(Message::Response(reply))) => Ok(Some(reply)),
         Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
         _ => Err(retry()),
     }
@@ -275,76 +273,31 @@ fn number(field: &Value, default: u32) -> u32 {
         .map_or(default, |n| u32::try_from(n).expect("validated bound"))
 }
 
-fn active_state(
-    call: &Call,
-    id: &str,
-    history: &History,
-    deadline: Option<Instant>,
-) -> ReadResult<Option<(AcceptedState, Option<String>)>> {
-    if let Some(state) = history.state {
-        return Ok(Some((state, history.job.clone())));
-    }
-    // Immediate starts leave no admission record in the wait history.
-    let section = if history.gate {
-        StatusSection::Gates
-    } else {
-        StatusSection::Running
-    };
-    let mut after = None;
-    loop {
-        match observe(
-            call,
-            Request::StatusPage {
-                section: Some(section),
-                after: after.clone(),
-                limit: MAX_STATUS_PAGE,
-            },
-            deadline,
-        )? {
-            Some(Response::StatusPage { rows, next, .. }) => {
-                if let Some(row) = rows.iter().find(|row| row["id"] == id) {
-                    let state = if history.gate && row["started_at"].is_null() {
-                        AcceptedState::Queued
-                    } else {
-                        AcceptedState::Running
-                    };
-                    return Ok(Some((state, row["job"].as_str().map(str::to_owned))));
-                }
-                if next.is_none() {
-                    return Ok(Some((AcceptedState::Queued, history.job.clone())));
-                }
-                if next == after {
-                    return Err(retry());
-                }
-                after = next;
-            }
-            None => return Ok(None),
-            _ => return Err(retry()),
-        }
-    }
-}
-
 pub fn result(call: &Call) -> ReadResult {
-    let start = Instant::now();
     let wait = call.arguments["wait_seconds"].as_u64().unwrap_or(0);
-    let deadline = (wait > 0).then(|| start + Duration::from_secs(wait));
+    let deadline = (wait > 0).then(|| Instant::now() + Duration::from_secs(wait));
     let id = resolve(call, deadline)?;
-    let mut state = None;
+    let mut last = None;
     loop {
-        if let Some(history) = history(call, &id, deadline)? {
-            if let Some(finish) = history.finish {
-                return Ok(finished_result(&id, history.gate, &finish));
+        if let Some(progress) = progress(call, &id, deadline)? {
+            if let Some(finish) = progress.finish {
+                return Ok(finished_result(&id, progress.gate, &finish));
             }
-            state = active_state(call, &id, &history, deadline)?
-                .map(|(state, _)| state)
-                .or(state)
-                .or(Some(AcceptedState::Queued));
+            let state = progress
+                .state
+                .ok_or_else(|| too_old("report the state of a request"))?;
+            last = Some(state);
         }
         match deadline {
-            Some(deadline) if Instant::now() < deadline => {
+            Some(deadline)
+                if Instant::now() < deadline && last != Some(AcceptedState::Finished) =>
+            {
                 client::sleep(None, Some(deadline.min(Instant::now() + WAIT_STEP)));
             }
-            _ => return Ok(json!({"id":id,"state":state.ok_or_else(retry)?})),
+            _ => {
+                let state = last.ok_or_else(|| out_of_reach(&call.session))?;
+                return Ok(json!({"id":id,"state":state}));
+            }
         }
     }
 }
@@ -370,140 +323,56 @@ fn finished_result(id: &str, gate: bool, finish: &Finish) -> Value {
 
 pub fn log(call: &Call) -> ReadResult {
     let id = resolve(call, None)?;
-    let offset = call.arguments["offset"].as_u64();
-    let limit = number(&call.arguments["max_bytes"], 16_384);
-    if call.arguments["step"].is_string() && id.starts_with("g-") {
-        return gate_log(call, &id, offset, limit);
-    }
-
-    let history = history(call, &id, None)?.ok_or_else(retry)?;
-    if history.gate {
-        return gate_log(call, &id, offset, limit);
-    }
-
-    let position = offset.unwrap_or(0);
-    let Some(finish) = history.finish else {
-        let (state, job) = active_state(call, &id, &history, None)?.ok_or_else(retry)?;
-        let file = match job {
-            Some(job) => open_run_log(&call.session.state_dir, &id, &job)?,
-            None => None,
-        };
-        let Some(file) = file else {
-            return Ok(json!({"text":"","offset":position,"next_offset":position,
-                "complete":false,"state":state,"message":"A run's log can be read here when it ends."}));
-        };
-        let mut answer = read_file(&file, offset, limit)?;
-        answer["complete"] = json!(false);
-        answer["state"] = json!(state);
-        return Ok(answer);
-    };
-    let Some(path) = finish.log else {
-        return Ok(json!({"text":"","offset":position,"next_offset":position,
-            "complete":true,"state":AcceptedState::Finished}));
-    };
-    let log = rustix::fs::open(
-        path,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NONBLOCK,
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(|_| retry())?;
-    read_file(&log, offset, limit)
-}
-
-fn open_run_log(state_dir: &Path, id: &str, job: &str) -> ReadResult<Option<OwnedFd>> {
-    use rustix::fs::{CWD, Mode, OFlags, openat};
-
-    let plain = |name: &str| !matches!(name, "" | "." | "..") && !name.contains(['/', '\0']);
-    if !plain(id) || !plain(job) {
-        return Err(retry());
-    }
-    let folder = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let inside = folder | OFlags::NOFOLLOW;
-    let open = || {
-        let state = openat(CWD, state_dir, folder, Mode::empty())?;
-        let runs = openat(&state, "runs", inside, Mode::empty())?;
-        let run = openat(&runs, id, inside, Mode::empty())?;
-        openat(
-            &run,
-            format!("{job}.log"),
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-    };
-    match open() {
-        Ok(log) => Ok(Some(log)),
-        Err(rustix::io::Errno::NOENT) => Ok(None),
-        Err(_) => Err(retry()),
-    }
-}
-
-fn read_file(log: &OwnedFd, offset: Option<u64>, limit: u32) -> ReadResult {
-    let stat = rustix::fs::fstat(log).map_err(|_| retry())?;
-    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
-        return Err(retry());
-    }
-    let size = u64::try_from(stat.st_size).map_err(|_| retry())?;
-    let offset = offset.unwrap_or_else(|| size.saturating_sub(u64::from(limit)));
-    let length = size.saturating_sub(offset).min(u64::from(limit));
-    let mut bytes = vec![0; usize::try_from(length).expect("bounded log read")];
-    let mut read = 0;
-    while read < bytes.len() {
-        let count = rustix::io::pread(log, &mut bytes[read..], offset + read as u64)
-            .map_err(|_| retry())?;
-        if count == 0 {
-            break;
-        }
-        read += count;
-    }
-    let next = offset.saturating_add(read as u64);
-    Ok(
-        json!({"text":String::from_utf8_lossy(&bytes[..read]),"offset":offset,
-        "next_offset":next,"total_bytes":size,"complete":next >= size}),
-    )
-}
-
-fn gate_log(call: &Call, id: &str, offset: Option<u64>, limit: u32) -> ReadResult {
-    let step = call.arguments["step"]
-        .as_str()
-        .ok_or_else(|| ToolFailure(GATE_STEP_REQUIRED.into()))?;
+    // Read before the log, so that the output of a request that had ended is all there.
+    let state = progress(call, &id, None)?.ok_or_else(retry)?.state;
+    let step = call.arguments["step"].as_str();
     let shard = number(&call.arguments["shard"], 0);
+    let limit = number(&call.arguments["max_bytes"], 16_384);
     let read = |offset| {
-        if cancelled(call) {
-            return Err(retry());
-        }
-        match request(
-            &call.session,
-            Request::Log {
-                id: id.into(),
-                step: step.into(),
-                shard,
-                offset,
-                max_bytes: limit,
-            },
-        )? {
+        let request = Request::Log {
+            id: id.clone(),
+            step: step.unwrap_or_default().into(),
+            shard,
+            offset,
+            max_bytes: limit,
+        };
+        match observe(call, request, None)?.ok_or_else(retry)? {
             Response::Log(chunk) => Ok(chunk),
+            Response::Error { code, message } => Err(match code.as_str() {
+                "unknown_id" if state.is_none() => too_old("read this log"),
+                "unknown_id" => ToolFailure(format!(
+                    "airspace does not keep the log of {id} any more; results are kept for 24 hours"
+                )),
+                "unknown_shard" | "log_gone" => ToolFailure(message),
+                "bad_request" if step.is_none() => ToolFailure(GATE_STEP_REQUIRED.into()),
+                _ => retry(),
+            }),
             _ => Err(retry()),
         }
     };
+    let offset = call.arguments["offset"].as_u64();
     let mut chunk = read(offset.unwrap_or(0))?;
     if offset.is_none() {
         for _ in 1..MAX_LOG_REQUESTS {
             let tail = chunk.size_bytes.saturating_sub(u64::from(limit));
-            if chunk.eof || tail <= chunk.offset {
+            let inside = chunk.offset <= chunk.size_bytes;
+            if inside && (chunk.eof || tail <= chunk.offset) {
                 break;
             }
             chunk = read(tail)?;
         }
     }
-    Ok(log_chunk(&chunk, limit))
-}
-
-fn log_chunk(chunk: &LogChunk, limit: u32) -> Value {
-    // The daemon decodes these source bytes as UTF-8, so text.len() can count replacement bytes.
     let bytes = chunk
         .size_bytes
         .saturating_sub(chunk.offset)
         .min(u64::from(limit));
-    json!({"text":chunk.data,"offset":chunk.offset,"next_offset":chunk.offset.saturating_add(bytes),
-        "total_bytes":chunk.size_bytes,"complete":chunk.eof})
+    let ended = state.is_none_or(|state| state == AcceptedState::Finished);
+    let mut answer = json!({
+        "text":chunk.data,"offset":chunk.offset,"next_offset":chunk.offset.saturating_add(bytes),
+        "total_bytes":chunk.size_bytes,"complete":ended && chunk.eof,
+    });
+    if let Some(state) = state {
+        answer["state"] = json!(state);
+    }
+    Ok(answer)
 }

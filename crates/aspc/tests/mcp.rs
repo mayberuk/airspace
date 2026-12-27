@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
-use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Barrier;
 use std::sync::mpsc::{self, Receiver};
@@ -14,7 +14,6 @@ use tempfile::TempDir;
 
 const VERSIONS: [&str; 4] = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
 const WAIT_WORDS: &str = "Waiting is normal. airspace starts a job when the machine has room, and records why it waits. Do not start the work again and do not cancel it because it is waiting. Ask why with its id, tell the person the reason, and go on with other work.";
-const UNKNOWN: &str = "airspace has no request ID; results are kept for 24 hours";
 const GONE: &str = "airspace is not running; start it with: airspaced";
 const RETRY: &str = "Check that airspace is running and try again.";
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -285,6 +284,12 @@ fn hello_reply() -> Value {
         "server":{"options":["follow"],"status_pages":true,"why_pages":true}})
 }
 
+/// The client connects before it answers a call, so a connection made for the last answer is here.
+fn assert_no_connection(listener: &UnixListener) {
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
 /// Answers every `why` observation until told to stop, and returns how many it answered.
 fn answer_why_until(listener: &UnixListener, reply: &Value, stop: &Receiver<()>) -> usize {
     let mut answered = 0;
@@ -306,7 +311,7 @@ fn answer_why_until(listener: &UnixListener, reply: &Value, stop: &Receiver<()>)
         // The client may abandon its last observation when the wait ends.
         if peer.receive(&hello_request())
             && writeln!(peer.0.get_mut(), "{}", hello_reply()).is_ok()
-            && peer.receive(&why_request("r-1"))
+            && peer.receive(&first_page("r-1"))
             && writeln!(peer.0.get_mut(), "{reply}").is_ok()
         {
             answered += 1;
@@ -315,12 +320,10 @@ fn answer_why_until(listener: &UnixListener, reply: &Value, stop: &Receiver<()>)
     answered
 }
 
-fn assert_wait_expires(wait_seconds: u64, event: &str, state: &str) {
+fn assert_wait_expires(wait_seconds: u64, state: &str) {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
-    let mut records = waits(0, 1);
-    records[0]["event"] = json!(event);
-    let reply = why_reply("r-1", records, Value::Null);
+    let reply = state_reply("r-1", state);
     let (stop, stopped) = mpsc::channel();
     let daemon = thread::spawn(move || answer_why_until(&listener, &reply, &stopped));
     let mut server = fixture.server();
@@ -345,12 +348,12 @@ fn assert_wait_expires(wait_seconds: u64, event: &str, state: &str) {
 
 #[test]
 fn result_still_running_answers_at_the_longest_accepted_wait() {
-    assert_wait_expires(50, "admit", "running");
+    assert_wait_expires(50, "running");
 }
 
 #[test]
 fn result_still_queued_answers_at_a_positive_deadline() {
-    assert_wait_expires(1, "wait", "queued");
+    assert_wait_expires(1, "queued");
 }
 
 #[test]
@@ -358,11 +361,7 @@ fn result_still_queued_answers_immediately_with_zero_wait() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
-        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply(
-            "r-1",
-            waits(0, 1),
-            Value::Null,
-        ));
+        Peer::expect(&listener, &first_page("r-1")).reply(&state_reply("r-1", "queued"));
     });
     let mut server = fixture.server();
     let start = Instant::now();
@@ -381,7 +380,7 @@ fn result_with_a_positive_wait_returns_at_once_when_already_finished() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
-        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply("r-1", vec![], run_finish()));
+        Peer::expect(&listener, &first_page("r-1")).reply(&why_reply("r-1", vec![], run_finish()));
     });
     let mut server = fixture.server();
     let start = Instant::now();
@@ -396,30 +395,119 @@ fn result_with_a_positive_wait_returns_at_once_when_already_finished() {
 }
 
 #[test]
-fn result_finds_an_active_gate_on_a_later_status_page() {
+fn result_reports_the_state_the_daemon_gives() {
+    let states = ["queued", "running", "ready", "finished"];
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
-        Peer::expect(&listener, &why_request("g-1")).reply(&why_reply("g-1", vec![], Value::Null));
-        Peer::expect(
-            &listener,
-            &json!({"type":"status_page","section":"gates","limit":200}),
-        )
-        .reply(&json!({"type":"status_page","section":"gates",
-            "rows":[{"id":"g-0","started_at":null}],"next":"g-0"}));
-        Peer::expect(
-            &listener,
-            &json!({"type":"status_page","section":"gates","after":"g-0","limit":200}),
-        )
-        .reply(&json!({"type":"status_page","section":"gates",
-            "rows":[{"id":"g-1","started_at":"2000-01-01T00:00:00Z"}],"next":null}));
+        for state in states {
+            // The waits of a ready run say `wait`, as those of a queued one do.
+            let mut reply = why_reply("r-1", waits(0, 1), Value::Null);
+            reply["state"] = json!(state);
+            Peer::expect(&listener, &first_page("r-1")).reply(&reply);
+        }
+        listener
     });
     let mut server = fixture.server();
-    server.call(1, "result", json!({"id":"g-1"}));
+    for state in states {
+        server.call(1, "result", json!({"id":"r-1"}));
+        assert_eq!(
+            server.response(),
+            ok(1, complete(content(json!({"id":"r-1","state":state}))))
+        );
+    }
+    server.finish();
+    assert_no_connection(&daemon.join().unwrap());
+}
+
+#[test]
+fn an_older_daemon_gives_a_plain_error_for_what_it_cannot_do() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let daemon = thread::spawn(move || {
+        let known = why_reply("r-1", waits(0, 1), Value::Null);
+        Peer::expect(&listener, &first_page("r-1")).reply(&known);
+        Peer::expect(&listener, &first_page("r-1")).reply(&known);
+        Peer::expect(&listener, &log_request("r-1", "", 0, 0, 16_384))
+            .reply(&json!({"type":"error","code":"unknown_id","message":"daemon detail"}));
+        Peer::expect(&listener, &first_page("g-1")).reply(&why_reply("g-1", vec![], Value::Null));
+        Peer::expect(&listener, &gate_chunk_request(0, 16_384, 1))
+            .reply(&gate_chunk(0, "ab", 2, true, 1));
+    });
+    let mut server = fixture.server();
+    for (tool, what) in [
+        ("result", "report the state of a request"),
+        ("log", "read this log"),
+    ] {
+        server.call(1, tool, json!({"id":"r-1"}));
+        assert_eq!(
+            server.response(),
+            ok(
+                1,
+                complete(failure(&format!(
+                    "The running airspace is too old to {what}. Restart or upgrade airspace."
+                )))
+            )
+        );
+    }
+    server.call(2, "log", json!({"id":"g-1","step":"test","shard":1}));
     assert_eq!(
         server.response(),
-        ok(1, complete(content(json!({"id":"g-1","state":"running"}))))
+        ok(
+            2,
+            complete(content(json!({
+                "text":"ab","offset":0,"next_offset":2,"total_bytes":2,"complete":true,
+            })))
+        )
     );
+    server.finish();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn every_read_of_a_daemon_that_goes_silent_ends_with_how_to_start_it() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let reads = [
+        ("status", json!({})),
+        ("queue", json!({})),
+        ("why", json!({"id":"r-1"})),
+        ("result", json!({"id":"r-1"})),
+        ("result", json!({"id":"r-1","wait_seconds":1})),
+        ("result", json!({"id":"r-1","wait_seconds":50})),
+        ("result", json!({"id":"mcp-example"})),
+        ("log", json!({"id":"r-1"})),
+        ("log", json!({"id":"r-2"})),
+    ];
+    let count = reads.len();
+    let daemon = thread::spawn(move || {
+        let mut silent = Vec::new();
+        while silent.len() < count {
+            let (stream, _) = listener.accept().unwrap();
+            let mut peer = Peer(BufReader::new(stream));
+            peer.request(&hello_request());
+            peer.reply(&hello_reply());
+            let mut line = String::new();
+            peer.0.read_line(&mut line).unwrap();
+            if serde_json::from_str::<Value>(&line).unwrap() == first_page("r-2") {
+                peer.reply(&state_reply("r-2", "running"));
+            } else {
+                silent.push(peer);
+            }
+        }
+        for mut peer in silent {
+            peer.disconnected();
+        }
+    });
+    let mut server = fixture.server();
+    for (id, (tool, arguments)) in (0..).zip(reads) {
+        server.call(id, tool, arguments);
+    }
+    for _ in 0..count {
+        let mut response = server.response();
+        response["id"] = json!(0);
+        assert_eq!(response, ok(0, complete(failure(GONE))));
+    }
     server.finish();
     daemon.join().unwrap();
 }
@@ -452,6 +540,8 @@ fn large_concurrent_replies_stay_on_separate_lines() {
     let daemon = thread::spawn(move || {
         let peers: Vec<_> = (1..=4)
             .map(|id| {
+                let gate = format!("g-{id}");
+                Peer::expect(&listener, &first_page(&gate)).reply(&state_reply(&gate, "finished"));
                 let peer = Peer::expect(
                     &listener,
                     &json!({"type":"log","id":format!("g-{id}"),"step":"test","shard":0,
@@ -487,7 +577,7 @@ fn large_concurrent_replies_stay_on_separate_lines() {
     responses.sort_by_key(|value| value["id"].as_u64());
     for (id, response) in (1..=4).zip(responses) {
         let expected = json!({"text":data(id).repeat(BYTES),"offset":0,"next_offset":BYTES,
-            "total_bytes":BYTES,"complete":true});
+            "total_bytes":BYTES,"complete":true,"state":"finished"});
         assert!(
             response == ok(id, complete(content(expected))),
             "wrong reply for request {id}"
@@ -824,6 +914,22 @@ fn why_request(id: &str) -> Value {
     json!({"type":"why_page","id":id,"limit":200})
 }
 
+fn first_page(id: &str) -> Value {
+    json!({"type":"why_page","id":id,"limit":1})
+}
+
+fn state_reply(id: &str, state: &str) -> Value {
+    let mut reply = why_reply(id, vec![], Value::Null);
+    reply["state"] = json!(state);
+    reply
+}
+
+fn finished_reply(id: &str) -> Value {
+    let mut reply = why_reply(id, vec![], run_finish());
+    reply["state"] = json!("finished");
+    reply
+}
+
 fn why_reply(id: &str, waits: Vec<Value>, finish: Value) -> Value {
     let mut reply = json!({"type":"why_page","id":id,"next":null});
     reply["waits"] = Value::Array(waits);
@@ -847,12 +953,12 @@ fn result_wait_and_status_are_concurrent_and_finished_results_include_details() 
     let listener = fixture.daemon();
     let (started, waiting) = mpsc::channel();
     let daemon = thread::spawn(move || {
-        let mut pending = Peer::expect(&listener, &why_request("r-1"));
+        let mut pending = Peer::expect(&listener, &first_page("r-1"));
         started.send(()).unwrap();
         Peer::expect(&listener, &status_request()).reply(&status_reply());
-        Peer::expect(&listener, &why_request("r-2")).reply(&why_reply("r-2", vec![], run_finish()));
-        pending.reply(&why_reply("r-1", waits(0, 1), Value::Null));
-        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply("r-1", vec![], run_finish()));
+        Peer::expect(&listener, &first_page("r-2")).reply(&why_reply("r-2", vec![], run_finish()));
+        pending.reply(&state_reply("r-1", "queued"));
+        Peer::expect(&listener, &first_page("r-1")).reply(&why_reply("r-1", vec![], run_finish()));
     });
     let mut server = fixture.server();
     server.call(1, "result", json!({"id":"r-1","wait_seconds":50}));
@@ -884,7 +990,7 @@ fn result_resolves_a_handle_once_and_reads_why_on_a_new_connection() {
         );
         resolve.accept("r-1", "finished", true);
         resolve.disconnected();
-        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply("r-1", vec![], run_finish()));
+        Peer::expect(&listener, &first_page("r-1")).reply(&why_reply("r-1", vec![], run_finish()));
     });
     let mut server = fixture.server();
     server.call(1, "result", json!({"id":"mcp-example"}));
@@ -901,15 +1007,9 @@ fn result_timeout_is_success_and_returns_the_latest_state() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
-        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply(
-            "r-1",
-            waits(0, 1),
-            Value::Null,
-        ));
-        let mut records = waits(0, 2);
-        records[1]["event"] = json!("admit");
-        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply("r-1", records, Value::Null));
-        Peer::expect(&listener, &why_request("r-1")).disconnected();
+        Peer::expect(&listener, &first_page("r-1")).reply(&state_reply("r-1", "queued"));
+        Peer::expect(&listener, &first_page("r-1")).reply(&state_reply("r-1", "running"));
+        Peer::expect(&listener, &first_page("r-1")).disconnected();
     });
     let mut server = fixture.server();
     let start = Instant::now();
@@ -930,7 +1030,7 @@ fn result_cancellation_drops_the_wait_and_suppresses_its_reply() {
     let listener = fixture.daemon();
     let (started, waiting) = mpsc::channel();
     let daemon = thread::spawn(move || {
-        let mut peer = Peer::expect(&listener, &why_request("r-1"));
+        let mut peer = Peer::expect(&listener, &first_page("r-1"));
         started.send(()).unwrap();
         peer.disconnected();
         Peer::expect(&listener, &status_request()).reply(&status_reply());
@@ -953,7 +1053,7 @@ fn eof_ends_a_pending_wait_without_sending_cancellation() {
     let listener = fixture.daemon();
     let (started, waiting) = mpsc::channel();
     let daemon = thread::spawn(move || {
-        let mut peer = Peer::expect(&listener, &why_request("r-1"));
+        let mut peer = Peer::expect(&listener, &first_page("r-1"));
         started.send(()).unwrap();
         peer.disconnected();
         listener
@@ -973,7 +1073,7 @@ fn daemon_loss_during_a_call_stays_inside_a_json_tool_error() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
-        Peer::expect(&listener, &why_request("r-1"));
+        Peer::expect(&listener, &first_page("r-1"));
     });
     let mut server = fixture.server();
     server.call(1, "result", json!({"id":"r-1","wait_seconds":50}));
@@ -985,16 +1085,16 @@ fn daemon_loss_during_a_call_stays_inside_a_json_tool_error() {
 }
 
 #[test]
-fn each_id_tool_reports_unknown_ids_with_the_retention_window() {
+fn each_id_tool_names_the_unknown_id_it_was_asked_for() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
         for request in [
             why_request("r-lost"),
-            why_request("r-lost"),
+            first_page("r-lost"),
             json!({"type":"attach_submission","submission_token":"mcp-lost"}),
-            why_request("r-lost"),
-            json!({"type":"log","id":"g-lost","step":"test","shard":0,"offset":0,"max_bytes":16384}),
+            first_page("r-lost"),
+            first_page("g-lost"),
         ] {
             Peer::expect(&listener, &request)
                 .reply(&json!({"type":"error","code":"unknown_id","message":"daemon detail"}));
@@ -1008,104 +1108,72 @@ fn each_id_tool_reports_unknown_ids_with_the_retention_window() {
         ("log", json!({"id":"r-lost"})),
         ("log", json!({"id":"g-lost","step":"test"})),
     ] {
+        let asked = arguments["id"].as_str().unwrap().to_owned();
         server.call(1, name, arguments);
-        assert_eq!(server.response(), ok(1, complete(failure(UNKNOWN))));
-    }
-    server.finish();
-    daemon.join().unwrap();
-}
-
-#[test]
-fn finished_run_log_reads_byte_offsets_from_the_recorded_file() {
-    let fixture = Fixture::new();
-    let listener = fixture.daemon();
-    let path = fixture.0.path().join("log");
-    fs::write(&path, b"a\xffbcde").unwrap();
-    let daemon = thread::spawn(move || {
-        let mut finish = run_finish();
-        finish["log"] = json!(path);
-        for _ in 0..2 {
-            Peer::expect(&listener, &why_request("r-1")).reply(&why_reply(
-                "r-1",
-                vec![],
-                finish.clone(),
-            ));
-        }
-    });
-    let mut server = fixture.server();
-    for (args, expected) in [
-        (
-            json!({"id":"r-1","max_bytes":3}),
-            json!({"text":"cde","offset":3,"next_offset":6,"total_bytes":6,"complete":true}),
-        ),
-        (
-            json!({"id":"r-1","offset":1,"max_bytes":2}),
-            json!({"text":"�b","offset":1,"next_offset":3,"total_bytes":6,"complete":false}),
-        ),
-    ] {
-        server.call(1, "log", args);
-        assert_eq!(server.response(), ok(1, complete(content(expected))));
-    }
-    server.finish();
-    daemon.join().unwrap();
-}
-
-#[test]
-fn finished_run_log_applies_its_caps_and_keeps_an_offset_it_cannot_read() {
-    let fixture = Fixture::new();
-    let listener = fixture.daemon();
-    let path = fixture.0.path().join("log");
-    fs::write(&path, "x".repeat(70_000)).unwrap();
-    let chunk = |length: usize| {
-        json!({"text":"x".repeat(length),"offset":0,"next_offset":length,
-            "total_bytes":70_000,"complete":false})
-    };
-    let cases = [
-        (
-            "omitted max_bytes",
-            Some(&path),
-            json!({"id":"r-1","offset":0}),
-            chunk(16_384),
-        ),
-        (
-            "largest max_bytes",
-            Some(&path),
-            json!({"id":"r-1","offset":0,"max_bytes":65_536}),
-            chunk(65_536),
-        ),
-        (
-            "offset beyond the end",
-            Some(&path),
-            json!({"id":"r-1","offset":70_009}),
-            json!({"text":"","offset":70_009,"next_offset":70_009,"total_bytes":70_000,"complete":true}),
-        ),
-        (
-            "no recorded log",
-            None,
-            json!({"id":"r-1","offset":7}),
-            json!({"text":"","offset":7,"next_offset":7,"complete":true,"state":"finished"}),
-        ),
-    ];
-    let finishes: Vec<_> = cases
-        .iter()
-        .map(|(_, log, ..)| {
-            let mut finish = run_finish();
-            finish["log"] = json!(log);
-            finish
-        })
-        .collect();
-    let daemon = thread::spawn(move || {
-        for finish in finishes {
-            Peer::expect(&listener, &why_request("r-1")).reply(&why_reply("r-1", vec![], finish));
-        }
-    });
-    let mut server = fixture.server();
-    for (case, _, arguments, expected) in cases {
-        server.call(1, "log", arguments);
-        assert!(
-            server.response() == ok(1, complete(content(expected))),
-            "{case}"
+        assert_eq!(
+            server.response(),
+            ok(
+                1,
+                complete(failure(&format!(
+                    "airspace has no request {asked}; results are kept for 24 hours"
+                )))
+            )
         );
+    }
+    server.finish();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn log_passes_on_why_the_daemon_has_no_log_to_read() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let missing = "step test of gate g-1 has no shard 9; its shards are 1 to 3";
+    let gone = "the log of g-1 is gone; its file was removed";
+    let expired = "airspace does not keep the log of g-1 any more; results are kept for 24 hours";
+    let cases = [
+        ("unknown_shard", missing, missing),
+        ("log_gone", gone, gone),
+        ("unknown_id", "daemon detail", expired),
+    ];
+    let daemon = thread::spawn(move || {
+        for (code, message, _) in cases {
+            Peer::expect(&listener, &first_page("g-1")).reply(&state_reply("g-1", "finished"));
+            Peer::expect(&listener, &gate_chunk_request(0, 16_384, 9))
+                .reply(&json!({"type":"error","code":code,"message":message}));
+        }
+    });
+    let mut server = fixture.server();
+    for (.., answer) in cases {
+        server.call(1, "log", json!({"id":"g-1","step":"test","shard":9}));
+        assert_eq!(server.response(), ok(1, complete(failure(answer))));
+    }
+    server.finish();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn log_defaults_to_16384_bytes_and_asks_for_65536_at_most() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let daemon = thread::spawn(move || {
+        for limit in [16_384, 65_536] {
+            Peer::expect(&listener, &first_page("r-1")).reply(&finished_reply("r-1"));
+            Peer::expect(&listener, &log_request("r-1", "", 0, 0, limit)).reply(&json!({
+                "type":"log","id":"r-1","step":"","shard":0,"path":"/log","offset":0,
+                "data":"x".repeat(limit as usize),"eof":false,"size_bytes":70_000}));
+        }
+    });
+    let mut server = fixture.server();
+    for (limit, arguments) in [
+        (16_384, json!({"id":"r-1","offset":0})),
+        (65_536, json!({"id":"r-1","offset":0,"max_bytes":65_536})),
+    ] {
+        server.call(1, "log", arguments);
+        let answer = &server.response()["result"]["structuredContent"];
+        assert_eq!(answer["next_offset"], limit);
+        assert_eq!(answer["text"].as_str().unwrap().len(), limit);
+        assert_eq!(answer["complete"], false);
     }
     server.finish();
     daemon.join().unwrap();
@@ -1116,6 +1184,7 @@ fn gate_log_cursor_advances_only_by_the_bytes_that_remain() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
+        Peer::expect(&listener, &first_page("g-1")).reply(&state_reply("g-1", "finished"));
         Peer::expect(&listener, &gate_chunk_request(4, 100, 0))
             .reply(&gate_chunk(4, "ef", 6, true, 0));
     });
@@ -1131,161 +1200,20 @@ fn gate_log_cursor_advances_only_by_the_bytes_that_remain() {
             1,
             complete(content(json!({
                 "text":"ef","offset":4,"next_offset":6,"total_bytes":6,"complete":true,
+                "state":"finished",
             })))
         )
     );
-    server.finish();
-    daemon.join().unwrap();
-}
-
-#[test]
-fn active_run_log_returns_empty_text_and_explains_when_it_is_available() {
-    let fixture = Fixture::new();
-    let listener = fixture.daemon();
-    let daemon = thread::spawn(move || {
-        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply(
-            "r-1",
-            waits(0, 1),
-            Value::Null,
-        ));
-        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply("r-1", vec![], Value::Null));
-        Peer::expect(
-            &listener,
-            &json!({"type":"status_page","section":"running","limit":200}),
-        )
-        .reply(
-            &json!({"type":"status_page","section":"running","rows":[{"id":"r-1"}],"next":null}),
-        );
-    });
-    let mut server = fixture.server();
-    for (call_id, state) in [(1, "queued"), (2, "running")] {
-        server.call(call_id, "log", json!({"id":"r-1","offset":2}));
-        assert_eq!(
-            server.response(),
-            ok(
-                call_id,
-                complete(content(json!({
-                    "text":"","offset":2,"next_offset":2,"complete":false,"state":state,
-                    "message":"A run's log can be read here when it ends.",
-                })))
-            )
-        );
-    }
-    server.finish();
-    daemon.join().unwrap();
-}
-
-fn running_log(text: &str, offset: usize, next: usize, total: usize) -> Value {
-    json!({"text":text,"offset":offset,"next_offset":next,"total_bytes":total,
-        "complete":false,"state":"running"})
-}
-
-#[test]
-fn running_run_log_returns_output_so_far_and_continues_without_attaching() {
-    let fixture = Fixture::new();
-    let listener = fixture.daemon();
-    let folder = fixture.0.path().join("state/runs/r-1");
-    fs::create_dir_all(&folder).unwrap();
-    fs::write(folder.join("j-1.log"), "abc").unwrap();
-    let daemon = thread::spawn(move || {
-        let mut admitted = waits(0, 1);
-        admitted[0]["event"] = json!("admit");
-        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply(
-            "r-1",
-            admitted,
-            Value::Null,
-        ));
-        // A run that started at once has no wait records, so its job comes from the status page.
-        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply("r-1", vec![], Value::Null));
-        Peer::expect(
-            &listener,
-            &json!({"type":"status_page","section":"running","limit":200}),
-        )
-        .reply(&json!({"type":"status_page","section":"running",
-            "rows":[{"id":"r-1","job":"j-1","kind":"run"}],"next":null}));
-        Peer::expect(&listener, &why_request("r-2")).reply(&why_reply(
-            "r-2",
-            waits(0, 1),
-            Value::Null,
-        ));
-        listener
-    });
-    let mut server = fixture.server();
-
-    server.call(1, "log", json!({"id":"r-1"}));
-    assert_eq!(
-        server.response(),
-        ok(1, complete(content(running_log("abc", 0, 3, 3))))
-    );
-
-    fs::write(folder.join("j-1.log"), "abcdef").unwrap();
-    server.call(2, "log", json!({"id":"r-1","offset":3}));
-    assert_eq!(
-        server.response(),
-        ok(2, complete(content(running_log("def", 3, 6, 6))))
-    );
-
-    server.call(3, "log", json!({"id":"r-2"}));
-    assert_eq!(
-        server.response(),
-        ok(
-            3,
-            complete(content(json!({
-                "text":"","offset":0,"next_offset":0,"complete":false,"state":"queued",
-                "message":"A run's log can be read here when it ends.",
-            })))
-        )
-    );
-    server.finish();
-    let listener = daemon.join().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-}
-
-#[test]
-fn running_run_log_stays_inside_the_runs_folder() {
-    let fixture = Fixture::new();
-    let listener = fixture.daemon();
-    let state = fixture.0.path().join("state");
-    let outside = fixture.0.path().join("outside");
-    fs::create_dir(&outside).unwrap();
-    fs::write(outside.join("j-1.log"), "private").unwrap();
-    fs::write(state.join("j-1.log"), "private").unwrap();
-    fs::create_dir_all(state.join("runs/linked-file")).unwrap();
-    symlink(
-        outside.join("j-1.log"),
-        state.join("runs/linked-file/j-1.log"),
-    )
-    .unwrap();
-    symlink(&outside, state.join("runs/linked-folder")).unwrap();
-    fs::create_dir_all(state.join("runs/not-a-file/j-1.log")).unwrap();
-    let ids = [
-        "..",
-        "../../outside",
-        "linked-file",
-        "linked-folder",
-        "not-a-file",
-    ];
-    let daemon = thread::spawn(move || {
-        for id in ids {
-            Peer::expect(&listener, &why_request(id)).reply(&why_reply(
-                id,
-                waits(0, 1),
-                Value::Null,
-            ));
-        }
-    });
-    let mut server = fixture.server();
-    for id in ids {
-        server.call(1, "log", json!({"id":id}));
-        assert_eq!(server.response(), ok(1, complete(failure(RETRY))), "{id}");
-    }
     server.finish();
     daemon.join().unwrap();
 }
 
 fn gate_chunk_request(offset: u64, max_bytes: u32, shard: u32) -> Value {
-    json!({"type":"log","id":"g-1","step":"test","shard":shard,"offset":offset,"max_bytes":max_bytes})
+    log_request("g-1", "test", shard, offset, max_bytes)
+}
+
+fn log_request(id: &str, step: &str, shard: u32, offset: u64, max_bytes: u32) -> Value {
+    json!({"type":"log","id":id,"step":step,"shard":shard,"offset":offset,"max_bytes":max_bytes})
 }
 
 fn gate_chunk(offset: u64, data: &str, size: u64, eof: bool, shard: u32) -> Value {
@@ -1298,7 +1226,10 @@ fn gate_log_requires_step_and_reads_requested_shard_and_tail() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
-        Peer::expect(&listener, &why_request("g-1")).reply(&why_reply("g-1", vec![], Value::Null));
+        Peer::expect(&listener, &first_page("g-1")).reply(&state_reply("g-1", "running"));
+        Peer::expect(&listener, &log_request("g-1", "", 0, 0, 16_384))
+            .reply(&json!({"type":"error","code":"bad_request","message":"daemon detail"}));
+        Peer::expect(&listener, &first_page("g-1")).reply(&state_reply("g-1", "running"));
         Peer::expect(&listener, &gate_chunk_request(2, 2, 3))
             .reply(&gate_chunk(2, "�c", 6, false, 3));
         let mut resolve = Peer::expect(
@@ -1307,6 +1238,7 @@ fn gate_log_requires_step_and_reads_requested_shard_and_tail() {
         );
         resolve.accept("g-1", "finished", false);
         resolve.disconnected();
+        Peer::expect(&listener, &first_page("g-1")).reply(&state_reply("g-1", "finished"));
         Peer::expect(&listener, &gate_chunk_request(0, 2, 0))
             .reply(&gate_chunk(0, "ab", 6, false, 0));
         Peer::expect(&listener, &gate_chunk_request(4, 2, 0))
@@ -1331,6 +1263,7 @@ fn gate_log_requires_step_and_reads_requested_shard_and_tail() {
             2,
             complete(content(json!({
                 "text":"�c","offset":2,"next_offset":4,"total_bytes":6,"complete":false,
+                "state":"running",
             })))
         )
     );
@@ -1345,6 +1278,7 @@ fn gate_log_requires_step_and_reads_requested_shard_and_tail() {
             3,
             complete(content(json!({
                 "text":"ef","offset":4,"next_offset":6,"total_bytes":6,"complete":true,
+                "state":"finished",
             })))
         )
     );
@@ -1357,6 +1291,7 @@ fn gate_log_tail_is_bounded_even_when_its_end_keeps_moving() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
+        Peer::expect(&listener, &first_page("g-1")).reply(&state_reply("g-1", "running"));
         for offset in 0..64 {
             Peer::expect(&listener, &gate_chunk_request(offset, 1, 0)).reply(&gate_chunk(
                 offset,
@@ -1375,6 +1310,7 @@ fn gate_log_tail_is_bounded_even_when_its_end_keeps_moving() {
             1,
             complete(content(json!({
                 "text":"x","offset":63,"next_offset":64,"total_bytes":65,"complete":false,
+                "state":"running",
             })))
         )
     );
@@ -1383,7 +1319,7 @@ fn gate_log_tail_is_bounded_even_when_its_end_keeps_moving() {
 }
 
 #[test]
-fn gate_result_reads_every_why_page_and_includes_retained_failed_shards() {
+fn gate_result_needs_one_why_page_and_includes_retained_failed_shards() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
@@ -1397,12 +1333,8 @@ fn gate_result_reads_every_why_page_and_includes_retained_failed_shards() {
             ],"more_shards":2});
         let mut first = why_reply("g-1", vec![], finish);
         first["next"] = json!("24");
-        Peer::expect(&listener, &why_request("g-1")).reply(&first);
-        Peer::expect(
-            &listener,
-            &json!({"type":"why_page","id":"g-1","after":"24","limit":200}),
-        )
-        .reply(&why_reply("g-1", vec![], Value::Null));
+        first["state"] = json!("finished");
+        Peer::expect(&listener, &first_page("g-1")).reply(&first);
     });
     let mut server = fixture.server();
     let expected = json!({
@@ -1425,7 +1357,7 @@ fn seventeenth_concurrent_call_is_refused_while_earlier_calls_wait() {
     let daemon = thread::spawn(move || {
         let mut peers = Vec::new();
         for id in 1..=16 {
-            let peer = Peer::expect(&listener, &why_request(&format!("r-{id}")));
+            let peer = Peer::expect(&listener, &first_page(&format!("r-{id}")));
             peers.push(peer);
             started.send(()).unwrap();
         }
@@ -1448,4 +1380,330 @@ fn seventeenth_concurrent_call_is_refused_while_earlier_calls_wait() {
     expect_error(&server.response(), &json!(17), -32000);
     server.finish();
     daemon.join().unwrap();
+}
+
+#[test]
+fn log_reads_the_tail_again_when_the_file_shrank_between_two_reads() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let daemon = thread::spawn(move || {
+        Peer::expect(&listener, &first_page("g-1")).reply(&state_reply("g-1", "finished"));
+        for (offset, data, size, eof) in [(0, "ab", 6, false), (4, "", 1, true), (0, "z", 1, true)]
+        {
+            Peer::expect(&listener, &gate_chunk_request(offset, 2, 1))
+                .reply(&gate_chunk(offset, data, size, eof, 1));
+        }
+    });
+    let mut server = fixture.server();
+    server.call(
+        1,
+        "log",
+        json!({"id":"g-1","step":"test","shard":1,"max_bytes":2}),
+    );
+    assert_eq!(
+        server.response(),
+        ok(
+            1,
+            complete(content(json!({
+                "text":"z","offset":0,"next_offset":1,"total_bytes":1,"complete":true,
+                "state":"finished",
+            })))
+        )
+    );
+    server.finish();
+    daemon.join().unwrap();
+}
+
+/// A real daemon whose state folder is not the one that the MCP server is told about.
+struct Real {
+    fixture: Fixture,
+    daemon: Child,
+}
+
+impl Drop for Real {
+    fn drop(&mut self) {
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+    }
+}
+
+impl Real {
+    fn new() -> Self {
+        let fixture = Fixture::new();
+        let root = fixture.0.path().to_path_buf();
+        fs::write(
+            root.join("config/machine.toml"),
+            "[enforcement]\nmode = 'advisory'\nconflicts = []\n[dashboard]\nenabled = false\n",
+        )
+        .unwrap();
+        fs::create_dir(root.join("owned")).unwrap();
+        let binary = Path::new(env!("CARGO_BIN_EXE_aspc")).with_file_name("airspaced");
+        assert!(
+            binary.is_file(),
+            "missing {}; run cargo build -p airspaced",
+            binary.display()
+        );
+        let log = fs::File::create(root.join("daemon.log")).unwrap();
+        let mut command = Command::new(binary);
+        command
+            .env_clear()
+            .envs(
+                fixture
+                    .command(&[])
+                    .get_envs()
+                    .filter_map(|(name, value)| Some((name, value?))),
+            )
+            .env("AIRSPACE_STATE_DIR", root.join("owned"))
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&root)
+            .stderr(log);
+        let mut real = Self {
+            daemon: command.spawn().unwrap(),
+            fixture,
+        };
+        let started = Instant::now();
+        while UnixStream::connect(root.join("sock")).is_err() {
+            assert!(
+                real.daemon.try_wait().unwrap().is_none() && started.elapsed() < TIMEOUT,
+                "{}",
+                fs::read_to_string(root.join("daemon.log")).unwrap()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        real
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.fixture.0.path().join(name)
+    }
+
+    fn aspc(&self, args: &[&str]) -> Command {
+        let mut command = self.fixture.command(args);
+        command
+            .env("AIRSPACE_STATE_DIR", self.path("owned"))
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    fn expect(&self, args: &[&str], code: i32) {
+        assert_eq!(
+            self.aspc(args).status().unwrap().code(),
+            Some(code),
+            "{args:?}"
+        );
+    }
+}
+
+impl Server {
+    fn read(&mut self, name: &str, arguments: Value) -> Value {
+        self.call(1, name, arguments);
+        let mut response = self.response();
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        response["result"]["structuredContent"].take()
+    }
+
+    fn read_until(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        done: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let start = Instant::now();
+        loop {
+            let answer = self.read(name, arguments.clone());
+            if done(&answer) {
+                return answer;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "{answer}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
+fn a_running_runs_output_comes_from_the_daemon_and_not_from_the_clients_state_folder() {
+    let real = Real::new();
+    let mut run = real
+        .aspc(&[
+            "run",
+            "--id",
+            "r-live",
+            "--",
+            "sh",
+            "-c",
+            r"printf 'ab\377'; read line; printf cd",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut server = real.fixture.server();
+    let chunk = |text: &str, offset: u32, next: u32, state: &str| {
+        json!({"text":text,"offset":offset,"next_offset":next,"total_bytes":next,
+            "complete":state == "finished","state":state})
+    };
+
+    server.read_until("status", &json!({}), |status| {
+        status["running"] != json!([])
+    });
+    let first = server.read_until("log", &json!({"id":"r-live"}), |log| log["text"] != "");
+    assert_eq!(first, chunk("ab\u{fffd}", 0, 3, "running"));
+
+    let job = server.read("status", json!({}))["running"][0]["job"].take();
+    let foreign = real.path("state/runs/r-live");
+    fs::create_dir_all(&foreign).unwrap();
+    let foreign = foreign.join(format!("{}.log", job.as_str().unwrap()));
+    fs::write(foreign, "output of another job").unwrap();
+    assert_eq!(server.read("log", json!({"id":"r-live"})), first);
+    assert_eq!(
+        server.read("log", json!({"id":"r-live","offset":3})),
+        chunk("", 3, 3, "running")
+    );
+    assert_eq!(
+        server.read("result", json!({"id":"r-live"}))["state"],
+        "running"
+    );
+
+    drop(run.stdin.take());
+    assert_eq!(run.wait().unwrap().code(), Some(0));
+    let ended = server.read("result", json!({"id":"r-live","wait_seconds":20}));
+    assert_eq!(ended["outcome"], "passed");
+    assert_eq!(
+        server.read("log", json!({"id":"r-live","offset":3})),
+        chunk("cd", 3, 5, "finished")
+    );
+    assert_eq!(
+        server.read("log", json!({"id":"r-live","max_bytes":1})),
+        chunk("d", 4, 5, "finished")
+    );
+
+    fs::remove_dir_all(real.path("owned/runs/r-live")).unwrap();
+    server.call(9, "log", json!({"id":"r-live"}));
+    assert_eq!(
+        server.response(),
+        ok(
+            9,
+            complete(failure("the log of r-live is gone; its file was removed"))
+        )
+    );
+    server.finish();
+}
+
+#[test]
+fn a_run_that_never_started_has_an_empty_log_while_it_waits_and_after_its_cancellation() {
+    let real = Real::new();
+    real.expect(&["hold", "starts", "--for", "10m"], 0);
+    let mut run = real
+        .aspc(&["run", "--id", "r-wait", "--", "true"])
+        .spawn()
+        .unwrap();
+    let mut server = real.fixture.server();
+    server.read_until("queue", &json!({}), |queue| queue["rows"] != json!([]));
+    let empty = |state: &str| {
+        json!({"text":"","offset":7,"next_offset":7,"total_bytes":0,
+            "complete":state == "finished","state":state})
+    };
+
+    assert_eq!(
+        server.read("result", json!({"id":"r-wait"})),
+        json!({"id":"r-wait","state":"queued"})
+    );
+    assert_eq!(
+        server.read("log", json!({"id":"r-wait","offset":7})),
+        empty("queued")
+    );
+
+    real.expect(&["cancel", "r-wait"], 0);
+    run.wait().unwrap();
+    let ended = server.read("result", json!({"id":"r-wait","wait_seconds":20}));
+    assert_eq!(ended["outcome"], "cancelled");
+    assert_eq!(
+        server.read("log", json!({"id":"r-wait","offset":7})),
+        empty("finished")
+    );
+    server.finish();
+}
+
+#[test]
+fn reading_a_ready_fail_fast_run_reports_ready_and_does_not_start_it() {
+    let real = Real::new();
+    real.expect(&["hold", "starts", "--for", "10m"], 0);
+    real.expect(
+        &[
+            "run",
+            "--fail-fast",
+            "--id",
+            "r-ready",
+            "--",
+            "touch",
+            "started",
+        ],
+        75,
+    );
+    real.expect(&["release", "starts"], 0);
+    let mut server = real.fixture.server();
+    let ready = json!({"id":"r-ready","state":"ready"});
+    server.read_until("result", &json!({"id":"r-ready"}), |result| {
+        *result == ready
+    });
+
+    let log = server.read("log", json!({"id":"r-ready"}));
+    assert_eq!((&log["text"], &log["state"]), (&json!(""), &json!("ready")));
+
+    // An attached client would have started it well within this wait.
+    assert_eq!(
+        server.read("result", json!({"id":"r-ready","wait_seconds":2})),
+        ready
+    );
+    assert!(!real.path("started").exists());
+    real.expect(&["attach", "r-ready"], 0);
+    assert!(real.path("started").exists());
+    server.finish();
+}
+
+#[test]
+fn a_gate_names_its_shards_when_the_one_asked_for_is_not_there() {
+    let real = Real::new();
+    fs::write(
+        real.path("airspace.toml"),
+        "version = 1\n[steps.unit]\nrun = 'printf %s {units}'\nunits = ['*.case']\nshards = 1\n\
+         [gates]\ndefault = ['unit']\n",
+    )
+    .unwrap();
+    fs::write(real.path("one.case"), "").unwrap();
+    let gate = real
+        .aspc(&["gate", "--repo", ".", "--guard", "off", "--json"])
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(gate.status.code(), Some(0), "{gate:?}");
+    let events = String::from_utf8(gate.stdout).unwrap();
+    let result: Value = serde_json::from_str(events.lines().last().unwrap()).unwrap();
+    let id = result["id"].as_str().unwrap();
+    let mut server = real.fixture.server();
+
+    let log = server.read("log", json!({"id":id,"step":"unit","shard":1}));
+    assert_eq!(log["text"], "one.case");
+    assert_eq!(
+        (&log["next_offset"], &log["complete"]),
+        (&json!(8), &json!(true))
+    );
+    for (arguments, message) in [
+        (
+            json!({"id":id,"step":"unit"}),
+            format!("step unit of gate {id} has no shard 0; its shards are 1 to 1"),
+        ),
+        (
+            json!({"id":id,"step":"lint","shard":1}),
+            format!("gate {id} has no step lint"),
+        ),
+    ] {
+        server.call(2, "log", arguments);
+        assert_eq!(server.response(), ok(2, complete(failure(&message))));
+    }
+    server.call(3, "log", json!({"id":id}));
+    expect_error(&server.response(), &json!(3), -32602);
+    server.finish();
 }
