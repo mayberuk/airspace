@@ -1,16 +1,12 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
-use std::mem::MaybeUninit;
-use std::os::fd::AsFd as _;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -584,18 +580,25 @@ fn why_resolves_a_handle_and_keeps_finish_and_last_twenty_across_pages() {
     daemon.join().unwrap();
 }
 
-fn attach(id: &str) -> Value {
-    json!({"type":"attach","id":id})
+fn why_request(id: &str) -> Value {
+    json!({"type":"why_page","id":id,"limit":200})
 }
 
-fn run_finished(id: &str) -> Value {
-    json!({"type":"run_finished","id":id,"outcome":"failed","exit_code":7,"reason":"command failed",
-        "waited_ms":12,"wall_ms":34,"peak_bytes":56})
+fn why_reply(id: &str, waits: Vec<Value>, finish: Value) -> Value {
+    let mut reply = json!({"type":"why_page","id":id,"next":null});
+    reply["waits"] = Value::Array(waits);
+    reply["finish"] = finish;
+    reply
+}
+
+fn run_finish() -> Value {
+    json!({"outcome":"failed","cause":"command failed","exit_code":7,"signal":null,"log":null,
+        "run_dir":"/run/r-1","started_at":"2000-01-01T00:00:00Z","ended_at":"2000-01-01T00:00:01Z"})
 }
 
 fn run_result(id: &str) -> Value {
     json!({"id":id,"state":"finished","outcome":"failed","exit_code":7,"reason":"command failed",
-        "waited_ms":12,"wall_ms":34,"peak_bytes":56})
+        "started_at":"2000-01-01T00:00:00Z","ended_at":"2000-01-01T00:00:01Z"})
 }
 
 #[test]
@@ -604,14 +607,12 @@ fn result_wait_and_status_are_concurrent_and_finished_results_include_details() 
     let listener = fixture.daemon();
     let (started, waiting) = mpsc::channel();
     let daemon = thread::spawn(move || {
-        let mut run = Peer::expect(&listener, &attach("r-1"));
-        run.accept("r-1", "queued", true);
+        let mut pending = Peer::expect(&listener, &why_request("r-1"));
         started.send(()).unwrap();
         Peer::expect(&listener, &status_request()).reply(&status_reply());
-        let mut ready = Peer::expect(&listener, &attach("r-2"));
-        ready.accept("r-2", "finished", true);
-        ready.reply(&run_finished("r-2"));
-        run.reply(&run_finished("r-1"));
+        Peer::expect(&listener, &why_request("r-2")).reply(&why_reply("r-2", vec![], run_finish()));
+        pending.reply(&why_reply("r-1", waits(0, 1), Value::Null));
+        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply("r-1", vec![], run_finish()));
     });
     let mut server = fixture.server();
     server.call(1, "result", json!({"id":"r-1","wait_seconds":50}));
@@ -633,14 +634,42 @@ fn result_wait_and_status_are_concurrent_and_finished_results_include_details() 
 }
 
 #[test]
+fn result_resolves_a_handle_once_and_reads_why_on_a_new_connection() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let daemon = thread::spawn(move || {
+        let mut resolve = Peer::expect(
+            &listener,
+            &json!({"type":"attach_submission","submission_token":"mcp-example"}),
+        );
+        resolve.accept("r-1", "finished", true);
+        resolve.disconnected();
+        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply("r-1", vec![], run_finish()));
+    });
+    let mut server = fixture.server();
+    server.call(1, "result", json!({"id":"mcp-example"}));
+    assert_eq!(
+        server.response(),
+        ok(1, complete(content(run_result("r-1"))))
+    );
+    server.finish();
+    daemon.join().unwrap();
+}
+
+#[test]
 fn result_timeout_is_success_and_returns_the_latest_state() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
-        let mut peer = Peer::expect(&listener, &attach("r-1"));
-        peer.accept("r-1", "queued", true);
-        peer.reply(&json!({"type":"started","id":"r-1","job":"j-1","pid":55}));
-        peer.disconnected();
+        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply(
+            "r-1",
+            waits(0, 1),
+            Value::Null,
+        ));
+        let mut records = waits(0, 2);
+        records[1]["event"] = json!("admit");
+        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply("r-1", records, Value::Null));
+        Peer::expect(&listener, &why_request("r-1")).disconnected();
     });
     let mut server = fixture.server();
     let start = Instant::now();
@@ -650,6 +679,7 @@ fn result_timeout_is_success_and_returns_the_latest_state() {
         ok(1, complete(content(json!({"id":"r-1","state":"running"}))))
     );
     assert!(start.elapsed() >= Duration::from_secs(1));
+    assert!(start.elapsed() < Duration::from_secs(2));
     server.finish();
     daemon.join().unwrap();
 }
@@ -660,8 +690,7 @@ fn result_cancellation_drops_the_wait_and_suppresses_its_reply() {
     let listener = fixture.daemon();
     let (started, waiting) = mpsc::channel();
     let daemon = thread::spawn(move || {
-        let mut peer = Peer::expect(&listener, &attach("r-1"));
-        peer.accept("r-1", "queued", true);
+        let mut peer = Peer::expect(&listener, &why_request("r-1"));
         started.send(()).unwrap();
         peer.disconnected();
         Peer::expect(&listener, &status_request()).reply(&status_reply());
@@ -684,8 +713,7 @@ fn eof_ends_a_pending_wait_without_sending_cancellation() {
     let listener = fixture.daemon();
     let (started, waiting) = mpsc::channel();
     let daemon = thread::spawn(move || {
-        let mut peer = Peer::expect(&listener, &attach("r-1"));
-        peer.accept("r-1", "queued", true);
+        let mut peer = Peer::expect(&listener, &why_request("r-1"));
         started.send(()).unwrap();
         peer.disconnected();
     });
@@ -701,8 +729,7 @@ fn daemon_loss_during_a_call_stays_inside_a_json_tool_error() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
-        let mut peer = Peer::expect(&listener, &attach("r-1"));
-        peer.accept("r-1", "running", true);
+        Peer::expect(&listener, &why_request("r-1"));
     });
     let mut server = fixture.server();
     server.call(1, "result", json!({"id":"r-1","wait_seconds":50}));
@@ -719,16 +746,22 @@ fn each_id_tool_reports_unknown_ids_with_the_retention_window() {
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
         for request in [
-            json!({"type":"why_page","id":"r-lost","limit":200}),
+            why_request("r-lost"),
+            why_request("r-lost"),
             json!({"type":"attach_submission","submission_token":"mcp-lost"}),
-            json!({"type":"with_options","options":{"follow":true},"request":{"type":"attach","id":"r-lost"}}),
+            why_request("r-lost"),
         ] {
             Peer::expect(&listener, &request)
                 .reply(&json!({"type":"error","code":"unknown_id","message":"daemon detail"}));
         }
     });
     let mut server = fixture.server();
-    for (name, id) in [("why", "r-lost"), ("result", "mcp-lost"), ("log", "r-lost")] {
+    for (name, id) in [
+        ("why", "r-lost"),
+        ("result", "r-lost"),
+        ("result", "mcp-lost"),
+        ("log", "r-lost"),
+    ] {
         server.call(1, name, json!({"id":id}));
         assert_eq!(server.response(), ok(1, complete(failure(UNKNOWN))));
     }
@@ -736,58 +769,27 @@ fn each_id_tool_reports_unknown_ids_with_the_retention_window() {
     daemon.join().unwrap();
 }
 
-fn send_output(peer: &Peer, path: &Path) -> UnixStream {
-    let log = File::open(path).unwrap();
-    let index = File::open(path).unwrap();
-    let (input, other) = UnixStream::pair().unwrap();
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
-    let mut control = SendAncillaryBuffer::new(&mut space);
-    let files = [log.as_fd(), index.as_fd(), input.as_fd()];
-    assert!(control.push(SendAncillaryMessage::ScmRights(&files)));
-    let line = b"{\"type\":\"output\",\"id\":\"r-1\",\"job\":\"j-1\",\"input\":true}\n";
-    assert_eq!(
-        sendmsg(
-            peer.0.get_ref(),
-            &[std::io::IoSlice::new(line)],
-            &mut control,
-            SendFlags::empty()
-        )
-        .unwrap(),
-        line.len()
-    );
-    other.set_read_timeout(Some(TIMEOUT)).unwrap();
-    other
-}
-
-fn follow(request: Value) -> Value {
-    let mut follow = json!({"type":"with_options","options":{"follow":true}});
-    follow["request"] = request;
-    follow
-}
-
 #[test]
-fn run_log_reads_byte_offsets_and_drops_input_without_using_it() {
+fn finished_run_log_reads_byte_offsets_from_the_recorded_file() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let path = fixture.0.path().join("log");
     fs::write(&path, b"a\xffbcde").unwrap();
     let daemon = thread::spawn(move || {
-        for request in [
-            follow(json!({"type":"attach_submission","submission_token":"mcp-example"})),
-            follow(attach("r-1")),
-        ] {
-            let mut peer = Peer::expect(&listener, &request);
-            peer.accept("r-1", "finished", true);
-            let mut input = send_output(&peer, &path);
-            let mut bytes = Vec::new();
-            input.read_to_end(&mut bytes).unwrap();
-            assert_eq!(bytes, b"");
+        let mut finish = run_finish();
+        finish["log"] = json!(path);
+        for _ in 0..2 {
+            Peer::expect(&listener, &why_request("r-1")).reply(&why_reply(
+                "r-1",
+                vec![],
+                finish.clone(),
+            ));
         }
     });
     let mut server = fixture.server();
     for (args, expected) in [
         (
-            json!({"id":"mcp-example","max_bytes":3}),
+            json!({"id":"r-1","max_bytes":3}),
             json!({"text":"cde","offset":3,"next_offset":6,"total_bytes":6,"complete":true}),
         ),
         (
@@ -803,24 +805,38 @@ fn run_log_reads_byte_offsets_and_drops_input_without_using_it() {
 }
 
 #[test]
-fn run_without_output_returns_empty_text_and_state() {
+fn active_run_log_returns_empty_text_and_explains_when_it_is_available() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
-        let mut peer = Peer::expect(&listener, &follow(attach("r-1")));
-        peer.accept("r-1", "queued", true);
-        peer.disconnected();
+        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply(
+            "r-1",
+            waits(0, 1),
+            Value::Null,
+        ));
+        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply("r-1", vec![], Value::Null));
+        Peer::expect(
+            &listener,
+            &json!({"type":"status_page","section":"running","limit":200}),
+        )
+        .reply(
+            &json!({"type":"status_page","section":"running","rows":[{"id":"r-1"}],"next":null}),
+        );
     });
     let mut server = fixture.server();
-    server.call(1, "log", json!({"id":"r-1"}));
-    assert_eq!(
-        server.response(),
-        ok(
-            1,
-            complete(content(json!({"text":"","offset":0,"next_offset":0,
-        "complete":false,"state":"queued"})))
-        )
-    );
+    for (call_id, state) in [(1, "queued"), (2, "running")] {
+        server.call(call_id, "log", json!({"id":"r-1","offset":2}));
+        assert_eq!(
+            server.response(),
+            ok(
+                call_id,
+                complete(content(json!({
+                    "text":"","offset":2,"next_offset":2,"complete":false,"state":state,
+                    "message":"A run's log can be read here when it ends.",
+                })))
+            )
+        );
+    }
     server.finish();
     daemon.join().unwrap();
 }
@@ -839,29 +855,19 @@ fn gate_log_requires_step_and_reads_requested_shard_and_tail() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
-        for (index, request) in [
-            follow(attach("g-1")),
-            follow(attach("g-1")),
-            follow(json!({"type":"attach_submission","submission_token":"mcp-gate"})),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut peer = Peer::expect(&listener, &request);
-            peer.accept("g-1", "finished", false);
-            peer.disconnected();
-            match index {
-                0 => {}
-                1 => Peer::expect(&listener, &gate_chunk_request(2, 2, 3))
-                    .reply(&gate_chunk(2, "�c", 6, false, 3)),
-                _ => {
-                    Peer::expect(&listener, &gate_chunk_request(0, 2, 0))
-                        .reply(&gate_chunk(0, "ab", 6, false, 0));
-                    Peer::expect(&listener, &gate_chunk_request(4, 2, 0))
-                        .reply(&gate_chunk(4, "ef", 6, true, 0));
-                }
-            }
-        }
+        Peer::expect(&listener, &why_request("g-1")).reply(&why_reply("g-1", vec![], Value::Null));
+        Peer::expect(&listener, &gate_chunk_request(2, 2, 3))
+            .reply(&gate_chunk(2, "�c", 6, false, 3));
+        let mut resolve = Peer::expect(
+            &listener,
+            &json!({"type":"attach_submission","submission_token":"mcp-gate"}),
+        );
+        resolve.accept("g-1", "finished", false);
+        resolve.disconnected();
+        Peer::expect(&listener, &gate_chunk_request(0, 2, 0))
+            .reply(&gate_chunk(0, "ab", 6, false, 0));
+        Peer::expect(&listener, &gate_chunk_request(4, 2, 0))
+            .reply(&gate_chunk(4, "ef", 6, true, 0));
     });
     let mut server = fixture.server();
     server.call(1, "log", json!({"id":"g-1"}));
@@ -908,9 +914,6 @@ fn gate_log_tail_is_bounded_even_when_its_end_keeps_moving() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
-        let mut peer = Peer::expect(&listener, &follow(attach("g-1")));
-        peer.accept("g-1", "running", false);
-        peer.disconnected();
         for offset in 0..64 {
             Peer::expect(&listener, &gate_chunk_request(offset, 1, 0)).reply(&gate_chunk(
                 offset,
@@ -936,65 +939,37 @@ fn gate_log_tail_is_bounded_even_when_its_end_keeps_moving() {
     daemon.join().unwrap();
 }
 
-fn gate_shard(shard: u32, outcome: &str, exit_code: i32) -> Value {
-    json!({"shard":shard,"of":3,"serial":false,"units":[],"threads":1,"attempts":1,"outcome":outcome,
-        "exit_code":exit_code,"duration_ms":13,"log":"/log","peak_bytes":0,"waits":[]})
-}
-
 #[test]
-fn gate_result_includes_only_failed_shards_and_preserves_step_names() {
+fn gate_result_reads_every_why_page_and_includes_retained_failed_shards() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
-        let result = json!({
-            "type":"gate_result","proto":1,"id":"g-1","repo":"/repo","gate":"checks","outcome":"failed",
-            "exit_code":12,"submitted_at":"2000-01-01T00:00:00Z","finished_at":"2000-01-01T00:00:02Z",
-            "wall_ms":900,"waited_ms":600,"steps":[
-                {"step":"test","outcome":"failed","needs":[],"wall_ms":50,"guard":[],
-                    "shards":[gate_shard(0,"passed",0),gate_shard(1,"failed",12),gate_shard(2,"failed",9)]},
-                {"step":"lint","outcome":"passed","needs":[],"wall_ms":50,"guard":[],"shards":[gate_shard(0,"passed",0)]}],
-            "serial_proposals":[],"serial_written":false,"lint":[],"resource_interruptions":[],
-        });
-        let mut peer = Peer::expect(&listener, &attach("g-1"));
-        peer.accept("g-1", "finished", false);
-        peer.reply(&json!({"type":"gate_finished","id":"g-1","result":result}));
-        drop(peer);
-
-        let mut summary = result;
-        summary["steps"] = json!([]);
-        summary["ledger_record"] = json!({"path":"/not-a-local-ledger","id":"g-1"});
-        let mut peer = Peer::expect(&listener, &attach("g-1"));
-        peer.accept("g-1", "finished", false);
-        peer.reply(&json!({"type":"gate_finished","id":"g-1","result":summary}));
-        drop(peer);
-
         let finish = json!({"outcome":"failed","cause":"Two shards failed","exit_code":12,"signal":null,
             "log":null,"run_dir":"/run/g-1","started_at":null,"ended_at":"2000-01-01T00:00:02Z",
             "shards":[
                 {"step":"test","shard":1,"outcome":"failed","cause":"exit 12","exit_code":12,
                     "signal":null,"log":null,"run_dir":"/run/g-1","started_at":null,"ended_at":null},
-                {"step":"test","shard":2,"outcome":"failed","cause":"exit 9","exit_code":9,
+                {"step":"other","shard":2,"outcome":"failed","cause":"exit 9","exit_code":9,
                     "signal":null,"log":null,"run_dir":"/run/g-1","started_at":null,"ended_at":null},
             ],"more_shards":2});
-        Peer::expect(&listener, &json!({"type":"why_page","id":"g-1","limit":1}))
-            .reply(&json!({"type":"why_page","id":"g-1","waits":[],"finish":finish,"next":null}));
+        let mut first = why_reply("g-1", vec![], finish);
+        first["next"] = json!("24");
+        Peer::expect(&listener, &why_request("g-1")).reply(&first);
+        Peer::expect(
+            &listener,
+            &json!({"type":"why_page","id":"g-1","after":"24","limit":200}),
+        )
+        .reply(&why_reply("g-1", vec![], Value::Null));
     });
     let mut server = fixture.server();
-    let mut expected = json!({
-        "id":"g-1","state":"finished","outcome":"failed","exit_code":12,"reason":null,
-        "submitted_at":"2000-01-01T00:00:00Z","finished_at":"2000-01-01T00:00:02Z","wall_ms":900,"waited_ms":600,
-        "failed_shards":[{"step":"test","shard":1,"exit_code":12},{"step":"test","shard":2,"exit_code":9}],
+    let expected = json!({
+        "id":"g-1","state":"finished","outcome":"failed","exit_code":12,"reason":"Two shards failed",
+        "started_at":null,"ended_at":"2000-01-01T00:00:02Z",
+        "failed_shards":[{"step":"test","shard":1,"exit_code":12},{"step":"other","shard":2,"exit_code":9}],
+        "more_failed_shards":2,
     });
     server.call(1, "result", json!({"id":"g-1"}));
-    assert_eq!(
-        server.response(),
-        ok(1, complete(content(expected.clone())))
-    );
-
-    server.call(2, "result", json!({"id":"g-1"}));
-    expected["reason"] = json!("Two shards failed");
-    expected["more_failed_shards"] = json!(2);
-    assert_eq!(server.response(), ok(2, complete(content(expected))));
+    assert_eq!(server.response(), ok(1, complete(content(expected))));
     server.finish();
     daemon.join().unwrap();
 }
@@ -1007,8 +982,7 @@ fn seventeenth_concurrent_call_is_refused_while_earlier_calls_wait() {
     let daemon = thread::spawn(move || {
         let mut peers = Vec::new();
         for id in 1..=16 {
-            let mut peer = Peer::expect(&listener, &attach(&format!("r-{id}")));
-            peer.accept(&format!("r-{id}"), "running", true);
+            let peer = Peer::expect(&listener, &why_request(&format!("r-{id}")));
             peers.push(peer);
             started.send(()).unwrap();
         }

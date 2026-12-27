@@ -1209,7 +1209,7 @@ per-request version metadata. Replies use the older result format.
 | `queue` | Optional `after` cursor and `limit` from 1 to 200 (default 50) | Daemon queue page, including its next cursor. |
 | `why` | `id` | The finish record if available, the last 20 waits, and the total number of waits. |
 | `result` | `id` and optional `wait_seconds` from 0 to 50 (default 0) | The current state, plus the outcome, exit code, reason if available, and timing when finished. Gate results include failed shards and may report how many more were omitted from the daemon reply. Reaching the wait limit returns the current state successfully. |
-| `log` | `id`, `step` (required for gates), optional `shard` (default 0), byte `offset`, and `max_bytes` from 1 to 65536 (default 16384) | Lossy UTF-8 text, byte offset, next byte offset, total bytes when known, and whether the read reached the end of the available log. Without an offset, it returns the tail, using up to 64 daemon log reads for a gate. A run with no output yet returns empty text and its state. |
+| `log` | `id`, `step` (required for gates), optional `shard` (default 0), byte `offset`, and `max_bytes` from 1 to 65536 (default 16384) | Lossy UTF-8 text, byte offset, next byte offset, total bytes when known, and whether the read reached the end of the available log. Without an offset, it returns the tail, using up to 64 daemon log reads for a gate. |
 
 An `id` can be a request ID or an `mcp-` submission handle. All tools advertise
 read-only access and reject undeclared arguments. A successful call returns an
@@ -1218,9 +1218,16 @@ failure returns `isError: true` and one plain text item. If the daemon is
 unreachable, the text says how to start it. An unknown request ID reports the
 24-hour retention period.
 
-Result, handle lookup and run-log reads use the daemon's attach API. An attachment
-can mark a finished gate's pending serial proposals handled. Following output
-can release a run that is ready and waiting for a client.
+For a request ID, `result` reads the daemon's paginated wait history and finish
+record. It reads status pages when the history cannot show whether the request
+started. An `mcp-` handle is resolved with one attachment by submission token,
+with no input or output streams. The connection closes after it yields the
+request ID, and the tool reads by that ID on a new connection.
+
+Gate logs use the daemon's read-only shard log request. Run logs are available
+after the run ends, from the file named in its finish record. Until then, `log`
+returns empty text, `complete: false`, the observed state and a message explaining
+when the log will be available.
 
 | JSON-RPC code | Meaning |
 |---|---|

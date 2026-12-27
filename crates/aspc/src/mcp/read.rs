@@ -2,11 +2,12 @@ use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use airspace_proto::{
-    AcceptedState, ExitCode, GateResult, LogChunk, MAX_STATUS_PAGE, Message, Outcome, Request,
-    RequestOptions, Response, Severity, StatusSection,
+    AcceptedState, ExitCode, Finish, JobKind, LogChunk, MAX_STATUS_PAGE, Message, Request,
+    Response, StatusSection, WaitEvent, WaitRecord,
 };
 use serde_json::{Value, json};
 
@@ -96,46 +97,66 @@ pub fn queue(call: &Call) -> ReadResult {
 }
 
 pub fn why(call: &Call) -> ReadResult {
-    let wanted = id(call);
-    let id = if wanted.starts_with("mcp-") {
-        resolve(&call.session, wanted)?.1
-    } else {
-        wanted.to_owned()
+    let id = resolve(call, None)?;
+    let history = history(call, &id, None)?.ok_or_else(retry)?;
+    Ok(json!({"finish":history.finish,"waits":history.waits,"waits_total":history.total}))
+}
+
+struct History {
+    finish: Option<Box<Finish>>,
+    waits: VecDeque<WaitRecord>,
+    total: usize,
+    gate: bool,
+    state: Option<AcceptedState>,
+}
+
+fn history(call: &Call, id: &str, deadline: Option<Instant>) -> ReadResult<Option<History>> {
+    let mut history = History {
+        finish: None,
+        waits: VecDeque::with_capacity(WAIT_RECORDS),
+        total: 0,
+        gate: id.starts_with("g-"),
+        state: None,
     };
     let mut after = None;
-    let mut latest = VecDeque::with_capacity(WAIT_RECORDS);
-    let mut total = 0;
-    let mut finish = None;
     loop {
-        if cancelled(call) {
-            return Err(retry());
-        }
-        let Response::WhyPage {
-            waits,
-            finish: page_finish,
-            next,
-            ..
-        } = request(
-            &call.session,
+        let Some(reply) = observe(
+            call,
             Request::WhyPage {
-                id: id.clone(),
+                id: id.into(),
                 after: after.clone(),
                 limit: MAX_STATUS_PAGE,
             },
+            deadline,
         )?
+        else {
+            return Ok(after.is_some().then_some(history));
+        };
+        let Response::WhyPage {
+            waits,
+            finish,
+            next,
+            ..
+        } = reply
         else {
             return Err(retry());
         };
-        finish = finish.or(page_finish);
-        total += waits.len();
+        history.finish = history.finish.or(finish);
+        history.total += waits.len();
         for wait in waits {
-            if latest.len() == WAIT_RECORDS {
-                latest.pop_front();
+            history.gate |= wait.kind == JobKind::Shard;
+            match wait.event {
+                WaitEvent::Admit => history.state = Some(AcceptedState::Running),
+                WaitEvent::Wait if !history.gate => history.state = Some(AcceptedState::Queued),
+                _ => {}
             }
-            latest.push_back(wait);
+            if history.waits.len() == WAIT_RECORDS {
+                history.waits.pop_front();
+            }
+            history.waits.push_back(wait);
         }
         if next.is_none() {
-            return Ok(json!({"finish":finish,"waits":latest,"waits_total":total}));
+            return Ok(Some(history));
         }
         if next == after {
             return Err(retry());
@@ -144,62 +165,88 @@ pub fn why(call: &Call) -> ReadResult {
     }
 }
 
-struct Attached {
-    conn: Conn,
-    id: String,
-    state: AcceptedState,
-    run: bool,
-}
-
-pub fn resolve(session: &Session, id: &str) -> Result<(Conn, String, AcceptedState), ToolFailure> {
-    let accepted = attach(session, id, false)?;
-    Ok((accepted.conn, accepted.id, accepted.state))
-}
-
-fn attach(session: &Session, id: &str, follow: bool) -> ReadResult<Attached> {
-    let mut conn = connect(session)?;
-    let request = if id.starts_with("mcp-") {
+fn resolve(call: &Call, deadline: Option<Instant>) -> ReadResult<String> {
+    let id = id(call);
+    if !id.starts_with("mcp-") {
+        return Ok(id.into());
+    }
+    match observe(
+        call,
         Request::AttachSubmission {
             submission_token: id.into(),
             fingerprint: None,
-        }
-    } else {
-        Request::Attach { id: id.into() }
+        },
+        deadline,
+    )? {
+        Some(Response::Accepted { id, .. }) => Ok(id),
+        _ => Err(retry()),
+    }
+}
+
+fn observe(
+    call: &Call,
+    request: Request,
+    deadline: Option<Instant>,
+) -> ReadResult<Option<Response>> {
+    if cancelled(call) {
+        return Err(retry());
+    }
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Ok(None);
+    }
+    let Some(mut conn) = observation_connection(call, deadline)? else {
+        return Ok(None);
     };
-    let options = RequestOptions {
-        follow,
-        ..RequestOptions::default()
-    };
-    conn.send_request(&request, &options).map_err(|error| {
-        if error.kind() == ErrorKind::Unsupported {
-            ToolFailure("Update airspace to read run logs.".into())
-        } else {
-            retry()
-        }
-    })?;
-    let deadline = Instant::now() + HELLO_TIMEOUT;
-    loop {
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + HELLO_TIMEOUT);
+    if cancelled(call) {
+        return Err(retry());
+    }
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
+    conn.send(&Message::Request(request)).map_err(|_| retry())?;
+    while !cancelled(call) {
         if let Some(reply) = try_response(&mut conn)? {
-            return match reply {
-                Response::Accepted { id, state, run } => Ok(Attached {
-                    conn,
-                    id,
-                    state,
-                    run,
-                }),
-                _ => Err(retry()),
-            };
+            return Ok(Some(reply));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
         }
         let mut socket = [rustix::event::PollFd::from_borrowed_fd(
             conn.as_fd(),
             rustix::event::PollFlags::IN,
         )];
+        let timeout =
+            rustix::event::Timespec::try_from(remaining.min(WAIT_STEP)).map_err(|_| retry())?;
+        rustix::event::poll(&mut socket, Some(&timeout)).map_err(|_| retry())?;
+    }
+    Err(retry())
+}
+
+fn observation_connection(call: &Call, deadline: Option<Instant>) -> ReadResult<Option<Conn>> {
+    let Some(deadline) = deadline else {
+        return connect(&call.session).map(Some);
+    };
+    let session = Arc::clone(&call.session);
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = sender.send(connect(&session));
+        })
+        .map_err(|_| retry())?;
+    while !cancelled(call) {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let timeout = rustix::event::Timespec::try_from(remaining).map_err(|_| retry())?;
-        if rustix::event::poll(&mut socket, Some(&timeout)).map_err(|_| retry())? == 0 {
-            return Err(retry());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        match receiver.recv_timeout(remaining.min(WAIT_STEP)) {
+            Ok(conn) => return conn.map(Some),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(retry()),
         }
     }
+    Err(retry())
 }
 
 fn try_response(conn: &mut Conn) -> ReadResult<Option<Response>> {
@@ -224,180 +271,134 @@ fn number(field: &Value, default: u32) -> u32 {
         .map_or(default, |n| u32::try_from(n).expect("validated bound"))
 }
 
+fn active_state(
+    call: &Call,
+    id: &str,
+    history: &History,
+    deadline: Option<Instant>,
+) -> ReadResult<Option<AcceptedState>> {
+    if let Some(state) = history.state {
+        return Ok(Some(state));
+    }
+    // Immediate starts leave no admission record in the wait history.
+    let section = if history.gate {
+        StatusSection::Gates
+    } else {
+        StatusSection::Running
+    };
+    let mut after = None;
+    loop {
+        match observe(
+            call,
+            Request::StatusPage {
+                section: Some(section),
+                after: after.clone(),
+                limit: MAX_STATUS_PAGE,
+            },
+            deadline,
+        )? {
+            Some(Response::StatusPage { rows, next, .. }) => {
+                if let Some(row) = rows.iter().find(|row| row["id"] == id) {
+                    return Ok(Some(if history.gate && row["started_at"].is_null() {
+                        AcceptedState::Queued
+                    } else {
+                        AcceptedState::Running
+                    }));
+                }
+                if next.is_none() {
+                    return Ok(Some(AcceptedState::Queued));
+                }
+                if next == after {
+                    return Err(retry());
+                }
+                after = next;
+            }
+            None => return Ok(None),
+            _ => return Err(retry()),
+        }
+    }
+}
+
 pub fn result(call: &Call) -> ReadResult {
     let start = Instant::now();
     let wait = call.arguments["wait_seconds"].as_u64().unwrap_or(0);
-    let (mut conn, id, mut state) = resolve(&call.session, id(call))?;
-    let deadline = if state == AcceptedState::Finished && wait == 0 {
-        Instant::now() + HELLO_TIMEOUT
-    } else {
-        start + Duration::from_secs(wait)
-    };
+    let deadline = (wait > 0).then(|| start + Duration::from_secs(wait));
+    let id = resolve(call, deadline)?;
+    let mut state = None;
     loop {
-        if cancelled(call) {
-            return Err(retry());
+        if let Some(history) = history(call, &id, deadline)? {
+            if let Some(finish) = history.finish {
+                return Ok(finished_result(&id, history.gate, &finish));
+            }
+            state = active_state(call, &id, &history, deadline)?
+                .or(state)
+                .or(Some(AcceptedState::Queued));
         }
-        match try_response(&mut conn)? {
-            Some(Response::RunFinished {
-                outcome,
-                exit_code,
-                reason,
-                waited_ms,
-                wall_ms,
-                peak_bytes,
-                ..
-            }) => {
-                return Ok(
-                    json!({"id":id,"state":"finished","outcome":outcome,"exit_code":exit_code,
-                    "reason":reason,"waited_ms":waited_ms,"wall_ms":wall_ms,"peak_bytes":peak_bytes}),
-                );
-            }
-            Some(Response::GateFinished { result, .. }) => return Ok(gate_result(&id, &result)),
-            Some(Response::GateFinishedSummary(summary)) => {
-                return summarized_gate(
-                    call,
-                    &id,
-                    &summary.result.summary,
-                    start + Duration::from_secs(wait.max(3)),
-                );
-            }
-            Some(event) => observed_state(&mut state, &event),
-            None if Instant::now() < deadline => {
+        match deadline {
+            Some(deadline) if Instant::now() < deadline => {
                 client::sleep(None, Some(deadline.min(Instant::now() + WAIT_STEP)));
-                continue;
             }
-            None => {}
-        }
-        if Instant::now() >= deadline {
-            return Ok(json!({"id":id,"state":state}));
+            _ => return Ok(json!({"id":id,"state":state.ok_or_else(retry)?})),
         }
     }
 }
 
-fn observed_state(state: &mut AcceptedState, event: &Response) {
-    match event {
-        Response::Started { .. }
-        | Response::Shard {
-            state: airspace_proto::ShardState::Running,
-            ..
-        } => {
-            *state = AcceptedState::Running;
+fn finished_result(id: &str, gate: bool, finish: &Finish) -> Value {
+    let mut result = json!({
+        "id":id,"state":"finished","outcome":finish.outcome,"exit_code":finish.exit_code,
+        "reason":finish.cause,"started_at":finish.started_at,"ended_at":finish.ended_at,
+    });
+    if gate || !finish.shards.is_empty() {
+        let failed: Vec<_> = finish
+            .shards
+            .iter()
+            .map(|shard| json!({"step":shard.step,"shard":shard.shard,"exit_code":shard.exit_code}))
+            .collect();
+        result["failed_shards"] = json!(failed);
+        if finish.more_shards != 0 {
+            result["more_failed_shards"] = json!(finish.more_shards);
         }
-        Response::Preempted { .. } => *state = AcceptedState::Queued,
-        _ => {}
     }
-}
-
-fn gate_result(id: &str, result: &GateResult) -> Value {
-    let failed: Vec<_> = result
-        .steps
-        .iter()
-        .flat_map(|step| {
-            step.shards.iter().filter(|shard| shard.outcome == Outcome::Failed).map(|shard| {
-            json!({"step":step.step,"shard":shard.shard,"exit_code":shard.exit_code})
-        })
-        })
-        .collect();
-    let reason = result
-        .lint
-        .iter()
-        .find(|finding| finding.severity == Severity::Error)
-        .map(|finding| finding.message.as_str());
-    json!({"id":id,"state":"finished","outcome":result.outcome,"exit_code":result.exit_code,
-        "reason":reason,"submitted_at":result.submitted_at,"finished_at":result.finished_at,
-        "wall_ms":result.wall_ms,"waited_ms":result.waited_ms,"failed_shards":failed})
-}
-
-fn summarized_gate(call: &Call, id: &str, result: &GateResult, deadline: Instant) -> ReadResult {
-    let truncated =
-        || ToolFailure("Use why with this ID to see the gate's retained finish details.".into());
-    if Instant::now() + HELLO_TIMEOUT >= deadline || cancelled(call) {
-        return Err(truncated());
-    }
-    let mut conn = connect(&call.session)?;
-    let request = Request::WhyPage {
-        id: id.into(),
-        after: None,
-        limit: 1,
-    };
-    conn.send(&Message::Request(request)).map_err(|_| retry())?;
-    loop {
-        if cancelled(call) || Instant::now() >= deadline {
-            return Err(truncated());
-        }
-        if let Some(response) = try_response(&mut conn)? {
-            let Response::WhyPage {
-                finish: Some(finish),
-                ..
-            } = response
-            else {
-                return Err(truncated());
-            };
-            let mut result = gate_result(id, result);
-            result["reason"] = json!(finish.cause);
-            result["failed_shards"] =
-                json!(finish.shards.iter().map(|shard| {
-                json!({"step":shard.step,"shard":shard.shard,"exit_code":shard.exit_code})
-            }).collect::<Vec<_>>());
-            if finish.more_shards != 0 {
-                result["more_failed_shards"] = json!(finish.more_shards);
-            }
-            return Ok(result);
-        }
-        client::sleep(None, Some(deadline.min(Instant::now() + WAIT_STEP)));
-    }
+    result
 }
 
 pub fn log(call: &Call) -> ReadResult {
-    let attached = attach(&call.session, id(call), true)?;
+    let id = resolve(call, None)?;
     let offset = call.arguments["offset"].as_u64();
     let limit = number(&call.arguments["max_bytes"], 16_384);
-    if attached.run {
-        run_log(call, attached, offset, limit)
-    } else {
-        let id = attached.id;
-        drop(attached.conn);
-        gate_log(call, &id, offset, limit)
+    if call.arguments["step"].is_string() && id.starts_with("g-") {
+        return gate_log(call, &id, offset, limit);
     }
-}
 
-fn run_log(call: &Call, mut attached: Attached, offset: Option<u64>, limit: u32) -> ReadResult {
-    let mut state = attached.state;
-    let mut deadline = Instant::now();
-    if matches!(state, AcceptedState::Running | AcceptedState::Finished) {
-        deadline += WAIT_STEP;
+    let history = history(call, &id, None)?.ok_or_else(retry)?;
+    if history.gate {
+        return gate_log(call, &id, offset, limit);
     }
-    loop {
-        if cancelled(call) {
-            return Err(retry());
-        }
-        match try_response(&mut attached.conn)? {
-            Some(Response::Output { input, .. }) => {
-                let fds = attached
-                    .conn
-                    .take_fds(2 + usize::from(input))
-                    .ok_or_else(retry)?;
-                let mut fds = fds.into_iter();
-                let log = fds.next().ok_or_else(retry)?;
-                drop(fds);
-                return read_file(&log, offset, limit);
-            }
-            Some(Response::RunFinished { .. }) => {
-                state = AcceptedState::Finished;
-                break;
-            }
-            Some(event) => observed_state(&mut state, &event),
-            None if Instant::now() >= deadline => break,
-            None => client::sleep(None, Some(deadline)),
-        }
-    }
-    let offset = offset.unwrap_or(0);
-    Ok(json!({"text":"","offset":offset,"next_offset":offset,
-        "complete":state == AcceptedState::Finished,"state":state}))
+
+    let position = offset.unwrap_or(0);
+    let Some(finish) = history.finish else {
+        let state = active_state(call, &id, &history, None)?.ok_or_else(retry)?;
+        return Ok(json!({"text":"","offset":position,"next_offset":position,
+            "complete":false,"state":state,"message":"A run's log can be read here when it ends."}));
+    };
+    let Some(path) = finish.log else {
+        return Ok(json!({"text":"","offset":position,"next_offset":position,
+            "complete":true,"state":AcceptedState::Finished}));
+    };
+    let log = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NONBLOCK,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| retry())?;
+    read_file(&log, offset, limit)
 }
 
 fn read_file(log: &OwnedFd, offset: Option<u64>, limit: u32) -> ReadResult {
     let stat = rustix::fs::fstat(log).map_err(|_| retry())?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+        return Err(retry());
+    }
     let size = u64::try_from(stat.st_size).map_err(|_| retry())?;
     let offset = offset.unwrap_or_else(|| size.saturating_sub(u64::from(limit)));
     let length = size.saturating_sub(offset).min(u64::from(limit));
