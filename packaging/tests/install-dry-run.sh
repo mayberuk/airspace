@@ -382,7 +382,6 @@ for existing in plain-aspc plain-daemon foreign-link current-link; do
   install_on_machine --enable --bundle "$machine/bundle"
   expect_eq "$existing: exits 0" 0 "$status"
   client=$machine/lib/COMMIT/bin/aspc
-  [ "$existing" != current-link ] || client=aspc
   expect_eq "$existing: ends with the no-CI hint and upgrade command" \
     "no CI on this machine? add --no-ci-fence
 imported COMMIT; to switch to it, run: $client upgrade --when-safe" \

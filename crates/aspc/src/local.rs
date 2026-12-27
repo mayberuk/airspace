@@ -27,9 +27,43 @@ pub struct Paths {
     pub config: PathBuf,
 }
 
+fn quarantine_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("legacy-quarantine")
+}
+
+/// Says that ledger files still hold environment values, or that this cannot be told.
+pub fn stored_values(state_dir: &Path) -> Option<String> {
+    match airspace_store::stored_environments(state_dir) {
+        Ok((0, _)) => None,
+        Ok((records, files)) => Some(format!(
+            "{records} records in {files} files hold environment values in plain text; \
+             stop the daemon and run aspc state purge-legacy"
+        )),
+        Err(error) => Some(format!(
+            "cannot look for environment values in every ledger file: {error}"
+        )),
+    }
+}
+
+/// Says that logs of old setup hooks are left. A folder that cannot be read counts as holding some.
+pub fn quarantined_logs(state_dir: &Path) -> Option<String> {
+    let folder = quarantine_dir(state_dir);
+    let holds = match fs::read_dir(&folder) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    };
+    holds.then(|| {
+        format!(
+            "logs of old setup hooks may hold environment values: {}; \
+             read them, then stop the daemon and run aspc state purge-legacy",
+            folder.display()
+        )
+    })
+}
+
 pub fn purge_legacy(paths: &Paths, yes: bool) -> Done {
     let state = &paths.state_dir;
-    let quarantine = state.join("legacy-quarantine");
+    let quarantine = quarantine_dir(state);
     let terminal = io::stdin().is_terminal();
     let internal = |error: StoreError| Failure::new(ExitCode::Internal, error.to_string());
     if !yes && !terminal {

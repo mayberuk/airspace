@@ -944,7 +944,7 @@ fn an_existing_install_switches_only_with_a_fence_or_the_flag() {
             &json!({"id":"switch","title":"Switch to airspace 0.1.0","waits_for":waits,
             "commands":[format!(
                 "{} upgrade --when-safe{upgrade_flag}",
-                fixture.text("prefix/bin/aspc")
+                fixture.text(&format!("lib/{NEW}/bin/aspc"))
             )]}),
             "{fence} {flags:?}"
         );
@@ -972,7 +972,7 @@ fn the_waiting_switch_says_what_it_waits_for() {
     let waiting = format!(
         "     {} upgrade --when-safe\n   waits for {WAITS}\n   put it in {}; docs/contract.md, \
          \"Install layout and upgrade\", says what it must do; then run the command above\n",
-        fixture.text("prefix/bin/aspc"),
+        fixture.text(&format!("lib/{NEW}/bin/aspc")),
         fixture.text("xdg/airspace/upgrade.d")
     );
     assert!(stdout.contains(&waiting), "{stdout}");
@@ -1852,7 +1852,10 @@ fn undo_linger() -> String {
 }
 
 fn upgrade_command(fixture: &Fixture) -> String {
-    format!("{} upgrade --when-safe", fixture.text("prefix/bin/aspc"))
+    format!(
+        "{} upgrade --when-safe",
+        fixture.text(&format!("lib/{NEW}/bin/aspc"))
+    )
 }
 
 #[test]

@@ -18,24 +18,54 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use airspace_host::Clock;
 use airspace_host::fake::FakeClock;
 use airspace_proto::{ExitCode, MAX_BLOCK_MS};
+use airspace_store::{StateDirLock, lock_state_dir};
 use serde_json::{Value, json};
 
 /// The crate has no library, so the modules are compiled in here with what they use of it.
 #[path = "../src/layout.rs"]
 #[allow(dead_code)]
 mod layout;
+#[path = "../src/local.rs"]
+#[allow(dead_code)]
+mod local;
 #[path = "../src/upgrade/mod.rs"]
 #[allow(dead_code)]
 mod upgrade;
 
-mod local {
-    use std::ffi::OsString;
-    use std::path::PathBuf;
+mod output {
+    pub fn print_out(text: &str) -> Result<(), super::Failure> {
+        panic!("an upgrade printed {text:?} itself");
+    }
 
-    pub fn config_path(get: impl Fn(&str) -> Option<OsString>) -> PathBuf {
-        get("AIRSPACE_CONFIG")
-            .map(PathBuf::from)
-            .unwrap_or_default()
+    pub fn print_err(text: std::fmt::Arguments<'_>) {
+        panic!("an upgrade printed {text} itself");
+    }
+}
+
+mod interrupt {
+    pub fn pending() -> Option<rustix::process::Signal> {
+        panic!("an upgrade looked for a signal itself");
+    }
+}
+
+pub type Done = Result<ExitCode, Failure>;
+
+pub struct Conn;
+
+#[allow(dead_code)]
+pub enum Connect {
+    Ready(Conn),
+    Absent,
+}
+
+pub struct Ctx {
+    pub paths: local::Paths,
+}
+
+impl Ctx {
+    #[allow(clippy::unused_self)]
+    pub fn connect(&self) -> Result<Connect, Failure> {
+        panic!("an upgrade asked for an engine of its own");
     }
 }
 
@@ -76,6 +106,12 @@ const SECOND: u64 = 1_000;
 const MINUTE: u64 = 60 * SECOND;
 const HANG: Duration = Duration::from_secs(30);
 const LEGACY_UNIT: &str = "[Service]\nExecStart=%h/.local/bin/airspaced\nDelegate=yes\n";
+const LEDGER: &str = "ledger.jsonl";
+const ARCHIVE: &str = "ledger.20260101T000000.000000000.0000000000.jsonl";
+const VARIABLE: &str = "OLD_TOKEN";
+const SECRET: &str = "s3cret-value";
+const REMOVED: &str = "removed environment values that an older version saved in plain text: \
+                       3 records in 2 files";
 
 /// Unwinds out of the command as a kill would end it. Nothing of the scripted machine acts for a
 /// dead command, so the clean-up that runs on the way out changes nothing.
@@ -121,6 +157,15 @@ struct Daemon {
     program: String,
     stopping: Arc<Mutex<bool>>,
     accepting: JoinHandle<()>,
+    _owner: StateDirLock,
+}
+
+/// What the daemon's end or start found in the ledger files.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    at: &'static str,
+    values: usize,
+    ms: u64,
 }
 
 #[derive(Default)]
@@ -140,6 +185,16 @@ struct State {
     holder_group: Vec<(u32, String)>,
     leave_on_stop: Vec<(u32, String)>,
     refuse_stop: bool,
+    /// Fails the next stop only.
+    refuse_next_stop: bool,
+    /// The next stop reports success and ends nothing.
+    ignore_next_stop: bool,
+    refuse_next_pid: bool,
+    /// Another process takes the state folder as the daemon ends, and keeps it until the next
+    /// daemon starts.
+    take_over: bool,
+    other_owner: Option<StateDirLock>,
+    seen: Vec<Seen>,
     panic_on_reload: bool,
     /// Fails the next reload only.
     refuse_reload: bool,
@@ -462,7 +517,10 @@ impl Machine {
         }
         state.next_pid += 1;
         let pid = state.next_pid;
+        state.other_owner = None;
         drop(state);
+        let owner = lock_state_dir(&self.path("state")).map_err(|error| error.to_string())?;
+        self.look("start");
 
         let socket = self.socket();
         if socket.exists() {
@@ -502,8 +560,82 @@ impl Machine {
             program,
             stopping,
             accepting,
+            _owner: owner,
         });
         Ok(())
+    }
+
+    fn look(&self, at: &'static str) {
+        let values = [LEDGER, ARCHIVE]
+            .iter()
+            .filter_map(|name| fs::read_to_string(self.path("state").join(name)).ok())
+            .map(|text| text.matches(SECRET).count())
+            .sum();
+        let ms = self.clock.now_ms();
+        self.state().seen.push(Seen { at, values, ms });
+    }
+
+    fn values_seen(&self) -> Vec<(&'static str, usize)> {
+        let state = self.state();
+        state
+            .seen
+            .iter()
+            .map(|seen| (seen.at, seen.values))
+            .collect()
+    }
+
+    /// Writes the ledger files with `env` in the three records that older versions saved it in.
+    fn write_ledger(&self, env: &Value) {
+        for (name, rows) in ledger(env) {
+            write(&self.path("state").join(name), &lines(&rows));
+        }
+        self.state().seen.clear();
+    }
+
+    #[track_caller]
+    fn assert_ledger(&self, env: &Value) {
+        for (name, rows) in ledger(env) {
+            assert_eq!(self.ledger_rows(name), rows, "{name}");
+        }
+    }
+
+    fn ledger_rows(&self, name: &str) -> Vec<Value> {
+        read(&self.path("state").join(name))
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn break_archive(&self) -> String {
+        let path = self.path("state").join(ARCHIVE);
+        let text = read(&path) + &format!("{{\"v\":1,\"rec\":\"{SECRET}\"}}\n");
+        write(&path, &text);
+        text
+    }
+
+    fn quarantine(&self) -> PathBuf {
+        let log = self.path("state/legacy-quarantine/2026-12-13T00:00:00Z/hooks/s-old.log");
+        write(&log, &format!("export {VARIABLE}={SECRET}\n"));
+        log
+    }
+
+    fn submit_running_and_queued(&self) {
+        self.submit("run@1", 1, 60 * MINUTE);
+        self.submit("wait@1", 1, SECOND);
+        self.state().holder_group.push((77, "make".to_owned()));
+    }
+
+    #[track_caller]
+    fn assert_work_kept(&self) {
+        let state = self.state();
+        let running: Vec<_> = state
+            .running
+            .iter()
+            .map(|job| job.work.id.as_str())
+            .collect();
+        let queued: Vec<_> = state.queued.iter().map(|work| work.id.as_str()).collect();
+        assert_eq!((running, queued), (vec!["run@1"], vec!["wait@1"]));
+        assert_eq!(state.holder_group, [(77, "make".to_owned())]);
     }
 
     /// Ends the daemon as SIGTERM would: at once, with its socket file left behind.
@@ -740,7 +872,10 @@ impl Machine {
 
     fn told(&self, event: Event<'_>) {
         match event {
-            Event::Note(text) => self.state().notes.push(text.to_owned()),
+            Event::Note(text) => {
+                assert_shows_no_value(text);
+                self.state().notes.push(text.to_owned());
+            }
             Event::Step { step, done } => {
                 self.event();
                 let mut state = self.state();
@@ -763,7 +898,9 @@ impl Machine {
             to: to.map(str::to_owned),
             ..Wanted::default()
         };
-        self.world(|world| upgrade::run(world, &wanted))
+        let ended = self.world(|world| upgrade::run(world, &wanted));
+        assert_shows_no_value(message(&ended));
+        ended
     }
 
     fn upgrade(self: &Arc<Self>) -> Ended {
@@ -969,11 +1106,21 @@ impl Machine {
     }
 
     fn stop(&self) -> Result<(), String> {
-        if self.state().refuse_stop {
-            return Err("the stop took too long".into());
+        {
+            let mut state = self.state();
+            if state.refuse_stop || std::mem::take(&mut state.refuse_next_stop) {
+                return Err("the stop took too long".into());
+            }
+            if std::mem::take(&mut state.ignore_next_stop) {
+                return Ok(());
+            }
         }
+        self.look("stop");
         self.end_daemon();
         let mut state = self.state();
+        if std::mem::take(&mut state.take_over) {
+            state.other_owner = Some(lock_state_dir(&self.path("state")).unwrap());
+        }
         state.failed = false;
         let left = std::mem::take(&mut state.leave_on_stop);
         if state.loaded_unit.contains(HOLDER) {
@@ -1029,7 +1176,11 @@ impl Service for Scripted<'_> {
 
     fn main_pid(&self, unit: &str) -> Result<Option<u32>, String> {
         assert_eq!(unit, UNIT);
-        Ok(self.0.state().daemon.as_ref().map(|daemon| daemon.pid))
+        let mut state = self.0.state();
+        if std::mem::take(&mut state.refuse_next_pid) {
+            return Err("the main process is unknown".into());
+        }
+        Ok(state.daemon.as_ref().map(|daemon| daemon.pid))
     }
 
     fn show(&self, unit: &str, property: &str) -> Result<String, String> {
@@ -1103,6 +1254,50 @@ fn message(ended: &Ended) -> &str {
 #[track_caller]
 fn assert_code(ended: &Ended, expected: i32) {
     assert_eq!(code(ended), expected, "{}", message(ended));
+}
+
+#[track_caller]
+fn assert_shows_no_value(text: &str) {
+    assert!(!text.contains(SECRET), "a value is shown: {text}");
+    assert!(!text.contains(VARIABLE), "a name is shown: {text}");
+}
+
+fn lines(rows: &[Value]) -> String {
+    let rows: Vec<_> = rows.iter().map(Value::to_string).collect();
+    rows.join("\n") + "\n"
+}
+
+fn saved_values() -> Value {
+    json!({VARIABLE: SECRET})
+}
+
+/// The rows of each ledger file. Three hold `env`: two in the live file and one in the archive.
+fn ledger(env: &Value) -> [(&'static str, Vec<Value>); 2] {
+    let row = |rec: Value| json!({"v": 1, "rec": rec});
+    let started =
+        |pid: u32| row(json!({"type": "daemon_started", "ts": "1970-01-01T00:00:00Z", "pid": pid}));
+    let submitted = row(
+        json!({"type": "request_submitted", "ts": "1970-01-01T00:00:00Z", "id": "r-2",
+        "rejoin_ms": 1200, "request": {"type": "submit_run", "id": "r-2", "argv": ["true"],
+            "cwd": "/work", "env": env, "threads": {"min": 1, "max": 2}, "mem_bytes": 7,
+            "label": "unit", "fail_fast": true, "preemptible": false}}),
+    );
+    let queued = |job: &str, request: &str| {
+        row(
+            json!({"type": "job_queued", "ts": "1970-01-01T00:00:00Z", "job": {"id": job,
+            "request": request, "kind": "run", "argv": ["true"], "cwd": "/work", "env": env,
+            "threads": {"min": 1, "max": 2}, "mem_bytes": 7, "preemptible": false,
+            "rerunnable": true, "label": "unit", "client": null, "repo": null, "repo_name": null,
+            "gate": null, "step": null, "shard": null, "seed": 9}}),
+        )
+    };
+    [
+        (
+            LEDGER,
+            vec![started(2), submitted, queued("j-2", "r-2"), started(3)],
+        ),
+        (ARCHIVE, vec![queued("j-1", "r-1"), started(1)]),
+    ]
 }
 
 #[test]
@@ -1208,6 +1403,418 @@ fn a_restart_safe_pair_switches_under_running_and_queued_work() {
     );
     assert_eq!(machine.layout.previous().unwrap().unwrap().name, A);
     assert!(machine.clock.now_ms() < MINUTE);
+}
+
+#[test]
+fn saved_values_are_cleared_while_no_daemon_runs_and_work_stays() {
+    // Another process may hold the folder for up to 5 seconds after the stop.
+    for held in [None, Some(5 * SECOND)] {
+        let machine = Machine::versioned();
+        machine.import(B, "");
+        machine.submit_running_and_queued();
+        machine.write_ledger(&saved_values());
+        if let Some(ms) = held {
+            machine.state().take_over = true;
+            machine.after(ms, |machine| machine.state().other_owner = None);
+        }
+
+        let ended = machine.upgrade();
+
+        assert_code(&ended, 0);
+        assert_eq!(message(&ended), format!("switched from {A} to {B}"));
+        assert_eq!(ended.outside, None);
+        assert_eq!(machine.state().log, ["reload", "stop", "start"]);
+        assert_eq!(machine.values_seen(), [("stop", 3), ("start", 0)]);
+        assert_eq!(machine.state().notes, [REMOVED]);
+        machine.assert_settled(B);
+        machine.assert_work_kept();
+        machine.assert_ledger(&json!({}));
+        let mut left: Vec<_> = fs::read_dir(machine.path("state"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["engine.lock", ARCHIVE, LEDGER]);
+    }
+}
+
+#[test]
+fn a_daemon_that_is_stopped_anyway_or_down_is_not_stopped_again_to_clear_values() {
+    let first = Machine::legacy();
+    first.import(A, "");
+    let down = Machine::versioned();
+    down.end_daemon();
+    down.import(B, "");
+    for (machine, version, calls, seen) in [
+        (
+            first,
+            A,
+            &["stop", "reload", "start holder", "start"][..],
+            &[("stop", 3), ("start", 0)][..],
+        ),
+        (down, B, &["reload", "start"], &[("start", 0)]),
+    ] {
+        machine.write_ledger(&saved_values());
+
+        assert_code(&machine.upgrade(), 0);
+
+        assert_eq!(machine.state().log, calls);
+        assert_eq!(machine.values_seen(), seen);
+        assert_eq!(machine.state().notes, [REMOVED]);
+        machine.assert_settled(version);
+        machine.assert_ledger(&json!({}));
+    }
+}
+
+#[test]
+fn a_ledger_without_values_changes_no_service_call() {
+    let first = Machine::legacy();
+    first.import(A, "");
+    let safe = Machine::versioned();
+    safe.import(B, "");
+    for (machine, version, calls) in [
+        (first, A, &["stop", "reload", "start holder", "start"][..]),
+        (safe, B, &["reload", "restart"]),
+    ] {
+        machine.write_ledger(&json!({}));
+
+        assert_code(&machine.upgrade(), 0);
+
+        assert_eq!(machine.state().log, calls);
+        assert_eq!(machine.state().notes, Vec::<String>::new());
+        machine.assert_settled(version);
+        machine.assert_ledger(&json!({}));
+    }
+}
+
+#[test]
+fn values_that_cannot_be_cleared_are_reported_and_the_new_version_runs() {
+    type Spoil = fn(&Machine);
+    let cases: [(&str, Spoil, &str, &[&str]); 4] = [
+        (
+            "the folder stays in use",
+            |machine| machine.state().take_over = true,
+            "another engine owns the state directory",
+            &["reload", "stop", "start"],
+        ),
+        (
+            "the stop fails",
+            |machine| machine.state().refuse_next_stop = true,
+            "the stop took too long",
+            &["reload", "stop", "restart"],
+        ),
+        (
+            "the process stays",
+            |machine| machine.state().ignore_next_stop = true,
+            "airspace-test.service did not stop",
+            &["reload", "stop", "restart"],
+        ),
+        (
+            "the process is unknown",
+            |machine| {
+                machine.on_step(Step::Start, false, |machine| {
+                    machine.state().refuse_next_pid = true;
+                });
+            },
+            "the main process is unknown",
+            &["reload", "restart"],
+        ),
+    ];
+    for (name, spoil, why, calls) in cases {
+        let machine = Machine::versioned();
+        machine.import(B, "");
+        machine.submit_running_and_queued();
+        machine.write_ledger(&saved_values());
+        spoil(&machine);
+
+        let ended = machine.upgrade();
+
+        assert_code(&ended, 0);
+        assert_eq!(message(&ended), format!("switched from {A} to {B}"));
+        assert_eq!(machine.state().notes, [not_removed(why)], "{name}");
+        assert_eq!(machine.state().log, calls, "{name}");
+        machine.assert_settled(B);
+        machine.assert_work_kept();
+        machine.assert_ledger(&saved_values());
+        let state = machine.state();
+        let waited = state.seen[1].ms - state.seen[0].ms;
+        let expected = if name == "the folder stays in use" {
+            5 * SECOND
+        } else {
+            0
+        };
+        assert_eq!(waited, expected, "{name}");
+    }
+}
+
+fn not_removed(why: &str) -> String {
+    format!(
+        "could not remove every environment value that an older version saved in plain text: \
+         {why}; see aspc doctor"
+    )
+}
+
+#[test]
+fn an_archive_that_does_not_decode_is_named_and_kept_while_the_ledger_is_cleared() {
+    let machine = Machine::versioned();
+    machine.import(B, "");
+    machine.submit_running_and_queued();
+    machine.write_ledger(&saved_values());
+    let broken = machine.break_archive();
+
+    let ended = machine.upgrade();
+
+    assert_code(&ended, 0);
+    let archive = machine.path("state").join(ARCHIVE);
+    let why = format!(
+        "cleared 2 records in 1 files; left unchanged: {}: line 3 does not decode",
+        archive.display()
+    );
+    assert_eq!(machine.state().notes, [not_removed(&why)]);
+    assert_eq!(machine.state().log, ["reload", "stop", "start"]);
+    machine.assert_settled(B);
+    machine.assert_work_kept();
+    assert_eq!(read(&archive), broken);
+    let [(_, live), _] = ledger(&json!({}));
+    assert_eq!(machine.ledger_rows(LEDGER), live);
+}
+
+#[test]
+fn a_new_version_that_fails_after_the_values_were_cleared_is_replaced_by_the_old_one() {
+    for (fault, refused, calls, values) in [
+        (
+            "broken",
+            false,
+            ["reload", "stop", "start", "stop", "reload", "start"],
+            0,
+        ),
+        (
+            "fault=commit",
+            false,
+            ["reload", "stop", "start", "stop", "reload", "start"],
+            0,
+        ),
+        // The way back leaves what the way forward could not clear.
+        (
+            "broken",
+            true,
+            ["reload", "stop", "restart", "stop", "reload", "start"],
+            3,
+        ),
+    ] {
+        let machine = Machine::versioned();
+        machine.import(B, fault);
+        machine.submit_running_and_queued();
+        machine.write_ledger(&saved_values());
+        machine.state().refuse_next_stop = refused;
+
+        let ended = machine.upgrade();
+
+        assert_code(&ended, 1);
+        assert!(message(&ended).ends_with(&format!("; {A} is running")));
+        assert_eq!(machine.state().log, calls, "{fault}");
+        machine.assert_settled(A);
+        machine.assert_work_kept();
+        assert_eq!(machine.values_seen().last(), Some(&("start", values)));
+        machine.assert_ledger(&if refused { saved_values() } else { json!({}) });
+        let first = if refused {
+            not_removed("the stop took too long")
+        } else {
+            REMOVED.to_owned()
+        };
+        let state = machine.state();
+        assert_eq!(state.notes[0], first);
+        let about = state
+            .notes
+            .iter()
+            .filter(|note| note.contains("plain text"));
+        assert_eq!(about.count(), 1, "{fault}: {:?}", state.notes);
+    }
+}
+
+#[test]
+fn a_switch_killed_while_it_clears_values_is_ended_by_the_next_one() {
+    type Kill = fn(&Machine);
+    let cases: [(&str, Kill, &str, bool); 3] = [
+        (
+            "one file was replaced and the next one written",
+            |machine| {
+                machine.on_step(Step::Start, false, |machine| {
+                    machine.stop().unwrap();
+                    replace_live_ledger(machine);
+                    machine.kill_upgrade();
+                });
+            },
+            "1 records in 1 files",
+            false,
+        ),
+        (
+            "the folder was in use",
+            |machine| {
+                machine.state().take_over = true;
+                machine.after(SECOND, |machine| {
+                    machine.state().other_owner = None;
+                    machine.kill_upgrade();
+                });
+            },
+            "3 records in 2 files",
+            false,
+        ),
+        (
+            "the machine restarted",
+            |machine| {
+                machine.on_step(Step::Start, false, |machine| {
+                    machine.stop().unwrap();
+                    replace_live_ledger(machine);
+                    write(&machine.path("proc/sys/kernel/random/boot_id"), "boot-2\n");
+                    machine.kill_upgrade();
+                });
+            },
+            "1 records in 1 files",
+            true,
+        ),
+    ];
+    for (name, kill, count, restarted) in cases {
+        let machine = Machine::versioned();
+        machine.import(B, "");
+        machine.submit_running_and_queued();
+        machine.write_ledger(&saved_values());
+        kill(&machine);
+        assert!(machine.upgrade_until_killed(None), "{name}");
+        let saved = upgrade::journal::read(&machine.path("state"));
+        assert_eq!(saved.unwrap().unwrap().step, Step::Start, "{name}");
+        machine.state().notes.clear();
+        if restarted {
+            machine.boot();
+        }
+
+        let ended = machine.upgrade();
+
+        assert_code(&ended, 0);
+        machine.assert_settled(B);
+        machine.assert_work_kept();
+        let text = if restarted {
+            format!(
+                "{count} hold environment values in plain text; stop the daemon and run \
+                 aspc state purge-legacy"
+            )
+        } else {
+            format!("removed environment values that an older version saved in plain text: {count}")
+        };
+        let ending = format!("ending the unfinished switch from {A} to {B}");
+        assert_eq!(machine.state().notes, [ending, text], "{name}");
+        let [(_, live), (_, archive)] = ledger(&json!({}));
+        assert_eq!(machine.ledger_rows(LEDGER), live, "{name}");
+        let [_, (_, old_archive)] = ledger(&saved_values());
+        let archive = if restarted { old_archive } else { archive };
+        assert_eq!(machine.ledger_rows(ARCHIVE), archive, "{name}");
+    }
+}
+
+/// Leaves the state folder as a process does that dies between the two files: the live one is
+/// replaced, and the replacement of the archive is written in part.
+fn replace_live_ledger(machine: &Machine) {
+    let [(_, rows), _] = ledger(&json!({}));
+    let text = lines(&rows);
+    write(&machine.path("state").join(LEDGER), &text);
+    write(&machine.path("state/.airspace-1-0.tmp"), &text[..40]);
+}
+
+#[test]
+fn the_version_that_already_runs_is_not_stopped_for_the_values_it_stores() {
+    type Prepare = fn(&Machine);
+    type Notes = fn(&Machine) -> Vec<String>;
+    let cases: [(&str, Prepare, Notes); 4] = [
+        ("no value", |_| {}, |_| Vec::new()),
+        (
+            "values",
+            |machine| machine.write_ledger(&saved_values()),
+            |_| {
+                vec![
+                    "3 records in 2 files hold environment values in plain text; stop the daemon \
+                     and run aspc state purge-legacy"
+                        .into(),
+                ]
+            },
+        ),
+        (
+            "an archive that does not decode",
+            |machine| {
+                machine.write_ledger(&saved_values());
+                machine.break_archive();
+            },
+            |machine| {
+                vec![format!(
+                    "cannot look for environment values in every ledger file: {}: line 3 does not \
+                     decode",
+                    machine.path("state").join(ARCHIVE).display()
+                )]
+            },
+        ),
+        (
+            "logs of old hooks",
+            |machine| drop(machine.quarantine()),
+            |machine| vec![quarantine_note(machine)],
+        ),
+    ];
+    for (name, prepare, notes) in cases {
+        let machine = Machine::versioned();
+        machine.submit_running_and_queued();
+        prepare(&machine);
+        let before = machine.picture();
+
+        let ended = machine.upgrade();
+
+        assert_code(&ended, 0);
+        assert_eq!(message(&ended), format!("{A} is already running"));
+        assert_eq!(machine.state().log, Vec::<String>::new(), "{name}");
+        assert_eq!(machine.state().notes, notes(&machine), "{name}");
+        assert_eq!(machine.picture(), before, "{name}");
+        machine.assert_settled(A);
+        machine.assert_work_kept();
+    }
+}
+
+fn quarantine_note(machine: &Machine) -> String {
+    format!(
+        "logs of old setup hooks may hold environment values: {}; read them, then stop the daemon \
+         and run aspc state purge-legacy",
+        machine.path("state/legacy-quarantine").display()
+    )
+}
+
+#[test]
+fn logs_that_the_new_version_quarantined_are_named_and_kept_after_a_finished_switch() {
+    for (name, fault, code, holds_logs) in [
+        ("logs", "", 0, true),
+        ("an empty folder", "", 0, false),
+        ("a switch taken back", "fault=commit", 1, true),
+    ] {
+        let machine = Machine::versioned();
+        machine.import(B, fault);
+        machine.on_step(Step::Start, true, move |machine| {
+            if holds_logs {
+                machine.quarantine();
+            } else {
+                fs::create_dir(machine.path("state/legacy-quarantine")).unwrap();
+            }
+        });
+
+        let ended = machine.upgrade();
+
+        assert_code(&ended, code);
+        let note = quarantine_note(&machine);
+        let notes = machine.state().notes.clone();
+        let named = notes.iter().filter(|text| **text == note).count();
+        assert_eq!(named, usize::from(name == "logs"), "{name}: {notes:?}");
+        if name == "logs" {
+            assert_eq!(notes.last(), Some(&note));
+        }
+        if holds_logs {
+            let log = machine.path("state/legacy-quarantine/2026-12-13T00:00:00Z/hooks/s-old.log");
+            assert_eq!(read(&log), format!("export {VARIABLE}={SECRET}\n"));
+        }
+    }
 }
 
 #[test]
@@ -2426,6 +3033,17 @@ fn assert_ends_when_killed(
     codes: &[i32],
     prepare: impl Fn() -> (Fixture, Option<String>),
 ) {
+    assert_ends_when_killed_and(expected, codes, prepare, |_| {});
+}
+
+/// As [`assert_ends_when_killed`], with a check of each machine after the second command.
+#[track_caller]
+fn assert_ends_when_killed_and(
+    expected: Option<&str>,
+    codes: &[i32],
+    prepare: impl Fn() -> (Fixture, Option<String>),
+    check: impl Fn(&Machine),
+) {
     let mut at = 1;
     loop {
         let (machine, to) = prepare();
@@ -2449,6 +3067,7 @@ fn assert_ends_when_killed(
         let legacy = expected.is_none().then(|| machine.legacy_name());
         machine.assert_settled(expected.or(legacy.as_deref()).unwrap());
         assert_eq!(machine.state().hold, hold, "at {at}");
+        check(&machine);
         at += 1;
     }
     // Six steps are told of twice and at least two changes to the service have two moments.
@@ -2650,6 +3269,38 @@ fn a_safe_switch_under_work_killed_at_any_moment_is_ended_by_the_next_one() {
         machine.submit("wait@1", 1, SECOND);
         (machine, None)
     });
+}
+
+#[test]
+fn a_switch_that_clears_values_killed_at_any_moment_loses_no_record_and_no_work() {
+    for (fault, code, version) in [("", 0, B), ("broken", 1, A)] {
+        assert_ends_when_killed_and(
+            Some(version),
+            &[code],
+            || {
+                let machine = Machine::versioned();
+                machine.import(B, fault);
+                machine.submit_running_and_queued();
+                machine.write_ledger(&saved_values());
+                (machine, None)
+            },
+            |machine| {
+                machine.assert_ledger(&json!({}));
+                machine.assert_work_kept();
+            },
+        );
+    }
+    assert_ends_when_killed_and(
+        Some(A),
+        &[0],
+        || {
+            let machine = Machine::legacy();
+            machine.import(A, "");
+            machine.write_ledger(&saved_values());
+            (machine, None)
+        },
+        |machine| machine.assert_ledger(&json!({})),
+    );
 }
 
 #[test]

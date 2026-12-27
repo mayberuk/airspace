@@ -62,9 +62,13 @@ impl Fixture {
         ] {
             fs::create_dir(root.join(name)).unwrap();
         }
+        // By default one run may take every thread a small host offers, so a second held job
+        // would never start beside it. A run still needs one measured idle CPU.
         fs::write(
             root.join("config/machine.toml"),
-            "[enforcement]\nmode = 'advisory'\nconflicts = []\n[dashboard]\nenabled = false\n",
+            "[cpu]\nheadroom_threads = 0\nstart_charge = '0s'\n\
+             [profiles.desk]\nmax_threads = 1024\n\
+             [enforcement]\nmode = 'advisory'\nconflicts = []\n[dashboard]\nenabled = false\n",
         )
         .unwrap();
         for tool in ["sh", "sleep", "cat", "true"] {

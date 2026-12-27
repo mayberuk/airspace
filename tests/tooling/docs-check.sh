@@ -1,5 +1,6 @@
 #!/bin/sh
-# Checks that the tests, aspc commands, flags and error codes the documents name exist.
+# Checks that the tests, aspc commands, flags and error codes the documents name exist, and that
+# AGENTS.md lists the crates.
 # usage: docs-check.sh ASPC_BINARY [ROOT]
 set -eu
 
@@ -25,6 +26,33 @@ for document in docs/checklist.md docs/contract.md README.md \
         exit 1
     fi
 done
+
+if [ ! -f AGENTS.md ]; then
+    mismatch "AGENTS.md: the file is missing"
+else
+    awk -F'|' '
+    /^\| *Crate *\|/ { inside = 1; next }
+    !/^\|/ { inside = 0 }
+    inside && !/^\|[-| :]+$/ { name = $2; gsub(/[ `]/, "", name); print name }
+    ' AGENTS.md >"$work/listed"
+    for manifest in crates/*/Cargo.toml; do
+        [ -f "$manifest" ] || continue
+        crate=${manifest%/Cargo.toml}
+        printf '%s\n' "${crate#crates/}"
+    done >"$work/crates"
+    if [ ! -s "$work/listed" ]; then
+        mismatch "AGENTS.md: the crate table has no rows"
+    else
+        while IFS= read -r crate; do
+            grep -qxF -e "$crate" "$work/listed" ||
+                mismatch "AGENTS.md: crate $crate is not in the crate table"
+        done <"$work/crates"
+        while IFS= read -r crate; do
+            grep -qxF -e "$crate" "$work/crates" ||
+                mismatch "AGENTS.md: the crate table lists $crate, which crates/ does not have"
+        done <"$work/listed"
+    fi
+fi
 
 # Prints one "kind|line|name|files" record for each test the checklist names. A table's test column
 # is the one headed "Test" or "Named test"; outside tables only names of four words or more count,

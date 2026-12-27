@@ -145,6 +145,21 @@ if ! state=$(gh api "$releases/$id" --jq "$lines" 2>"$tmp/readback"); then
   state=unreadable
   ! grep -q 'HTTP 404' "$tmp/readback" || state=gone
 fi
+# A release under another tag comes first, because every message after it names $tag. The commands
+# take the id, as a tag may hold characters that a shell acts on.
+line=$(printf '%s\n' "$state" | sed -n 1p)
+case $line in
+  "release $id "*)
+    found_tag=${line#* * * * }
+    if [ "$found_tag" != "$tag" ]; then
+      case $line in
+        "release $id false true "*) die "release $id is public and immutable under the tag $found_tag, not $tag; withdraw it: gh api -X PATCH $releases/$id -F prerelease=true, then follow docs/releasing.md" ;;
+        "release $id false "*) die "release $id is public under the tag $found_tag, not $tag, and is not immutable; make it a draft again: gh api -X PATCH $releases/$id -F draft=true, then check who changed it" ;;
+        *) die "release $id is still a draft, but its tag is now $found_tag, not $tag, so nothing was published; delete it and run the release workflow for $tag again" ;;
+      esac
+    fi
+    ;;
+esac
 # GitHub answers 404 both for a release that is gone and for a token that may not publish it.
 if [ "$refused" = yes ]; then
   workflow='the gh token lacks the workflow permission, which GitHub needs when the commit changes workflow files'
@@ -161,7 +176,7 @@ if [ "$refused" = yes ]; then
   esac
 fi
 now=$(printf '%s\n' "$state" | sed -n '/^asset /p' | LC_ALL=C sort -k4)
-case $(printf '%s\n' "$state" | sed -n 1p) in
+case $line in
   "release $id false true $tag")
     [ "$now" = "$assets" ] ||
       die "$tag is public, but its files are not the ones checked; withdraw it as docs/releasing.md says"

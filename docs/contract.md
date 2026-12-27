@@ -44,7 +44,8 @@ call airspace. Use `--json` or `--report` for scripts. Human-readable output may
 - `packaging/install.sh [--enable] [--dry-run] [--bundle DIR]` builds a bundle unless `--bundle`
   names one, and imports it. On a machine with no install it also installs both units and the
   links and starts the service; `--enable` enables it. On an installed machine it only imports, and
-  prints the `aspc upgrade --when-safe` command that switches. It writes no machine config.
+  prints the command that switches, `upgrade --when-safe` of the imported version's `aspc`. It
+  writes no machine config.
 - `packaging/uninstall.sh [--dry-run] [--stop-jobs]` removes `airspace.service` and
   `airspace-jobs.service`, releases the stored launch inputs, and removes the links and the version
   folders that no process runs from. It keeps the state folder. While jobs run or requests are queued
@@ -690,6 +691,19 @@ removes it. `for_ms` is at most 20 minutes. A file that cannot be read blocks ne
 None of these saves a launch environment or a hook's output as environment data. Command arguments
 and job logs are recorded as they are, so a command that prints a value puts it in its log.
 
+Builds from before 2026-12-13 did save environment names and values in plain text. The version
+number of the ledger rows did not change since, so only the content of a file shows whether it holds
+some. `aspc doctor` looks for them.
+
+| Where | What older builds saved | What removes it |
+|---|---|---|
+| `ledger.jsonl`, in `request_submitted` and `job_queued` rows | The environment of each request and job. | The next switch by `aspc upgrade`, or `aspc state purge-legacy`. The rows stay, with an empty `env`. |
+| `ledger.<time>.<number>.jsonl` and `ledger.jsonl.1` | Copies of those rows. | The same. |
+| `runs/<request-id>/plan.json` and `manifest.json` | The environment of each shard. | Each start of the daemon. |
+| `hooks/`, in `.log` files | The output of setup hooks, which can hold exported values. | A start of the daemon moves them to `legacy-quarantine/`. Only `aspc state purge-legacy` deletes them. |
+
+`aspc state purge-legacy` needs the daemon to be stopped.
+
 The stored log of a job holds at most `[logs] max_bytes` of output (1 GiB; `"off"` for no cap). At
 the cap airspace adds `airspace: log cut at SIZE; the job keeps running and later output is dropped`
 on the stderr channel. The job keeps its exit code, and a client following it is told that the log
@@ -806,6 +820,19 @@ run inside an airspace job. It goes in this order:
    running version did; otherwise that is a note. On the way back, lost jobs, lost queued requests
    and a store that does not work are notes, and the exit code is 1.
 4. Removes the block and runs every fence program with `release`.
+
+If ledger files hold environment values that an older build saved (see [State folder](#state-folder)),
+the switch stops the old daemon, clears the values and then starts the new version. Every row stays,
+with its id and its place, and running and queued work stays as in any switch. It says how many
+records and files it cleared. If the daemon does not stop, another process keeps the state folder for
+5 seconds, or a file cannot be read or replaced, it says what is left and starts the new version all
+the same; the exit code does not change. If the new version then fails and the old one comes back,
+nothing more is cleared. If the command is killed while it clears, no row is lost, and the next
+`aspc upgrade` ends the switch. When the wanted version already runs, nothing is stopped: the command
+only says how many records hold values.
+
+If `legacy-quarantine/` holds logs of old setup hooks, `aspc upgrade` names the folder and the command
+that deletes it, and deletes nothing.
 
 While it waits for accepted work it says what holds it back: how many jobs run, how many requests
 are queued and how many gates are open, naming up to three of each, or the process id and program
@@ -1357,7 +1384,8 @@ restart). `job-group` (why jobs have no group), `run-folders` (run folders kept 
 does not name their run) and `unit-limits` (a limit set on either unit) appear only when they apply.
 `aspc` adds `systemd` (fails below version 254 or when systemd is not found), `lingering` (whether the
 daemon outlives a logout; never fails) and `stored environments` (fails when a ledger file holds
-environment values or cannot be read; it never shows a value).
+environment values or cannot be read, or when `legacy-quarantine/` holds logs of old setup hooks. It
+names the folder and the command that removes both, and never shows a variable name or a value).
 `--json` prints
 `{"type":"doctor","checks":[{"name","ok","detail"}]}`.
 

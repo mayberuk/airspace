@@ -118,6 +118,7 @@ has "$steps" '- env:|    NEEDS: ${{ toJSON(needs) }}|  run: sh .github/scripts/c
 # A missing site script must fail the job, so neither call may be made conditional.
 require_line site '- run: sh site/build.sh "$RUNNER_TEMP/site"'
 require_line site '- run: sh site/check.sh "$RUNNER_TEMP/site"'
+require_line site '- run: cmp llms.txt "$RUNNER_TEMP/site/llms.txt"'
 
 require_line msrv 'run: rustup toolchain install "$MSRV" --profile minimal'
 require_line msrv 'run: cargo "+$MSRV" check --workspace --all-targets --locked'
@@ -302,7 +303,8 @@ FAIL job website is not in ci-ok's needs list
 FAIL ci-ok.sh --jobs lists site, which ci.yml does not have
 FAIL ci-ok needs site, which ci.yml does not have
 FAIL job site lacks the line: - run: sh site/build.sh \"\$RUNNER_TEMP/site\"
-FAIL job site lacks the line: - run: sh site/check.sh \"\$RUNNER_TEMP/site\""
+FAIL job site lacks the line: - run: sh site/check.sh \"\$RUNNER_TEMP/site\"
+FAIL job site lacks the line: - run: cmp llms.txt \"\$RUNNER_TEMP/site/llms.txt\""
 
 broken 'wrong group' "/^  arm64:\$/,/runs-on/s/outputs\\.rust/outputs.docs/" \
   "FAIL job arm64 must run only if needs.changes.outputs.rust == 'true'"
@@ -360,6 +362,9 @@ broken 'results not handed over' 's/NEEDS: .*/NEEDS: "{}"/' "$no_verdict"
 
 broken 'site check made optional' 's~run: sh site/check\.sh .*~run: "[ ! -f site/check.sh ] || sh site/check.sh"~' \
   'FAIL job site lacks the line: - run: sh site/check.sh "$RUNNER_TEMP/site"'
+
+broken 'llms.txt comparison made optional' 's~run: cmp llms\.txt .*~& || true~' \
+  'FAIL job site lacks the line: - run: cmp llms.txt "$RUNNER_TEMP/site/llms.txt"'
 
 broken 'credentials kept' '0,/persist-credentials: false/{/persist-credentials: false/d;}' \
   'FAIL every checkout in ci.yml must set persist-credentials: false'

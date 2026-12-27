@@ -20,10 +20,12 @@ use airspace_host::Clock;
 use airspace_proto::{
     BlockLevel, ExitCode, MAX_BLOCK_MS, MaintenanceAction, Request, Response, StatusDoc,
 };
+use airspace_store::{StoreError, clear_stored_environments, lock_state_dir, stored_environments};
 use rustix::fs::{CWD, FlockOperation, RenameFlags, flock, renameat_with};
 
 use crate::Failure;
 use crate::layout::{Layout, Version, sha256_of};
+use crate::local::{quarantined_logs, stored_values};
 use fence::{Fence, Fences};
 use journal::{Journal, Step};
 use service::{Processes, Service};
@@ -35,6 +37,8 @@ const POLL: Duration = Duration::from_secs(5);
 const CLOSE_LIMIT: Duration = Duration::from_secs(45);
 const CLOSE_POLL: Duration = Duration::from_millis(250);
 const EMPTY_LIMIT: Duration = Duration::from_secs(60);
+/// How long the process of a stopped daemon may go on holding the state folder.
+const LOCK_LIMIT: Duration = Duration::from_secs(5);
 const HEALTH_LIMIT: Duration = Duration::from_secs(60);
 const HEALTH_POLL: Duration = Duration::from_millis(500);
 /// A sleep is cut into these, so that a signal is noticed soon.
@@ -162,6 +166,10 @@ fn upgrade(
         programs?
     };
     if to.name == from.name && health::check(world, &to, &health::Expected::default()).is_ok() {
+        if let Some(text) = stored_values(world.state_dir) {
+            (world.tell)(Event::Note(&text));
+        }
+        note_quarantined_logs(world);
         return Ok(format!("{} is already running", to.name));
     }
     to.verify()?;
@@ -179,7 +187,16 @@ fn upgrade(
     let mut switch = Switch::new(world, from, to, programs)?;
     let result = switch.run();
     *listing |= switch.listing;
+    if result.is_ok() {
+        note_quarantined_logs(world);
+    }
     result
+}
+
+fn note_quarantined_logs(world: &World<'_>) {
+    if let Some(text) = quarantined_logs(world.state_dir) {
+        (world.tell)(Event::Note(&text));
+    }
 }
 
 /// Two upgrades at once would each take the other's journal for a leftover.
@@ -782,6 +799,7 @@ impl<'a> Switch<'a> {
     /// From here on a signal is only noted, and every way out leaves one version running.
     fn switch(&mut self) -> Result<String, Failure> {
         self.listing |= !self.from.manifest.restart_safe;
+        let values = self.may_store_values();
         self.record_or_note(Step::Stop, false);
         if !self.journal.safe {
             let stopped = self.world.service.stop(self.unit());
@@ -798,7 +816,50 @@ impl<'a> Switch<'a> {
             }
         }
         self.record_or_note(Step::Stop, true);
-        self.replace()
+        self.replace(values)
+    }
+
+    /// Only reads, so that a daemon with nothing to clear is restarted without a pause.
+    fn may_store_values(&self) -> bool {
+        !matches!(stored_environments(self.world.state_dir), Ok((0, _)))
+    }
+
+    /// Removes the environment values that older versions saved, and only says so when it cannot:
+    /// a service that stays down is worse than values that stay.
+    fn clear_values(&self) {
+        match self.try_clear_values() {
+            Ok((0, _)) => {}
+            Ok((records, files)) => self.note(&format!(
+                "removed environment values that an older version saved in plain text: \
+                 {records} records in {files} files"
+            )),
+            Err(why) => self.note(&format!(
+                "could not remove every environment value that an older version saved in plain \
+                 text: {why}; see aspc doctor"
+            )),
+        }
+    }
+
+    /// Clearing replaces the ledger files, and a daemon that has one open would go on writing to
+    /// the old one.
+    fn try_clear_values(&self) -> Result<(u64, u64), String> {
+        let service = self.world.service;
+        if service.main_pid(self.unit())?.is_some() {
+            service.stop(self.unit())?;
+            if service.main_pid(self.unit())?.is_some() {
+                return Err(format!("{} did not stop", self.unit()));
+            }
+        }
+        let until = self.world.timer.now_ms() + millis(LOCK_LIMIT);
+        let _lock = loop {
+            match lock_state_dir(self.world.state_dir) {
+                Err(StoreError::EngineBusy) if self.world.timer.now_ms() < until => {
+                    self.world.timer.sleep(NAP);
+                }
+                result => break result.map_err(|error| error.to_string())?,
+            }
+        };
+        clear_stored_environments(self.world.state_dir).map_err(|error| error.to_string())
     }
 
     /// Starts the old version again after a stop that did not lead to a switch.
@@ -852,8 +913,9 @@ impl<'a> Switch<'a> {
         )
     }
 
-    /// Moves the files and links and starts the new version from them.
-    fn replace(&mut self) -> Result<String, Failure> {
+    /// Moves the files and links and starts the new version from them, after clearing `values`
+    /// that an older version stored.
+    fn replace(&mut self, values: bool) -> Result<String, Failure> {
         self.record_forward(Step::Replace, false);
         let to = self.to.clone();
         let layout = self.world.layout;
@@ -879,6 +941,9 @@ impl<'a> Switch<'a> {
         }
         self.record_forward(Step::Replace, true);
         self.record_forward(Step::Start, false);
+        if values {
+            self.clear_values();
+        }
         self.start(&to);
         self.record_forward(Step::Start, true);
         self.judge()
@@ -1099,7 +1164,7 @@ impl<'a> Switch<'a> {
                 if let Err(why) = self.write_block() {
                     self.note(&why);
                 }
-                self.replace()
+                self.replace(self.may_store_values())
             }
         };
         match result {

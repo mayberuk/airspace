@@ -132,13 +132,9 @@ if [ "$installed" -eq 1 ]; then
   if [ "$enable" -eq 1 ]; then
     echo "install.sh: --enable is ignored, as an install already exists" >&2
   fi
-  # A plain install's aspc is too old to know the upgrade command.
-  client=aspc
-  if [ ! -L "$libdir/current" ]; then
-    client=$libdir/$version/bin/aspc
-  fi
+  # The installed aspc may lack the upgrade command, or what the new one does during a switch.
   echo "no CI on this machine? add --no-ci-fence"
-  echo "imported $version; to switch to it, run: $client upgrade --when-safe"
+  printf 'imported %s; to switch to it, run: %q upgrade --when-safe\n' "$version" "$libdir/$version/bin/aspc"
   exit 0
 fi
 

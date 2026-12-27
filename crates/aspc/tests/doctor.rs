@@ -242,13 +242,13 @@ fn stored_environment_values_are_counted_and_never_shown() {
         row(&checks, "stored environments"),
         (
             false,
-            "3 records in 2 files hold environment values in plain text; remove them with: \
+            "3 records in 2 files hold environment values in plain text; stop the daemon and run \
              aspc state purge-legacy"
                 .into()
         )
     );
     assert_eq!(code, Some(1), "{all}");
-    assert!(!all.contains(SECRET), "{all}");
+    assert!(!all.contains(SECRET) && !all.contains("TOKEN"), "{all}");
 
     let file = fixture.path("state/ledger.jsonl.1");
     fs::write(&file, format!("{{\"v\":1,\"rec\":\"{SECRET}\"}}\n")).unwrap();
@@ -263,6 +263,50 @@ fn stored_environment_values_are_counted_and_never_shown() {
         assert_eq!(code, Some(1), "{all}");
         assert!(!all.contains(SECRET), "{all}");
     }
+}
+
+#[test]
+fn quarantined_logs_are_named_beside_stored_values_and_kept() {
+    let fixture = Fixture::new();
+    fixture.healthy();
+    let folder = fixture.path("state/legacy-quarantine");
+    fs::create_dir(&folder).unwrap();
+    let (code, checks, all) = fixture.doctor();
+    assert_eq!(row(&checks, "stored environments"), (true, "none".into()));
+    assert_eq!(code, Some(0), "{all}");
+
+    fixture.quarantine();
+    let logs = format!(
+        "logs of old setup hooks may hold environment values: {}; read them, then stop the daemon \
+         and run aspc state purge-legacy",
+        folder.display()
+    );
+    let (code, checks, all) = fixture.doctor();
+    assert_eq!(
+        row(&checks, "stored environments"),
+        (false, logs.clone()),
+        "{all}"
+    );
+    assert_eq!(code, Some(1), "{all}");
+
+    fixture.old_ledger("ledger.jsonl");
+    let (code, checks, all) = fixture.doctor();
+    let both = format!(
+        "1 records in 1 files hold environment values in plain text; stop the daemon and run aspc \
+         state purge-legacy; {logs}"
+    );
+    assert_eq!(row(&checks, "stored environments"), (false, both), "{all}");
+    assert_eq!(code, Some(1), "{all}");
+    assert_eq!(
+        fs::read_to_string(folder.join("s-old.log")).unwrap(),
+        "private"
+    );
+
+    fs::remove_file(fixture.path("state/ledger.jsonl")).unwrap();
+    fs::remove_dir_all(&folder).unwrap();
+    fs::write(&folder, "no folder").unwrap();
+    let (_, checks, all) = fixture.doctor();
+    assert_eq!(row(&checks, "stored environments"), (false, logs), "{all}");
 }
 
 #[test]
@@ -366,6 +410,30 @@ fn purge_names_a_file_it_cannot_decode() {
     assert!(all.contains(file.to_str().unwrap()), "{all}");
     assert!(!all.contains(SECRET), "{all}");
     assert_eq!(fixture.ledger(), broken);
+}
+
+#[test]
+fn an_offline_doctor_names_an_unreadable_ledger_without_quoting_it() {
+    let fixture = Fixture::new();
+    fixture.healthy();
+    let good = fixture.old_ledger("ledger.jsonl");
+    let bad = good.replace(
+        &format!("{{\"TOKEN\":\"{SECRET}\"}}"),
+        &format!("\"TOKEN={SECRET}\""),
+    );
+    assert_ne!(bad, good);
+    let file = fixture.path("state/ledger.jsonl");
+    fs::write(&file, format!("{good}{bad}")).unwrap();
+
+    let output = fixture.aspc(&["--json", "doctor"]);
+
+    let all = text(&output);
+    let doc: Value = serde_json::from_slice(&output.stdout).expect(&all);
+    let (ok, detail) = row(doc["checks"].as_array().unwrap(), "state-dir");
+    let named = format!("{}: line 2 does not decode", file.display());
+    assert!(!ok && detail.contains(&named), "{detail}");
+    assert_eq!(output.status.code(), Some(1), "{all}");
+    assert!(!all.contains(SECRET) && !all.contains("TOKEN"), "{all}");
 }
 
 /// Runs the purge under a terminal that `script` makes, and types `answer`.

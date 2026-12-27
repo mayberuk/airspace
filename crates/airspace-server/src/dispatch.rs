@@ -209,7 +209,6 @@ fn serve(
                 {
                     return Ok(Dispatched::unattached(events));
                 }
-                let stdio = stdio.filter(|_| engine.is_run(&id));
                 (id, stdio)
             }
             Request::SubmitRun { .. } => (engine.submit_run_with(request, options, stdio)?, None),
@@ -224,17 +223,14 @@ fn serve(
                 (engine.submit_prove_as_with(request, options, caller)?, None)
             }
             Request::SubmitRepro { .. } => (engine.submit_repro_with(request, options)?, None),
-            Request::Attach { id } => {
-                let id = RequestId(id);
-                let stdio = stdio.filter(|_| engine.is_run(&id));
-                (id, stdio)
-            }
+            Request::Attach { id } => (RequestId(id), stdio),
             request => {
                 let reply = engine.control_as(Message::Request(request), caller, info)?;
                 return Ok(Dispatched::unattached(single(reply)));
             }
         }
     };
+    let stdio = kept_stdio(engine, &id, stdio);
     let Follower {
         client,
         events,
@@ -245,6 +241,13 @@ fn serve(
         files: Some(files),
         attachment: Some(Attachment { id, client }),
     })
+}
+
+fn kept_stdio(engine: &Engine, id: &RequestId, stdio: Option<Stdio>) -> Option<Stdio> {
+    match stdio {
+        Some(stdio) if engine.is_run(id) => Some(stdio),
+        _ => None,
+    }
 }
 
 const HISTORY_WORKERS: usize = 2;

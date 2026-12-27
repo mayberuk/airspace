@@ -279,6 +279,8 @@ jobs:
 
       - run: sh site/check.sh "$RUNNER_TEMP/site"
 
+      - run: cmp llms.txt "$RUNNER_TEMP/site/llms.txt"
+
   # The one check the branch ruleset requires. It must be always(), not !cancelled():
   # a skipped required check counts as passed.
   ci-ok:

@@ -97,6 +97,7 @@ release() {
      assets: [inputs | split(" ") | {id: (.[0] | tonumber), digest: .[1], name: .[2]}]}'
 }
 publish() {
+  [ ! -e renames.publish ] || cp renames.publish name
   [ ! -e replaces.publish ] || replace
   [ ! -e swaps.publish ] || echo 'unchecked bytes' >assets/install.sh
   [ ! -e fails.publish ] || broken
@@ -111,7 +112,6 @@ published() {
   [ -e mutable ] || echo true >immutable
   [ ! -e moves.publish ] || move moves.publish
   [ ! -e hides.publish ] || : >fails.tag
-  [ ! -e renames.publish ] || echo v9.9.9 >name
   [ ! -e unanswered.publish ] || broken
 }
 if [ "$1" = api ]; then
@@ -1284,11 +1284,33 @@ script publish-release --apply v1.2.3
 refused 'publish-release of files changed after the check' \
   'v1.2.3 is public, but its files are not the ones checked; withdraw it as docs/releasing.md says'
 
-fresh_draft
-: >"$here/gh/renames.publish"
-script publish-release --apply v1.2.3
-refused 'publish-release of a release read back under another tag' \
-  'v1.2.3 may be public; check it with sh .github/scripts/publish-release.sh v1.2.3, then follow docs/releasing.md'
+# A tag that starts with the requested one is still another tag, and the second one runs a command
+# wherever a shell reads it as code.
+by_id='gh api -X PATCH repos/{owner}/{repo}/releases/101 -F'
+for other in v1.2.30 'v9%s$(touch>injected);true'; do
+  for answer in immutable mutable fails forbids; do
+    fresh_draft
+    printf '%s\n' "$other" >"$here/gh/renames.publish"
+    draft_why="release 101 is still a draft, but its tag is now $other, not v1.2.3, so nothing was published; delete it and run the release workflow for v1.2.3 again"
+    case $answer in
+      immutable)
+        why="release 101 is public and immutable under the tag $other, not v1.2.3; withdraw it: $by_id prerelease=true, then follow docs/releasing.md"
+        ;;
+      mutable)
+        : >"$here/gh/mutable"
+        why="release 101 is public under the tag $other, not v1.2.3, and is not immutable; make it a draft again: $by_id draft=true, then check who changed it"
+        ;;
+      *)
+        : >"$here/gh/$answer.publish"
+        why=$draft_why
+        ;;
+    esac
+    script publish-release --apply v1.2.3
+    refused "publish-release ($answer) of a release read back as $other" "$why"
+    expect "publish-release ($answer) of a release read back as $other: runs nothing from the tag" \
+      '' "$(find "$here" -name injected)"
+  done
+done
 
 fresh_draft
 : >"$here/gh/unanswered.publish"

@@ -2109,26 +2109,20 @@ fn attach(ctx: &Ctx, args: cli::AttachArgs) -> Done {
         Err(failure) if failure.code == ExitCode::Maintenance => return Err(absent()),
         Err(failure) => return Err(failure),
     };
-    let (request, json_events) = if let Some(submission_token) = args.submission_token {
-        (
-            Request::AttachSubmission {
-                submission_token,
-                fingerprint: None,
-            },
-            true,
-        )
+    let request = if let Some(submission_token) = args.submission_token {
+        Request::AttachSubmission {
+            submission_token,
+            fingerprint: None,
+        }
     } else {
-        // The id shape says nothing about the request kind (custom run ids
-        // carry no prefix), so always offer stdio and let the daemon drop
-        // it for gates; json_events self-corrects from Accepted.run.
         let id = args.id.unwrap();
-        (Request::Attach { id }, true)
+        Request::Attach { id }
     };
     let options = Follow {
         serial: SerialWrite::Unclaimed,
-        json_events,
         ..Follow::plain(PrintLogs::Failed, args.report)
     };
+    // A run can have any id, even one like a gate's, so the daemon decides whether stdio is used.
     follow_daemon(ctx, conn, &request, &options, true)
 }
 

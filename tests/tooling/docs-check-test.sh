@@ -25,7 +25,30 @@ fresh() {
     cases=$((cases + 1))
     root=$work/$cases
     mkdir -p "$root/docs" "$root/plugin/skills/airspace-status" \
-        "$root/crates/airspace-proto/src" "$root/crates/aspc/src" "$root/crates/aspc/tests"
+        "$root/crates/airspace-proto/src" "$root/crates/aspc/src" "$root/crates/aspc/tests" \
+        "$root/crates/not-a-crate"
+    : >"$root/crates/airspace-proto/Cargo.toml"
+    : >"$root/crates/aspc/Cargo.toml"
+    cat >"$root/AGENTS.md" <<'EOF'
+# Agents
+
+| Command | Purpose |
+|---|---|
+| `just build` | Build |
+
+## Crates
+
+| Crate | Responsibility |
+| --- | --- |
+| `airspace-proto` | Wire types |
+| `aspc` | CLI, unlike `asp` |
+
+`asp` is named here outside the table.
+
+| Command | Purpose |
+|---|---|
+| `just test` | Test |
+EOF
     cat >"$root/crates/airspace-proto/src/exit.rs" <<'EOF'
 Self::Usage => Some("usage"),
 Self::Queued => Some("queued"),
@@ -100,8 +123,37 @@ rejects() {
     esac
 }
 
+# rejects_only NAME OUTPUT: the check exits 1 and prints OUTPUT and nothing else.
+rejects_only() {
+    status=0
+    output=$(sh "$check" "$aspc" "$root" 2>&1) || status=$?
+    if [ "$status" -ne 1 ] || [ "$output" != "$2" ]; then
+        fail "$1: exit $status, expected 1 and '$2', got: $output"
+    fi
+}
+
 fresh
 passes "the right documents"
+
+fresh
+mkdir "$root/crates/asp"
+: >"$root/crates/asp/Cargo.toml"
+rejects_only "a crate the table lacks" 'AGENTS.md: crate asp is not in the crate table'
+
+fresh
+sed 's/^| `aspc` .*/&\n| `airspace-pro` | Gone |/' "$root/AGENTS.md" >"$root/AGENTS.new"
+mv "$root/AGENTS.new" "$root/AGENTS.md"
+rejects_only "a row with no crate" \
+    'AGENTS.md: the crate table lists airspace-pro, which crates/ does not have'
+
+fresh
+rm "$root/AGENTS.md"
+rejects_only "a missing AGENTS.md" 'AGENTS.md: the file is missing'
+
+fresh
+sed '/^| `airspace-proto`/d; /^| `aspc`/d' "$root/AGENTS.md" >"$root/AGENTS.new"
+mv "$root/AGENTS.new" "$root/AGENTS.md"
+rejects_only "a crate table without rows" 'AGENTS.md: the crate table has no rows'
 
 fresh
 append docs/checklist.md ''

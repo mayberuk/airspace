@@ -8,7 +8,7 @@ Status values:
 - **met**: a named test checks the behaviour.
 - **partial**: the behaviour exists but a part of it has no named test.
 - **by design**: nothing in the code can violate it, so no test checks it.
-- **deferred**: not built yet, with the reason. Listed for a waive-or-defer decision below.
+- **deferred**: not built yet, with the reason. Listed under Open decisions below.
 
 ## Design rules
 
@@ -124,7 +124,7 @@ Module: `crates/airspace-engine/src/reconcile.rs`,
 | `a_shard_whose_shim_is_gone_runs_on_until_its_group_is_empty_and_is_then_started_again` | `crates/airspace-engine/tests/sim_lost_shim.rs` |
 | `a_rerunnable_shard_without_a_group_is_not_started_again_after_its_shim_is_lost` | `crates/airspace-engine/tests/sim_lost_shim.rs` |
 | `a_lost_run_ends_with_an_unknown_exit_code_and_is_not_repeated` | `crates/airspace-engine/tests/sim_lost_shim.rs` |
-| `reconcile_keeps_instances_of_readopted_jobs` (follow-up, see below) | `crates/airspace-engine/tests/sim_adopt.rs` |
+| `reconcile_keeps_instances_of_readopted_jobs` | `crates/airspace-engine/tests/sim_adopt.rs` |
 | `a_lease_adopted_after_restart_survives_orphan_cleanup_and_is_torn_down_on_release` | `crates/airspace-provision/tests/pool.rs` |
 | `start_token_is_field_22_with_the_trimmed_boot_id` | `crates/airspace-host/tests/procfs_parse.rs` |
 | `hello_outside_the_protocol_range_gets_version_skew_and_a_close` | `crates/airspace-server/tests/server.rs` |
@@ -202,8 +202,7 @@ Status: **met**.
 Checked by searching `crates/` for `fleet`, `offload`, `boost`, `agreement`, `game`, and idle-detection
 terms outside test directories. The search returned no matches.
 
-Status: **by design**, which is the status the plan assigns it. No test asserts the absence. The waive
-decision for this rule is listed below.
+Status: **by design**. No test asserts the absence. See Open decisions below.
 
 ## Carried features
 
@@ -219,7 +218,7 @@ decision for this rule is listed below.
 | CPU-history sampler | `crates/airspace-engine/src/sampler.rs` (`record_utilisation` writes `utilisation.jsonl`, log opened in `engine.rs`); `crates/airspace-store/src/history.rs` (reads it) | `seven_days_roll_up_utc_thread_use_and_hold_windows` covers the read side | **partial**: no test checks the write cadence |
 | Status and queue commands | `crates/airspace-engine/src/views.rs`, `crates/aspc/src/render.rs` | `status_json_prints_each_running_argv_as_the_daemon_sent_it` (`crates/aspc/tests/cli_cmd.rs`); `queue_and_why_answer_from_the_in_process_engine` (`crates/aspc/tests/cli_local.rs`); `status_and_queue_answer_their_documents_with_the_queued_request` (`crates/airspace-server/tests/server.rs`) | met |
 | Auto-routing hook | `crates/aspc/src/hook.rs` | `rewrites_cargo_test_inside_a_cd_chain`; `keeps_pipes_and_routes_only_the_heavy_side`; `arbitrary_commands_never_fail_the_hook` (`crates/aspc/tests/hook.rs`); nine unit tests in `crates/aspc/src/hook.rs` | met |
-| Doctor checks | `crates/aspc/src/render.rs`, `crates/airspace-engine/src/views.rs` | `doctor_without_a_daemon_fails_the_socket_check` (`crates/aspc/tests/cli_local.rs`); `status_and_doctor_say_whether_queued_work_survives_a_restart` (`crates/airspace-engine/tests/sim_inputs.rs`); `systemd_must_be_254_or_newer`, `lingering_is_reported_and_never_fails_doctor` and `stored_environment_values_are_counted_and_never_shown` (`crates/aspc/tests/doctor.rs`) | **partial**: see below |
+| Doctor checks | `crates/aspc/src/render.rs`, `crates/airspace-engine/src/views.rs` | `doctor_without_a_daemon_fails_the_socket_check` (`crates/aspc/tests/cli_local.rs`); `status_and_doctor_say_whether_queued_work_survives_a_restart` (`crates/airspace-engine/tests/sim_inputs.rs`); `systemd_must_be_254_or_newer`, `lingering_is_reported_and_never_fails_doctor`, `stored_environment_values_are_counted_and_never_shown` and `quarantined_logs_are_named_beside_stored_values_and_kept` (`crates/aspc/tests/doctor.rs`) | **partial**: see below |
 | Removal of environment values that older versions stored | `crates/airspace-store/src/ledger.rs`, `crates/aspc/src/local.rs` | `every_ledger_file_is_cleared_and_nothing_else_is_touched`; `a_frame_that_does_not_decode_leaves_its_file_alone_and_names_it` (`crates/airspace-store/tests/scrub.rs`); `purge_without_yes_or_a_terminal_changes_nothing`; `purge_asks_on_a_terminal_and_acts_only_on_yes`; `purge_refuses_while_the_state_folder_is_owned` (`crates/aspc/tests/doctor.rs`) | met |
 | Routed commands: `extra` and `skip` | `crates/aspc/src/hook.rs` | `route_config_disables_or_replaces_the_heavy_list`; `the_hook_adds_route_extra_and_lets_skip_win_over_every_list` (`crates/aspc/tests/hook.rs`) | met |
 | Dashboard `hosts` | `crates/airspaced/src/main.rs`, `crates/airspace-web` | `hosts_from_machine_toml_reach_the_dashboard`; `any_hosts_entry_that_is_not_a_host_stops_the_daemon_from_starting` (`crates/airspaced/tests/dashboard.rs`) | met |
@@ -246,7 +245,7 @@ decision for this rule is listed below.
 | --- | --- | --- |
 | `systemd` | `systemctl --user --version` reports less than 254, or is not found | systemd 254 or newer is needed to keep jobs over a restart |
 | `lingering` | never | when off, the command that turns it on: `loginctl enable-linger` |
-| `stored environments` | a ledger file holds environment values, or cannot be read | the number of records and files and the removal command, or the file's name; never a value |
+| `stored environments` | a ledger file holds environment values or cannot be read, or `legacy-quarantine/` holds logs of old setup hooks or cannot be read | the number of records and files and the removal command, or the file's name; for logs, the folder and the removal command; never a value |
 
 To check the purge, stop the daemon and run `aspc state purge-legacy`. On a terminal it asks first;
 without a terminal it exits 64 unless `--yes` is given; while a daemon owns the state folder it exits
@@ -254,21 +253,20 @@ without a terminal it exits 64 unless `--yes` is given; while a daemon owns the 
 `ledger.*.jsonl`. A file with a frame that does not decode stays as it is and is named. A torn last
 line is kept as it is. After a successful run, the `stored environments` row reads `none`.
 
-## Follow-up tests
+## Adoption and wire tests
 
-The plan's orchestrator follow-up steps name these two tests. Both exist and are named here.
+1. `reconcile_keeps_instances_of_readopted_jobs`, in `crates/airspace-engine/tests/sim_adopt.rs`,
+   covers that reconcile registers the instances of re-adopted jobs.
+2. `gate_result_converts_to_the_wire_type`, in `crates/airspace-engine/tests/gate_wire.rs`, covers
+   that the engine builds the wire `GateResult` through one conversion, so `airspace-gate`'s own
+   result types do not leak onto the wire.
 
-1. `reconcile_keeps_instances_of_readopted_jobs`, in `crates/airspace-engine/tests/sim_adopt.rs`
-   (line 10). It covers the phase 10 follow-up: reconcile registers the instances of re-adopted jobs.
-2. `gate_result_converts_to_the_wire_type`, in `crates/airspace-engine/tests/gate_wire.rs` (line 14).
-   It covers the phase 8 follow-up: the engine builds the wire `GateResult` through one conversion,
-   so `airspace-gate`'s own result types do not leak onto the wire.
+`a_lease_adopted_after_restart_survives_orphan_cleanup_and_is_torn_down_on_release` and
+`adopting_an_already_known_instance_keeps_its_original_lease`, in
+`crates/airspace-provision/tests/pool.rs`, cover that a pool adopts a recorded instance together
+with its setup environment and keeps the lease of one it already knows.
 
-The phase 9 follow-up (a pool adopts a recorded instance together with its setup environment) is
-covered by `a_lease_adopted_after_restart_survives_orphan_cleanup_and_is_torn_down_on_release` and
-`adopting_an_already_known_instance_keeps_its_original_lease` in `crates/airspace-provision/tests/pool.rs`.
-
-## Waive or defer (Biruk to decide)
+## Open decisions
 
 Unmet: items the code does not meet, or meets only in part, for a decision.
 
@@ -277,7 +275,7 @@ Unmet: items the code does not meet, or meets only in part, for a decision.
    every job when `memory.mode = "enforce"`
    (`crates/airspace-engine/src/exec.rs`; `crates/airspace-engine/tests/sim_limits.rs`). Neither unit file
    sets a `ManagedOOM*` option; `packaging/tests/install-dry-run.sh` checks their text. `aspc doctor`
-   has a `systemd-oomd` row (`crates/aspc/src/render.rs:779`). Proposed: waive until memory
+   has a `systemd-oomd` row (`crates/aspc/src/render.rs`). Proposed: waive until memory
    enforcement is switched on.
 2. **Deferred: pressure stops act only in enforce mode.** In shadow mode the engine records would-be
    pauses and stops in `decisions.jsonl` and starts shards anyway. Proposed: defer with item 1.

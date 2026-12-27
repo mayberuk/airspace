@@ -41,7 +41,7 @@ the release of its own version, so it works only once that release is published.
 ## Try it on a clean machine
 
 `packaging/tests/clean-machine.sh` installs, upgrades, rolls back and uninstalls in one disposable
-podman container. It is for a person, not CI. It needs `podman`, and the container downloads
+podman container. No push or pull request runs it. It needs `podman`, and the container downloads
 packages. `IMAGE` is a distribution image with `apt-get` or `dnf`. `OLD_ASSETS` and `NEW_ASSETS` are
 the downloads of [two rehearsals](#rehearse) of different commits.
 
@@ -54,6 +54,14 @@ nothing:
 
 ```sh
 bash packaging/tests/clean-machine.sh --expect-refusal IMAGE OLD_ASSETS NEW_ASSETS
+```
+
+The release workflow can also run the script, with Ubuntu 24.04 on an ARM64 runner. Start it by hand
+with `RUN_ID`, the id of an earlier run of the workflow for a different commit. That run's downloads
+are the old version, and the new run's are the new one. Add `--ref BRANCH` to check a branch.
+
+```sh
+gh workflow run release.yml -f baseline_run=RUN_ID
 ```
 
 ## Cut a release
@@ -184,6 +192,14 @@ After publishing:
   releases as in [Before the first release](#before-the-first-release), and publish again.
 - "its files are not the ones checked", or "its tag names": [withdraw it](#withdraw-a-release) and
   cut a new version.
+- "is public and immutable under the tag": the release got another tag during the publish. Run the
+  command it prints, which marks it a pre-release by its id. Then say in its notes that it is
+  withdrawn, and cut a new version.
+- "is public under the tag ..., and is not immutable": run the command it prints at once, which makes
+  it a draft again. Then find out who changed it, delete it as below, and rerun the release run.
+- "is still a draft, but its tag is now": nothing was published. Delete the draft by the id it names,
+  with `gh api -X DELETE repos/{owner}/{repo}/releases/ID`, then rerun the release run of your tag
+  with `gh run rerun RUN_ID`.
 - "may be public", or "its tag could not be read back": run the script again without `--apply`.
   - "is published and immutable": the release is good if the `SHA256SUMS` digest it prints is the one
     the publishing run printed. If not, [withdraw it](#withdraw-a-release).

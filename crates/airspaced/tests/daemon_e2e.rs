@@ -2,9 +2,10 @@
 //! temporary directory.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::ops::Index;
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -20,12 +21,8 @@ enabled = false
 [enforcement]
 mode = 'advisory'
 conflicts = [{ name = 'fake-scheduler', socket = 'CONFLICT_SOCKET' }]
-[queue]
-ready_hold = '15s'
 [profiles.gaming]
 max_threads = 8
-[profiles.one]
-max_threads = 1
 ";
 
 const REPO: &str = "version = 1
@@ -1185,35 +1182,124 @@ fn fail_fast_exits_75_while_a_capacity_one_resource_is_held_and_attach_returns_t
 }
 
 #[test]
-fn attach_supplies_stdio_to_a_queued_run_with_a_custom_id() {
+fn a_held_fail_fast_run_starts_on_the_stdio_of_the_caller_that_attaches() {
+    let fixture = Fixture::new();
+    let mut machine = fs::read_to_string(fixture.path("machine.toml")).unwrap();
+    // A run that nobody hands stdio to then ends well before the test runner gives up on it.
+    machine.push_str("[queue]\nready_hold = '10s'\n");
+    fs::write(fixture.path("machine.toml"), machine).unwrap();
+    let _daemon = fixture.daemon();
+    let typed = fixture.path("typed");
+    fs::write(&typed, "hello\n").unwrap();
+
+    let script = "read -r line; printf 'read %s' \"$line\"; printf 'warned\\n' >&2; exit 23";
+    for (name, submit, by_token) in [
+        ("custom id", &["--id", "nightly"][..], false),
+        ("id like a gate's", &["--id", "g-nightly"][..], false),
+        ("generated id", &[][..], false),
+        ("token", &["--submission-token", "tok-1"][..], true),
+    ] {
+        let held = fixture.aspc(&["hold", "starts"]);
+        assert_eq!(held.status.code(), Some(0), "{name}: {held:?}");
+        let run = [&["run", "--fail-fast"], submit, &["--", "sh", "-c", script]].concat();
+        let queued = fixture.aspc(&run);
+        assert_eq!(queued.status.code(), Some(75), "{name}: {queued:?}");
+        assert_eq!(error_codes(&queued), ["queued"], "{name}");
+        let printed = stdout_of(&queued);
+        let id = printed.trim_end();
+        assert_eq!(printed, format!("{id}\n"), "{name}");
+        if submit.first() == Some(&"--id") {
+            assert_eq!(id, submit[1], "{name}");
+        }
+        let released = fixture.aspc(&["release", "starts"]);
+        assert_eq!(released.status.code(), Some(0), "{name}: {released:?}");
+
+        // With `--json` a gate's events go to stdout, which belongs to the command of a run.
+        let attach = if by_token {
+            ["--json", "attach", submit[0], submit[1]].to_vec()
+        } else {
+            ["--json", "attach", id].to_vec()
+        };
+        let attached = fixture
+            .command(&Fixture::aspc_bin(), &attach)
+            .stdin(File::open(&typed).unwrap())
+            .output()
+            .unwrap();
+        let stderr = stderr_of(&attached);
+        assert_eq!(attached.status.code(), Some(23), "{name}: {stderr}");
+        assert_eq!(stdout_of(&attached), "read hello", "{name}: {stderr}");
+        assert!(
+            stderr.lines().any(|line| line == "warned"),
+            "{name}: {stderr}"
+        );
+        assert_eq!(
+            stderr.lines().last(),
+            Some(format!("aspc: {id} exited 23").as_str()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn attaching_to_an_id_or_token_never_submitted_exits_64() {
     let fixture = Fixture::new();
     let _daemon = fixture.daemon();
-    let used = fixture.aspc(&["profile", "use", "one"]);
-    assert_eq!(used.status.code(), Some(0), "{used:?}");
+    for args in [
+        &["attach", "nightly"][..],
+        &["attach", "r-nightly"],
+        &["attach", "g-nightly"],
+        &["attach", "--submission-token", "tok-1"],
+    ] {
+        let output = fixture.aspc(args);
+        assert_eq!(output.status.code(), Some(64), "{args:?}: {output:?}");
+        assert_eq!(error_codes(&output), ["unknown_id"], "{args:?}");
+    }
+}
 
-    let mut occupier = fixture.spawn_aspc(&["run", "--threads", "1", "--", "sleep", "2"]);
-    fixture.wait_status("the occupier", |status| {
-        status["running"].items().len() == 1
-    });
+#[test]
+fn descriptors_sent_with_an_attach_to_a_gate_are_ignored() {
+    let fixture = Fixture::new();
+    let _daemon = fixture.daemon();
+    let gate = fixture.aspc(&["gate", "failg", "--guard", "off", "--json"]);
+    assert_eq!(gate.status.code(), Some(1), "{gate:?}");
+    let id = json(stdout_of(&gate).lines().last().unwrap())["id"]
+        .text()
+        .to_owned();
 
-    let queued = fixture.aspc(&[
-        "run",
-        "--fail-fast",
-        "--id",
-        "custom1",
-        "--threads",
-        "1",
-        "--",
-        "echo",
-        "custom-ran",
-    ]);
-    assert_eq!(queued.status.code(), Some(75), "{queued:?}");
-    assert_eq!(stdout_of(&queued), "custom1\n");
+    // `aspc` sends descriptors only to a daemon that does not list `follow`, and this one does.
+    let mut socket = UnixStream::connect(fixture.socket()).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    socket
+        .write_all(
+            b"{\"type\":\"hello\",\"proto\":1,\"client\":\"aspc\",\"client_version\":\"0.1.0\"}\n",
+        )
+        .unwrap();
+    let mut replies = BufReader::new(socket.try_clone().unwrap())
+        .lines()
+        .map(|line| json(&line.unwrap()));
+    assert_eq!(replies.next().unwrap()["type"].text(), "hello");
+    let null = File::open("/dev/null").unwrap();
+    let request = format!("{{\"type\":\"attach\",\"id\":\"{id}\"}}\n");
+    let sent = airspace_server::send_with_fds(
+        socket.as_fd(),
+        request.as_bytes(),
+        &[null.as_fd(), null.as_fd(), null.as_fd()],
+    )
+    .unwrap();
+    assert_eq!(sent, request.len());
 
-    let attached = fixture.aspc(&["attach", "custom1"]);
-    assert_eq!(attached.status.code(), Some(0), "{attached:?}");
-    assert!(stdout_of(&attached).contains("custom-ran"), "{attached:?}");
-    assert_eq!(occupier.exit_code(), Some(0));
+    let accepted = replies.next().unwrap();
+    assert_eq!(accepted["type"].text(), "accepted", "{accepted:?}");
+    assert_eq!(accepted["id"].text(), id);
+    assert!(accepted["run"].is_null(), "{accepted:?}");
+    let finished = replies
+        .find(|reply| reply["type"].text() != "shard")
+        .unwrap();
+    assert_eq!(finished["type"].text(), "gate_finished", "{finished:?}");
+    assert_eq!(finished["result"]["outcome"].text(), "failed");
+    assert_eq!(finished["result"]["exit_code"].uint(), Some(1));
 }
 
 #[test]

@@ -2,116 +2,125 @@
 
 <img src="packaging/icons/airspace-128.png" alt="airspace mark" width="128" height="128" align="right">
 
-**Nothing waits while a core sits idle.**
+airspace is a Linux scheduler that runs builds and tests on the capacity your machine has to spare,
+and records why each one waits.
 
-airspace is a standalone, unprivileged Linux scheduler. It runs agent builds and tests as graphs of
-shards on the host's measured idle capacity, and it records each wait with its reason. You can see
-at a glance what is running, what is waiting, and why.
+[![CI](https://github.com/mayberuk/airspace/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mayberuk/airspace/actions/workflows/ci.yml)
+[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)
 
-## Build and test
+## The problem
 
-Requires Rust 1.88 or newer. The recipes are in the `justfile`:
+- Tests pass alone and fail only when something else runs.
+- The machine freezes while two agents build.
+- Jobs are killed for memory.
+- Commands wait, and nobody can explain why.
+
+## What it needs
+
+- Linux on x86-64 or ARM64. There is no macOS or Windows support.
+- systemd 254 or later, with a working user manager.
+- cgroup v2.
+
+To install from source you also need Git, Rust 1.88 or newer with Cargo, a C compiler and linker,
+and `~/.local/bin` on your `PATH`.
+
+## Quickstart
+
+There is no release yet, so install from source. Run this as your own user, without `sudo`:
 
 ```sh
-just build           # build the locked workspace
-just test            # nextest, then doctests
-just lint            # format check, clippy, cargo-deny, cargo-machete, comments gate
-just packaging-test  # the packaging scripts and the documents
-just check           # lint, test and packaging-test
+git clone https://github.com/mayberuk/airspace
+cd airspace
+packaging/install.sh --enable
 ```
 
-`just test` needs `jq` on `PATH`.
-`just packaging-test`, and so `just check`, needs `python3`, `git` and `bwrap` (package
-`bubblewrap`) on `PATH`; it stands in for systemd and leaves the installed service alone.
-`just lint` needs `cargo-deny` and `cargo-machete` on `PATH`.
-
-## Binaries
-
-- `airspaced` is the daemon. It runs the scheduler and owns the state directory.
-- `aspc` is the command-line client. It submits work, changes the scheduler's state, and shows its
-  status. With no daemon it runs a local fallback for some commands.
-
-Run `aspc status` to see the host, the active profile, and the queue.
-
-## Install, upgrade and roll back
-
-airspace runs as two systemd user units: `airspace.service` is the daemon, and
-`airspace-jobs.service` holds the jobs' process groups. It needs systemd 254 or later.
+This builds `airspaced`, the daemon, and `aspc`, its command-line client. It installs two systemd
+user units, `airspace.service` and `airspace-jobs.service`, starts the daemon and enables it at
+login.
 
 Do not stop `airspace-jobs.service` while jobs run, and never run
-`systemctl --user kill airspace-jobs.service`: it signals every job. Upgrade and roll back leave
-this unit alone.
+`systemctl --user kill airspace-jobs.service`: it signals every job.
 
-### Install
+Your project needs no `airspace.toml` for any of the commands below.
 
-See [Names, paths and environment](docs/contract.md#names-paths-and-environment) for installation
-from a source checkout.
+### Run one command
+
+In a Rust project:
+
+```sh
+aspc run -- cargo test
+```
+
+This queues `cargo test` as one job and starts it when the machine has room. You see the command's
+own output and get its exit status. The last line on stderr, `aspc: ID exited CODE`, gives the job's
+ID.
+
+### Run a gate
+
+In a Python project that uses pytest:
+
+```sh
+aspc gate tests -- pytest
+```
+
+This runs the gate named `tests`. Where no `airspace.toml` declares it, `pytest` runs as a single
+step. You see the gate's ID, its progress and whether it passed.
+
+### See what is happening
+
+```sh
+aspc status
+```
+
+This shows how busy the machine is, the active profile, what is running and what is queued.
+
+```sh
+aspc why ID
+```
+
+Put a job's or gate's ID in place of `ID`. This shows each time it waited, with the reason, and for a
+finished one how it ended.
+
+A profile sets how much of the machine airspace may use. Define your own under `[profiles.NAME]` in
+[`machine.toml`](docs/machine-config.md) and switch with `aspc profile use NAME`, or for a set time
+with `aspc profile use NAME --for 2h`. [Profiles](docs/contract.md#profiles) has the settings.
 
 ### Import
 
-On a machine with airspace installed, import first. Importing checks a new version and copies it
-into `~/.local/lib/airspace/`, and changes nothing that is running. Import while the daemon runs, so
-that a state folder outside the default is recorded.
+To upgrade a source install, update the checkout and run `packaging/install.sh` again. It imports
+the new build, changes nothing that is running and prints the command that switches to it: the new
+build's `aspc upgrade --when-safe`. Run it as printed; on a machine that runs no CI jobs, add
+`--no-ci-fence`. Switch only that way: do not restart the service or copy binaries by hand. To go back, see
+[Roll back](docs/install.md#roll-back).
 
-```sh
-bundle=$(mktemp -d)
-packaging/bundle.sh "$bundle"
-"$bundle/bin/aspc" import "$bundle"
-```
+## Measured
 
-### Upgrade
+In [one measurement](docs/measurement.md), with 4 clones of one project testing at once, airspace
+was slower than `pytest -n auto` (a median of 72.1 s against 55.0 s) and had no load-only failures,
+against 3 in 12 clone runs for `pytest -n auto`.
 
-Switch only with `aspc upgrade`. Do not restart the service or copy binaries by hand.
+## Connect your agents
 
-```sh
-"$bundle/bin/aspc" upgrade --when-safe
-```
+A Claude Code plugin sends heavy builds and tests through airspace, and an MCP server gives Codex
+and Cursor airspace's tools; Cursor is not tested. [docs/agents.md](docs/agents.md) has the steps
+for each agent, and [plugin/README.md](plugin/README.md) covers the plugin and how to turn routing
+off.
 
-It waits until no work can be lost. It needs a fence program that stops new CI jobs, in
-`${XDG_CONFIG_HOME:-$HOME/.config}/airspace/upgrade.d/`. On a machine that runs no CI jobs,
-pass `--no-ci-fence`.
+## Limits
 
-### Roll back
+- By default airspace records when it would hold, pause or stop work for memory, and does not act on
+  that. Under cgroup enforcement a memory cap per job still applies: the `--mem` size plus a margin
+  (by default a quarter of it, at least 512 MiB), or a ceiling for a job that states none.
+- It schedules one machine.
+- This is a first version.
 
-```sh
-aspc upgrade --when-safe --to "$(basename "$(readlink ~/.local/lib/airspace/previous)")"
-```
+## Links
 
-The exit codes, the fence program's contract and the folder layout are in
-[docs/contract.md](docs/contract.md#install-layout-and-upgrade).
-
-## Profiles
-
-A profile sets how much of the machine airspace may use. Each profile has five keys: `keep_cpus`
-(CPUs kept free by affinity), `max_threads`, `margin` (memory kept free for the desktop),
-`new_work` (`start`, `hold-heavy` or `hold-all`), and `priority`. The built-in `desk` profile is the
-default. You can define your own in `machine.toml`. This one leaves CPUs 0 to 7 to the desktop while
-games run:
-
-```toml
-[profiles.gaming]
-keep_cpus = "0-7"
-max_threads = 12
-margin = "auto"
-new_work = "hold-heavy"
-
-[profiles.gaming.priority]
-```
-
-Switch with `aspc profile use gaming`, or for a set time with `aspc profile use gaming --for 2h`. A
-timed switch returns to the default profile when it ends. The config reference is in
-[docs/machine-config.md](docs/machine-config.md).
-
-## Claude Code plugin
-
-`plugin/` routes heavy build and test commands through `aspc`, so they run on idle capacity. It does
-nothing when `aspc` is not on `PATH`. See [plugin/README.md](plugin/README.md).
-
-## Docs
-
-- [docs/contract.md](docs/contract.md): the verbs, exit codes, protocol messages, and file schemas.
-- [docs/machine-config.md](docs/machine-config.md): every machine config key, with its default on the example host.
-- [docs/checklist.md](docs/checklist.md): each design rule and carried feature, mapped to its module and test.
-- [docs/identity.md](docs/identity.md): palette, terminal colours, and icon files.
-- [DESIGN.md](DESIGN.md): the design system of record for colours, glyphs and copy.
-- [AGENTS.md](AGENTS.md): crate layout, testing rules, and safety rules for contributors.
+- [Website](https://mayberuk.github.io/airspace/)
+- [Install](docs/install.md): setup, rolling back and uninstalling.
+- [Contract](docs/contract.md): the commands, exit codes, protocol and file formats.
+- [Machine config](docs/machine-config.md): every key, with its default.
+- [Contributing](CONTRIBUTING.md): how to set up, build and test a checkout. [AGENTS.md](AGENTS.md)
+  lists the `just` recipes. `just check` stands in for systemd and leaves an installed service alone.
+- [Security](SECURITY.md): how to report a vulnerability.
+- License: [AGPL-3.0-only](LICENSE).
