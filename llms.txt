@@ -1,0 +1,35 @@
+# airspace
+
+> airspace runs the builds and tests of Claude Code, Codex and other agents on your machine's idle cores, and says why anything waits.
+
+- Linux only.
+- The two services run as systemd user units and need systemd 254 or later.
+- Where control group (cgroup) enforcement is not available, enforcement is advisory.
+- By default memory decisions are recorded, not acted on.
+
+## Home
+
+- [airspace: run parallel coding agents on one Linux machine](https://mayberuk.github.io/airspace/index.md): airspace runs the builds and tests of Claude Code, Codex and other agents on your machine's idle cores, and says why anything waits.
+
+## Start
+
+- [Install airspace on Linux and run a first job](https://mayberuk.github.io/airspace/get-started/index.md): Install airspace on Linux with its systemd user services, run your first build or test job and read what the scheduler is doing.
+
+## Learn
+
+- [How airspace schedules builds and tests](https://mayberuk.github.io/airspace/how-it-works/index.md): How airspace schedules parallel builds and tests: shards, measured idle cores, memory estimates and a recorded reason for each wait.
+- [airspace compared with other queues and test runners](https://mayberuk.github.io/airspace/compare/index.md): Compare airspace with job queues, build tools and test runners for scheduling parallel builds and tests on one Linux machine.
+
+## Use
+
+- [Connect your coding agents to airspace](https://mayberuk.github.io/airspace/agents/index.md): Run builds and tests from Claude Code, Codex and other agents through one scheduler on a Linux machine.
+- [Split a slow test suite](https://mayberuk.github.io/airspace/gates/index.md): Split a slow test suite into parallel shards with airspace.toml, and keep the tests that cannot run together in a serial lane.
+- [Memory limits for parallel builds and tests](https://mayberuk.github.io/airspace/memory/index.md): Set memory limits for parallel builds and tests on Linux: estimates from past runs, sizes per job, and record-only or enforce mode.
+- [Fix slow machines, killed jobs and load-only test failures](https://mayberuk.github.io/airspace/troubleshooting/index.md): Find out why a build waits, why a job was killed or why tests fail only under load, and what to do about each on a Linux machine.
+
+## Reference
+
+- [airspace reference](https://mayberuk.github.io/airspace/reference/index.md): Reference pages for airspace: commands, exit codes, airspace.toml, every machine.toml setting and how to open the dashboard.
+- [Commands, exit codes and airspace.toml reference](https://mayberuk.github.io/airspace/reference/contract/index.md): Every airspace command, exit code and airspace.toml key, with the socket protocol, state folder, wait reasons and install layout.
+- [machine.toml reference: every setting and its default](https://mayberuk.github.io/airspace/reference/machine-config/index.md): Every key in machine.toml with its default: cores, memory, pressure, queue, profiles, dashboard, test gates and command routing.
+- [Open the airspace dashboard from another device](https://mayberuk.github.io/airspace/reference/dashboard/index.md): Open the airspace web dashboard on the same machine, or from another device over Tailscale, an SSH tunnel or your local network.

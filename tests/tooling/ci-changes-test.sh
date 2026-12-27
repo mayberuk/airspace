@@ -102,7 +102,7 @@ plugin/skills/x/SKILL.md|f f t t f f
 site/index.html|f f f f t f
 docs/contract.md|f f t f t f
 README.md|f f t f t f
-AGENTS.md|f f f f f f
+AGENTS.md|f f t f f f
 CLAUDE.md|f f f f f f
 DESIGN.md|f f f f f f
 PRODUCT.md|f f f f f f
@@ -112,7 +112,7 @@ SECURITY.md|f f f f f f
 CODE_OF_CONDUCT.md|f f f f f f
 LICENSE|f f f f f f
 NOTICE|f f f f f f
-llms.txt|f f f f f f
+llms.txt|f f f f t f
 tests/identity/check.sh|f f f f f f
 .github/ISSUE_TEMPLATE/bug.yml|f f f f f f
 .github/PULL_REQUEST_TEMPLATE.md|f f f f f f

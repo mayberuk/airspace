@@ -9,10 +9,11 @@ The Claude Code plugin in `plugin/` routes heavy commands through `aspc`.
 
 ## Crates
 
-Dependencies point from the binaries and socket server toward the engine, from the engine toward
-policy and I/O crates, and from those crates toward the wire protocol and shared model. Policy
-takes host snapshots as input. The engine composes policy behind host interfaces so simulations can
-exercise the same engine with a fake host. `aspc` is independent of `airspace-server`.
+Dependencies point from the binaries, the dashboard and the socket server toward the engine, from
+the engine toward policy and I/O crates, and from those crates toward the wire protocol and shared
+model. Policy takes host snapshots as input. The engine composes policy behind host interfaces so
+simulations can exercise the same engine with a fake host. `aspc` is independent of
+`airspace-server`. Read the `AGENTS.md` in a crate folder, where there is one, before changing it.
 
 | Crate | Responsibility |
 | --- | --- |
@@ -30,6 +31,7 @@ exercise the same engine with a fake host. `aspc` is independent of `airspace-se
 | `airspace-term` | Terminal palette, colour detection, and text renderers |
 | `airspace-engine` | Engine state and orchestration |
 | `airspace-server` | Unix socket server and request dispatch |
+| `airspace-web` | The dashboard: pages, styles and the HTTP and event-stream layer, compiled into the daemon |
 | `aspc` | CLI and local fallback |
 | `airspaced` | Daemon entry point |
 
@@ -38,17 +40,8 @@ and copy.
 
 ## Commands
 
-| Command | Purpose |
-| --- | --- |
-| `just build` | Build the locked workspace |
-| `just fmt` | Format all crates with stable rustfmt |
-| `just lint` | Check formatting, Clippy, dependencies, and comments |
-| `just test` | Run nextest and Cargo doctests |
-| `just packaging-test` | Build `aspc` and `airspaced` and run the packaging tests |
-| `just check` | Run lint, test and packaging-test |
-| `just shellcheck` | Check every tracked shell script |
-
-Use `sh tests/tooling/comments-gate.sh PATH ...` to check specific files or directories.
+The `justfile` holds the recipes, and `just check` is the full local check. Use
+`sh tests/tooling/comments-gate.sh PATH ...` to check specific files or directories.
 
 Never merge a change to `.github/`, the `justfile`, or any script or test tool that CI runs on a
 green check alone. Read its diff first, because the change controls the checks that judge it.

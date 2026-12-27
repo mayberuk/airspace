@@ -50,8 +50,14 @@ select_path() {
       site=true ;;
     docs/* | README.md)
       docs=true site=true ;;
-    AGENTS.md | CLAUDE.md | DESIGN.md | PRODUCT.md | CHANGELOG.md | CONTRIBUTING.md | \
-      SECURITY.md | CODE_OF_CONDUCT.md | LICENSE | NOTICE | llms.txt) ;;
+    # docs-check reads the crate table.
+    AGENTS.md)
+      docs=true ;;
+    # The site job compares this copy with the one it builds.
+    llms.txt)
+      site=true ;;
+    CLAUDE.md | DESIGN.md | PRODUCT.md | CHANGELOG.md | CONTRIBUTING.md | \
+      SECURITY.md | CODE_OF_CONDUCT.md | LICENSE | NOTICE) ;;
     # The jobs that always run cover these.
     tests/identity/* | .github/ISSUE_TEMPLATE/* | .github/PULL_REQUEST_TEMPLATE.md | \
       .github/CODEOWNERS | .github/rulesets/* | .github/scripts/apply-settings.sh) ;;
