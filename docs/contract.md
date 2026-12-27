@@ -1224,10 +1224,13 @@ started. An `mcp-` handle is resolved with one attachment by submission token,
 with no input or output streams. The connection closes after it yields the
 request ID, and the tool reads by that ID on a new connection.
 
-Gate logs use the daemon's read-only shard log request. Run logs are available
-after the run ends, from the file named in its finish record. Until then, `log`
-returns empty text, `complete: false`, the observed state and a message explaining
-when the log will be available.
+Gate logs use the daemon's read-only shard log request. For an ended run, `log`
+reads the file named in its finish record. For a run that has not ended, it reads
+`runs/<request-id>/<job-id>.log` under the client's state directory, without
+following symlinks there and without attaching to the run. The reply then also
+carries `state` and always has `complete: false`, so call again from
+`next_offset`. While there is no log file, as for a queued run, `log` returns
+empty text, `complete: false`, the observed state and a message.
 
 | JSON-RPC code | Meaning |
 |---|---|

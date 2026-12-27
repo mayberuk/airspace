@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -108,6 +109,7 @@ struct History {
     total: usize,
     gate: bool,
     state: Option<AcceptedState>,
+    job: Option<String>,
 }
 
 fn history(call: &Call, id: &str, deadline: Option<Instant>) -> ReadResult<Option<History>> {
@@ -117,6 +119,7 @@ fn history(call: &Call, id: &str, deadline: Option<Instant>) -> ReadResult<Optio
         total: 0,
         gate: id.starts_with("g-"),
         state: None,
+        job: None,
     };
     let mut after = None;
     loop {
@@ -150,6 +153,7 @@ fn history(call: &Call, id: &str, deadline: Option<Instant>) -> ReadResult<Optio
                 WaitEvent::Wait if !history.gate => history.state = Some(AcceptedState::Queued),
                 _ => {}
             }
+            history.job = Some(wait.job.clone());
             if history.waits.len() == WAIT_RECORDS {
                 history.waits.pop_front();
             }
@@ -276,9 +280,9 @@ fn active_state(
     id: &str,
     history: &History,
     deadline: Option<Instant>,
-) -> ReadResult<Option<AcceptedState>> {
+) -> ReadResult<Option<(AcceptedState, Option<String>)>> {
     if let Some(state) = history.state {
-        return Ok(Some(state));
+        return Ok(Some((state, history.job.clone())));
     }
     // Immediate starts leave no admission record in the wait history.
     let section = if history.gate {
@@ -299,14 +303,15 @@ fn active_state(
         )? {
             Some(Response::StatusPage { rows, next, .. }) => {
                 if let Some(row) = rows.iter().find(|row| row["id"] == id) {
-                    return Ok(Some(if history.gate && row["started_at"].is_null() {
+                    let state = if history.gate && row["started_at"].is_null() {
                         AcceptedState::Queued
                     } else {
                         AcceptedState::Running
-                    }));
+                    };
+                    return Ok(Some((state, row["job"].as_str().map(str::to_owned))));
                 }
                 if next.is_none() {
-                    return Ok(Some(AcceptedState::Queued));
+                    return Ok(Some((AcceptedState::Queued, history.job.clone())));
                 }
                 if next == after {
                     return Err(retry());
@@ -331,6 +336,7 @@ pub fn result(call: &Call) -> ReadResult {
                 return Ok(finished_result(&id, history.gate, &finish));
             }
             state = active_state(call, &id, &history, deadline)?
+                .map(|(state, _)| state)
                 .or(state)
                 .or(Some(AcceptedState::Queued));
         }
@@ -377,9 +383,19 @@ pub fn log(call: &Call) -> ReadResult {
 
     let position = offset.unwrap_or(0);
     let Some(finish) = history.finish else {
-        let state = active_state(call, &id, &history, None)?.ok_or_else(retry)?;
-        return Ok(json!({"text":"","offset":position,"next_offset":position,
-            "complete":false,"state":state,"message":"A run's log can be read here when it ends."}));
+        let (state, job) = active_state(call, &id, &history, None)?.ok_or_else(retry)?;
+        let file = match job {
+            Some(job) => open_run_log(&call.session.state_dir, &id, &job)?,
+            None => None,
+        };
+        let Some(file) = file else {
+            return Ok(json!({"text":"","offset":position,"next_offset":position,
+                "complete":false,"state":state,"message":"A run's log can be read here when it ends."}));
+        };
+        let mut answer = read_file(&file, offset, limit)?;
+        answer["complete"] = json!(false);
+        answer["state"] = json!(state);
+        return Ok(answer);
     };
     let Some(path) = finish.log else {
         return Ok(json!({"text":"","offset":position,"next_offset":position,
@@ -392,6 +408,33 @@ pub fn log(call: &Call) -> ReadResult {
     )
     .map_err(|_| retry())?;
     read_file(&log, offset, limit)
+}
+
+fn open_run_log(state_dir: &Path, id: &str, job: &str) -> ReadResult<Option<OwnedFd>> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+
+    let plain = |name: &str| !matches!(name, "" | "." | "..") && !name.contains(['/', '\0']);
+    if !plain(id) || !plain(job) {
+        return Err(retry());
+    }
+    let folder = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let inside = folder | OFlags::NOFOLLOW;
+    let open = || {
+        let state = openat(CWD, state_dir, folder, Mode::empty())?;
+        let runs = openat(&state, "runs", inside, Mode::empty())?;
+        let run = openat(&runs, id, inside, Mode::empty())?;
+        openat(
+            &run,
+            format!("{job}.log"),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    };
+    match open() {
+        Ok(log) => Ok(Some(log)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(_) => Err(retry()),
+    }
 }
 
 fn read_file(log: &OwnedFd, offset: Option<u64>, limit: u32) -> ReadResult {

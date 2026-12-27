@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
+use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Barrier;
@@ -1169,6 +1170,115 @@ fn active_run_log_returns_empty_text_and_explains_when_it_is_available() {
                 })))
             )
         );
+    }
+    server.finish();
+    daemon.join().unwrap();
+}
+
+fn running_log(text: &str, offset: usize, next: usize, total: usize) -> Value {
+    json!({"text":text,"offset":offset,"next_offset":next,"total_bytes":total,
+        "complete":false,"state":"running"})
+}
+
+#[test]
+fn running_run_log_returns_output_so_far_and_continues_without_attaching() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let folder = fixture.0.path().join("state/runs/r-1");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("j-1.log"), "abc").unwrap();
+    let daemon = thread::spawn(move || {
+        let mut admitted = waits(0, 1);
+        admitted[0]["event"] = json!("admit");
+        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply(
+            "r-1",
+            admitted,
+            Value::Null,
+        ));
+        // A run that started at once has no wait records, so its job comes from the status page.
+        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply("r-1", vec![], Value::Null));
+        Peer::expect(
+            &listener,
+            &json!({"type":"status_page","section":"running","limit":200}),
+        )
+        .reply(&json!({"type":"status_page","section":"running",
+            "rows":[{"id":"r-1","job":"j-1","kind":"run"}],"next":null}));
+        Peer::expect(&listener, &why_request("r-2")).reply(&why_reply(
+            "r-2",
+            waits(0, 1),
+            Value::Null,
+        ));
+        listener
+    });
+    let mut server = fixture.server();
+
+    server.call(1, "log", json!({"id":"r-1"}));
+    assert_eq!(
+        server.response(),
+        ok(1, complete(content(running_log("abc", 0, 3, 3))))
+    );
+
+    fs::write(folder.join("j-1.log"), "abcdef").unwrap();
+    server.call(2, "log", json!({"id":"r-1","offset":3}));
+    assert_eq!(
+        server.response(),
+        ok(2, complete(content(running_log("def", 3, 6, 6))))
+    );
+
+    server.call(3, "log", json!({"id":"r-2"}));
+    assert_eq!(
+        server.response(),
+        ok(
+            3,
+            complete(content(json!({
+                "text":"","offset":0,"next_offset":0,"complete":false,"state":"queued",
+                "message":"A run's log can be read here when it ends.",
+            })))
+        )
+    );
+    server.finish();
+    let listener = daemon.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn running_run_log_stays_inside_the_runs_folder() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let state = fixture.0.path().join("state");
+    let outside = fixture.0.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("j-1.log"), "private").unwrap();
+    fs::write(state.join("j-1.log"), "private").unwrap();
+    fs::create_dir_all(state.join("runs/linked-file")).unwrap();
+    symlink(
+        outside.join("j-1.log"),
+        state.join("runs/linked-file/j-1.log"),
+    )
+    .unwrap();
+    symlink(&outside, state.join("runs/linked-folder")).unwrap();
+    fs::create_dir_all(state.join("runs/not-a-file/j-1.log")).unwrap();
+    let ids = [
+        "..",
+        "../../outside",
+        "linked-file",
+        "linked-folder",
+        "not-a-file",
+    ];
+    let daemon = thread::spawn(move || {
+        for id in ids {
+            Peer::expect(&listener, &why_request(id)).reply(&why_reply(
+                id,
+                waits(0, 1),
+                Value::Null,
+            ));
+        }
+    });
+    let mut server = fixture.server();
+    for id in ids {
+        server.call(1, "log", json!({"id":id}));
+        assert_eq!(server.response(), ok(1, complete(failure(RETRY))), "{id}");
     }
     server.finish();
     daemon.join().unwrap();

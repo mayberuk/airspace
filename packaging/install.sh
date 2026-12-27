@@ -8,6 +8,7 @@ usage() {
 enable=0
 no_start=0
 dry_run=0
+help=0
 bundle=
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -22,10 +23,7 @@ while [ "$#" -gt 0 ]; do
       bundle=$2
       shift
       ;;
-    -h | --help)
-      usage
-      exit 0
-      ;;
+    -h | --help) help=1 ;;
     *)
       echo "install.sh: unknown argument '$1'" >&2
       usage
@@ -38,6 +36,10 @@ if [ "$enable" -eq 1 ] && [ "$no_start" -eq 1 ]; then
   echo "install.sh: --enable and --no-start exclude each other" >&2
   usage
   exit 64
+fi
+if [ "$help" -eq 1 ]; then
+  usage
+  exit 0
 fi
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

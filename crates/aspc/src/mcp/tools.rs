@@ -56,7 +56,7 @@ pub const TOOLS: [Tool; 5] = [
         definition: || {
             definition(
                 "log",
-                "Read output bytes. Give the step for a gate. Run logs are available after the run ends.",
+                "Read output bytes. Give the step for a gate. A running run's log holds its output so far.",
                 &json!({
                     "id":id(),
                     "step":{"type":"string","minLength":1},

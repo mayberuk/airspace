@@ -140,7 +140,7 @@ expect_eq "install --dry-run --no-start plans no systemctl call and claims no in
   "$unstarted_plan" "$out"
 expect_untouched "install --dry-run --no-start"
 
-for flags in "--enable --no-start" "--no-start --enable"; do
+for flags in "--enable --no-start" "--no-start --enable" "--enable --no-start --help"; do
   # shellcheck disable=SC2086
   run_script install.sh $flags
   expect_eq "install $flags exits 64" 64 "$status"
