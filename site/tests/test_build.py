@@ -293,17 +293,15 @@ class WholeSite(unittest.TestCase):
                 self.assertEqual(offsets, sorted(offsets))
                 self.assertIn("packaging/install.sh --enable", start)
 
-    def test_memory_explanation_reaches_both_pages_and_markdown_copies(self):
+    def test_memory_explanation_reaches_get_started_and_its_markdown_copy(self):
         explanation = (REPO / "site/content/shared/memory-limits.md").read_text()
         paragraphs = explanation.strip().split("\n\n")[:-1]
-        for name in ("index", "get-started/index"):
-            with self.subTest(page=name):
-                rendered = "".join(self.parse(f"{name}.html").text)
-                copy = (self.out / f"{name}.md").read_text()
-                self.assertIn("\n\n".join(paragraphs), copy)
-                for paragraph in paragraphs:
-                    self.assertIn(paragraph.replace("`", ""), rendered)
-                self.assertIn(f"]({BASE}memory/index.md)", copy)
+        rendered = "".join(self.parse("get-started/index.html").text)
+        copy = (self.out / "get-started/index.md").read_text()
+        self.assertIn("\n\n".join(paragraphs), copy)
+        for paragraph in paragraphs:
+            self.assertIn(paragraph.replace("`", ""), rendered)
+        self.assertIn(f"]({BASE}memory/index.md)", copy)
 
     def marks(self, name):
         return Marks((self.out / name).read_text(encoding="utf-8"))
@@ -330,10 +328,15 @@ class WholeSite(unittest.TestCase):
             (self.out / "reference/contract/index.html").read_text(),
         )
 
-    def test_command_token_on_the_home_page(self):
-        commands = tomllib.loads((REPO / "site/data/commands.toml").read_text())["command"]
-        run_text = next(entry["run"] for entry in commands if entry["id"] == "gate-unit")
-        self.assertIn(run_text, "".join(self.parse("index.html").text))
+    def test_home_links_to_the_wait_record_without_rendering_a_transcript(self):
+        home = (self.out / "index.html").read_text()
+        docs = (self.out / "troubleshooting/index.html").read_text()
+        excerpt = "database: need 1, 0 free"
+        self.assertEqual(home.count(excerpt), 1)
+        self.assertIn(excerpt, docs)
+        self.assertIn(f'href="{BASE}troubleshooting/#wait-record-example"', home)
+        self.assertNotIn("capture-terminal", home)
+        self.assertNotIn("1 wait records", (self.out / "index.md").read_text())
 
     def test_preview_url_replaces_the_public_one(self):
         self.assertIn(f"<loc>{BASE}</loc>", (self.out / "sitemap.xml").read_text())
@@ -347,16 +350,11 @@ class WholeSite(unittest.TestCase):
                 for part in text.split('<script type="application/ld+json">')[1:]
             ]
 
-        application, questions = data("index.html")
+        (application,) = data("index.html")
         self.assertEqual(application["@type"], "SoftwareApplication")
         self.assertEqual(application["operatingSystem"], "Linux")
         self.assertEqual(application["applicationCategory"], "DeveloperApplication")
         self.assertEqual(application["offers"]["price"], "0")
-        self.assertEqual(questions["@type"], "FAQPage")
-        visible = " ".join("".join(self.parse("index.html").text).split())
-        for entry in questions["mainEntity"]:
-            self.assertIn(entry["name"], visible)
-            self.assertIn(" ".join(entry["acceptedAnswer"]["text"].split()), visible)
         (crumbs,) = data("reference/contract/index.html")
         self.assertEqual(
             [(c["position"], c["item"]) for c in crumbs["itemListElement"]],

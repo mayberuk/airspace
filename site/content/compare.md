@@ -39,6 +39,6 @@ airspace runs commands, so your test runner stays. A step can call pytest, nexte
 
 @cmd(run-test)
 
-A runner that starts its own workers does not read that number by itself. Pass the `{threads}` placeholder to its worker option in the step's command.
+A runner that starts its own workers can take airspace’s thread count through the [step command’s `{threads}` placeholder](page:contract#airspacetoml-schema-version-1).
 
 `flock` still helps for a lock that has nothing to do with scheduling, and `systemd-run` for limits on programs airspace did not start.

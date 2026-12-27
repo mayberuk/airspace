@@ -330,7 +330,6 @@ class CheckSiteTests(Sandbox):
         unanswered["mainEntity"][0]["acceptedAnswer"]["text"] = "Yes, always."
         cases = [
             ("no application", ld_json(FAQ), ["structured data has no SoftwareApplication"]),
-            ("no questions page", ld_json(APPLICATION), ["structured data has no FAQPage"]),
             ("question absent", ld_json(APPLICATION, unasked), ["FAQPage question is not on the page: Is it free?"]),
             ("answer absent", ld_json(APPLICATION, unanswered), ["FAQPage answer is not on the page: Yes, always."]),
         ]

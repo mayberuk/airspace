@@ -1,12 +1,8 @@
-A gate is a named set of steps that must pass, declared in `airspace.toml` at the root of your repository. airspace runs the listed steps and every step they need. It can split a step into groups called shards that run side by side.
-
-## When a gate is worth declaring
-
-Declare one when a test suite is slow enough that you would split it, when a step needs a database or a port of its own, or when several agents run the same checks. For a one-off command you need no file:
-
-@cmd(run-pytest)
+A gate is a named set of checks. airspace can split the test files into groups called shards that run side by side.
 
 ## The smallest useful file
+
+For a Python project with pytest, save this as `airspace.toml` at the root of the repository.
 
 ```toml
 version = 1
@@ -19,15 +15,13 @@ units = ["tests/**/test_*.py"]
 unit = ["unit"]
 ```
 
-Save this as `airspace.toml` at the root of your repository, then run:
-
 @cmd(gate-unit)
 
 `{units}` is replaced by the test files each shard gets. By default, a test that fails in parallel and passes alone can be added to the [serial lane](#serial-lane).
 
 ## With a database and ports
 
-This example is for a project called `orders-api`. Each shard that runs integration tests gets its own database and its own block of network ports.
+In this example, each integration shard gets a database and a block of ports. Save the declaration as `airspace.toml` with your own database scripts at the paths below.
 
 ```toml
 version = 1
@@ -54,17 +48,17 @@ env = { API_PORT = "{port_base}" }
 integration = ["integration"]
 ```
 
-You write the two database scripts. The setup script creates a database called `{name}` and prints lines such as `DATABASE_URL=...` on standard output. The shards using that instance receive them. At most `pool` instances exist at once, and an idle one is reused by later shards, so tests should not expect an empty database.
-
-Validate the file and print the plan before running it:
-
 @cmd(check)
+
+The check validates the file and prints the plan. When you run the gate, the setup script creates a database called `{name}` and prints lines such as `DATABASE_URL=...` for the tests. At most `pool` instances exist at once. An idle instance can be reused, with data still in it.
 
 ## Units, shards and length
 
 A unit is one test file, or one Go package when an entry starts with `go:`. airspace expands the `units` patterns and groups the units into shards. A step without `units` runs as one shard.
 
-With `shards = "auto"`, the default, airspace aims for a target length per shard, using how long each unit took before. Set the target with `shard_target` under `[defaults]`. You can also give a fixed number or a range in `shards`.
+With `shards = "auto"`, the default, airspace aims for a target length per shard, using how long each unit took before. To change the plan, set `shard_target` under `[defaults]`, or set `shards` on a step to a fixed number or range. Then print the new plan:
+
+@cmd(check)
 
 ## What a shard receives
 
@@ -88,8 +82,6 @@ By default at most 16 units per step are run again. A failed shard that would ta
 By default airspace writes these proposals to the serial lane. To see them without changing the file:
 
 @cmd(gate-guard-report)
-
-For the whole repository, set `guard = "report"` under `[defaults]`, or use `guard = "off"` to skip the re-runs.
 
 @capture(guard)
 
@@ -134,17 +126,15 @@ The lint check looks for patterns in tests that tend to break when run side by s
 | `global-chdir` | warning | A test that changes the working directory |
 | `sleep-sync` | warning | A sleep used to wait for something |
 
-Run it by hand:
+To allow one case, put `airspace-lint: allow <rule> <reason>` on that line or the line above it. Run the lint check on changed and untracked test files:
 
 @cmd(lint)
 
-With no arguments it checks only the test files you have not committed, changed or new. To check others, name the files or pass `--base` with a revision.
-
-To allow one case, put `airspace-lint: allow <rule> <reason>` on that line or the line above. A gate runs this check only when you [pass it `--base`](#lint-only-changed-files). To make errors stop such a gate, set `gate = "fail"` under `[lint]`.
+To check other files, name them or pass `--base` with a revision.
 
 ## Lint only changed files
 
-airspace does not choose which tests to run from your diff. A gate runs all the units of its steps. Use `--step` to run one step and the steps it needs. Passing a revision with `--base` adds the lint check, on the test files changed since then and new ones that Git does not ignore:
+airspace does not choose which tests to run from your diff. A gate runs all the units of its steps. Use `--step` to run one step and the steps it needs. Passing `--base` checks changed and untracked test files that Git does not ignore. To make lint errors stop the run, set `gate = "fail"` under `[lint]` in `airspace.toml`, then run:
 
 @cmd(gate-base)
 

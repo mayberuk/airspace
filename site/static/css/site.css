@@ -5,7 +5,7 @@ html {
   color: var(--ink);
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
-  scrollbar-color: var(--line-2) transparent;
+  scrollbar-color: var(--ink-3) transparent;
   scroll-padding-top: 1.5rem;
 }
 
@@ -47,7 +47,7 @@ button {
   font: 500 var(--text-caption)/1 var(--sans);
   color: var(--ink);
   background: var(--surface);
-  border: 1px solid var(--line-2);
+  border: 1px solid var(--ink-3);
   border-radius: var(--radius-control);
   padding: .5rem .75rem;
   cursor: pointer;

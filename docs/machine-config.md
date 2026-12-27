@@ -2,7 +2,11 @@
 
 The machine config is `${AIRSPACE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/airspace/machine.toml}`.
 Every key is optional. A missing file means every default below. `aspc config set KEY VALUE` edits one
-key and keeps the file's comments.
+key and keeps the file's comments. To apply an edit made by hand, run:
+
+```sh
+systemctl --user restart airspace.service
+```
 
 A size is a byte count (`1048576`), or a number with a unit: `K`, `M`, `G`, `T`, `KiB`, `MiB`, `GiB`
 or `TiB`, all powers of 1024. A decimal fraction such as `1.5GiB` needs a unit. `KB`, `MB`, `GB` and
@@ -155,7 +159,7 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `cap_margin_min`: smallest margin added to a memory cap.
 - `retry_factor`: multiplier applied to a cap when a shard is retried after hitting it.
 - `cap_retries`: how many times a shard may be retried after hitting its memory cap.
-- `unstated_ceiling`: the most memory a run without `--mem`, or a shard whose step has no `mem`, may use under cgroup enforcement; `"off"` removes it. If RAM minus the profile's `margin` leaves a smaller positive amount, the ceiling drops to that amount. A job may also use up to 8 GiB of swap when the ceiling sets its limit, including when it ties the estimate-based cap. With the ceiling off, an estimate-based cap in enforce mode still sets swap to zero. `aspc config set memory.unstated_ceiling 24GiB` applies to jobs started afterwards; an edit of the file by hand needs a daemon restart. Programs from before this key refuse a file that contains it, so remove it before going back to them.
+- `unstated_ceiling`: the most memory a run without `--mem`, or a shard whose step has no `mem`, may use under cgroup enforcement; `"off"` removes it. If RAM minus the profile's `margin` leaves a smaller positive amount, the ceiling drops to that amount. A job may also use up to 8 GiB of swap when the ceiling sets its limit, including when it ties the estimate-based cap. With the ceiling off, an estimate-based cap in enforce mode still sets swap to zero. `aspc config set memory.unstated_ceiling 24GiB` applies to jobs started afterwards; an edit of the file by hand takes effect after `systemctl --user restart airspace.service`. Programs from before this key refuse a file that contains it, so remove it before going back to them.
 
 ### `[pressure]`
 - `window`: length of one pressure reading window.

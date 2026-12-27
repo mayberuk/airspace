@@ -1,5 +1,3 @@
-Find your symptom below.
-
 ## Freeze: the machine stops responding when agents run tests
 
 **Confirm.** Look at what is running through airspace:
@@ -22,7 +20,7 @@ Heavy processes that are missing from that list started outside the queue.
 
 @cmd(run-mem)
 
-In a gate, set `mem` on the step in `airspace.toml`. In the default record-only mode this removes the ceiling from that step; in enforce mode the step is limited by its memory estimate. If the machine ran out, or the limit is the most it allows, run less at once instead.
+For a gate, [set the step's memory estimate](page:memory#a-size-on-a-gate-step). If the machine ran out of memory, run less at once.
 
 ## Flaky under load: tests fail in a gate and pass alone
 
@@ -40,6 +38,8 @@ In a gate, set `mem` on the step in `airspace.toml`. In the default record-only 
 
 @cmd(why)
 
+<a id="wait-record-example"></a>
+
 @capture(why)
 
 **Cause and fix.** Find the reason in this table.
@@ -48,11 +48,11 @@ In a gate, set `mem` on the step in `airspace.toml`. In the default record-only 
 | --- | --- | --- |
 | `cpu` | Fewer threads are idle than the job needs at least. | Wait, or ask for fewer threads. |
 | `memory` | The job does not fit in enforce mode, or airspace cannot set the requested `--mem` limit. | Wait for memory, or run the doctor command to find out why limits are unavailable. |
-| `resource:<name>` | A shared resource, or its block of ports, is full. | Wait, or raise its limit in `airspace.toml`. |
+| `resource:<name>` | A shared resource, or its block of ports, is full. | Wait, or adjust the [resource configuration](page:gates#with-a-database-and-ports). |
 | `profile` | The active profile's kept processors, thread limit or new-work rule holds it. | @cmd(profile-use) |
 | `hold` | New starts are held. | @cmd(release-starts) |
-| `held` | It would fit without threads held for a named purpose. | Release that hold, or wait. |
-| `gate_limit` | Its gate reached the thread limit set for it. | Wait, or raise the limit. |
+| `held` | It would fit without threads held for a named purpose. | Wait, or release it with @cmd(release-hold). |
+| `gate_limit` | Its gate reached the thread limit set for it. | Wait, or raise the limit with @cmd(limit-gate). |
 | `pressure` | Starts are paused for memory pressure; only in enforce mode. | Wait. |
 | `start_burst` | A large or unfamiliar job just started and is not yet measured. | Wait. |
 | `age_limit` | An older job has waited long and goes first. | Wait. |
@@ -114,7 +114,13 @@ See [the dashboard](page:dashboard) for access from other devices.
 
 **Confirm.** Exit code 124 means a gate's deadline passed. Gate parts and your agent's tool have separate time limits.
 
-**Fix.** Raise the limit that fired, or [follow the request by id](page:agents).
+**Fix.** For a gate deadline, allow more time on your next run:
+
+@cmd(gate-deadline)
+
+If the client disconnected, check the request before submitting again:
+
+@cmd(attach)
 
 ## Exit codes worth knowing
 

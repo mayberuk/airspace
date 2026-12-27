@@ -108,11 +108,11 @@ Use the doctor command to check the installed programs and service:
 
 ## Run a first job
 
-Put airspace in front of any build or test command. In a Python project:
+Run a small job to check that the queue works:
 
-@cmd(run-pytest)
+@cmd(first-run)
 
-airspace starts the command in your current folder and shows its output. On a normal finish you get the command's exit status.
+When the job starts, it prints `Hello from airspace`. You can put a build or test command in place of `printf` when you're ready.
 
 ## Read the status
 
@@ -126,13 +126,7 @@ The first line names the host, the active profile (how much of the machine airsp
 
 ## Your first wait
 
-When the machine is full, your command waits and says so on the error stream, with its place in the queue and the reason. To see every wait recorded for it, use its id:
-
-@cmd(why)
-
-@capture(why)
-
-In this example, the reason is `resource:database`: the job needs a database that another job holds. Waiting is normal. [Troubleshooting](page:troubleshooting) explains each reason.
+When the machine is full, your command prints its place in the queue and the reason it is waiting. [Look up a wait and its history](page:troubleshooting#a-job-waits-and-nothing-seems-to-run).
 
 ## Run a first gate
 

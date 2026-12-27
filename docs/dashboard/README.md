@@ -5,9 +5,19 @@
 | Linux machine running airspace | `http://127.0.0.1:7461` |
 | Private Tailscale network | On the Linux machine, run `tailscale serve --bg http://127.0.0.1:7461`. Open the HTTPS address it prints. |
 | SSH | Run `ssh -N -L 7461:127.0.0.1:7461 user@host`, then open `http://127.0.0.1:7461` locally. |
-| Same local network | Set `lan = "192.168.1.10:7461"` under `[dashboard]` using the host's LAN address, then open `http://192.168.1.10:7461`. LAN access is off by default. It uses plain HTTP, so the token crosses the LAN unencrypted. |
+| Same local network | Follow the [LAN setup](#lan-setup) below. |
 
-`[dashboard]` changes take effect on the next daemon restart.
+## LAN setup
+
+Set `lan = "192.168.1.10:7461"` under `[dashboard]` in `machine.toml` using the host's LAN address. Run this on the host:
+
+```sh
+systemctl --user restart airspace.service
+```
+
+Open `http://192.168.1.10:7461`, using the same address. LAN access uses plain HTTP and sends the dashboard token unencrypted.
+
+## Unlock controls
 
 On the Linux machine running airspace, print the dashboard token:
 

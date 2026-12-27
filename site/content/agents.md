@@ -73,7 +73,7 @@ A submission returns a handle at once, and every wait is limited in time, so the
 
 ## Any agent with a shell
 
-Paste this rule into the repository's `AGENTS.md`, or whatever file your agent reads:
+Give your agent this rule:
 
 > Run every build and test command through airspace, as @cmd(run-any). This includes commands in scripts and in the background. A queued command is not a failure: do not cancel it or start it again. To follow a request that is already queued, use @cmd(attach) with its id.
 

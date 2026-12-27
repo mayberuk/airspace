@@ -88,7 +88,7 @@ nav = "Commands and files"
 title = "Commands, exit codes and airspace.toml reference"
 description = "Every airspace command, exit code and airspace.toml key, with the socket protocol, state folder, wait reasons and install layout."
 intro = """
-- [Commands](#aspc-verbs)
+- [Commands](#commands)
 - [Exit codes](#exit-codes)
 - [`airspace.toml`](#airspacetoml-schema-version-1) for a repository and [`machine.toml`](page:machine-config) for the machine
 """

@@ -1,11 +1,8 @@
 # Contract
 
-This is the published reference for airspace. Consumers (the cc-plugins, reviewdesk and rucode parts)
-build against it. Anything not stated here is not part of the contract. Human-readable output is for
+This is the published reference for airspace. Tools that build on airspace rely on it.
+Anything not stated here is not part of the contract. Human-readable output is for
 people and may change; scripts use `--json` or `--report`.
-
-Where this document and the code disagree, the difference is noted in place. The code is the
-authority until the note is resolved.
 
 ## Names, paths and environment
 - Binaries: `aspc` (CLI) and `airspaced` (daemon). Both accept the hidden `__shim` subcommand,
@@ -82,7 +79,9 @@ authority until the note is resolved.
   advisory because the referee answers); switch dp to `aspc`; stop and disable `dp-referee.service`;
   `aspc doctor` then reports `enforcement: cgroup` within one recheck interval.
 
-## aspc verbs
+<a id="aspc-verbs"></a>
+
+## Commands
 Global flags on every verb: `--json`, `--socket <path>`. Durations use jiff's friendly format with
 units up to hours (`90s`, `10m`, `1h30m`, `250ms`); sizes accept `512MiB`, `4GiB`, `1.5GiB`, `4G`
 or a byte count, and refuse `KB`, `MB`, `GB` and `TB`. A TIME for `--until` is `HH:MM` (local time today, or tomorrow when already past) or an
@@ -921,7 +920,8 @@ Exit 0 means a match, 1 means drift, and 2 means the check could not run.
 - A profile is a named bundle of dials under `[profiles.<name>]` in machine.toml. `desk` is built in
   and is the default (`[profile] default`); `[profiles.desk]` keys override its built-in values; any
   other name is defined by writing its table (or `aspc config set profiles.<name>.<dial> …`). There
-  is no built-in gaming profile and no automatic switching.
+  is no built-in gaming profile and no automatic switching. After a manual edit, run
+  `systemctl --user restart airspace.service`.
 - Dials, each optional (an unset dial takes desk's built-in value):
   `keep_cpus` (CPU list kept free of airspace work by affinity and left out of the idle count;
   default `""`), `max_threads` (most threads airspace work may hold together; `auto` = host threads
@@ -932,7 +932,7 @@ Exit 0 means a match, 1 means drift, and 2 means the check could not run.
   `priority` (a map from a client name or a repo directory's base name to `low`, `normal` or `high`;
   higher classes are ordered first within the round-robin; nothing is stopped for priority).
 - Example a user writes (from the design): `[profiles.gaming] keep_cpus = "0-7,16-23"`,
-  `max_threads = 12`, `margin = "8GiB"`, `new_work = "hold-heavy"`, `priority = { rucode = "low" }`.
+  `max_threads = 12`, `margin = "8GiB"`, `new_work = "hold-heavy"`, `priority = { api = "low" }`.
 - `aspc profile use NAME --for DUR` or `--until TIME` returns to `[profile] default` when the time
   passes; the active profile, its source and its end time are durable across daemon restarts.
 - Holds: `hold starts` stops new starts (running work continues) until released or until its time;

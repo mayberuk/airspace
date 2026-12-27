@@ -1,12 +1,11 @@
-<section id="{{ part.id }}" class="wrap">
+<section id="{{ part.id }}">
 <div class="intro">
 <h2>{{ part.title | markdown(inline=true) | safe }}</h2>
 {{ part.body | markdown | safe }}
 </div>
 {% if part.items %}<ul class="items">
 {% for item in part.items %}<li>
-{% if part.id == "gates" %}{% set step = loop.index %}{% include "partials/gate-step.html" %}
-{% endif %}<h3>{% if item.link %}<a href="{{ item.link }}">{{ item.title | markdown(inline=true) | safe }}</a>{% else %}{{ item.title | markdown(inline=true) | safe }}{% endif %}</h3>
+<h3>{% if item.link %}<a href="{{ item.link }}">{{ item.title | markdown(inline=true) | safe }}</a>{% else %}{{ item.title | markdown(inline=true) | safe }}{% endif %}</h3>
 <div class="text">{{ item.body | markdown | replace(from="<pre", to='<div class="command"><pre') | replace(from="</pre>", to="</pre></div>") | safe }}</div>
 </li>
 {% endfor %}</ul>

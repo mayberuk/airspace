@@ -2,11 +2,11 @@
 
 airspace sets per-job memory limits when the kernel allows it. A command with `--mem` is limited based on the size you give it. Jobs with no stated size get a ceiling.
 
-For the machine as a whole, airspace records when it would make a job wait, pause new starts or stop a job because memory is short. To act on those decisions, [switch to enforce mode](#switch-to-enforce).
+By default, airspace records what it would do when memory is short. [Enforce mode](#switch-to-enforce) acts on those decisions.
 
 ## Limits need cgroup enforcement
 
-A limit is set on a Linux control group (cgroup). When airspace cannot set limits, it runs in advisory mode, and **advisory mode limits nothing**. A command you submit with `--mem` then does not start. It waits, and the recorded reason says that no limit can be set.
+Per-job limits require Linux control groups (cgroups). In advisory mode, a queued command with `--mem` waits until airspace can set its limit.
 
 Check which mode you are in:
 
@@ -22,7 +22,7 @@ Besides a system that does not allow it, airspace stays advisory when configured
 
 @cmd(run-mem)
 
-The limit is the size you state plus a margin, and never more than the machine's memory less the margin your profile keeps for the desktop. The job gets no swap. If it reaches the limit, the kernel kills all of its processes together, the command exits with code 71, and it is not started again. The message names the limit and, when a larger size would help, says so.
+The limit is the size you state plus a margin, and never more than the machine's memory less the margin your profile keeps for the desktop. The job gets no swap. If the kernel kills the job at its limit, it kills the group together. The command exits with code 71 and airspace does not retry it. The message names the limit and, when a larger size would help, says so.
 
 A size does not limit a command that runs with no daemon, or one nested inside another airspace job. Both print a warning.
 
@@ -36,13 +36,21 @@ To change the ceiling for jobs started afterwards:
 
 @cmd(memory-ceiling)
 
-Set it to `off` to remove the ceiling. In enforce mode the job still gets an estimate-based limit and zero swap. A job that hits the ceiling exits with code 71. The message gives the ceiling, the peak memory the job used and how to state a size. A shard killed this way is not run again.
+To remove the ceiling for new jobs:
+
+@cmd(memory-ceiling-off)
+
+The [limits for enforce mode](#switch-to-enforce) still apply. If the kernel kills a job at the ceiling, it exits with code 71. The message gives the ceiling, the peak memory and how to state a size. airspace does not retry a shard killed at the ceiling.
 
 A kill because the whole machine ran out of memory is different, and the message says so. A kill by systemd-oomd, the systemd service that ends processes under memory pressure, can exit with code 70 and no memory message.
 
 ## A size on a gate step
 
-Set `mem` on a step in `airspace.toml` to give the scheduler a starting estimate and remove the ceiling. In record-only mode the step then has no per-job memory limit. In enforce mode each shard is limited by its estimate.
+Set `mem` on a step in `airspace.toml` to give the scheduler a minimum estimate, then run that gate again. For a gate named `unit`:
+
+@cmd(gate-unit)
+
+In record-only mode its shards run without a per-job limit.
 
 ## Estimates
 
@@ -58,7 +66,7 @@ To start enforcing them:
 
 @cmd(memory-enforce)
 
-The running daemon picks this up without a restart. In enforce mode airspace can make jobs wait for memory, pause new starts or stop a job under pressure.
+The change takes effect without a restart. airspace can now hold a job until it fits in memory, pause new starts or stop a job under pressure. Those decisions also apply in advisory mode.
 
 When airspace can set cgroup limits, it uses the following limits for new jobs. A limit based on a stated size or an estimate includes a margin and is bounded by machine memory minus the desktop reserve.
 
@@ -69,7 +77,7 @@ When airspace can set cgroup limits, it uses the following limits for new jobs. 
 | Job with no stated size, ceiling off | Estimate plus margin | None |
 | Job with no stated size, ceiling on | Lower of the estimate-based limit and the ceiling | Up to 8 GiB if the ceiling sets the limit, including a tie. Otherwise none. |
 
-A command started with `--no-preempt` and a step without `rerunnable = true` are ineligible for pressure stops. A single command stopped for pressure exits with code 76. A stopped shard may run again.
+Commands with `--no-preempt` and steps without `rerunnable = true` are exempt from pressure stops. A single command stopped this way exits with code 76. A confirmed stop can return a shard to the queue, up to the configured retry limit.
 
 To go back to recording only:
 

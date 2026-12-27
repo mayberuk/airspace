@@ -57,11 +57,11 @@
 .prose li::marker { color: var(--ink-3); }
 .prose > ol { list-style: none; padding-left: 0; counter-reset: step; }
 .prose > ol > li { position: relative; padding-left: 2.25rem; counter-increment: step; }
-.prose > ol > li::before { content: counter(step); position: absolute; left: 0; top: .1em; width: 1.5rem; height: 1.5rem; display: grid; place-content: center; border: 1px solid var(--line-2); border-radius: 50%; color: var(--ink-2); font-size: var(--text-caption); line-height: 1; }
+.prose > ol > li::before { content: counter(step); position: absolute; left: 0; top: .1em; width: 1.5rem; height: 1.5rem; display: grid; place-content: center; border: 1px solid var(--ink-3); border-radius: 50%; color: var(--ink-2); font-size: var(--text-caption); line-height: 1; }
 
 .prose :not(pre) > code { background: var(--raised); border-radius: 3px; padding: .1em .3em; }
 .whole { white-space: nowrap; }
-.prose blockquote { margin-inline: 0; padding-left: 1rem; border-left: 1px solid var(--line-2); color: var(--ink-2); }
+.prose blockquote { margin-inline: 0; padding-left: 1rem; border-left: 1px solid var(--ink-3); color: var(--ink-2); }
 
 .prose pre.giallo { background: var(--well); color: var(--ink); border: 1px solid var(--line); border-radius: var(--radius-well); padding: .875rem 1rem; overflow-x: auto; }
 .prose .command pre.giallo { background: none; border: 0; border-radius: 0; padding: .3125rem 0; }
@@ -102,6 +102,7 @@
   .prose td code { overflow-wrap: anywhere; }
   .prose td .whole { white-space: normal; }
   [data-page="compare"] .prose table :is(th, td):first-child { width: 30%; }
+  [data-page="troubleshooting"] .prose table:has(th:nth-child(3)) :is(th, td):first-child { width: 25%; }
 }
 
 .page-files { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; font-size: var(--text-small); color: var(--ink-2); }

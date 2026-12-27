@@ -6,71 +6,12 @@ action = "[Get started](page:get-started)"
 [[section]]
 id = "gates"
 title = "Split a slow test suite"
-body = "A gate is a named set of checks. Define it in `airspace.toml` and run it with one command, such as @cmd(gate-unit). [Set up a test gate](page:gates)."
-captures = ["guard"]
-
-[[section.item]]
-title = "Split the files"
-body = "airspace uses past run times to divide test files into groups called shards."
-
-[[section.item]]
-title = "Run beside other work"
-body = "Each shard starts when enough threads are idle, next to whatever else is running."
-
-[[section.item]]
-title = "Re-run a failure alone"
-body = "If a shard fails, airspace can run its files one at a time to see which pass alone. A failure under load can still point to a race."
-
-[[section.item]]
-title = "Keep a serial lane"
-body = "A file that passes alone can go in the serial lane, where tests run after the parallel shards in the step, with no other shard of the gate running."
+body = "A test gate is a named set of checks. airspace can split its test files across idle threads. [Set up a test gate](page:gates#the-smallest-useful-file)."
 
 [[section]]
 id = "reasons"
 title = "See why a job waits"
 body = """
-In this example, integration tests are waiting for a database another job is using. Run @cmd(status) to see what each waiting job needs, or @cmd(why) for its wait history. [Look up a wait reason](page:troubleshooting#a-job-waits-and-nothing-seems-to-run)."""
-captures = ["status"]
+`database: need 1, 0 free`
 
-[[section]]
-id = "dashboard"
-title = "See the whole machine"
-body = "See running tests, waiting jobs and free threads together. [Open the dashboard](page:dashboard)."
-captures = ["now", "now-phone"]
-
-[[section]]
-id = "agents"
-title = "Use it with your agents"
-body = "Agents and people share one queue. [Set up your agent](page:agents)"
-
-[[section.item]]
-title = "Claude Code"
-body = "The plugin routes heavy commands such as `cargo test` through airspace. Your normal permission checks still apply."
-
-[[section.item]]
-title = "Any agent with a shell"
-body = """
-Tell the agent to put airspace in front of a command to queue it in the current folder.
-
-@cmd(run-test)"""
-
-[[section]]
-id = "before-you-install"
-title = "Before you install"
-body = "airspace runs on one Linux machine with systemd 254 or later, under your own user account. [Check the requirements](page:get-started#requirements)."
-
-[[faq]]
-question = "How is this different from a lock or a worker cap?"
-answer = "A lock admits one guarded command at a time, however much of the machine is free. A worker cap limits one tool only, and does not know what else is running. airspace bases each start on the capacity measured on the whole machine, and records a reason for each wait. [Compare the options](page:compare)"
-
-[[faq]]
-question = "What are the default memory limits?"
-answer = "@include(memory-limits)"
-
-[[faq]]
-question = "Does it work without the daemon?"
-answer = "A single command can run directly outside the queue. Gates can run locally in a state folder the daemon has never used. [Check why a command ran without the queue](page:troubleshooting#the-command-ran-without-a-queue)."
-
-[[faq]]
-question = "What does it send over the network?"
-answer = "The command-line client talks to the daemon over a Unix socket that only your user can use. The commands you run can use the network as they always do."
+[Read the full wait record](page:troubleshooting#wait-record-example)."""

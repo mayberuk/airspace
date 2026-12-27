@@ -45,15 +45,7 @@ The queue is ordered by taking turns, and a profile can put a client or a reposi
 
 ## Every wait has a recorded reason
 
-A queue with no explanation looks like a hang. So airspace records why each job waits: not enough idle threads, a full resource, a hold, a profile, a gate's thread limit, and others. Ask for all the waits of one request:
-
-@cmd(why)
-
-This view shows the host, what is running and what is queued:
-
-@capture(status)
-
-The host in this capture runs in advisory mode, where airspace sets no memory limits.
+airspace records each wait, from too few idle threads to a database already in use. [Look up a job's waits](page:troubleshooting#a-job-waits-and-nothing-seems-to-run).
 
 ## The daemon and its two services
 
@@ -70,7 +62,7 @@ Queued work runs after a restart when its launch inputs were kept. The daemon ke
 - Holds, releases and thread limits need a daemon and exit 69.
 - If a daemon was running since the last boot, a submission first waits a while for it to come back.
 
-To refuse any fallback, pass `--no-local`.
+To require the queue, use `--no-fallback` for a single command or `--no-local` for a gate.
 
 ## What airspace will not touch
 

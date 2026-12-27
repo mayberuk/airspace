@@ -335,10 +335,8 @@ class Checker:
                         if not entities:
                             self.report(file, "FAQPage has no question")
                         questions += entities
-        if file == self.out / "index.html":
-            for required in ("SoftwareApplication", "FAQPage"):
-                if required not in types:
-                    self.report(file, f"structured data has no {required}")
+        if file == self.out / "index.html" and "SoftwareApplication" not in types:
+            self.report(file, "structured data has no SoftwareApplication")
         for entity in questions:
             entity = entity if isinstance(entity, dict) else {}
             answer = entity.get("acceptedAnswer")

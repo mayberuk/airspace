@@ -390,3 +390,33 @@ id = "codex-mcp-submit"
 run = "codex mcp add airspace -- aspc mcp --allow-submit"
 verb = "mcp"
 status = "planned"
+
+[[command]]
+id = "limit-gate"
+run = "aspc limit ID --threads 8"
+verb = "limit"
+status = "available"
+
+[[command]]
+id = "release-hold"
+run = "aspc release threads PURPOSE"
+verb = "release threads"
+status = "available"
+
+[[command]]
+id = "gate-deadline"
+run = "aspc gate unit --deadline 30m"
+verb = "gate"
+status = "available"
+
+[[command]]
+id = "memory-ceiling-off"
+run = "aspc config set memory.unstated_ceiling off"
+verb = "config set"
+status = "available"
+
+[[command]]
+id = "first-run"
+run = "aspc run --no-fallback -- printf 'Hello from airspace\\n'"
+verb = "run"
+status = "available"
