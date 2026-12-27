@@ -140,9 +140,9 @@ Run it by hand:
 
 With no arguments it checks only the test files you have not committed, changed or new. To check others, name the files or pass `--base` with a revision.
 
-To allow one case, put `airspace-lint: allow <rule> <reason>` on that line or the line above. A gate runs this check only when you [pass it `--base`](#running-only-what-changed). To make errors stop such a gate, set `gate = "fail"` under `[lint]`.
+To allow one case, put `airspace-lint: allow <rule> <reason>` on that line or the line above. A gate runs this check only when you [pass it `--base`](#lint-only-changed-files). To make errors stop such a gate, set `gate = "fail"` under `[lint]`.
 
-## Running only what changed
+## Lint only changed files
 
 airspace does not choose which tests to run from your diff. A gate runs all the units of its steps. Use `--step` to run one step and the steps it needs. Passing a revision with `--base` adds the lint check, on the test files changed since then and new ones that Git does not ignore:
 

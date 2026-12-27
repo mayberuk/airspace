@@ -4,7 +4,7 @@ airspace is a Linux scheduler for builds and tests. A daemon, `airspaced`, holds
 
 A test runner or build tool often picks its worker count from the size of the machine. That works when it runs alone. When several agents share the machine, each one picks the same number without knowing about the others, and together they ask for far more than the machine has.
 
-A low fixed cap has the opposite problem. It is safe when everyone is busy, and it leaves processor (CPU) cores unused when only one agent is working.
+A low fixed cap has the opposite problem. It leaves processor (CPU) cores unused when only one agent is working. It also limits only the tool it is set on: several capped tools still add up, in threads and in memory.
 
 airspace decides at the moment a job could start, from what the machine is doing then.
 

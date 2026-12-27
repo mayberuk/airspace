@@ -1,6 +1,6 @@
 {%- set groups = [item.group for item in site.pages] | unique -%}
 {% for group in groups %}{% if group != "home" %}<p class="group">{{ group | capitalize }}</p>
 <ul>
-{% for item in site.pages %}{% if item.group == group %}<li><a href="{{ item.url }}"{% if item.id == meta.extra.id %} aria-current="page"{% endif %}>{{ item.nav }}</a></li>
+{% for item in site.pages %}{% if item.group == group %}<li><a href="{{ item.url }}"{% if item.id == meta.extra.id %} aria-current="page"{% endif %}>{% if item.id == "reference" %}Overview{% else %}{{ item.nav }}{% endif %}</a></li>
 {% endif %}{% endfor %}</ul>
 {% endif %}{% endfor %}

@@ -6,11 +6,7 @@ Several good tools solve parts of this problem. This page helps you choose, incl
 - **One lock or worker cap is enough for you.** If only one heavy command should run at a time, `flock` does that. If your test runner's worker setting keeps the machine usable, keep it.
 - **You need several machines.** airspace schedules one machine.
 
-## How this was checked
-
-Checked on 26 December 2026. What is said about each tool comes from that project's own page or manual, linked in its row. **None of these tools was run or measured.** "Not checked" means we could not confirm a point. If something here is wrong or out of date, please open an issue in the [airspace repository](https://github.com/mayberuk/airspace/issues). Corrections are welcome.
-
-The order of the rows is not a ranking.
+The tables are based on each project's own linked documentation; none of these tools was run or measured. See [how this was checked](#how-this-was-checked).
 
 ## Tools for agent commands
 
@@ -35,6 +31,10 @@ The order of the rows is not a ranking.
 | [Turborepo](https://turborepo.com/docs/reference/run) | A task runner for repositories with many packages | Caches task results, locally and remotely, and runs only the packages affected by a change. |
 | [Nx Cloud](https://nx.dev/docs/features/ci-features/distribute-task-execution) | Distributed task running for continuous integration (CI) | Spreads tasks over several machines, fitting them by the processor and memory use it recorded. |
 | [Bazel remote execution](https://bazel.build/remote/rbe) | Remote builds and tests for Bazel | Runs build and test actions on many machines. |
+
+## How this was checked
+
+Checked on 26 December 2026. What is said about each tool comes from that project's own page or manual, linked in its row. **None of these tools was run or measured.** "Not checked" means we could not confirm a point. The order of the rows is not a ranking. If something here is wrong or out of date, please open an issue in the [airspace repository](https://github.com/mayberuk/airspace/issues). Corrections are welcome.
 
 ## What airspace adds
 

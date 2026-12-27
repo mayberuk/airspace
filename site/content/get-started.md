@@ -11,6 +11,28 @@ Check these before you install:
 
 macOS and Windows are not supported.
 
+These commands only read. The first prints your processor type, `x86_64` or `aarch64`, and the second your systemd version, which must be 254 or later:
+
+```sh
+uname -m
+systemctl --version
+```
+
+This lists the environment of your user manager. An error means no user manager is answering:
+
+```sh
+systemctl --user show-environment
+```
+
+The first of these prints `cgroup2fs` on a cgroup v2 system. The second prints the line for `~/.local/bin` if it is on your `PATH`, and nothing if it is not:
+
+```sh
+stat -fc %T /sys/fs/cgroup
+printf '%s\n' "$PATH" | tr ':' '\n' | grep -Fx "$HOME/.local/bin"
+```
+
+Delegation means your account's service manager may create control groups and set resource limits on them, which lets airspace limit its own jobs. Setup checks it for you, and reports a failed check with its fix before it changes anything.
+
 ## Install
 
 The install script is small. It finds your processor type, downloads the version it names into a private temporary folder, checks it against a SHA-256 (Secure Hash Algorithm) checksum written in the script, unpacks it and hands over to setup. It stops on any mismatch. If GitHub's `gh` tool is present and signed in, it also verifies the release's signed record.

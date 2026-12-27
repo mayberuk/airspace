@@ -7,6 +7,10 @@
 .menus details:first-child { border-top: 1px solid var(--line); }
 .menus summary { min-height: 2.75rem; padding-block: .625rem; font-size: var(--text-small); font-weight: 500; cursor: pointer; }
 .menus nav { padding-bottom: .875rem; }
+.toc-group { padding-left: .625rem; }
+.toc-group summary { padding: .25rem .625rem; color: var(--ink-3); font-size: var(--text-caption); cursor: pointer; }
+.menus .toc-group summary { min-height: 2.75rem; padding-block: .625rem; font-weight: 400; }
+.menus .toc-group { border: 0; }
 
 :is(.side, .toc, .menus) ul { list-style: none; margin: 0; padding: 0; }
 :is(.side, .toc, .menus) a { display: block; padding: .3125rem .625rem; border-radius: var(--radius-chip); color: var(--ink-2); font-size: var(--text-small); line-height: 1.45; text-decoration: none; overflow-wrap: break-word; }
@@ -70,13 +74,27 @@
 .z-l-b { font-weight: 600; }
 .z-l-i { font-style: italic; }
 
-.scroll { overflow-x: auto; }
+/* The covers move with the content and the shadows do not, so a shadow shows only on a side with more to scroll to. */
+.scroll {
+  overflow-x: auto;
+  background:
+    linear-gradient(to right, var(--ground) 40%, transparent) left / 3rem 100% no-repeat local,
+    linear-gradient(to left, var(--ground) 40%, transparent) right / 3rem 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, var(--ink-3), transparent) left / .875rem 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, var(--ink-3), transparent) right / .875rem 100% no-repeat scroll;
+}
 .prose table { width: 100%; border-collapse: collapse; font-size: var(--text-small); line-height: 1.5; }
 .prose :is(th, td) { padding: .625rem 1.25rem .625rem 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
 .prose :is(th, td):last-child { padding-right: 0; }
 .prose td { color: var(--ink-2); min-width: 11rem; }
 .prose td:first-child { min-width: 6rem; }
 .prose td code { overflow-wrap: break-word; }
+@media (max-width: 39.99em) {
+  .prose :is(th, td) { padding-right: .625rem; overflow-wrap: break-word; }
+  .prose td, .prose td:first-child { min-width: 0; }
+  .prose td code { overflow-wrap: anywhere; }
+  .prose td .whole { white-space: normal; }
+}
 
 .page-files { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; font-size: var(--text-small); color: var(--ink-2); }
 .prose > .page-files { margin-top: 3rem; }

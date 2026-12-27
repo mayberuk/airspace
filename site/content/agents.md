@@ -1,8 +1,8 @@
-When several coding agents work on one machine, each starts builds and tests without knowing about the others. Send those commands through airspace and they share one queue. There are three ways to connect an agent: the Claude Code plugin, the MCP (Model Context Protocol) server, or a written rule for any agent with a shell.
+When several coding agents work on one machine, each starts builds and tests without knowing about the others. Send those commands through airspace and they share one queue. There are three ways to connect an agent: the Claude Code plugin, the Model Context Protocol (MCP) server, or a written rule for any agent with a shell.
 
 ## Claude Code through the plugin
 
-Install airspace first. Then add the marketplace and install the plugin:
+[Install airspace](page:get-started) first. Then add airspace's plugin catalog, which Claude Code calls a marketplace, and install the plugin from it:
 
 @cmd(claude-marketplace)
 

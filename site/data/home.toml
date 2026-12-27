@@ -149,7 +149,7 @@ body = "It needs an `airspace.toml`, and tests that can run side by side. Withou
 
 [[faq]]
 question = "How is this different from a lock or a worker cap?"
-answer = "A lock runs one job and leaves the other cores idle. A worker cap is a fixed number for one tool, which does not know what else is running. airspace measures the whole machine, starts what fits and records a reason for each wait. [Compare the options](page:compare)"
+answer = "A lock admits one guarded command at a time, however much of the machine is free. A worker cap limits one tool only, and does not know what else is running. airspace bases each start on the capacity measured on the whole machine, and records a reason for each wait. [Compare the options](page:compare)"
 
 [[faq]]
 question = "Do I have to change my repository?"
@@ -161,7 +161,7 @@ answer = "No. It runs as your own user, in two systemd user services."
 
 [[faq]]
 question = "Does it work without the daemon?"
-answer = "In part: a gate still runs inside `aspc`, but its limits are advisory. A single job starts directly and unmanaged, and prints a note that says so. Add `--no-local` to refuse instead."
+answer = "In part. A single job starts directly and unmanaged, and prints a note that says so. A gate runs inside `aspc` with advisory limits, but only if a daemon has never used the state folder. Once one has, the gate is refused with exit code 69 and `daemon_owned`. Add `--no-local` to refuse every fallback. [Restart the service](page:troubleshooting#the-command-ran-without-a-queue)"
 
 [[faq]]
 question = "Can it stop my machine from running out of memory?"

@@ -114,7 +114,18 @@ button:hover { background: var(--raised); border-color: var(--ink-3); }
 }
 
 .capture { margin: 0; min-width: 0; }
-.capture pre { background: var(--well); color: var(--ink-2); border: 1px solid var(--line); border-radius: var(--radius-well); padding: .875rem 1rem; font-size: .75rem; overflow-x: auto; }
+.capture pre { color: var(--ink-2); border: 1px solid var(--line); border-radius: var(--radius-well); padding: .875rem 1rem; font-size: .75rem; overflow-x: auto;
+  /* The covers move with the content and the shadows do not, so a shadow shows only on a side with more to scroll to. */
+  background:
+    linear-gradient(to right, var(--well) 40%, transparent) left / 3rem 100% no-repeat local,
+    linear-gradient(to left, var(--well) 40%, transparent) right / 3rem 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, var(--ink-3), transparent) left / .875rem 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, var(--ink-3), transparent) right / .875rem 100% no-repeat scroll,
+    var(--well);
+}
+.capture-label { margin-bottom: .375rem; color: var(--ink-3); font-size: var(--text-caption); line-height: 1.5; }
+.capture-excerpt { margin: 0 0 .75rem; }
+.capture-excerpt code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .75rem; color: var(--ink); }
 .capture pre code { white-space: pre; }
 .capture img { display: block; width: 100%; height: auto; border: 1px solid var(--line-2); border-radius: var(--radius-panel); }
 .capture figcaption { margin-top: .75rem; color: var(--ink-3); font-size: var(--text-caption); line-height: 1.5; max-width: var(--measure); text-wrap: balance; }

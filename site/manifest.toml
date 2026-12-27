@@ -31,7 +31,7 @@ path = "/agents/"
 source = "content/agents.md"
 group = "use"
 nav = "Agents"
-title = "Use airspace with Claude Code, Codex and MCP clients"
+title = "Connect your coding agents to airspace"
 description = "Run the builds and tests of Claude Code, Codex and Model Context Protocol (MCP) clients through one scheduler on a Linux machine."
 
 [[page]]
@@ -87,6 +87,14 @@ group = "reference"
 nav = "Commands and files"
 title = "Commands, exit codes and airspace.toml reference"
 description = "Every airspace command, exit code and airspace.toml key, with the socket protocol, state folder, wait reasons and install layout."
+intro = """
+This reference lists what you can type, what comes back and which files airspace reads. Start with:
+
+- [Commands](#aspc-verbs)
+- [Exit codes](#exit-codes)
+- Configuration: [`airspace.toml`](#airspacetoml-schema-version-1) for a repository, and [`machine.toml`](page:machine-config) for the machine
+
+The rest of the page is the repository's contract document, which also has details for people who build tools on airspace."""
 
 [[page]]
 id = "machine-config"
@@ -105,3 +113,15 @@ group = "reference"
 nav = "Dashboard"
 title = "Open the airspace dashboard from another device"
 description = "Open the airspace web dashboard on the same machine, or from another device over Tailscale, an SSH tunnel or your local network."
+intro = """
+The dashboard is a web page that shows what runs, what waits and which threads are free. On the Linux machine running airspace, open `http://127.0.0.1:7461`. It asks for the dashboard token before it shows anything. Print the token on that machine:
+
+@cmd(dashboard-token)
+
+From another device, choose by how you reach that machine:
+
+- **Your private Tailscale network:** share the dashboard on it with `tailscale serve`.
+- **SSH access:** open an SSH tunnel.
+- **The same local network:** turn on local network access. It is off by default and uses plain HTTP, so the token crosses the network unencrypted.
+
+The table below has the exact step for each. With the token, another device can view and use controls such as holds and cancel, but it can never start work."""

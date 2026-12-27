@@ -24,7 +24,8 @@
 {%- endfor %}
 {%- endset %}
 {%- for chunk in marked | split(pat="<table>") %}
-{%- if not loop.first %}<section class="scroll" aria-label="Table {{ loop.index0 }}" tabindex="0"><table>{% endif %}
+{%- if not loop.first %}
+{%- set columns = chunk | split(pat="</thead>") | first | replace(from="</th></tr>", to="</tr>") | replace(from="</th>", to=", </th>") | striptags | trim %}<section class="scroll" aria-label="Table {{ loop.index0 }}: {{ columns | safe }}" tabindex="0"><table>{% endif %}
 {%- set table_number = loop.index0 %}
 {%- for part in chunk | replace(from="</table>", to="</table></section>") | split(pat='<pre class="giallo') %}
 {%- if loop.first %}{{ part | safe }}

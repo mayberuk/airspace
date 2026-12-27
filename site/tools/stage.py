@@ -149,6 +149,7 @@ class Stage:
     pages: list[Page] = dataclasses.field(default_factory=list)
     commands: dict = dataclasses.field(default_factory=dict)
     captures: dict = dataclasses.field(default_factory=dict)
+    intros: dict = dataclasses.field(default_factory=dict)
     errors: list[str] = dataclasses.field(default_factory=list)
 
     def name(self, path: pathlib.Path) -> str:
@@ -235,6 +236,7 @@ class Stage:
                 fail(f"page '{page.id}' has no source file: {page.source}", "source")
             else:
                 self.pages.append(page)
+                self.intros[page.id] = entry.get("intro", "").strip()
 
     def source_of(self, page: Page) -> pathlib.Path:
         if page.source.startswith("repo:"):
@@ -285,12 +287,25 @@ class Stage:
         body = source.read_text(encoding="utf-8").rstrip("\n")
         if copy:
             return f"{caption}\n\n{fenced(body, 'text')}"
+        excerpt = entry.get("excerpt", "")
+        lead = ""
+        if excerpt:
+            text = base.with_name(base.name + ".txt")
+            # An excerpt that has drifted from the recorded output would misquote the product.
+            if not text.is_file() or excerpt not in text.read_text(encoding="utf-8"):
+                fail(f"capture '{identifier}' has an excerpt that its text output does not contain")
+                return ""
+            lead = (
+                '<p class="capture-label">Excerpt</p>\n'
+                f'<p class="capture-excerpt"><code>{html.escape(excerpt)}</code></p>\n'
+                '<p class="capture-label">Full output, scroll sideways for long lines</p>\n'
+            )
         # A blank line would end the HTML block, so the newlines travel as character references.
         body = body.replace("\n", "&#10;")
         return (
             f'<figure class="capture capture-terminal" data-capture="{html.escape(identifier)}" '
             f'aria-label="{html.escape(alt)}">\n'
-            f'<pre tabindex="0"><code>{body}</code></pre>\n'
+            f'{lead}<pre tabindex="0"><code>{body}</code></pre>\n'
             f"<figcaption>{html.escape(caption)}</figcaption>\n</figure>"
         )
 
@@ -394,6 +409,15 @@ class Stage:
             elif kind != "fence":
                 block = outside_code(LINK_TARGET, block, target)
             done.append(block)
+        if intro := self.intros.get(page.id):
+            manifest = self.site / "manifest.toml"
+
+            def report(_line, needle, problem):
+                lines = manifest.read_text(encoding="utf-8").split("\n")
+                found = (number for number, line in enumerate(lines, 1) if needle in line)
+                self.error(manifest, next(found, 1), problem)
+
+            done.insert(0, self.expand(intro, copy, report) + "\n")
         return "\n".join(done)
 
     def body(self, page: Page, copy: bool) -> str:
