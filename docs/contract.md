@@ -76,7 +76,7 @@ authority until the note is resolved.
   stderr once. Memory is not part of the rule, because an estimate can change while the job runs.
   An unknown or finished job is ignored, and the daemon forgets the links between jobs when it
   restarts, so a restart can miss a refusal and never causes a wrong one.
-- Environment read by `aspc import`, `aspc upgrade` and the two scripts, not by `airspaced`:
+- Environment read by `aspc import`, `aspc upgrade`, `aspc setup` and the two scripts, not by `airspaced`:
   `AIRSPACE_UNIT` (the service's name, default `airspace.service`), `AIRSPACE_LIB_DIR` (default
   `~/.local/lib/airspace`), `SYSTEMD_USER_DIR` (default `~/.config/systemd/user`) and `PREFIX`
   (the links go in `$PREFIX/bin`, default `~/.local/bin`).
@@ -140,7 +140,7 @@ running a command directly. The state directory stays unchanged. Local-only comm
 | report | `aspc report [--days N]` | Summary of the last N days (7): gates, hourly thread use, held windows, waiting added per day, slowest units, memory-model decisions. Reads the state directory directly, so it works with no daemon. |
 | import | `aspc import DIR` | Checks every checksum of the bundle in DIR and copies it into the install layout. Changes nothing that is active. See Install layout and upgrade. |
 | upgrade | `aspc upgrade --when-safe [--to COMMIT] [--no-ci-fence]` | Switches to an imported version (default: the one imported last) once no work can be lost. |
-| setup | `aspc setup [--yes] [--dry-run] [--no-ci-fence]` | Checks this machine, asks how airspace should be set up and shows the plan. This build changes nothing. See Setup. |
+| setup | `aspc setup [--yes] [--dry-run] [--no-ci-fence]` | Checks this machine, asks how airspace should be set up, shows every step and takes them after a yes. See Setup. |
 | doctor | `aspc doctor` | Runs the checks listed under Doctor and exits 1 if any check fails. |
 | mcp | `aspc mcp [--allow-submit] [--root DIR]` | Serves Model Context Protocol tools over stdin and stdout. They only read, unless `--allow-submit` adds the tools that submit and cancel jobs. Requires the daemon for tool calls and refuses `--json` with exit 64. See MCP server. |
 | hook | `aspc hook pre-tool-use` | Claude Code PreToolUse hook body (see Plugin). |
@@ -858,9 +858,10 @@ Without a fence program, upgrade needs `--no-ci-fence`.
 ## Setup
 
 `aspc setup [--yes] [--dry-run] [--no-ci-fence] [--json]` checks this machine, asks how airspace
-should be set up and shows the plan: every step with its commands. This build changes nothing.
-With `--dry-run` it exits 0. Every other form shows the same kind of plan and exits 64 with
-`aspc setup can only show its plan in this build; run it with --dry-run`. It refuses to run inside
+should be set up, shows the plan, which is every step with its commands, and takes the steps after
+a yes. `--dry-run` ends after the plan. `--yes` asks nothing and takes the steps. Without a terminal
+and without `--yes` it shows the plan and exits 64 with
+`nothing was changed; to make these changes without questions, add --yes`. It refuses to run inside
 an airspace job.
 
 The path of the running program says what there is to install. In an unpacked release, which has
@@ -891,16 +892,17 @@ is asked only when it applies, in this order. Enter takes the default.
 | Question | Meaning |
 |---|---|
 | How much of this machine may airspace use? | The value of `profiles.desk.max_threads`: the present limit (default), half of the threads, or a number from 1 to the present limit. A step writes it only when it differs. Not asked by the installed program when `machine.toml` states a limit. |
-| Start airspace now, and each time you log in? | Default yes. Not asked when it is enabled and answering. No installs without starting. |
+| Start airspace now, and each time you log in? | Default yes. Not asked when an installed airspace answers. No installs without starting. |
 | Keep airspace running after you log out? | Default yes: lingering, which agents and jobs over SSH need. Not asked when lingering is on. |
 | Switch from A to B now? | Asked for an install of another commit. Default yes, or no when the release has a lower version. No keeps the installed version and only adds the new one beside it. |
 | Do CI runners on this machine start jobs through airspace? | Asked after a yes to the switch, unless a fence program exists or `--no-ci-fence` is given. `No` plans the switch with `--no-ci-fence`. `Yes` or `I am not sure` (default) leaves the switch waiting for a program that pauses CI jobs (see Install layout and upgrade). |
+| Make these changes? | Asked last, below the plan, when it has a step. Default no. Only `y` or `yes` goes on; no says `nothing was changed` and exits 0. |
 
 Three unusable answers to one question, or the end of input, exit 64 with
 `no usable answer; nothing was changed`.
 
 `--yes`, `--dry-run`, `--json` and a missing terminal ask nothing. The plan then keeps the present
-limit, starts airspace and keeps it running after logout. It switches an existing install only when
+limit, starts airspace and keeps it running after logout. Only `--yes` then goes on. It switches an existing install only when
 a fence program exists or `--no-ci-fence` is given, and never to a lower version; setup then names
 `aspc upgrade --when-safe --to COMMIT` as the way to go back.
 
@@ -923,25 +925,69 @@ failed. `waits_for` is null, or says in words what the step still needs.
 |---|---|
 | `limit` | The thread limit changes. |
 | `install` | Nothing is installed. Its commands are those that the release's `install.sh --dry-run` lists. |
-| `import` | Another commit is installed. Its commands come from the installer too. |
-| `switch` | After `import`, unless the switch was declined. |
-| `start` | An existing install is not enabled or not answering. |
-| `licenses` | The release has license files that are not yet in the install's `licenses/<commit>/`. |
+| `import` | Another commit is installed, and the release is not the version imported last. Its commands come from the installer too. |
+| `switch` | Another commit is installed, unless the switch was declined. |
+| `start` | An existing install does not answer. |
+| `licenses` | The release has license files, and the install's `licenses/<commit>/` holds none. |
 | `linger` | Lingering is off. |
-| `doctor`, `first-job` | There is another step and airspace will be running. |
+| `doctor`, `first-job` | There is another step that waits for nothing, and airspace will be running. |
 
 The ids `claude`, `codex` and `cursor` are reserved; this build plans no step for them.
+
+### Steps
+
+Right before the first change setup checks everything again. When the installed version, the
+release's manifest or a step is no longer what the plan showed, it exits 1 with
+`the install changed while you were deciding; run setup again`. The steps are taken in the order of
+the plan:
+
+- `limit` sets `profiles.desk.max_threads` as `aspc config set` does.
+- `install` runs the release's `install.sh --enable`, or `install.sh --no-start` when starting was
+  declined. When it fails, no link to the new version is left.
+- `import` and `switch` are `aspc import` and `aspc upgrade --when-safe`. Setup itself writes no
+  link and no unit of an existing install. A switch that waits is skipped, and setup prints the
+  command to run later; the running version and its links stay as they are.
+- `start` runs `systemctl --user daemon-reload` and `systemctl --user enable --now UNIT`, then waits
+  up to 30 s for an answer. It is skipped when airspace answers by then, for example after a switch.
+  Setup then names the command that starts it at login, and does not run it.
+- `licenses` copies the regular files of the release's `licenses/` to
+  `~/.local/lib/airspace/licenses/<commit>/`, all or none. A link among them is refused. A release
+  without the folder gives a warning.
+- `linger` runs `loginctl enable-linger` and says how to undo it. When that is refused, setup says
+  what an administrator can run and goes on.
+- `doctor` runs `aspc doctor`. A check that fails is named, and the first job is not run.
+- `first-job` runs a small command through airspace and shows its output.
+
+A step that fails ends setup, except `linger`. The message lists the steps done before it. Running
+setup again is safe: it plans only what is missing.
+
+A signal before the first change ends setup with `nothing was changed`. During a step, setup lets
+the step end, stops before the next one and lists what was done. The switch keeps the rules of
+`aspc upgrade`.
+
+With `--json`, each step gives a line after the plan, and the last line is the result. When setup
+ends before the first change, stdout holds only the plan.
+
+```json
+{"type":"step","step":"install","state":"done","detail":"airspace 0.1.0 runs"}
+{"type":"result","exit_code":0,"message":"setup is done"}
+```
+
+`state` is `done`, `failed` or `skipped`. The lines of `aspc upgrade --json` come before the one of
+`switch`, without `state`; its result line is left out, and its message is the `detail`. The output
+of other commands goes to stderr.
 
 ### Exit codes of setup
 
 | Exit | Meaning |
 |---|---|
-| 0 | The plan was shown with `--dry-run`. |
-| 1 | A required check failed, the program is not part of a release and nothing is installed, or the release's `install.sh --dry-run` failed. |
-| 64 | Usage error, run inside a job, no usable answer, an unsafe fence program, or the plan was shown without `--dry-run`. |
-| 65 | The release or the installed version is damaged. |
-
-Setup changed nothing in every case.
+| 0 | Done, nothing to do, declined, or `--dry-run`. Also when the person said that CI jobs may use airspace, so that the switch waits. |
+| 1 | A required check failed, the program is not part of a release and nothing is installed, the release's `install.sh --dry-run` failed, the install changed since the plan, or a step other than `switch` failed. |
+| 64 | Usage error, run inside a job, no terminal and no `--yes`, no usable answer, or an unsafe fence program. Nothing was changed. |
+| 65 | The release or the installed version is damaged. Nothing was changed. |
+| 75 | `--yes` added the new version and did not switch to it, because there is no fence program and no `--no-ci-fence`. |
+| 129, 130, 143 | Interrupted by SIGHUP, SIGINT or SIGTERM. The message says what was changed. |
+| other | The exit code of `aspc upgrade`, unchanged. A failed switch can also give 1, 64, 65 and 75; the message then lists the steps done before it. |
 
 ## airspace.toml (schema version 1)
 ```toml

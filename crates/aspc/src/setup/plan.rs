@@ -7,6 +7,9 @@ use serde::Serialize;
 
 use super::checks::{Check, Installed};
 
+pub const FIRST_JOB_LABEL: &str = "first job";
+pub const FIRST_JOB: [&str; 2] = ["/bin/echo", "airspace ran this job"];
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Release {
     pub commit: String,
@@ -158,10 +161,13 @@ pub fn assumed(fence: bool, no_ci_fence: bool, older: bool) -> Switch {
 pub struct Machine<'a> {
     pub installed: &'a Installed,
     pub bundle: Option<&'a Bundle>,
-    /// The daemon answers and starts at login.
-    pub started: bool,
+    /// The daemon answers.
+    pub running: bool,
+    /// The bundle is the version that was imported last.
+    pub imported: bool,
     pub linger_on: bool,
-    pub licenses_kept: bool,
+    /// The release's license files, unless they are kept already.
+    pub licenses: Option<&'a Path>,
     pub lib: &'a Path,
     pub bin: &'a Path,
     pub unit: &'a str,
@@ -175,7 +181,7 @@ pub struct Machine<'a> {
     pub user: &'a str,
 }
 
-fn word(path: &Path) -> String {
+pub fn word(path: &Path) -> String {
     let text = path.to_string_lossy();
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@%=:,".contains(c);
     if !text.is_empty() && text.chars().all(plain) {
@@ -214,12 +220,15 @@ fn bundle_steps(
             vec![step(StepId::Install, title, commands)]
         }
         Change::Update => {
-            let title = format!("Add airspace {version} beside the installed version");
-            let import = step(StepId::Import, title, commands);
+            let mut steps = Vec::new();
+            if !machine.imported {
+                let title = format!("Add airspace {version} beside the installed version");
+                steps.push(step(StepId::Import, title, commands));
+            }
             let flag = match answers.switch {
                 Switch::Fenced | Switch::NoFence => "",
                 Switch::Unfenced => " --no-ci-fence",
-                Switch::NotNeeded | Switch::Declined => return vec![import],
+                Switch::NotNeeded | Switch::Declined => return steps,
             };
             let command = format!("{} upgrade --when-safe{flag}", word(machine.upgrader));
             let starts = if answers.start {
@@ -228,12 +237,12 @@ fn bundle_steps(
                 ", which also starts airspace"
             };
             let title = format!("Switch to airspace {version}{starts}");
-            let switch = Step {
+            steps.push(Step {
                 waits_for: (answers.switch == Switch::NoFence)
                     .then(|| "a program that pauses CI jobs".to_owned()),
                 ..step(StepId::Switch, title, vec![command])
-            };
-            vec![import, switch]
+            });
+            steps
         }
     }
 }
@@ -259,7 +268,7 @@ pub fn build(machine: &Machine<'_>, checks: Vec<Check>, answers: &Answers) -> Pl
         machine.installed,
         Installed::Versioned(_) | Installed::Plain
     );
-    let start = installed && answers.start && !machine.started;
+    let start = installed && answers.start && !machine.running;
     if start {
         steps.push(step(
             StepId::Start,
@@ -271,8 +280,7 @@ pub fn build(machine: &Machine<'_>, checks: Vec<Check>, answers: &Answers) -> Pl
         ));
     }
     if let Some(bundle) = machine.bundle
-        && let Some(licenses) = &bundle.licenses
-        && !machine.licenses_kept
+        && let Some(licenses) = machine.licenses
     {
         let kept = machine.lib.join("licenses").join(&bundle.release.commit);
         steps.push(step(
@@ -296,8 +304,10 @@ pub fn build(machine: &Machine<'_>, checks: Vec<Check>, answers: &Answers) -> Pl
             vec!["loginctl enable-linger".to_owned()],
         ));
     }
-    let runs = machine.started || start || (change == Change::Install && answers.start);
-    if runs && !steps.is_empty() {
+    let switches =
+        change == Change::Update && matches!(answers.switch, Switch::Fenced | Switch::Unfenced);
+    let runs = machine.running || start || switches || (change == Change::Install && answers.start);
+    if runs && steps.iter().any(|step| step.waits_for.is_none()) {
         let aspc = word(&machine.bin.join("aspc"));
         steps.push(step(
             StepId::Doctor,
@@ -307,7 +317,10 @@ pub fn build(machine: &Machine<'_>, checks: Vec<Check>, answers: &Answers) -> Pl
         steps.push(step(
             StepId::FirstJob,
             "Run a first job",
-            vec![format!("{aspc} run -- true")],
+            vec![format!(
+                "{aspc} run --label \"{FIRST_JOB_LABEL}\" -- {} \"{}\"",
+                FIRST_JOB[0], FIRST_JOB[1]
+            )],
         ));
     }
 
@@ -334,7 +347,8 @@ mod tests {
         }
     }
 
-    fn switch_commands(switch: Switch) -> Vec<(Vec<String>, Option<String>)> {
+    /// The plan of an update from 0.1.0 to 0.2.0 where lingering is on.
+    fn update(running: bool, imported: bool, start: bool, switch: Switch) -> Vec<Step> {
         let installed = Installed::Versioned(release("old", "0.1.0"));
         let bundle = Bundle {
             dir: "/b".into(),
@@ -344,9 +358,10 @@ mod tests {
         let machine = Machine {
             installed: &installed,
             bundle: Some(&bundle),
-            started: true,
+            running,
+            imported,
             linger_on: true,
-            licenses_kept: false,
+            licenses: None,
             lib: Path::new("/lib"),
             bin: Path::new("/bin"),
             unit: "airspace.service",
@@ -357,12 +372,15 @@ mod tests {
         };
         let answers = Answers {
             max_threads: None,
-            start: true,
+            start,
             linger: true,
             switch,
         };
-        build(&machine, Vec::new(), &answers)
-            .steps
+        build(&machine, Vec::new(), &answers).steps
+    }
+
+    fn switch_commands(switch: Switch) -> Vec<(Vec<String>, Option<String>)> {
+        update(true, false, true, switch)
             .into_iter()
             .filter(|step| step.id == StepId::Switch)
             .map(|step| (step.commands, step.waits_for))
@@ -403,6 +421,45 @@ mod tests {
             ),
         ] {
             assert_eq!(switch_commands(switch), expected, "{switch:?}");
+        }
+    }
+
+    #[test]
+    fn the_checks_are_planned_only_when_something_changes_and_airspace_will_run() {
+        use StepId::{Doctor, FirstJob, Import, Start, Switch as Move};
+        // (running, imported, start, switch)
+        for (row, expected) in [
+            // Starting was declined, and the switch starts it all the same.
+            (
+                (false, false, false, Switch::Unfenced),
+                &[Import, Move, Doctor, FirstJob][..],
+            ),
+            (
+                (false, false, false, Switch::Fenced),
+                &[Import, Move, Doctor, FirstJob],
+            ),
+            ((false, false, false, Switch::NoFence), &[Import, Move]),
+            ((false, false, false, Switch::Declined), &[Import]),
+            (
+                (false, false, true, Switch::Declined),
+                &[Import, Start, Doctor, FirstJob],
+            ),
+            (
+                (true, false, true, Switch::NoFence),
+                &[Import, Move, Doctor, FirstJob],
+            ),
+            // A second run has nothing left to change.
+            ((true, true, true, Switch::NoFence), &[Move]),
+            ((true, true, true, Switch::Declined), &[]),
+            (
+                (true, true, true, Switch::Fenced),
+                &[Move, Doctor, FirstJob],
+            ),
+        ] {
+            let (running, imported, start, switch) = row;
+            let steps = update(running, imported, start, switch);
+            let ids: Vec<_> = steps.iter().map(|step| step.id).collect();
+            assert_eq!(ids, expected, "{row:?}");
         }
     }
 
