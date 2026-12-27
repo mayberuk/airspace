@@ -88,9 +88,9 @@ with `aspc profile use NAME --for 2h`. [Profiles](docs/contract.md#profiles) has
 ### Import
 
 To upgrade a source install, update the checkout and run `packaging/install.sh` again. It imports
-the new build, changes nothing that is running and prints the `aspc upgrade --when-safe` command
-that switches to it. On a machine that runs no CI jobs, add `--no-ci-fence`. Switch only that way:
-do not restart the service or copy binaries by hand. To go back, see
+the new build, changes nothing that is running and prints the command that switches to it: the new
+build's `aspc upgrade --when-safe`. Run it as printed; on a machine that runs no CI jobs, add
+`--no-ci-fence`. Switch only that way: do not restart the service or copy binaries by hand. To go back, see
 [Roll back](docs/install.md#roll-back).
 
 ## Measured
@@ -109,8 +109,8 @@ off.
 ## Limits
 
 - By default airspace records when it would hold, pause or stop work for memory, and does not act on
-  that. Under cgroup enforcement a memory cap per job still applies: the `--mem` size, or a ceiling
-  for a job that states none.
+  that. Under cgroup enforcement a memory cap per job still applies: the `--mem` size plus a margin
+  (by default a quarter of it, at least 512 MiB), or a ceiling for a job that states none.
 - It schedules one machine.
 - This is a first version.
 

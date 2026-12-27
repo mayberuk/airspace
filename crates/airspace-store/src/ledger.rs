@@ -10,7 +10,9 @@ use airspace_proto::{GateResult, Outcome, PendingProposal, Request, RunResult};
 use jiff::Timestamp;
 use rustix::fs::{FlockOperation, flock};
 use rustix::io::Errno;
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
+use serde_json::error::Category;
 
 use crate::{
     PendingFile, StoreError, append_line, clear_environments, json_line, parent_dir, private_dir,
@@ -330,7 +332,9 @@ impl Ledger {
             index.add(offset, &record);
             records.push(record);
         };
-        let torn_lines = if let Some(offset) = scan(&file, visit, Err)? {
+        let torn =
+            scan(&file, visit, Err).map_err(|error| at_line(&path, records.len() + 1, error))?;
+        let torn_lines = if let Some(offset) = torn {
             file.set_len(offset)?;
             file.sync_all()?;
             1
@@ -684,11 +688,29 @@ fn encode_record(rec: &LedgerRecord) -> Result<Vec<u8>, StoreError> {
 }
 
 fn decode_record(line: &[u8]) -> Result<LedgerRecord, StoreError> {
-    let Frame { v, rec } = serde_json::from_slice(line)?;
+    let Frame { v, rec } = serde_json::from_slice(line).map_err(|error| without_values(&error))?;
     if v != VERSION {
         return Err(StoreError::LedgerVersion(v));
     }
     Ok(rec)
+}
+
+/// The parser's own message can quote a stored value, so only the kind of fault is kept.
+fn without_values(error: &serde_json::Error) -> serde_json::Error {
+    serde_json::Error::custom(match error.classify() {
+        Category::Syntax | Category::Eof => "invalid JSON",
+        Category::Data | Category::Io => "not a ledger record",
+    })
+}
+
+fn at_line(path: &Path, line: usize, error: StoreError) -> StoreError {
+    match error {
+        StoreError::Json(error) => StoreError::Json(serde_json::Error::custom(format!(
+            "{}: line {line} does not decode: {error}",
+            path.display()
+        ))),
+        other => other,
+    }
 }
 
 pub(crate) fn visit_history_records(

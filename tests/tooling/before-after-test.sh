@@ -167,6 +167,10 @@ case "$*" in
     shard=${file##*/shard-}
     shard=${shard%%-*}
     junit "$file" "$shard"
+    if [ "$shard" = 2 ] && grep -q "^$batch $clone silentshard$" "$DATA/crash"; then
+        echo 'stub: a shard failed with no failed test'
+        exit 1
+    fi
     ! grep -q "^$batch $clone $shard " "$DATA/fails" || exit 1 ;;
 *) echo "unexpected: python $*"; exit 99 ;;
 esac
@@ -491,6 +495,13 @@ a shard writes no JUnit file|3 1 noshardjunit|round 1, after, clone 1: a JUnit f
 the gate fails with no failed test|3 1 cleanfail|round 1, after, clone 1: exited 1 with no failed test|stub: failed with no failed test
 the gate ends as interrupted|4 2 interrupted|round 2, after, clone 2: the gate ended as resource_interrupted|stub: resources ran out
 ROWS
+
+fresh 'a shard exits 1 with no failed test beside one that has one'
+echo '3 1 silentshard' >"$data/crash"
+echo '3 1 1 failure|testing.test_a|test_breaks' >"$data/fails"
+run 2 --clones 2 --rounds 2
+stopped 'round 1, after, clone 1: shard 2 exited 1 with no failed test' \
+    'stub: a shard failed with no failed test'
 
 fresh 'the download fails'
 : >"$data/clone-fails"

@@ -110,11 +110,18 @@ def check(kind, status, run):
     if not shards or len(files) < shards:
         stop("a JUnit file is missing")
     failed = set()
+    failed_files = []
     for file in files:
         for case in ET.parse(file).getroot().iter("testcase"):
             if case.find("failure") is not None or case.find("error") is not None:
                 owner = case.get("classname")
                 failed.add(f"{owner}::{case.get('name')}" if owner else case.get("name"))
+                failed_files.append(file.name)
+    if kind == "gate":
+        for shard in entries:
+            prefix = f"shard-{shard['shard']}-"
+            if shard["exit_code"] == 1 and not any(name.startswith(prefix) for name in failed_files):
+                stop(f"shard {shard['shard']} exited 1 with no failed test")
     if status == 1 and not failed:
         stop("exited 1 with no failed test")
     (run / "result.json").write_text(json.dumps({"failed": sorted(failed), "alone": alone}))

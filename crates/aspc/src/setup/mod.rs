@@ -491,8 +491,8 @@ fn licenses_kept(layout: &Layout, bundle: &Bundle) -> bool {
     fs::read_dir(licenses_folder(layout, bundle)).is_ok_and(|mut files| files.next().is_some())
 }
 
-/// The `aspc` of a plain install, or of the version captured from one, may not know the upgrade
-/// command.
+/// A switch does what the program running it does, so the new version's `aspc` runs it. For an older
+/// bundle the installed one does, unless it is too old to know the command.
 fn upgrader(
     layout: &Layout,
     installed: &Installed,
@@ -503,7 +503,7 @@ fn upgrader(
     };
     let too_old = *installed == Installed::Plain
         || layout.current()?.is_none_or(|current| current.is_legacy());
-    Ok(if too_old {
+    Ok(if too_old || !plan::older(installed, Some(bundle)) {
         layout.lib.join(&bundle.release.commit).join("bin/aspc")
     } else {
         layout.bin.join("aspc")

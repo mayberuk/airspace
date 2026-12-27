@@ -412,6 +412,30 @@ fn purge_names_a_file_it_cannot_decode() {
     assert_eq!(fixture.ledger(), broken);
 }
 
+#[test]
+fn an_offline_doctor_names_an_unreadable_ledger_without_quoting_it() {
+    let fixture = Fixture::new();
+    fixture.healthy();
+    let good = fixture.old_ledger("ledger.jsonl");
+    let bad = good.replace(
+        &format!("{{\"TOKEN\":\"{SECRET}\"}}"),
+        &format!("\"TOKEN={SECRET}\""),
+    );
+    assert_ne!(bad, good);
+    let file = fixture.path("state/ledger.jsonl");
+    fs::write(&file, format!("{good}{bad}")).unwrap();
+
+    let output = fixture.aspc(&["--json", "doctor"]);
+
+    let all = text(&output);
+    let doc: Value = serde_json::from_slice(&output.stdout).expect(&all);
+    let (ok, detail) = row(doc["checks"].as_array().unwrap(), "state-dir");
+    let named = format!("{}: line 2 does not decode", file.display());
+    assert!(!ok && detail.contains(&named), "{detail}");
+    assert_eq!(output.status.code(), Some(1), "{all}");
+    assert!(!all.contains(SECRET) && !all.contains("TOKEN"), "{all}");
+}
+
 /// Runs the purge under a terminal that `script` makes, and types `answer`.
 fn purge_on_a_terminal(fixture: &Fixture, answer: &str) -> Output {
     let script = std::env::split_paths(&std::env::var_os("PATH").unwrap())

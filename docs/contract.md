@@ -44,7 +44,8 @@ call airspace. Use `--json` or `--report` for scripts. Human-readable output may
 - `packaging/install.sh [--enable] [--dry-run] [--bundle DIR]` builds a bundle unless `--bundle`
   names one, and imports it. On a machine with no install it also installs both units and the
   links and starts the service; `--enable` enables it. On an installed machine it only imports, and
-  prints the `aspc upgrade --when-safe` command that switches. It writes no machine config.
+  prints the command that switches, `upgrade --when-safe` of the imported version's `aspc`. It
+  writes no machine config.
 - `packaging/uninstall.sh [--dry-run] [--stop-jobs]` removes `airspace.service` and
   `airspace-jobs.service`, releases the stored launch inputs, and removes the links and the version
   folders that no process runs from. It keeps the state folder. While jobs run or requests are queued
