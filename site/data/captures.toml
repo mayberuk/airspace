@@ -18,6 +18,7 @@ alt = "Output of aspc status on a 32-thread host named workstation: 3 shards run
 id = "why"
 kind = "terminal"
 file = "captures/why"
+excerpt = "database: need 1, 0 free"
 caption = "Demo data. The orders-api gate waited because the database was in use."
 alt = "Output of aspc why for the orders-api gate: 1 wait record naming the database resource, with queue position, busy threads and available memory."
 

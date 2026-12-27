@@ -54,7 +54,7 @@
       .scope-art { --cycle: 12s linear -6s infinite; }
       /* The names come from the drawing's own style element, which a more specific rule here would reset. */
       .pair, .track, .shard, :where(.scope-art) :is(.queued, .live, .done) { animation: var(--cycle); }
-      .count { animation: count var(--cycle); transform: none; }
+      .count { animation: count var(--cycle); animation-timing-function: steps(1, end); transform: none; }
       .scope-art .memory { animation: memory var(--cycle); stroke-dasharray: 40 100; }
       .state-splitting { animation: state-splitting var(--cycle); }
       .state-running { animation: state-running var(--cycle); }

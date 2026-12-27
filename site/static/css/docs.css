@@ -25,7 +25,7 @@
 .group + ul { margin-top: .25rem; }
 
 @media (min-width: 62.5em) {
-  .doc-grid { grid-template-columns: 11.5rem minmax(0, 1fr) 13rem; column-gap: clamp(2rem, 4vw, 3.5rem); align-items: start; }
+  .doc-grid { grid-template-columns: 11.5rem minmax(0, 1fr) 13rem; grid-template-rows: auto 1fr; column-gap: clamp(2rem, 4vw, 3.5rem); align-items: start; }
   .menus { display: none; }
   .side, .toc { display: block; position: sticky; top: 1.5rem; max-height: calc(100vh - 3rem); overflow-y: auto; overscroll-behavior: contain; padding: 3px; margin: -3px; }
   .side { grid-column: 1; grid-row: 1 / span 2; }
@@ -64,7 +64,7 @@
 .prose blockquote { margin-inline: 0; padding-left: 1rem; border-left: 1px solid var(--ink-3); color: var(--ink-2); }
 
 .prose pre.giallo { background: var(--well); color: var(--ink); border: 1px solid var(--line); border-radius: var(--radius-well); padding: .875rem 1rem; overflow-x: auto; }
-.prose .command pre.giallo { background: none; border: 0; border-radius: 0; padding: .3125rem 0; }
+.prose .command pre.giallo { background: none; border: 0; border-radius: 0; padding: .3125rem 0; white-space: pre; }
 .prose .command code { font-size: inherit; }
 
 /* The highlighter's classes are numbered from its own themes, whose stylesheets stay unlinked. */
@@ -89,20 +89,16 @@
     radial-gradient(farthest-side at 0 50%, var(--ink-3), transparent) left / .875rem 100% no-repeat scroll,
     radial-gradient(farthest-side at 100% 50%, var(--ink-3), transparent) right / .875rem 100% no-repeat scroll;
 }
-.prose table { width: 100%; border-collapse: collapse; font-size: var(--text-small); line-height: 1.5; }
+.prose table { width: 100%; border-collapse: collapse; font-size: var(--text-small); line-height: 1.5; overflow-wrap: normal; }
 .prose :is(th, td) { padding: .625rem 1.25rem .625rem 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
 .prose :is(th, td):last-child { padding-right: 0; }
 .prose td { color: var(--ink-2); min-width: 11rem; }
 .prose td:first-child { min-width: 6rem; }
-.prose td code { overflow-wrap: break-word; }
 [data-page="compare"] .prose table :is(th, td):first-child { width: 8.5rem; }
 @media (max-width: 39.99em) {
-  .prose :is(th, td) { padding-right: .625rem; overflow-wrap: break-word; }
+  .prose :is(th, td) { padding-right: .625rem; }
   .prose td, .prose td:first-child { min-width: 0; }
-  .prose td code { overflow-wrap: anywhere; }
-  .prose td .whole { white-space: normal; }
   [data-page="compare"] .prose table :is(th, td):first-child { width: 30%; }
-  [data-page="troubleshooting"] .prose table:has(th:nth-child(3)) :is(th, td):first-child { width: 25%; }
 }
 
 .page-files { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; font-size: var(--text-small); color: var(--ink-2); }

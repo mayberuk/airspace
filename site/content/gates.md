@@ -79,13 +79,13 @@ When a shard fails in parallel, airspace runs each of its units again on its own
 
 By default at most 16 units per step are run again. A failed shard that would take the step past that is not re-run, and the step fails.
 
-By default airspace writes these proposals to the serial lane. To see them without changing the file:
-
-@cmd(gate-guard-report)
-
 @capture(guard)
 
 This run wrote its proposal to the serial lane.
+
+By default airspace writes these proposals to the serial lane. To see them without changing the file:
+
+@cmd(gate-guard-report)
 
 **Read a parallel-only failure as a question.** It may be two tests getting in each other's way. It may also be a real race in your product, which the serial lane would hide. Look at the log before you accept the proposal.
 

@@ -442,6 +442,7 @@ class CheckSiteTests(Sandbox):
             self.write(blob, files.get(blob, b""))
 
     def test_private_paths(self):
+        wrapped_path = "<wbr>".join(f'<span class="whole">{part}</span>' for part in ("/", "home/", "erin/", "logs"))
         cases = [
             ("home", "llms.txt", self.read("llms.txt") + "Logs are in /home/alice/logs.\n", "/home/alice"),
             ("mac", "llms-full.txt", self.read("llms-full.txt") + "`/Users/bob`\n", "/Users/bob"),
@@ -450,6 +451,9 @@ class CheckSiteTests(Sandbox):
              self.read("get-started/index.html").replace("Home</a>", "&#x2F;home&#x2F;carol</a>"), "/home/carol"),
             ("broken by line-break hints", "get-started/index.html",
              self.read("get-started/index.html").replace("Home</a>", "/<wbr>home/<wbr>dave</a>"), "/home/dave"),
+            ("broken into inline code segments", "get-started/index.html",
+             self.read("get-started/index.html").replace("Home</a>", f"Home</a><code>{wrapped_path}</code>"),
+             "/home/erin"),
         ]
         for label, name, text, found in cases:
             with self.subTest(label):

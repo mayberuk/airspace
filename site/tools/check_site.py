@@ -453,6 +453,8 @@ class Checker:
                 continue
             # Line-break hints inside a path would hide it from the pattern.
             text = text.replace("<wbr>", "")
+            if file.suffix == ".html":
+                text = re.sub(r'<span class="whole">([^<]*)</span>', r"\1", text)
             # Template escaping writes "/" as a character reference.
             if file.suffix in (".html", ".xml", ".svg"):
                 text = unescape(text)

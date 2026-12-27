@@ -122,8 +122,8 @@ button:hover { background: var(--raised); border-color: var(--ink-3); }
   background:
     linear-gradient(to right, var(--well) 40%, transparent) left / 3rem 100% no-repeat local,
     linear-gradient(to left, var(--well) 40%, transparent) right / 3rem 100% no-repeat local,
-    radial-gradient(farthest-side at 0 50%, var(--ink-3), transparent) left / .875rem 100% no-repeat scroll,
-    radial-gradient(farthest-side at 100% 50%, var(--ink-3), transparent) right / .875rem 100% no-repeat scroll,
+    radial-gradient(farthest-side at 0 50%, var(--line-2), transparent) left / .875rem 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, var(--line-2), transparent) right / .875rem 100% no-repeat scroll,
     var(--well);
 }
 .capture-label { margin-bottom: .375rem; color: var(--ink-3); font-size: var(--text-caption); line-height: 1.5; }

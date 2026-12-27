@@ -323,8 +323,9 @@ class WholeSite(unittest.TestCase):
         self.assertLessEqual(marks.pips, marks.keyed)
 
     def test_long_inline_paths_may_break_after_a_slash(self):
+        parts = ("/", "var/", "lib/", "airspace-example/", "nested/", "settings.toml")
         self.assertIn(
-            "/<wbr>var/<wbr>lib/<wbr>airspace-example/<wbr>nested/<wbr>settings.toml",
+            "<wbr>".join(f'<span class="whole">{part}</span>' for part in parts),
             (self.out / "reference/contract/index.html").read_text(),
         )
 

@@ -130,7 +130,7 @@ When the machine is full, your command prints its place in the queue and the rea
 
 ## Run a first gate
 
-A gate is a named set of checks that runs as a unit. To try one in the same Python project, give the gate a name and pass `pytest` again:
+A gate is a named set of checks that runs as a unit. To try one, go to a Python project that uses pytest, then run:
 
 @cmd(gate-fallback)
 
