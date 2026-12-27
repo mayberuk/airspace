@@ -13,14 +13,14 @@ dependencies = [
 
 [[package]]
 name = "airspace-build"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "airspace-decl"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "airspace-model",
  "globset",
@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "airspace-engine"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "airspace-decl",
  "airspace-gate",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "airspace-gate"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "airspace-decl",
  "airspace-model",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "airspace-host"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "airspace-model",
  "blake3",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "airspace-lint"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "airspace-proto",
  "globset",
@@ -87,14 +87,14 @@ dependencies = [
 
 [[package]]
 name = "airspace-memory"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "airspace-model",
 ]
 
 [[package]]
 name = "airspace-model"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "jiff",
  "proptest",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "airspace-proto"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "blake3",
  "serde",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "airspace-provision"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "airspace-decl",
  "airspace-model",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "airspace-sched"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "airspace-model",
  "proptest",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "airspace-server"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "airspace-build",
  "airspace-decl",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "airspace-store"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "airspace-model",
  "airspace-proto",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "airspace-term"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "airspace-proto",
  "insta",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "airspace-web"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "airspace-decl",
  "airspace-engine",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "airspaced"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "airspace-decl",
  "airspace-engine",
@@ -259,7 +259,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
 name = "aspc"
-version = "0.1.0"
+version = "0.0.9"
 dependencies = [
  "airspace-build",
  "airspace-decl",
