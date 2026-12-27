@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Barrier;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -230,20 +231,30 @@ impl Peer {
         stream.set_read_timeout(Some(TIMEOUT)).unwrap();
         stream.set_write_timeout(Some(TIMEOUT)).unwrap();
         let mut peer = Self(BufReader::new(stream));
-        peer.request(&json!({"type":"hello","proto":1,"client":"aspc","client_version":env!("CARGO_PKG_VERSION")}));
-        peer.reply(
-            &json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,
-            "submission_fingerprints":true,"server_version":env!("CARGO_PKG_VERSION"),"pid":1,
-            "server":{"options":["follow"],"status_pages":true,"why_pages":true}}),
-        );
+        peer.request(&hello_request());
+        peer.reply(&hello_reply());
         peer.request(request);
         peer
     }
 
     fn request(&mut self, expected: &Value) {
+        assert!(self.receive(expected), "closed before {expected}");
+    }
+
+    /// False when the client closed the connection instead of sending a request.
+    fn receive(&mut self, expected: &Value) -> bool {
         let mut line = String::new();
-        self.0.read_line(&mut line).unwrap();
-        assert_eq!(&serde_json::from_str::<Value>(&line).unwrap(), expected);
+        match self.0.read_line(&mut line) {
+            Ok(0) => false,
+            Ok(_) => {
+                assert_eq!(&serde_json::from_str::<Value>(&line).unwrap(), expected);
+                true
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+                false
+            }
+        }
     }
 
     fn reply(&mut self, response: &Value) {
@@ -261,6 +272,228 @@ impl Peer {
         }
         assert_eq!(extra, b"");
     }
+}
+
+fn hello_request() -> Value {
+    json!({"type":"hello","proto":1,"client":"aspc","client_version":env!("CARGO_PKG_VERSION")})
+}
+
+fn hello_reply() -> Value {
+    json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,
+        "submission_fingerprints":true,"server_version":env!("CARGO_PKG_VERSION"),"pid":1,
+        "server":{"options":["follow"],"status_pages":true,"why_pages":true}})
+}
+
+/// Answers every `why` observation until told to stop, and returns how many it answered.
+fn answer_why_until(listener: &UnixListener, reply: &Value, stop: &Receiver<()>) -> usize {
+    let mut answered = 0;
+    let start = Instant::now();
+    while stop.try_recv() == Err(mpsc::TryRecvError::Empty) {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        let mut poll_fds = [PollFd::new(listener, PollFlags::IN)];
+        let pause = Timespec {
+            tv_sec: 0,
+            tv_nsec: 20_000_000,
+        };
+        if poll(&mut poll_fds, Some(&pause)).unwrap() == 0 {
+            continue;
+        }
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let mut peer = Peer(BufReader::new(stream));
+        // The client may abandon its last observation when the wait ends.
+        if peer.receive(&hello_request())
+            && writeln!(peer.0.get_mut(), "{}", hello_reply()).is_ok()
+            && peer.receive(&why_request("r-1"))
+            && writeln!(peer.0.get_mut(), "{reply}").is_ok()
+        {
+            answered += 1;
+        }
+    }
+    answered
+}
+
+fn assert_wait_expires(wait_seconds: u64, event: &str, state: &str) {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let mut records = waits(0, 1);
+    records[0]["event"] = json!(event);
+    let reply = why_reply("r-1", records, Value::Null);
+    let (stop, stopped) = mpsc::channel();
+    let daemon = thread::spawn(move || answer_why_until(&listener, &reply, &stopped));
+    let mut server = fixture.server();
+    let wait = Duration::from_secs(wait_seconds);
+    let start = Instant::now();
+    server.call(1, "result", json!({"id":"r-1","wait_seconds":wait_seconds}));
+    let line = server
+        .lines
+        .recv_timeout(wait + TIMEOUT)
+        .expect("MCP response");
+    let elapsed = start.elapsed();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap(),
+        ok(1, complete(content(json!({"id":"r-1","state":state}))))
+    );
+    assert!(elapsed >= wait, "{elapsed:?}");
+    assert!(elapsed < wait + Duration::from_secs(1), "{elapsed:?}");
+    stop.send(()).unwrap();
+    assert!(daemon.join().unwrap() > 1);
+    server.finish();
+}
+
+#[test]
+fn result_still_running_answers_at_the_longest_accepted_wait() {
+    assert_wait_expires(50, "admit", "running");
+}
+
+#[test]
+fn result_still_queued_answers_at_a_positive_deadline() {
+    assert_wait_expires(1, "wait", "queued");
+}
+
+#[test]
+fn result_still_queued_answers_immediately_with_zero_wait() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let daemon = thread::spawn(move || {
+        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply(
+            "r-1",
+            waits(0, 1),
+            Value::Null,
+        ));
+    });
+    let mut server = fixture.server();
+    let start = Instant::now();
+    server.call(1, "result", json!({"id":"r-1","wait_seconds":0}));
+    assert_eq!(
+        server.response(),
+        ok(1, complete(content(json!({"id":"r-1","state":"queued"}))))
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+    server.finish();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn result_with_a_positive_wait_returns_at_once_when_already_finished() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let daemon = thread::spawn(move || {
+        Peer::expect(&listener, &why_request("r-1")).reply(&why_reply("r-1", vec![], run_finish()));
+    });
+    let mut server = fixture.server();
+    let start = Instant::now();
+    server.call(1, "result", json!({"id":"r-1","wait_seconds":50}));
+    assert_eq!(
+        server.response(),
+        ok(1, complete(content(run_result("r-1"))))
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+    server.finish();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn result_finds_an_active_gate_on_a_later_status_page() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let daemon = thread::spawn(move || {
+        Peer::expect(&listener, &why_request("g-1")).reply(&why_reply("g-1", vec![], Value::Null));
+        Peer::expect(
+            &listener,
+            &json!({"type":"status_page","section":"gates","limit":200}),
+        )
+        .reply(&json!({"type":"status_page","section":"gates",
+            "rows":[{"id":"g-0","started_at":null}],"next":"g-0"}));
+        Peer::expect(
+            &listener,
+            &json!({"type":"status_page","section":"gates","after":"g-0","limit":200}),
+        )
+        .reply(&json!({"type":"status_page","section":"gates",
+            "rows":[{"id":"g-1","started_at":"2000-01-01T00:00:00Z"}],"next":null}));
+    });
+    let mut server = fixture.server();
+    server.call(1, "result", json!({"id":"g-1"}));
+    assert_eq!(
+        server.response(),
+        ok(1, complete(content(json!({"id":"g-1","state":"running"}))))
+    );
+    server.finish();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn timed_result_reports_a_daemon_that_withholds_its_hello() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let daemon = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut peer = Peer(BufReader::new(stream));
+        peer.request(&hello_request());
+        peer.disconnected();
+    });
+    let mut server = fixture.server();
+    server.call(1, "result", json!({"id":"r-1","wait_seconds":5}));
+    assert_eq!(server.response(), ok(1, complete(failure(GONE))));
+    server.finish();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn large_concurrent_replies_stay_on_separate_lines() {
+    const BYTES: usize = 65_536;
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let (started, waiting) = mpsc::channel();
+    let data = |id: u32| char::from(b'a' + u8::try_from(id).unwrap()).to_string();
+    let daemon = thread::spawn(move || {
+        let peers: Vec<_> = (1..=4)
+            .map(|id| {
+                let peer = Peer::expect(
+                    &listener,
+                    &json!({"type":"log","id":format!("g-{id}"),"step":"test","shard":0,
+                        "offset":0,"max_bytes":BYTES}),
+                );
+                started.send(()).unwrap();
+                (id, peer)
+            })
+            .collect();
+        let release = Barrier::new(peers.len());
+        thread::scope(|scope| {
+            for (id, mut peer) in peers {
+                let release = &release;
+                scope.spawn(move || {
+                    let mut chunk = gate_chunk(0, &data(id).repeat(BYTES), BYTES as u64, true, 0);
+                    chunk["id"] = json!(format!("g-{id}"));
+                    release.wait();
+                    peer.reply(&chunk);
+                });
+            }
+        });
+    });
+    let mut server = fixture.server();
+    for id in 1..=4 {
+        server.call(
+            id,
+            "log",
+            json!({"id":format!("g-{id}"),"step":"test","offset":0,"max_bytes":BYTES}),
+        );
+        waiting.recv_timeout(TIMEOUT).unwrap();
+    }
+    let mut responses: Vec<_> = (1..=4).map(|_| server.response()).collect();
+    responses.sort_by_key(|value| value["id"].as_u64());
+    for (id, response) in (1..=4).zip(responses) {
+        let expected = json!({"text":data(id).repeat(BYTES),"offset":0,"next_offset":BYTES,
+            "total_bytes":BYTES,"complete":true});
+        assert!(
+            response == ok(id, complete(content(expected))),
+            "wrong reply for request {id}"
+        );
+    }
+    server.finish();
+    daemon.join().unwrap();
 }
 
 fn status_request() -> Value {
@@ -422,15 +655,21 @@ fn protocol_errors_leave_the_stream_usable() {
         json!({"_meta":{"io.modelcontextprotocol/protocolVersion":VERSIONS[0]}}),
     ));
     expect_error(&server.response(), &json!(3), -32602);
-    for requested in ["1900-01-01", VERSIONS[1]] {
-        let mut request = modern(4, "server/discover", json!({}));
+    for (method, params, requested) in [
+        ("server/discover", json!({}), "1900-01-01"),
+        ("server/discover", json!({}), VERSIONS[1]),
+        ("tools/list", json!({}), "1900-01-01"),
+        ("tools/call", json!({"name":"status"}), "1900-01-01"),
+    ] {
+        let mut request = modern(4, method, params);
         request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!(requested);
         server.send(&request);
         assert_eq!(
             server.response(),
             json!({"jsonrpc":"2.0","id":4,"error":{
                 "code":-32022,"message":"Unsupported protocol version","data":{"supported":VERSIONS,"requested":requested},
-            }})
+            }}),
+            "{method}"
         );
     }
     server.send(&modern(5, "tools/unknown", json!({})));
@@ -716,12 +955,16 @@ fn eof_ends_a_pending_wait_without_sending_cancellation() {
         let mut peer = Peer::expect(&listener, &why_request("r-1"));
         started.send(()).unwrap();
         peer.disconnected();
+        listener
     });
     let mut server = fixture.server();
     server.call(1, "result", json!({"id":"r-1","wait_seconds":50}));
     waiting.recv_timeout(TIMEOUT).unwrap();
     server.finish();
-    daemon.join().unwrap();
+    // A connection made before the child exited stays in the backlog, so none means none was made.
+    let listener = daemon.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
 #[test]
@@ -750,19 +993,21 @@ fn each_id_tool_reports_unknown_ids_with_the_retention_window() {
             why_request("r-lost"),
             json!({"type":"attach_submission","submission_token":"mcp-lost"}),
             why_request("r-lost"),
+            json!({"type":"log","id":"g-lost","step":"test","shard":0,"offset":0,"max_bytes":16384}),
         ] {
             Peer::expect(&listener, &request)
                 .reply(&json!({"type":"error","code":"unknown_id","message":"daemon detail"}));
         }
     });
     let mut server = fixture.server();
-    for (name, id) in [
-        ("why", "r-lost"),
-        ("result", "r-lost"),
-        ("result", "mcp-lost"),
-        ("log", "r-lost"),
+    for (name, arguments) in [
+        ("why", json!({"id":"r-lost"})),
+        ("result", json!({"id":"r-lost"})),
+        ("result", json!({"id":"mcp-lost"})),
+        ("log", json!({"id":"r-lost"})),
+        ("log", json!({"id":"g-lost","step":"test"})),
     ] {
-        server.call(1, name, json!({"id":id}));
+        server.call(1, name, arguments);
         assert_eq!(server.response(), ok(1, complete(failure(UNKNOWN))));
     }
     server.finish();
@@ -800,6 +1045,94 @@ fn finished_run_log_reads_byte_offsets_from_the_recorded_file() {
         server.call(1, "log", args);
         assert_eq!(server.response(), ok(1, complete(content(expected))));
     }
+    server.finish();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn finished_run_log_applies_its_caps_and_keeps_an_offset_it_cannot_read() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let path = fixture.0.path().join("log");
+    fs::write(&path, "x".repeat(70_000)).unwrap();
+    let chunk = |length: usize| {
+        json!({"text":"x".repeat(length),"offset":0,"next_offset":length,
+            "total_bytes":70_000,"complete":false})
+    };
+    let cases = [
+        (
+            "omitted max_bytes",
+            Some(&path),
+            json!({"id":"r-1","offset":0}),
+            chunk(16_384),
+        ),
+        (
+            "largest max_bytes",
+            Some(&path),
+            json!({"id":"r-1","offset":0,"max_bytes":65_536}),
+            chunk(65_536),
+        ),
+        (
+            "offset beyond the end",
+            Some(&path),
+            json!({"id":"r-1","offset":70_009}),
+            json!({"text":"","offset":70_009,"next_offset":70_009,"total_bytes":70_000,"complete":true}),
+        ),
+        (
+            "no recorded log",
+            None,
+            json!({"id":"r-1","offset":7}),
+            json!({"text":"","offset":7,"next_offset":7,"complete":true,"state":"finished"}),
+        ),
+    ];
+    let finishes: Vec<_> = cases
+        .iter()
+        .map(|(_, log, ..)| {
+            let mut finish = run_finish();
+            finish["log"] = json!(log);
+            finish
+        })
+        .collect();
+    let daemon = thread::spawn(move || {
+        for finish in finishes {
+            Peer::expect(&listener, &why_request("r-1")).reply(&why_reply("r-1", vec![], finish));
+        }
+    });
+    let mut server = fixture.server();
+    for (case, _, arguments, expected) in cases {
+        server.call(1, "log", arguments);
+        assert!(
+            server.response() == ok(1, complete(content(expected))),
+            "{case}"
+        );
+    }
+    server.finish();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn gate_log_cursor_advances_only_by_the_bytes_that_remain() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let daemon = thread::spawn(move || {
+        Peer::expect(&listener, &gate_chunk_request(4, 100, 0))
+            .reply(&gate_chunk(4, "ef", 6, true, 0));
+    });
+    let mut server = fixture.server();
+    server.call(
+        1,
+        "log",
+        json!({"id":"g-1","step":"test","offset":4,"max_bytes":100}),
+    );
+    assert_eq!(
+        server.response(),
+        ok(
+            1,
+            complete(content(json!({
+                "text":"ef","offset":4,"next_offset":6,"total_bytes":6,"complete":true,
+            })))
+        )
+    );
     server.finish();
     daemon.join().unwrap();
 }
