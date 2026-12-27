@@ -12,23 +12,19 @@ body = ""
 [[section.item]]
 title = "Several agents start their test suites at once, and the machine stops responding"
 body = """
-airspace puts the jobs you send it in one queue. Each job starts when enough processor threads are measured idle, and at least one thread is left out for you.
-
-Two memory limits apply by default, each to a single job: the size you state with `--mem`, or a 36 GiB ceiling when you state none. They need control group (cgroup) enforcement, and they do not add up across jobs. Decisions for the whole machine start in record-only mode: airspace writes down what it would pause or stop, and does neither until you turn enforcement on.
-
-[Set memory limits](page:memory)"""
+airspace queues those jobs together. It checks for idle processor threads before each start and leaves at least one thread out by default."""
 
 [[section.item]]
 title = "The full test run takes too long"
 body = """
-List your test files in `airspace.toml` and airspace splits them into shards, which run side by side on idle threads. It uses the times of past runs to divide the work.
+List your test files in `airspace.toml` and airspace divides them into shards, groups of test files that can run side by side on idle threads. It uses past run times to divide the work.
 
 [Split a test suite](page:gates)"""
 
 [[section.item]]
 title = "Tests fail under load and pass when run alone"
 body = """
-When a shard fails, airspace runs its test files again, each one alone. A file that then passes no longer fails the run. It is proposed for a serial lane, with the evidence, because it may still be a real race in your code.
+When a shard fails, airspace can rerun its test files one at a time. A file that passes alone can go in the serial lane, a list of tests run together after the parallel tests in that step, with no other shard of the gate running. A failure under load can still point to a real race.
 
 [Find load-only failures](page:troubleshooting)"""
 
@@ -38,28 +34,28 @@ title = "Every wait has a reason"
 body = """
 Ask @cmd(status) and each waiting job names what it needs. Below, one shard waits for a database that another shard is using.
 
-@cmd(why) prints the full record for one job. These are the reasons you will meet most, and [the reference lists them all](page:contract#wait-reasons)."""
+@cmd(why) prints the full record for one job. Match the code in your terminal to the examples here, or [look it up in the reference](page:contract#wait-reasons)."""
 captures = ["status"]
 
 [[section.item]]
-title = "`cpu`"
-body = "Fewer threads are idle than the job needs."
+title = "Too few idle threads"
+body = "`cpu`"
 
 [[section.item]]
-title = "`resource:database`"
-body = "The database, or another resource you named, is in use."
+title = "A database is in use"
+body = "`resource:database`"
 
 [[section.item]]
-title = "`profile`"
-body = "The active profile limits what airspace may use."
+title = "The active profile limits starts"
+body = "`profile`"
 
 [[section.item]]
-title = "`hold`"
-body = "You asked airspace to hold new starts."
+title = "New starts are on hold"
+body = "`hold`"
 
 [[section.item]]
-title = "`gate_limit`"
-body = "The gate has reached the thread limit you set for it."
+title = "The gate reached its thread limit"
+body = "`gate_limit`"
 
 [[section]]
 id = "gates"
@@ -69,7 +65,7 @@ captures = ["guard"]
 
 [[section.item]]
 title = "Split the files"
-body = "The test files of a step are divided into shards."
+body = "Past run times help balance the shards."
 
 [[section.item]]
 title = "Run beside other work"
@@ -77,11 +73,11 @@ body = "Each shard starts when enough threads are idle, next to whatever else is
 
 [[section.item]]
 title = "Re-run a failure alone"
-body = "The files of a failed shard run again, one by one. A file that passes alone does not fail the gate."
+body = "The rerun shows which files pass by themselves."
 
 [[section.item]]
 title = "Keep a serial lane"
-body = "Files that cannot run beside others wait until the other shards of the gate have finished."
+body = "Review the rerun before keeping a file in the lane."
 
 [[section]]
 id = "dashboard"
@@ -108,27 +104,23 @@ Tell the agent to put airspace in front of a command. The job runs in the same f
 [[section]]
 id = "before-you-install"
 title = "Before you install"
-body = "What airspace does not do, and what it asks of you."
-
-[[section.item]]
-title = "Linux only"
-body = "It does not run on macOS or Windows."
+body = "Check the [full requirements](page:get-started#requirements) before setting it up."
 
 [[section.item]]
 title = "systemd 254 or later"
-body = "airspace runs as two systemd user services."
+body = "airspace runs as two services under your user account."
 
 [[section.item]]
 title = "One machine"
 body = "It does not send work to other machines."
 
 [[section.item]]
-title = "Memory decisions are record-only at first"
-body = "Limits on single jobs apply where cgroup enforcement is available. Pausing or stopping work to protect the whole machine is off until you run @cmd(memory-enforce)."
+title = "Memory protection starts in record-only mode"
+body = "With kernel limits available, a job is capped at its requested size or 36 GiB by default. That cap applies per job. For the whole machine, airspace only records when it would hold or stop a job until you [turn on memory enforcement](page:memory)."
 
 [[section.item]]
 title = "Splitting takes some setup"
-body = "It needs an `airspace.toml`, and tests that can run side by side. Without that file, a gate runs the command you give it as one job."
+body = "Tests must be able to run side by side. An undeclared gate can still run a command you give it as one job."
 
 [[faq]]
 question = "How is this different from a lock or a worker cap?"
@@ -136,23 +128,19 @@ answer = "A lock admits one guarded command at a time, however much of the machi
 
 [[faq]]
 question = "Do I have to change my repository?"
-answer = "Not to queue a command: @cmd(run-test) works in any folder. To split a test suite into shards you add an `airspace.toml` that lists the steps and test files."
+answer = "You can queue a command in any folder. A gate definition in `airspace.toml` lets you run a set of checks by name."
 
 [[faq]]
 question = "Does it need root?"
-answer = "No. It runs as your own user, in two systemd user services."
+answer = "No. [Install it under your user account](page:get-started#install)."
 
 [[faq]]
 question = "Does it work without the daemon?"
-answer = "In part. A single job starts directly and unmanaged, and prints a note that says so. A gate runs inside `aspc` with advisory limits, but only if a daemon has never used the state folder. Once one has, the gate is refused with exit code 69 and `daemon_owned`. Add `--no-local` to refuse every fallback. [Restart the service](page:troubleshooting#the-command-ran-without-a-queue)"
-
-[[faq]]
-question = "Can it stop my machine from running out of memory?"
-answer = "It does not promise that. The default limits cover one job at a time, so two large jobs can together use more than the machine has. With memory enforcement on, airspace also holds a job that does not fit, pauses new starts under memory pressure and can stop a job it started."
+answer = "A single command can run directly outside the queue. Gates can run locally in a state folder the daemon has never used. [Check why a command ran without the queue](page:troubleshooting#the-command-ran-without-a-queue)."
 
 [[faq]]
 question = "What does it send over the network?"
-answer = "The command-line client talks to the daemon over a Unix socket that only your user can use. The dashboard listens on `127.0.0.1` by default, and access from your local network is off until you set it. The commands you run can use the network as they always do."
+answer = "The command-line client talks to the daemon over a Unix socket that only your user can use. The commands you run can use the network as they always do."
 
 [[section]]
 id = "install"
