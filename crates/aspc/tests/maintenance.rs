@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs::{self, File};
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
 use std::os::fd::AsFd as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -113,7 +113,7 @@ impl Fixture {
     }
 
     /// Accepts and answers `hello` as a daemon that lists `options`, then reads the request.
-    fn request_with(&self, options: &[&str]) -> (Peer, Value) {
+    fn try_request_with(&self, options: &[&str]) -> Option<(Peer, Value)> {
         let listener = self.listener.as_ref().unwrap();
         let limit = Timespec {
             tv_sec: BOUND.as_secs().try_into().unwrap(),
@@ -127,13 +127,23 @@ impl Fixture {
             reader: BufReader::new(stream.try_clone().unwrap()),
             stream,
         };
-        assert_eq!(peer.line()["type"], "hello");
-        peer.send(&json!({"type": "hello", "proto": 1, "min_proto": 1,
+        assert_eq!(peer.try_line()?["type"], "hello");
+        peer.try_send(&json!({"type": "hello", "proto": 1, "min_proto": 1,
             "submission_tokens": true, "submission_fingerprints": true, "repro_env_guard": true,
             "server_version": env!("CARGO_PKG_VERSION"), "pid": 1,
-            "server": {"options": options, "maintenance": true}}));
-        let request = peer.line();
-        (peer, request)
+            "server": {"options": options, "maintenance": true}}))?;
+        let request = peer.try_line()?;
+        Some((peer, request))
+    }
+
+    fn request_with(&self, options: &[&str]) -> (Peer, Value) {
+        self.try_request_with(options)
+            .expect("the client hung up during the handshake")
+    }
+
+    /// `None` when the client's wait ran out partway, which it may on its last attempt.
+    fn try_request(&self) -> Option<(Peer, Value)> {
+        self.try_request_with(&["follow", "rejoin_ms"])
     }
 
     fn request(&self) -> (Peer, Value) {
@@ -156,20 +166,32 @@ struct Peer {
 }
 
 impl Peer {
-    fn line(&mut self) -> Value {
+    fn try_line(&mut self) -> Option<Value> {
         let mut line = String::new();
         self.reader.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap()
+        (!line.is_empty()).then(|| serde_json::from_str(&line).unwrap())
+    }
+
+    fn try_send(&mut self, value: &Value) -> Option<()> {
+        match self.stream.write_all(format!("{value}\n").as_bytes()) {
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => None,
+            sent => {
+                sent.unwrap();
+                Some(())
+            }
+        }
     }
 
     fn send(&mut self, value: &Value) {
-        self.stream
-            .write_all(format!("{value}\n").as_bytes())
-            .unwrap();
+        self.try_send(value).expect("the client hung up");
+    }
+
+    fn try_refuse(&mut self, code: &str) -> Option<()> {
+        self.try_send(&json!({"type": "error", "code": code, "message": "scripted"}))
     }
 
     fn refuse(&mut self, code: &str) {
-        self.send(&json!({"type": "error", "code": code, "message": "scripted"}));
+        self.try_refuse(code).expect("the client hung up");
     }
 
     fn run_to_the_end(&mut self) {
@@ -355,11 +377,11 @@ fn a_daemon_that_drops_every_submission_ends_the_wait_with_72() {
         assert!(started.elapsed() < BOUND, "{}", aspc.stderr());
         std::thread::sleep(Duration::from_millis(10));
         let mut waiting = [PollFd::from_borrowed_fd(listener.as_fd(), PollFlags::IN)];
-        if poll(&mut waiting, Some(&Timespec::default())) == Ok(1) {
-            let (mut peer, request) = fixture.request();
-            if inner(&request)["type"] == "attach_submission" {
-                peer.refuse("unknown_id");
-            }
+        if poll(&mut waiting, Some(&Timespec::default())) == Ok(1)
+            && let Some((mut peer, request)) = fixture.try_request()
+            && inner(&request)["type"] == "attach_submission"
+        {
+            peer.try_refuse("unknown_id");
         }
     }
     assert_eq!(aspc.exit(), 72, "{}", aspc.stderr());
@@ -455,9 +477,10 @@ fn a_block_that_outlasts_the_wait_is_reported_as_nothing_accepted() {
             assert!(started.elapsed() < BOUND, "{args:?}");
             std::thread::sleep(Duration::from_millis(10));
             let mut waiting = [PollFd::from_borrowed_fd(listener.as_fd(), PollFlags::IN)];
-            if poll(&mut waiting, Some(&Timespec::default())) == Ok(1) {
-                let (mut peer, _) = fixture.request();
-                peer.refuse("maintenance");
+            if poll(&mut waiting, Some(&Timespec::default())) == Ok(1)
+                && let Some((mut peer, _)) = fixture.try_request()
+            {
+                peer.try_refuse("maintenance");
                 sent += 1;
             }
         }
