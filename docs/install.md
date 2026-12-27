@@ -21,7 +21,7 @@ releases.
 Run this as the account that will use airspace, without `sudo`:
 
 ```sh
-curl -fsSL https://mayberuk.github.io/airspace/install.sh | sh
+curl -fsSL https://github.com/mayberuk/airspace/releases/latest/download/install.sh | sh
 ```
 
 The script checks the processor, systemd and glibc. It downloads the release, checks its checksum
@@ -51,7 +51,7 @@ add.
 Options go after `sh -s --`:
 
 ```sh
-curl -fsSL https://mayberuk.github.io/airspace/install.sh | sh -s -- --yes
+curl -fsSL https://github.com/mayberuk/airspace/releases/latest/download/install.sh | sh -s -- --yes
 ```
 
 - `--yes` asks nothing. It takes the defaults for the amount of the machine, starting and staying on
@@ -63,18 +63,18 @@ Without a terminal and without `--yes`, setup prints the plan and exits 64.
 
 ## What you trust
 
-`curl | sh` runs whatever the site serves at that moment. The script holds the checksums of the
-release archives, so a changed or cut-off download is refused. A changed script could hold other
-checksums, and could skip the checks. So the one line trusts the site, and everyone who can change
-it.
+`curl | sh` runs the script that GitHub serves for the latest release at that moment. The script
+holds the checksums of the release archives, so a changed or cut-off download is refused. A changed
+script could hold other checksums, and could skip the checks. So the one line trusts GitHub, and
+everyone who can publish a release of airspace.
 
 When `gh` is installed and signed in, the script also asks GitHub whether the archive belongs to the
 release. That check is part of the script, so it does not protect you from a changed script.
 
 ## Check the script before you run it
 
-Take the script from the release instead of the site. Set `TAG` to the release you want, such as
-`vX.Y.Z`. This needs `gh`, signed in.
+Download the script of one release, check it and read it before you run it. Set `TAG` to the release
+you want, such as `vX.Y.Z`. This needs `gh`, signed in.
 
 ```sh
 curl -fsSLO https://github.com/mayberuk/airspace/releases/download/TAG/install.sh
