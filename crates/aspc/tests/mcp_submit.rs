@@ -670,7 +670,12 @@ fn a_folder_outside_the_root_is_refused() {
 
 /// A repository in the root with steps that start in it, beside it and outside the root.
 fn repo_with_links(fixture: &Fixture) {
-    for folder in ["work/repo", "work/shared"] {
+    for folder in [
+        "work/repo",
+        "work/repo/made",
+        "work/shared",
+        "work-other/below",
+    ] {
         fs::create_dir(fixture.path(folder)).unwrap();
     }
     symlink("../../work-other", fixture.path("work/repo/link")).unwrap();
@@ -680,7 +685,7 @@ fn repo_with_links(fixture: &Fixture) {
         "version = 1\n[defaults]\nguard = 'off'\n\
          [steps.away]\nrun = 'true'\ndir = 'link'\n\
          [steps.after]\nrun = 'true'\nneeds = ['away']\n\
-         [steps.below]\nrun = 'true'\ndir = 'link/missing'\n\
+         [steps.below]\nrun = 'true'\ndir = 'link/below'\n\
          [steps.near]\nrun = 'pwd -P'\ndir = 'near'\n\
          [steps.make]\nrun = '/bin/mkdir -p made'\n\
          [steps.made]\nrun = 'true'\ndir = 'made'\nneeds = ['make']\n\
@@ -706,7 +711,7 @@ fn a_gate_with_a_step_that_would_start_outside_the_root_is_refused() {
         (
             json!({"repo":"repo","steps":["near","below"]}),
             "below",
-            "link/missing",
+            "link/below",
         ),
     ] {
         assert_eq!(
@@ -716,6 +721,42 @@ fn a_gate_with_a_step_that_would_start_outside_the_root_is_refused() {
                  the folder this server may run jobs in"
             ),
             "{arguments}"
+        );
+    }
+    assert!(daemon.submissions.try_recv().is_err(), "a gate was sent");
+    server.finish();
+}
+
+#[test]
+fn a_gate_with_a_step_whose_folder_does_not_exist_is_refused() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.path("work/repo")).unwrap();
+    symlink("../../work-other", fixture.path("work/repo/link")).unwrap();
+    symlink("../../work-other/later", fixture.path("work/repo/dangling")).unwrap();
+    fs::write(
+        fixture.path("work/repo/airspace.toml"),
+        "version = 1\n[defaults]\nguard = 'off'\n\
+         [steps.dangling]\nrun = 'true'\ndir = 'dangling'\n\
+         [steps.below]\nrun = 'true'\ndir = 'link/later'\n\
+         [steps.make]\nrun = '/bin/mkdir -p made'\n\
+         [steps.made]\nrun = 'true'\ndir = 'made'\nneeds = ['make']\n\
+         [gates]\ndefault = ['dangling', 'below', 'made']\n",
+    )
+    .unwrap();
+    let daemon = Scripted::new(&fixture);
+    let mut server = fixture.server();
+    for (step, dir) in [
+        ("dangling", "dangling"),
+        ("below", "link/later"),
+        ("made", "made"),
+    ] {
+        // Without a refusal the server waits for the scripted daemon to accept the gate.
+        assert_eq!(
+            server.failure("gate", &json!({"repo":"repo","steps":[step]})),
+            format!(
+                "{dir}, the folder of step {step}, does not exist; \
+                 this server needs it to exist before the gate is submitted"
+            )
         );
     }
     assert!(daemon.submissions.try_recv().is_err(), "a gate was sent");

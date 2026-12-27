@@ -171,13 +171,14 @@ fn refuse_steps_outside(
     let only: Vec<_> = only.iter().map(|&step| step.to_owned()).collect();
     for step in decl.gate_steps(&name, &only).unwrap_or_default() {
         let dir = &decl.steps[&step].dir;
-        // An earlier step may still create the folder, so its nearest existing parent decides.
-        let found = repo
-            .join(dir)
-            .ancestors()
-            .find_map(|path| path.canonicalize().ok());
-        if found.is_none_or(|found| !found.starts_with(root)) {
-            let what = format!("{}, the folder of step {step},", dir.display());
+        let what = format!("{}, the folder of step {step},", dir.display());
+        // Where a missing folder or a dangling link will lead is not known yet.
+        let Ok(found) = repo.join(dir).canonicalize() else {
+            return Err(ToolFailure::Failed(format!(
+                "{what} does not exist; this server needs it to exist before the gate is submitted"
+            )));
+        };
+        if !found.starts_with(root) {
             return Err(outside(&what, root));
         }
     }

@@ -1455,6 +1455,8 @@ input for environment variables. The job gets the server's environment, as with
 `--root DIR` names the folder that jobs may run in. It defaults to the folder the
 server starts in. `cwd` and `repo` default to the root, and a relative path starts
 there. Links are resolved, and a folder that is not the root or below it is refused.
+The same goes for the folder of each step that a gate would run. Through MCP these step
+folders must already exist: a gate that needs an earlier step to create one is refused.
 This guards against mistakes and is not a sandbox: a command can still reach other
 folders. The server exits 64 at start when the root is no folder, or when it is `/`
 together with `--allow-submit`. Without `--allow-submit`, the root changes nothing.
