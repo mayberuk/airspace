@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::fmt::Display;
+use std::fs;
 use std::io::{ErrorKind, Read};
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
@@ -13,6 +14,7 @@ use airspace_proto::{AcceptedState, Request, Response, check_reason};
 use serde_json::{Value, json};
 
 use super::read::{self, ReadResult};
+use super::tools::MAX_ID_LENGTH;
 use super::{Call, ToolFailure, folder};
 
 const ACCEPT_LIMIT: Duration = Duration::from_secs(10);
@@ -21,6 +23,9 @@ const ATTACH_AGAIN: Duration = Duration::from_millis(50);
 const CANCEL_LIMIT: Duration = Duration::from_secs(50);
 const KEPT_STDERR: usize = 64 << 10;
 const HANDLE_PREFIX: &str = "mcp-";
+const TOKEN_FLAG: &str = "--submission-token";
+const NOT_CANCELLED: &str = "this submission is still pending: airspace has not accepted it yet, \
+    so it was not cancelled and can still run; call cancel with this handle again later";
 
 pub fn run(call: &Call) -> ReadResult {
     refuse_nul(&call.arguments)?;
@@ -62,7 +67,7 @@ pub fn gate(call: &Call) -> ReadResult {
 pub fn cancel(call: &Call) -> ReadResult {
     refuse_nul(&call.arguments)?;
     let handle = call.arguments["handle"].as_str().unwrap_or_default();
-    if !handle.starts_with(HANDLE_PREFIX) {
+    if !handle.starts_with(HANDLE_PREFIX) || handle.chars().count() as u64 > MAX_ID_LENGTH {
         return Err(bad(
             "only a handle that run or gate returned can be cancelled",
         ));
@@ -73,8 +78,10 @@ pub fn cancel(call: &Call) -> ReadResult {
     check_reason(reason).map_err(bad)?;
     let until = Instant::now() + CANCEL_LIMIT;
     let find = || {
-        let found =
-            read::progress(call, handle, None)?.ok_or_else(|| read::out_of_reach(&call.session))?;
+        let found = match read::progress(call, handle, None) {
+            Err(ToolFailure::Pending(_)) => return Err(ToolFailure::Failed(NOT_CANCELLED.into())),
+            found => found?.ok_or_else(|| read::out_of_reach(&call.session))?,
+        };
         // A person can give a run an id that reads as a handle, and it is not one.
         if found.id == handle {
             return Err(read::unknown(handle));
@@ -159,7 +166,7 @@ fn submit(call: &Call, verb: &str, folder: PathBuf, flags: Vec<OsString>) -> Rea
     client
         .args(["--no-local", "--socket"])
         .arg(&call.session.socket)
-        .args([verb, "--submission-token", &handle, "--rejoin-for", "30m"])
+        .args([verb, TOKEN_FLAG, &handle, "--rejoin-for", "30m"])
         .args(flags)
         .current_dir(folder)
         .stdin(Stdio::null())
@@ -204,6 +211,24 @@ fn submit(call: &Call, verb: &str, folder: PathBuf, flags: Vec<OsString>) -> Rea
             }
         }
     }
+}
+
+/// Whether a client with this handle still runs. During an upgrade it submits again until a daemon
+/// takes the job. The process shows it to every server, as none keeps a table of handles.
+pub(super) fn has_client(handle: &str) -> bool {
+    if !handle.starts_with(HANDLE_PREFIX) {
+        return false;
+    }
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return false;
+    };
+    processes.flatten().any(|process| {
+        fs::read(process.path().join("cmdline")).is_ok_and(|line| {
+            let mut words = line.split(|byte| *byte == 0);
+            words.any(|word| word == TOKEN_FLAG.as_bytes())
+                && words.next() == Some(handle.as_bytes())
+        })
+    })
 }
 
 fn unconfirmed(handle: &str) -> Value {
@@ -308,5 +333,20 @@ impl Refusal {
             "inputs_full",
         ]
         .contains(&self.code.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_version_warning_is_not_part_of_the_refusal() {
+        let stderr = "aspc: daemon version 9.9.9 differs from client version 0.1.0\n\
+                      aspc: no such size\nERROR_CODE=usage\n";
+        let ToolFailure::Failed(message) = refusal(stderr).unwrap().into_failure() else {
+            panic!("not a tool error");
+        };
+        assert_eq!(message, "no such size (ERROR_CODE=usage)");
     }
 }

@@ -236,7 +236,7 @@ impl Server {
                 modern,
             ),
             Err(ToolFailure::BadRequest(message)) => error(id, -32602, &message),
-            Err(ToolFailure::Failed(message)) => result(
+            Err(ToolFailure::Failed(message) | ToolFailure::Pending(message)) => result(
                 id,
                 json!({
                     "content":[{"type":"text","text":message}],"isError":true,

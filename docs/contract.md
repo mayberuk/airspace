@@ -1384,8 +1384,19 @@ its `ERROR_CODE`. When acceptance is still not known after 10 seconds, the call
 succeeds with the `handle`, the state `unknown` and a `message`. Ask `result` with
 that handle, and do not submit the work again.
 
-`cancel` takes only a handle, and refuses anything else with -32602. It waits up to
-50 seconds for the job to stop, and then answers with the state the job has.
+The daemon can be without a handle whose `aspc` client still runs, for example while
+`aspc upgrade` drains it and has not yet accepted the submission. The tools then say
+that the submission is still pending, and not that there is no such request:
+
+- `result` succeeds with the `handle`, the state `unknown` and a `message`. With
+  `wait_seconds`, it looks again until the request has finished or the wait ends.
+- `why` and `log` are tool failures that say to ask `result` with the handle again.
+- `cancel` is a tool failure that says the submission was not cancelled and can still
+  run. Call it again later.
+
+`cancel` takes only a handle, of at most 1024 characters, and refuses anything else
+with -32602. It waits up to 50 seconds for the job to stop, and then answers with the
+state the job has.
 
 A server that runs inside an airspace job refuses to submit.
 

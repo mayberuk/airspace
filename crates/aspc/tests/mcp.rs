@@ -1021,6 +1021,64 @@ fn a_daemon_without_a_reads_request_is_not_sent_it_and_is_called_too_old() {
     daemon.join().unwrap();
 }
 
+#[test]
+fn a_read_of_a_daemon_with_an_incompatible_handshake_says_to_restart_or_upgrade() {
+    let mut newer = hello_reply();
+    (newer["proto"], newer["min_proto"]) = (json!(2), json!(2));
+    let mut tokenless = hello_reply();
+    tokenless["submission_tokens"] = json!(false);
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let daemon = thread::spawn(move || {
+        for hello in [newer, tokenless] {
+            let (stream, _) = listener.accept().unwrap();
+            let mut peer = Peer(BufReader::new(stream));
+            peer.request(&hello_request());
+            peer.reply(&hello);
+            peer.disconnected();
+        }
+    });
+    let mut server = fixture.server();
+    for _ in 0..2 {
+        server.call(1, "status", json!({}));
+        assert_eq!(
+            server.response(),
+            ok(
+                1,
+                complete(failure(
+                    "The running airspace does not work with this version of aspc. \
+                     Restart or upgrade airspace."
+                ))
+            )
+        );
+    }
+    server.finish();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn a_reply_that_does_not_fit_the_read_is_an_answer_the_server_does_not_know() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let daemon = thread::spawn(move || {
+        Peer::expect(&listener, &status_request()).reply(&why_reply("r-1", vec![], Value::Null));
+    });
+    let mut server = fixture.server();
+    server.call(1, "status", json!({}));
+    assert_eq!(
+        server.response(),
+        ok(
+            1,
+            complete(failure(
+                "airspace gave an answer that this server does not know. \
+                 Restart or upgrade airspace."
+            ))
+        )
+    );
+    server.finish();
+    daemon.join().unwrap();
+}
+
 fn waits(from: u32, to: u32) -> Vec<Value> {
     (from..to).map(|n| json!({"ts":"2000-01-01T00:00:00Z","event":"wait","id":"r-1","job":"j-1",
         "kind":"run","repo":null,"gate":null,"step":null,"shard":null,"reason":"threads","detail":format!("wait {n}"),

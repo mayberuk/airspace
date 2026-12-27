@@ -4,7 +4,7 @@ use super::{Tool, read, submit};
 
 /// Ids name folders, so a real one has at most 255 bytes. A longer one could fill the socket of a
 /// daemon that stopped reading, and that send has no deadline.
-const MAX_ID_LENGTH: u64 = 1024;
+pub const MAX_ID_LENGTH: u64 = 1024;
 
 pub const TOOLS: [Tool; 8] = [
     Tool {

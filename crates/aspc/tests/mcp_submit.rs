@@ -582,6 +582,11 @@ fn bad_arguments_are_refused_before_anything_is_submitted() {
         ("cancel", json!({"handle":"MCP-1"}), NOT_A_HANDLE),
         (
             "cancel",
+            json!({"handle":format!("mcp-{}", "x".repeat(1021))}),
+            NOT_A_HANDLE,
+        ),
+        (
+            "cancel",
             json!({"handle":"mcp-1","reason":""}),
             "a reason is 1 to 200 characters",
         ),
@@ -948,7 +953,8 @@ fn cancel_does_not_reach_a_request_that_only_has_the_handle_as_its_id() {
     wait_for("the queued run", || {
         server.answer("queue", &json!({}))["rows"] != json!([])
     });
-    for handle in ["mcp-own", "mcp-never"] {
+    let longest = format!("mcp-{}", "x".repeat(1020));
+    for handle in ["mcp-own", "mcp-never", &longest] {
         assert_eq!(
             server.failure("cancel", &json!({"handle":handle})),
             format!("airspace has no request {handle}; results are kept for 24 hours")
@@ -1071,6 +1077,10 @@ fn unknown_id() -> Value {
 
 impl Scripted {
     fn new(fixture: &Fixture) -> Self {
+        Self::of_version(fixture, env!("CARGO_PKG_VERSION"))
+    }
+
+    fn of_version(fixture: &Fixture, version: &'static str) -> Self {
         let listener = UnixListener::bind(fixture.path("sock")).unwrap();
         let (sender, submissions) = mpsc::channel();
         let attach = Arc::new(Mutex::new(vec![unknown_id()]));
@@ -1080,6 +1090,7 @@ impl Scripted {
             for stream in listener.incoming() {
                 let mut reader = BufReader::new(stream.unwrap());
                 let (sender, reply, seen) = (sender.clone(), Arc::clone(&reply), Arc::clone(&seen));
+                let version = version.to_owned();
                 thread::spawn(move || {
                     if line(&mut reader).is_none() {
                         return;
@@ -1088,7 +1099,7 @@ impl Scripted {
                         &reader,
                         &json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,
                             "submission_fingerprints":true,"pid":1,
-                            "server_version":env!("CARGO_PKG_VERSION"),
+                            "server_version":version,
                             "server":{"options":["follow","rejoin_ms"],"status_pages":true,
                                 "why_pages":true,"why_tokens":true}}),
                     );
@@ -1367,6 +1378,127 @@ fn a_cancel_that_comes_too_late_gives_the_result_and_a_refused_one_the_reason() 
         }
         server.finish();
     }
+}
+
+fn call_answered(
+    server: &mut Server,
+    daemon: &Scripted,
+    name: &str,
+    arguments: &Value,
+    reply: &Value,
+) -> Value {
+    server.send(1, "tools/call", json!({"name":name,"arguments":arguments}));
+    let (request, stream) = daemon.submission();
+    assert_eq!(request["type"], "why_page", "{name}: {request}");
+    say(&stream, reply);
+    server.response()["result"].take()
+}
+
+fn tool_error(text: &str) -> Value {
+    json!({"resultType":"complete","isError":true,"content":[{"type":"text","text":text}],
+        "_meta":{"io.modelcontextprotocol/serverInfo":
+            {"name":"airspace","version":env!("CARGO_PKG_VERSION")}}})
+}
+
+#[test]
+fn a_submission_that_is_not_yet_accepted_is_pending_and_not_unknown() {
+    const PENDING: &str = "this submission is still pending: airspace has not accepted it yet";
+    let again = format!("{PENDING}; ask result with this handle again and do not submit it again");
+    let not_cancelled = format!(
+        "{PENDING}, so it was not cancelled and can still run; \
+         call cancel with this handle again later"
+    );
+    let fixture = Fixture::new();
+    let daemon = Scripted::new(&fixture);
+    let mut submitter = fixture.server();
+    submitter.send(
+        1,
+        "tools/call",
+        json!({"name":"run","arguments":{"argv":["true"]}}),
+    );
+    let (sent, client) = daemon.submission();
+    let handle = sent["request"]["submission_token"].as_str().unwrap();
+    let mut server = fixture.server();
+
+    let by_id = json!({"id":handle});
+    let result = call_answered(&mut server, &daemon, "result", &by_id, &unknown_id());
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(
+        result["structuredContent"],
+        json!({"handle":handle,"state":"unknown","message":again})
+    );
+    for tool in ["why", "log"] {
+        let result = call_answered(&mut server, &daemon, tool, &by_id, &unknown_id());
+        assert_eq!(result, tool_error(&again), "{tool}");
+    }
+    let by_handle = json!({"handle":handle});
+    let result = call_answered(&mut server, &daemon, "cancel", &by_handle, &unknown_id());
+    assert_eq!(result, tool_error(&not_cancelled));
+    let other = json!({"id":"mcp-never"});
+    let result = call_answered(&mut server, &daemon, "why", &other, &unknown_id());
+    assert_eq!(
+        result,
+        tool_error("airspace has no request mcp-never; results are kept for 24 hours")
+    );
+
+    server.send(
+        1,
+        "tools/call",
+        json!({"name":"result","arguments":{"id":handle,"wait_seconds":30}}),
+    );
+    let (_, first) = daemon.submission();
+    say(&first, &unknown_id());
+    let (_, second) = daemon.submission();
+    say(
+        &second,
+        &json!({"type":"why_page","id":"r-1","state":"finished","waits":[],"next":null,
+            "finish":{"outcome":"passed","cause":"it ended","exit_code":0,"signal":null,
+                "log":null,"run_dir":"/run/r-1","started_at":null,"ended_at":null}}),
+    );
+    assert_eq!(
+        server.response()["result"]["structuredContent"],
+        json!({"id":"r-1","state":"finished","outcome":"passed","exit_code":0,
+            "reason":"it ended","started_at":null,"ended_at":null})
+    );
+
+    say(
+        &client,
+        &json!({"type":"error","code":"bad_request","message":"no such size"}),
+    );
+    assert_eq!(submitter.response()["result"]["isError"], true);
+    wait_for("the client to end", || with_argument(handle).is_empty());
+    let result = call_answered(&mut server, &daemon, "cancel", &by_handle, &unknown_id());
+    assert_eq!(
+        result,
+        tool_error(&format!(
+            "airspace has no request {handle}; results are kept for 24 hours"
+        ))
+    );
+    assert!(daemon.submissions.try_recv().is_err(), "a cancel was sent");
+    submitter.finish();
+    server.finish();
+}
+
+#[test]
+fn a_refusal_leaves_out_the_clients_version_warning() {
+    let fixture = Fixture::new();
+    let daemon = Scripted::of_version(&fixture, "9.9.9");
+    let mut server = fixture.server();
+    server.send(
+        1,
+        "tools/call",
+        json!({"name":"run","arguments":{"argv":["true"]}}),
+    );
+    let (_, client) = daemon.submission();
+    say(
+        &client,
+        &json!({"type":"error","code":"bad_request","message":"no such size"}),
+    );
+    assert_eq!(
+        server.response()["result"],
+        tool_error("no such size (ERROR_CODE=usage)")
+    );
+    server.finish();
 }
 
 #[test]

@@ -10,7 +10,7 @@ use airspace_proto::{
 };
 use serde_json::{Value, json};
 
-use super::{Call, Session, ToolFailure};
+use super::{Call, Session, ToolFailure, submit};
 use crate::client::{self, Conn, Connect};
 
 const WAIT_STEP: Duration = Duration::from_millis(200);
@@ -18,6 +18,8 @@ const WAIT_STEP: Duration = Duration::from_millis(200);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const WAIT_RECORDS: usize = 20;
 const MAX_LOG_REQUESTS: usize = 64;
+const STILL_PENDING: &str = "this submission is still pending: airspace has not accepted it yet; \
+    ask result with this handle again and do not submit it again";
 
 pub(super) type ReadResult<T = Value> = Result<T, ToolFailure>;
 
@@ -58,25 +60,37 @@ fn connect(session: &Session) -> ReadResult<Conn> {
         Ok(Connect::Absent) => Err(out_of_reach(session)),
         Err(failure) if failure.code == ExitCode::DaemonUnreachable => Err(out_of_reach(session)),
         Err(failure) if failure.code == ExitCode::VersionSkew => Err(ToolFailure::Failed(
-            "Update airspace so the client and daemon versions match.".into(),
+            "The running airspace does not work with this version of aspc. Restart or upgrade airspace."
+                .into(),
         )),
         Err(_) => Err(retry()),
     }
 }
 
-fn check(asked: Option<&str>, reply: Response) -> ReadResult<Response> {
-    match (reply, asked) {
-        (Response::Error { code, .. }, Some(id)) if code == "unknown_id" => Err(unknown(id)),
-        (Response::Error { message, .. }, _) => Err(ToolFailure::Failed(message)),
+/// As [`observe`], with an error reply as a failure. `asked` is the id that the request names.
+fn ask(
+    call: &Call,
+    asked: Option<&str>,
+    request: &Request,
+    until: Option<Instant>,
+) -> ReadResult<Option<Response>> {
+    // Looked for before the daemon is asked, so that a client which ends with its job accepted in
+    // between cannot make the job look unknown.
+    let pending = asked.is_some_and(submit::has_client);
+    match (observe(call, request, until)?, asked) {
+        (Some(Response::Error { code, .. }), Some(id)) if code == "unknown_id" => Err(if pending {
+            ToolFailure::Pending(STILL_PENDING.into())
+        } else {
+            unknown(id)
+        }),
+        (Some(Response::Error { message, .. }), _) => Err(ToolFailure::Failed(message)),
         (reply, _) => Ok(reply),
     }
 }
 
 fn request(call: &Call, request: &Request) -> ReadResult<Response> {
-    check(
-        call.arguments["id"].as_str(),
-        observe(call, request, None)?.ok_or_else(|| out_of_reach(&call.session))?,
-    )
+    ask(call, call.arguments["id"].as_str(), request, None)?
+        .ok_or_else(|| out_of_reach(&call.session))
 }
 
 pub fn status(call: &Call) -> ReadResult {
@@ -184,10 +198,10 @@ pub(super) fn progress(
         after: None,
         limit: 1,
     };
-    let Some(reply) = observe(call, &first_page, until)? else {
+    let Some(reply) = ask(call, Some(asked), &first_page, until)? else {
         return Ok(None);
     };
-    match check(Some(asked), reply)? {
+    match reply {
         Response::WhyPage {
             id,
             state,
@@ -342,12 +356,20 @@ pub fn result(call: &Call) -> ReadResult {
     let deadline = (wait > 0).then(|| Instant::now() + Duration::from_secs(wait));
     let mut last = None;
     loop {
-        if let Some(progress) = progress(call, id(call), deadline)? {
-            let answer = progress.answer()?;
-            if progress.finish.is_some() {
-                return Ok(answer);
+        match progress(call, id(call), deadline) {
+            Err(ToolFailure::Pending(message)) => {
+                let answer = json!({"handle":id(call),"state":"unknown","message":message});
+                last = Some((answer, None));
             }
-            last = Some((answer, progress.state));
+            found => {
+                if let Some(progress) = found? {
+                    let answer = progress.answer()?;
+                    if progress.finish.is_some() {
+                        return Ok(answer);
+                    }
+                    last = Some((answer, progress.state));
+                }
+            }
         }
         match deadline {
             Some(deadline)
