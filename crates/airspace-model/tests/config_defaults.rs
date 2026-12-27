@@ -810,13 +810,13 @@ mod workspace {
         assert_eq!(
             manifest,
             toml::from_str::<Table>(
-                r#"
+                &r#"
 [workspace]
 resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "@VERSION@"
 edition = "2024"
 publish = false
 rust-version = "1.88"
@@ -845,6 +845,7 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"
 "#
+                .replace("@VERSION@", env!("CARGO_PKG_VERSION"))
             )
             .unwrap()
         );
