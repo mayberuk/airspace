@@ -144,6 +144,32 @@ fn counts_host_toward_the_inclusive_64_field_limit() {
 }
 
 #[test]
+fn early_rejections_deliver_the_response_while_the_client_is_still_uploading() {
+    let backend = ScriptedBackend::default();
+    let addr = run(&backend);
+    for (fields, status) in [
+        ("Content-Length: 65537\r\n", 413),
+        ("Content-Length: invalid\r\n", 400),
+        ("Transfer-Encoding: chunked\r\n", 411),
+    ] {
+        let mut wire = format!("POST / HTTP/1.1\r\nHost: {addr}\r\n{fields}\r\n").into_bytes();
+        wire.resize(24 * 1024, b'a');
+        assert_early_rejection(addr, &wire, status);
+    }
+    assert_early_rejection(addr, &header_block(addr, 24 * 1024), 431);
+    backend.assert_calls(&[]);
+}
+
+fn assert_early_rejection(addr: std::net::SocketAddr, wire: &[u8], status: u16) {
+    let mut stream = connect(addr);
+    stream.write_all(wire).unwrap();
+    assert_eq!(read_response(stream.try_clone().unwrap()).status, status);
+    stream
+        .shutdown(Shutdown::Write)
+        .unwrap_or_else(|error| panic!("HTTP {status} client shutdown failed: {error}"));
+}
+
+#[test]
 fn rejects_missing_empty_and_duplicate_host() {
     let backend = ScriptedBackend::default();
     let addr = run(&backend);

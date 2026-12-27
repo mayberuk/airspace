@@ -14,6 +14,7 @@ use rustix::net::sockopt::set_socket_linger;
 use crate::auth::Sessions;
 use crate::backend::Backend;
 use crate::http::{Limits, Response, read_request};
+use crate::http_message::drain_rejected_request;
 use crate::pages::Reach;
 use crate::routes::route;
 
@@ -234,7 +235,9 @@ fn accept_loop(listener: &TcpListener, server: &Arc<Server>) {
 }
 
 fn handle(mut stream: TcpStream, server: &Server) {
-    let response = match read_request(&mut stream, &server.limits) {
+    let request = read_request(&mut stream, &server.limits);
+    let rejected = request.is_err();
+    let response = match request {
         Ok(request) => route(
             request,
             &server.backend,
@@ -246,7 +249,10 @@ fn handle(mut stream: TcpStream, server: &Server) {
         Err(error) => Response::text(error.status(), error.to_string()),
     };
     if response.write_to(&mut stream).is_ok() {
-        let _ = stream.shutdown(Shutdown::Write);
+        if stream.shutdown(Shutdown::Write).is_ok() && rejected {
+            // Closing with unread bytes can reset the connection before the response arrives.
+            drain_rejected_request(&mut stream);
+        }
     } else {
         // A normal close would mark a truncated log as complete.
         let _ = set_socket_linger(&stream, Some(Duration::ZERO));
