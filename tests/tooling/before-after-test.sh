@@ -166,6 +166,12 @@ case "$*" in
     file=${3#--junit-xml=}
     shard=${file##*/shard-}
     shard=${shard%%-*}
+    if [ "$shard" = 2 ] && grep -q "^$batch $clone silentrerun$" "$DATA/crash" &&
+        ! mkdir "$DATA/ran-$batch-$clone" 2>/dev/null; then
+        junit "$file" none
+        echo 'stub: a shard failed with no failed test'
+        exit 1
+    fi
     junit "$file" "$shard"
     if [ "$shard" = 2 ] && grep -q "^$batch $clone silentshard$" "$DATA/crash"; then
         echo 'stub: a shard failed with no failed test'
@@ -499,6 +505,14 @@ ROWS
 fresh 'a shard exits 1 with no failed test beside one that has one'
 echo '3 1 silentshard' >"$data/crash"
 echo '3 1 1 failure|testing.test_a|test_breaks' >"$data/fails"
+run 2 --clones 2 --rounds 2
+stopped 'round 1, after, clone 1: shard 2 exited 1 with no failed test' \
+    'stub: a shard failed with no failed test'
+
+fresh 'a shard is run again and exits 1 with no failed test'
+echo '3 1 silentrerun' >"$data/crash"
+echo '3 1 testing/test_a.py' >"$data/guard"
+echo '3 1 2 failure|testing.test_a|test_breaks' >"$data/fails"
 run 2 --clones 2 --rounds 2
 stopped 'round 1, after, clone 1: shard 2 exited 1 with no failed test' \
     'stub: a shard failed with no failed test'

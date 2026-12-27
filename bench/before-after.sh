@@ -118,10 +118,11 @@ def check(kind, status, run):
                 failed.add(f"{owner}::{case.get('name')}" if owner else case.get("name"))
                 failed_files.append(file.name)
     if kind == "gate":
-        for shard in entries:
-            prefix = f"shard-{shard['shard']}-"
-            if shard["exit_code"] == 1 and not any(name.startswith(prefix) for name in failed_files):
-                stop(f"shard {shard['shard']} exited 1 with no failed test")
+        # A rerun keeps its shard's number, so each exit 1 needs a file of its own.
+        for number in sorted({shard["shard"] for shard in entries}):
+            exited = sum(shard["shard"] == number and shard["exit_code"] == 1 for shard in entries)
+            if exited > sum(name.startswith(f"shard-{number}-") for name in set(failed_files)):
+                stop(f"shard {number} exited 1 with no failed test")
     if status == 1 and not failed:
         stop("exited 1 with no failed test")
     (run / "result.json").write_text(json.dumps({"failed": sorted(failed), "alone": alone}))

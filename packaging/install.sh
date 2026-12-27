@@ -134,7 +134,7 @@ if [ "$installed" -eq 1 ]; then
   fi
   # The installed aspc may lack the upgrade command, or what the new one does during a switch.
   echo "no CI on this machine? add --no-ci-fence"
-  echo "imported $version; to switch to it, run: $libdir/$version/bin/aspc upgrade --when-safe"
+  printf 'imported %s; to switch to it, run: %q upgrade --when-safe\n' "$version" "$libdir/$version/bin/aspc"
   exit 0
 fi
 
