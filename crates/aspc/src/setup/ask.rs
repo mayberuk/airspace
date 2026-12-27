@@ -48,8 +48,11 @@ impl<R: BufRead, W: Write> Terminal<R, W> {
         prompt: &str,
         read: impl Fn(&str) -> Option<T>,
     ) -> Result<T, Failure> {
+        // Unbuffered, so `write!` would let a quick reply be echoed before the space.
+        let prompt = format!("{prompt} ");
         for _ in 0..TRIES {
-            write!(self.output, "{prompt} ")
+            self.output
+                .write_all(prompt.as_bytes())
                 .and_then(|()| self.output.flush())
                 .map_err(|_| unusable())?;
             let mut line = String::new();

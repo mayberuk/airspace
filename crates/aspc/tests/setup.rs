@@ -382,6 +382,8 @@ impl Fixture {
         loop {
             if let Some((prompt, reply)) = next
                 && let Some(at) = find(&seen[answered..], prompt.as_bytes())
+                // A reply typed before the rest of the prompt arrives is echoed inside it.
+                && seen.len() > answered + at + prompt.len()
             {
                 answered += at + prompt.len();
                 before(prompt, Pid::from_child(&child));
@@ -1540,6 +1542,40 @@ fn three_unusable_answers_or_the_end_of_input_stop_setup() {
         );
         assert!(!stdout.contains("This is what setup will do"), "{stdout}");
     }
+}
+
+/// How many writes the main thread of `process` has made, once it sleeps. The kernel counts a write
+/// only after its bytes can be read.
+fn writes_before_waiting(process: Pid) -> u64 {
+    let id = process.as_raw_nonzero();
+    let thread = PathBuf::from(format!("/proc/{id}/task/{id}"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stat = fs::read_to_string(thread.join("stat")).unwrap();
+        if stat.rsplit_once(") ").unwrap().1.starts_with('S') {
+            break;
+        }
+        assert!(Instant::now() < deadline, "still busy: {stat}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let io = fs::read_to_string(thread.join("io")).unwrap();
+    let writes = io.lines().find_map(|line| line.strip_prefix("syscw: "));
+    writes.unwrap().parse().unwrap()
+}
+
+#[test]
+fn a_prompt_and_the_space_after_it_are_one_write() {
+    let fixture = existing();
+    let writes = std::cell::RefCell::new(Vec::new());
+
+    let (code, stdout, seen) = fixture.on_terminal_with(
+        &[("Choice [1]:", "x\n"), ("Choice [1]:", "\x04")],
+        |_, setup| writes.borrow_mut().push(writes_before_waiting(setup)),
+    );
+
+    assert_eq!(code, 64, "{stdout}{seen}");
+    let writes = writes.into_inner();
+    assert_eq!(writes[1] - writes[0], 1, "{seen}");
 }
 
 #[test]
