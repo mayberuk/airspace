@@ -1,8 +1,4 @@
-airspace is a Linux scheduler for builds and tests. You hand it a command, it queues the command until the machine has room, and it records why anything waited. It has two programs: `airspaced`, the daemon that schedules, and `aspc`, the command-line client you type.
-
 ## Requirements
-
-Check these before you install:
 
 - Linux on x86-64 or ARM64.
 - systemd 254 or later, with a working user manager (the part of systemd that runs services for your own account). Ubuntu 22.04 and Debian 12 ship an older systemd.
@@ -19,10 +15,10 @@ uname -m
 systemctl --version
 ```
 
-This lists the environment of your user manager. An error means no user manager is answering, or your shell could not connect to it:
+This checks that your shell can reach the systemd user manager. It prints nothing on success:
 
 ```sh
-systemctl --user show-environment
+systemctl --user show-environment >/dev/null
 ```
 
 The first of these prints `cgroup2fs` on a cgroup v2 system. The second prints the line for `~/.local/bin` if it is on your `PATH`, and nothing if it is not:
@@ -90,7 +86,7 @@ From the checkout, run:
 
 @cmd(source-install)
 
-This builds both programs, installs them under `~/.local/bin`, starts the user service and enables it at login.
+This installs the scheduler (`airspaced`) and the command-line client (`aspc`) under `~/.local/bin`, then starts the user service and enables it at login.
 
 @endif
 

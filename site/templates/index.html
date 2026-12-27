@@ -8,7 +8,6 @@
 <div class="pitch">
 <div class="lede">{{ home.hero.lede | markdown | safe }}</div>
 <div class="hero-action">{{ home.hero.action | markdown(inline=true) | safe }}</div>
-<div class="motto">{% include "partials/mark.html" %}{{ home.hero.motto | markdown | safe }}</div>
 </div>
 {% include "partials/scope.html" %}
 </div>

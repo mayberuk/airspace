@@ -310,12 +310,12 @@ captures = [
      f"Output of aspc why for the orders-api gate: {waits} wait record{'s' * (waits != 1)} "
      "naming the database resource, with queue position, busy threads and available memory."),
     ("now", "image",
-     "Demo data. Look at the waiting row, where one shard waits for the database while two gates run.",
+     "Dashboard with demo data.",
      "The dashboard's Now page: the orders-api and storefront gates running, one orders-api shard "
      f"waiting for the database, {free_on_page('now')} of {threads} threads free and {held} held "
      "for video-call."),
     ("now-phone", "image",
-     "Demo data. Look at how the Now page fits its running work onto a phone screen.",
+     "Dashboard with demo data.",
      "The dashboard's Now page at phone width: the orders-api and storefront gates running, one "
      f"orders-api shard waiting for the database, {free_on_page('now-phone')} of {threads} threads "
      f"free and {held} held for video-call."),

@@ -1,14 +1,10 @@
-A gate is a named set of steps that must pass, declared in `airspace.toml` at the root of your repository. airspace runs the listed steps and every step they need. It can split a step into shards that run side by side.
+A gate is a named set of steps that must pass, declared in `airspace.toml` at the root of your repository. airspace runs the listed steps and every step they need. It can split a step into groups called shards that run side by side.
 
 ## When a gate is worth declaring
 
 Declare one when a test suite is slow enough that you would split it, when a step needs a database or a port of its own, or when several agents run the same checks. For a one-off command you need no file:
 
 @cmd(run-pytest)
-
-You can also name a gate and give the command in the same line. It runs as a single step:
-
-@cmd(gate-fallback)
 
 ## The smallest useful file
 
@@ -23,7 +19,11 @@ units = ["tests/**/test_*.py"]
 unit = ["unit"]
 ```
 
-`{units}` is replaced by the test files each shard gets.
+Save this as `airspace.toml` at the root of your repository, then run:
+
+@cmd(gate-unit)
+
+`{units}` is replaced by the test files each shard gets. By default, a test that fails in parallel and passes alone can be added to the [serial lane](#serial-lane).
 
 ## With a database and ports
 
@@ -85,11 +85,11 @@ When a shard fails in parallel, airspace runs each of its units again on its own
 
 By default at most 16 units per step are run again. A failed shard that would take the step past that is not re-run, and the step fails.
 
-By default the re-run only reports the proposals. Writing them to the serial lane is something you ask for:
+By default airspace writes these proposals to the serial lane. To see them without changing the file:
 
-@cmd(gate-guard-write)
+@cmd(gate-guard-report)
 
-You can also set `guard = "write"` under `[defaults]`, or `guard = "off"` to skip the re-runs.
+For the whole repository, set `guard = "report"` under `[defaults]`, or use `guard = "off"` to skip the re-runs.
 
 @capture(guard)
 

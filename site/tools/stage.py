@@ -254,7 +254,7 @@ class Stage:
         fail(f"unknown page '{identifier}'")
         return ""
 
-    def figure(self, kind: str, identifier: str, copy: bool, fail) -> str:
+    def figure(self, kind: str, identifier: str, copy: bool, fail, *, disclose: bool = False) -> str:
         entry = self.captures.get(identifier)
         if entry is None:
             fail(f"unknown capture '{identifier}'")
@@ -290,6 +290,15 @@ class Stage:
         body = source.read_text(encoding="utf-8").rstrip("\n")
         if copy:
             return f"{caption}\n\n{fenced(body, 'text')}"
+        # A blank line would end the HTML block, so the newlines travel as character references.
+        body = body.replace("\n", "&#10;")
+        if disclose:
+            return (
+                f'<details class="capture capture-terminal" data-capture="{html.escape(identifier)}">\n'
+                '<summary>Full terminal output</summary>\n'
+                f'<pre tabindex="0" role="group" aria-label="Terminal output"><code>{body}</code></pre>\n'
+                '</details>'
+            )
         excerpt = entry.get("excerpt", "")
         lead = ""
         if excerpt:
@@ -303,8 +312,6 @@ class Stage:
                 f'<p class="capture-excerpt"><code>{html.escape(excerpt)}</code></p>\n'
                 '<p class="capture-label">Full output, scroll sideways for long lines</p>\n'
             )
-        # A blank line would end the HTML block, so the newlines travel as character references.
-        body = body.replace("\n", "&#10;")
         return (
             f'<figure class="capture capture-terminal" data-capture="{html.escape(identifier)}" '
             f'aria-label="{html.escape(alt)}">\n'
@@ -545,7 +552,7 @@ class Stage:
         if not data:
             return page, ""
         hero = data.get("hero", {})
-        for key in ("title", "lede", "action", "motto"):
+        for key in ("title", "lede", "action"):
             page["hero"][key], in_copy = text(hero.get(key, ""))
             copy.append(f"## {in_copy}" if key == "title" else in_copy)
 
@@ -571,7 +578,8 @@ class Stage:
                 kind = "shot" if self.captures.get(name, {}).get("kind") == "image" else "capture"
                 for in_copy in (False, True):
                     figure = self.figure(
-                        kind, name, in_copy, lambda problem: report(name, problem, 0, ("captures",))
+                        kind, name, in_copy, lambda problem: report(name, problem, 0, ("captures",)),
+                        disclose=True,
                     )
                     (copy if in_copy else entry["captures"]).append(figure)
             page["sections"].append(entry)

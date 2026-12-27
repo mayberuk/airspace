@@ -28,7 +28,7 @@ kind = "image"
 file = "img/now.webp"
 width = 2560
 height = 1600
-caption = "Demo data. Look at the waiting row, where one shard waits for the database while two gates run."
+caption = "Dashboard with demo data."
 alt = "The dashboard's Now page: the orders-api and storefront gates running, one orders-api shard waiting for the database, 19 of 32 threads free and 4 held for video-call."
 
 [[capture]]
@@ -37,5 +37,5 @@ kind = "image"
 file = "img/now-phone.webp"
 width = 780
 height = 1688
-caption = "Demo data. Look at how the Now page fits its running work onto a phone screen."
+caption = "Dashboard with demo data."
 alt = "The dashboard's Now page at phone width: the orders-api and storefront gates running, one orders-api shard waiting for the database, 19 of 32 threads free and 4 held for video-call."

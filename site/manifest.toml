@@ -40,7 +40,7 @@ path = "/gates/"
 source = "content/gates.md"
 group = "use"
 nav = "Test gates"
-title = "Split a slow test suite into shards with airspace.toml"
+title = "Split a slow test suite"
 description = "Split a slow test suite into parallel shards with airspace.toml, and keep the tests that cannot run together in a serial lane."
 
 [[page]]
@@ -110,15 +110,3 @@ group = "reference"
 nav = "Dashboard"
 title = "Open the airspace dashboard from another device"
 description = "Open the airspace web dashboard on the same machine, or from another device over Tailscale, an SSH tunnel or your local network."
-intro = """
-The dashboard is a web page that shows what runs, what waits and which threads are free. On the Linux machine running airspace, open `http://127.0.0.1:7461`. It asks for the dashboard token before it shows anything. Print the token on that machine:
-
-@cmd(dashboard-token)
-
-From another device, choose by how you reach that machine:
-
-- **Your private Tailscale network:** share the dashboard on it with `tailscale serve`.
-- **SSH access:** open an SSH tunnel.
-- **The same local network:** turn on local network access. It is off by default and uses plain HTTP, so the token crosses the network unencrypted.
-
-The table below has the exact step for each. With the token, a browser on another device can view, use controls such as holds and cancel, and start a serial-lane proof, which re-runs tests to check whether one can run in parallel again. It cannot run commands or gates, rerun a shard or change dashboard settings."""

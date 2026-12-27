@@ -51,7 +51,7 @@ FILES = {
     "site/static/img/now.webp": "image",
     "site/data/home.toml": (
         '[hero]\ntitle = "Hero"\nlede = "See [gates](page:gates#serial-lane)."\n'
-        'motto = "Motto"\naction = "[Get started](page:start)"\n'
+        'action = "[Get started](page:start)"\n'
         '[[section]]\nid = "one"\ntitle = "Section"\nbody = "Run @cmd(status) first."\n'
         'commands = ["install"]\ncaptures = ["queue"]\n'
         '[[section.item]]\ntitle = "Item"\nbody = "Body"\nlink = "page:start"\n'
@@ -161,13 +161,18 @@ class Tokens(StageCase):
         self.assertEqual(section["body"], "Run `aspc status` first.")
         self.assertEqual(section["commands"], [f"curl {BASE}install.sh"])
         self.assertEqual(section["items"][0]["link"], f"{BASE}start/")
-        self.assertIn('data-capture="queue"', section["captures"][0])
+        self.assertIn(
+            '<details class="capture capture-terminal" data-capture="queue">\n'
+            '<summary>Full terminal output</summary>\n'
+            '<pre tabindex="0" role="group" aria-label="Terminal output">',
+            section["captures"][0],
+        )
         self.assertEqual(home["faq"][0]["answer"], "```sh\naspc status\n```")
         copy = self.read("copies/index.md")
         for expected in (
             "# Title of home\n\n> About home\n\n## Hero\n\n",
             f"See [gates]({BASE}gates/index.md#serial-lane).",
-            f"[Get started]({BASE}start/index.md)\n\nMotto",
+            f"[Get started]({BASE}start/index.md)",
             "## Section\n\nRun `aspc status` first.",
             f"### [Item]({BASE}start/index.md)\n\nBody",
             f"```sh\ncurl {BASE}install.sh\n```",
@@ -228,7 +233,7 @@ class Availability(StageCase):
         result = self.stage()
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stderr.splitlines(), [
-            "site: site/data/home.toml:10: command 'install' is unavailable here",
+            "site: site/data/home.toml:9: command 'install' is unavailable here",
             "site: site/content/start.md:3: command 'install' is unavailable here",
             "site: site/content/gates.md:1: command 'install' is unavailable here",
         ])
@@ -321,18 +326,18 @@ class Errors(StageCase):
     def test_home_errors_name_the_line(self):
         home = FILES["site/data/home.toml"]
         cases = [
-            ('action = "[Get started](page:start)"', 'action = "[Get started](page:nope)"', 5, "unknown page 'nope'"),
-            ('commands = ["install"]', 'commands = ["nope"]', 10, "unknown command 'nope'"),
-            ('captures = ["queue"]', 'captures = ["nope"]', 11, "unknown capture 'nope'"),
-            ('link = "page:start"', 'link = "page:nope"', 15, "unknown page 'nope'"),
+            ('action = "[Get started](page:start)"', 'action = "[Get started](page:nope)"', 4, "unknown page 'nope'"),
+            ('commands = ["install"]', 'commands = ["nope"]', 9, "unknown command 'nope'"),
+            ('captures = ["queue"]', 'captures = ["nope"]', 10, "unknown capture 'nope'"),
+            ('link = "page:start"', 'link = "page:nope"', 14, "unknown page 'nope'"),
             (
-                'motto = "Motto"', 'motto = "aspc top"', 4,
+                'title = "Hero"', 'title = "aspc top"', 2,
                 "'aspc top' is spelled out; write it as @cmd(id)",
             ),
             # Each of these also appears, as part of a longer text, on an earlier line.
-            ('commands = ["install"]', 'commands = ["stat"]', 10, "unknown command 'stat'"),
-            ('motto = "Motto"', 'motto = "[m](page:gat)"', 4, "unknown page 'gat'"),
-            ('commands = ["install"]', '#was ["nope"]\ncommands = ["nope"]', 11, "unknown command 'nope'"),
+            ('commands = ["install"]', 'commands = ["stat"]', 9, "unknown command 'stat'"),
+            ('action = "[Get started](page:start)"', 'action = "[m](page:gat)"', 4, "unknown page 'gat'"),
+            ('commands = ["install"]', '#was ["nope"]\ncommands = ["nope"]', 10, "unknown command 'nope'"),
         ]
         for old, new, line, problem in cases:
             with self.subTest(new):
@@ -342,10 +347,10 @@ class Errors(StageCase):
     def test_an_unknown_command_that_is_also_a_section_id_names_its_own_line(self):
         home = FILES["site/data/home.toml"].replace('id = "one"', 'id = "nope"')
         self.put("site/data/home.toml", home.replace('commands = ["install"]', 'commands = [\n  "nope",\n]'))
-        self.assert_errors("site: site/data/home.toml:11: unknown command 'nope'")
+        self.assert_errors("site: site/data/home.toml:10: unknown command 'nope'")
 
     def test_the_same_home_error_twice_is_reported_twice(self):
-        home = FILES["site/data/home.toml"].replace('"Motto"', '"@cmd(nope)"')
+        home = FILES["site/data/home.toml"].replace('"[Get started](page:start)"', '"@cmd(nope)"')
         self.put("site/data/home.toml", home.replace('"Hero"', '"@cmd(nope)"'))
         self.assert_errors(
             "site: site/data/home.toml:2: unknown command 'nope'",

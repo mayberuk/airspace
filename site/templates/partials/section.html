@@ -11,5 +11,5 @@
 </li>
 {% endfor %}</ul>
 {% endif %}{% for command in part.commands %}<div class="command"><pre><code>{{ command }}</code></pre></div>
-{% endfor %}{% for figure in part.captures %}{{ figure | replace(from='<pre tabindex="0">', to='<pre tabindex="0" role="group" aria-label="' ~ part.title ~ ': terminal output">') | safe }}
+{% endfor %}{% for figure in part.captures %}{{ figure | safe }}
 {% endfor %}</section>

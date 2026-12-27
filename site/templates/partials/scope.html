@@ -16,7 +16,7 @@
 <figure class="scope">
 <svg class="scope-art" viewBox="16 0 268 252" role="img" aria-labelledby="scope-title scope-text">
 <title id="scope-title">One test suite spread across six processor threads</title>
-<desc id="scope-text">A ring represents 32 threads. Ten segments marked with dots are busy with other work. The 12 test files form six groups, called shards, that start on six idle segments. Green segments show shards running, green outlines show shards that passed, and the number in the centre shows how many threads are free.</desc>
+<desc id="scope-text">A ring represents 32 threads. Ten segments marked with dots are busy with other work. The 12 test files form six groups that start on six idle segments. Solid green segments show groups running, green outlines show groups that passed, and the number in the centre shows how many threads are free.</desc>
 <defs>
 <path id="seg" d="M101.77 8.02A92 92 0 0 1 116.21 9.44L113.39 25.19A76 76 0 0 0 101.46 24.01Z"/>
 <g id="other-seg"><use class="other" href="#seg"/><circle class="other-dot" cx="108.25" cy="16.4" r="2.5"/></g>
@@ -65,9 +65,9 @@
 {% for shard in shards %}<use class="shard shard-{{ loop.index0 }}" href="#pair"/>
 {% endfor %}</svg>
 <ul class="legend">
-<li class="only-moving"><svg viewBox="-1 -1 14 10" aria-hidden="true"><rect class="queued" width="12" height="8" rx="2"/></svg>Test file to group</li>
-<li><svg viewBox="91 7 18 18" aria-hidden="true"><use class="live" href="#seg" transform="rotate(-5.625 100 100)"/></svg><svg viewBox="-1 -1 14 10" aria-hidden="true"><rect class="live" width="12" height="8" rx="2"/></svg>Shard running</li>
-<li><svg viewBox="91 7 18 18" aria-hidden="true"><use class="done" href="#seg" transform="rotate(-5.625 100 100)"/></svg><svg viewBox="-1 -1 14 10" aria-hidden="true"><rect class="done" width="12" height="8" rx="2"/></svg>Shard passed</li>
+<li class="only-moving"><svg viewBox="-1 -1 14 10" aria-hidden="true"><rect class="queued" width="12" height="8" rx="2"/></svg>Test file</li>
+<li><svg viewBox="91 7 18 18" aria-hidden="true"><use class="live" href="#seg" transform="rotate(-5.625 100 100)"/></svg><svg viewBox="-1 -1 14 10" aria-hidden="true"><rect class="live" width="12" height="8" rx="2"/></svg>Running group</li>
+<li><svg viewBox="91 7 18 18" aria-hidden="true"><use class="done" href="#seg" transform="rotate(-5.625 100 100)"/></svg><svg viewBox="-1 -1 14 10" aria-hidden="true"><rect class="done" width="12" height="8" rx="2"/></svg>Passed group</li>
 <li><svg viewBox="91 7 18 18" aria-hidden="true"><use href="#other-seg" transform="rotate(-5.625 100 100)"/></svg>Busy with other work</li>
 <li><svg viewBox="91 7 18 18" aria-hidden="true"><use class="idle" href="#seg" transform="rotate(-5.625 100 100)"/></svg>Idle thread</li>
 <li><svg viewBox="85 31 30 14" aria-hidden="true"><path class="memory" d="M86 39.6A62 62 0 0 1 114 39.6"/></svg>Memory in use</li>

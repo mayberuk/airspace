@@ -1,18 +1,8 @@
-airspace has two kinds of memory control: limits on a single job, and decisions about the whole machine. They are switched on differently.
-
 ## What is on by default
 
-**Decisions about the whole machine are recorded and not acted on by default.** airspace notes when it would have made a job wait, paused new starts or stopped a job because memory was short. It does none of that until you switch the mode to enforce.
+airspace sets per-job memory limits when the kernel allows it. A command with `--mem` is limited based on the size you give it. Jobs with no stated size get a ceiling.
 
-Limits on a single job do apply by default, where airspace can set them:
-
-| Control | Default |
-|---|---|
-| A size you state for one command | Limits that command |
-| A ceiling on each job with no stated size | On |
-| Waiting, pausing and stopping under memory pressure | Recorded only |
-
-Do not count on the default settings to stop your machine running short of memory.
+For the machine as a whole, airspace records when it would make a job wait, pause new starts or stop a job because memory is short. To act on those decisions, [switch to enforce mode](#switch-to-enforce).
 
 ## Limits need cgroup enforcement
 
@@ -38,7 +28,7 @@ A size does not limit a command that runs with no daemon, or one nested inside a
 
 ## Jobs with no stated size
 
-A command without `--mem`, and a shard whose step has no `mem`, gets a ceiling. It is 36 GiB by default, cut down on a smaller machine to its memory less the profile's margin. The job may also use up to 8 GiB of swap.
+The default ceiling for a command without `--mem` or a shard whose step has no `mem` is 36 GiB. If the desktop reserve leaves a smaller positive amount, airspace uses that amount. A job limited by this ceiling can use up to 8 GiB of swap.
 
 **The ceiling is per job, and nothing adds them up.** Two jobs under their own ceilings can together use more memory than the machine has.
 
@@ -46,13 +36,13 @@ To change the ceiling for jobs started afterwards:
 
 @cmd(memory-ceiling)
 
-Set it to `off` to remove it. A job that hits the ceiling exits with code 71. The message gives the ceiling, the peak memory the job used and how to state a size. A shard killed this way is not run again.
+Set it to `off` to remove the ceiling. In enforce mode the job still gets an estimate-based limit and zero swap. A job that hits the ceiling exits with code 71. The message gives the ceiling, the peak memory the job used and how to state a size. A shard killed this way is not run again.
 
 A kill because the whole machine ran out of memory is different, and the message says so. A kill by systemd-oomd, the systemd service that ends processes under memory pressure, can exit with code 70 and no memory message.
 
 ## A size on a gate step
 
-A step in `airspace.toml` can state `mem`. Read this before you add it. It is a starting guess for how much memory the step needs, not a limit in the default mode. A step that states `mem` also loses the ceiling. So in the default mode its shards have no memory limit at all. In enforce mode each shard gets a limit worked out from its estimate.
+Set `mem` on a step in `airspace.toml` to give the scheduler a starting estimate and remove the ceiling. In record-only mode the step then has no per-job memory limit. In enforce mode each shard is limited by its estimate.
 
 ## Estimates
 
@@ -60,35 +50,32 @@ airspace keeps the peak memory of past runs and estimates the next one from them
 
 ## Switch to enforce
 
-@cmd(memory-enforce)
-
-The running daemon picks this up without a restart. In enforce mode airspace also:
-
-- makes a job wait when its estimated memory does not fit
-- pauses new starts when memory pressure rises
-- stops a job when pressure stays high
-- adds a limit worked out from the estimate to each job
-
-A single command stopped for pressure exits with code 76 and is not run again. A step marked `rerunnable = true` may be stopped and run again.
-
-**The pressure thresholds are still being tested.** Look at what the recorded decisions would have done on your own work before you switch:
+Review the decisions airspace recorded on your work before you switch:
 
 @cmd(report)
+
+To start enforcing them:
+
+@cmd(memory-enforce)
+
+The running daemon picks this up without a restart. In enforce mode airspace can make jobs wait for memory, pause new starts or stop a job under pressure.
+
+When airspace can set cgroup limits, it uses the following limits for new jobs. A limit based on a stated size or an estimate includes a margin and is bounded by machine memory minus the desktop reserve.
+
+| Job | Memory limit | Swap |
+|---|---|---|
+| Command with `--mem` | Stated size plus margin | None |
+| Shard whose step states `mem` | Estimate plus margin | None |
+| Job with no stated size, ceiling off | Estimate plus margin | None |
+| Job with no stated size, ceiling on | Lower of the estimate-based limit and the ceiling | Up to 8 GiB if the ceiling sets the limit, including a tie. Otherwise none. |
+
+A command started with `--no-preempt` and a step without `rerunnable = true` are ineligible for pressure stops. A single command stopped for pressure exits with code 76. A stopped shard may run again.
 
 To go back to recording only:
 
 @cmd(memory-shadow)
 
-Stated sizes and ceilings stay in force in both modes.
-
-## Swap
-
-| Job | Swap |
-|---|---|
-| Stated size | None |
-| Ceiling | Up to 8 GiB |
-| Limit from an estimate, in enforce mode | None |
-| Ceiling switched off | Left as it was |
+In record-only mode, a job with neither a stated limit nor an applicable ceiling gets no memory or swap limit from airspace.
 
 ## What airspace does not limit
 

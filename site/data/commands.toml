@@ -107,6 +107,12 @@ verb = "gate"
 status = "available"
 
 [[command]]
+id = "gate-guard-report"
+run = "aspc gate unit --guard report"
+verb = "gate"
+status = "available"
+
+[[command]]
 id = "gate-guard-write"
 run = "aspc gate unit --guard write"
 verb = "gate"

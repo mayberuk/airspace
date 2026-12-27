@@ -16,9 +16,9 @@ Heavy processes that are missing from that list started outside the queue.
 
 **Confirm.** The exit code is 71 and the reason begins `memory_cap:`, followed by text such as "the kernel killed this run for memory" and the limit that applied.
 
-**Cause.** The job reached its memory limit: the size you stated, or the ceiling for jobs that state none. Both apply under `cgroup` enforcement, even in record-only mode.
+**Cause.** The kernel killed the job for memory. The reason says whether it hit its stated limit, the ceiling for jobs with no stated size or an estimate-based limit in enforce mode. It can also say the job was killed before it reached its limit.
 
-**Fix.** State a larger size:
+**Fix.** If a command hit its own limit and can safely use more memory, state a larger size:
 
 @cmd(run-mem)
 
@@ -26,11 +26,11 @@ In a gate, set `mem` on the step in `airspace.toml`. In the default record-only 
 
 ## Flaky under load: tests fail in a gate and pass alone
 
-**Confirm.** When a parallel part of a gate fails, airspace runs its tests again alone, up to a limit. Look on the error stream for a `guard` line ending in `alone → passed`.
+**Confirm.** By default, when a parallel part of a gate fails, airspace runs its tests again alone, up to a limit. Look on the error stream for a `guard` line ending in `alone → passed`.
 
 **Cause.** Tests share a port, database, temporary path or global state, or your code has a real race.
 
-**Fix.** Give each part its own copy of the shared thing in [`airspace.toml`](page:gates). Where you cannot, choose to write it to the serial lane, the tests that run without neighbors:
+**Fix.** Give each part its own copy of the shared thing in [`airspace.toml`](page:gates). Check the [serial lane](page:gates#serial-lane) for any test that passed alone. To explicitly apply proposals to that file:
 
 @cmd(gate-guard-write)
 
@@ -47,7 +47,7 @@ In a gate, set `mem` on the step in `airspace.toml`. In the default record-only 
 | Reason | What it means | What to do |
 | --- | --- | --- |
 | `cpu` | Fewer threads are idle than the job needs at least. | Wait, or ask for fewer threads. |
-| `memory` | Not enough memory; only in enforce mode. | Wait, or check the stated size. |
+| `memory` | The job does not fit in enforce mode, or airspace cannot set the requested `--mem` limit. | Wait for memory, or run the doctor command to find out why limits are unavailable. |
 | `resource:<name>` | A shared resource, or its block of ports, is full. | Wait, or raise its limit in `airspace.toml`. |
 | `profile` | The active profile's kept processors, thread limit or new-work rule holds it. | @cmd(profile-use) |
 | `hold` | New starts are held. | @cmd(release-starts) |

@@ -2,46 +2,16 @@
 title = "Run parallel coding agents without every test suite starting at once"
 lede = "airspace is a Linux scheduler that puts builds and tests on idle cores and says why jobs wait."
 action = "[Get started](page:get-started)"
-motto = "The goal: nothing waits while a core sits idle."
-
-[[section]]
-id = "reasons"
-title = "Every wait has a reason"
-body = """
-airspace checks for idle threads before starting a job and reserves at least one thread by default. Ask @cmd(status) to see what each waiting job needs. Here, a group of integration tests is waiting for a database another job is using.
-
-@cmd(why) prints the full wait history for a job. [Look up a wait reason](page:contract#wait-reasons)."""
-captures = ["status"]
-
-[[section.item]]
-title = "Too few idle threads"
-body = "`cpu`"
-
-[[section.item]]
-title = "A database is in use"
-body = "`resource:database`"
-
-[[section.item]]
-title = "The active profile limits starts"
-body = "`profile`"
-
-[[section.item]]
-title = "New starts are on hold"
-body = "`hold`"
-
-[[section.item]]
-title = "The gate reached its thread limit"
-body = "`gate_limit`"
 
 [[section]]
 id = "gates"
-title = "How a gate runs"
-body = "A gate is a named set of checks. Define its steps in `airspace.toml` and run it with one command, such as @cmd(gate-unit). [Set up a test gate](page:gates)."
+title = "Split a slow test suite"
+body = "A gate is a named set of checks. Define it in `airspace.toml` and run it with one command, such as @cmd(gate-unit). [Set up a test gate](page:gates)."
 captures = ["guard"]
 
 [[section.item]]
 title = "Split the files"
-body = "airspace groups test files into shards, using past run times to balance the work."
+body = "airspace uses past run times to divide test files into groups called shards."
 
 [[section.item]]
 title = "Run beside other work"
@@ -56,9 +26,16 @@ title = "Keep a serial lane"
 body = "A file that passes alone can go in the serial lane, where tests run after the parallel shards in the step, with no other shard of the gate running."
 
 [[section]]
+id = "reasons"
+title = "See why a job waits"
+body = """
+In this example, integration tests are waiting for a database another job is using. Run @cmd(status) to see what each waiting job needs, or @cmd(why) for its wait history. [Look up a wait reason](page:troubleshooting#a-job-waits-and-nothing-seems-to-run)."""
+captures = ["status"]
+
+[[section]]
 id = "dashboard"
 title = "See the whole machine"
-body = "The dashboard shows what runs, what waits and which threads are free. Everything you can change there, you can also change from the command line. It listens on `127.0.0.1` by default. [Open the dashboard from another device](page:dashboard)"
+body = "See running tests, waiting jobs and free threads together. [Open the dashboard](page:dashboard)."
 captures = ["now", "now-phone"]
 
 [[section]]
@@ -80,31 +57,15 @@ Tell the agent to put airspace in front of a command to queue it in the current 
 [[section]]
 id = "before-you-install"
 title = "Before you install"
-body = "Check the [full requirements](page:get-started#requirements) before setting it up."
-
-[[section.item]]
-title = "systemd 254 or later"
-body = "airspace runs as two services under your user account."
-
-[[section.item]]
-title = "One machine"
-body = "It does not send work to other machines."
-
-[[section.item]]
-title = "Memory limits"
-body = "@include(memory-limits)"
+body = "airspace runs on one Linux machine with systemd 254 or later, under your own user account. [Check the requirements](page:get-started#requirements)."
 
 [[faq]]
 question = "How is this different from a lock or a worker cap?"
 answer = "A lock admits one guarded command at a time, however much of the machine is free. A worker cap limits one tool only, and does not know what else is running. airspace bases each start on the capacity measured on the whole machine, and records a reason for each wait. [Compare the options](page:compare)"
 
 [[faq]]
-question = "Do I have to change my repository?"
-answer = "You can queue a command in any folder. A gate definition in `airspace.toml` lets you run a set of checks by name."
-
-[[faq]]
-question = "Does it need root?"
-answer = "No. [Install it under your user account](page:get-started#install)."
+question = "What are the default memory limits?"
+answer = "@include(memory-limits)"
 
 [[faq]]
 question = "Does it work without the daemon?"
