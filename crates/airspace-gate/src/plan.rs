@@ -169,6 +169,15 @@ pub struct GatePlan {
     pub steps: Vec<StepPlan>,
 }
 
+/// The processors a plan is sized for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Room {
+    /// Bounds the threads a step declares.
+    pub host_threads: u32,
+    /// What the active profile allows; batch sizes and thread shares follow it.
+    pub usable_threads: u32,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PlanError {
     /// The repository has no `airspace.toml` and no fallback command was given.
@@ -223,7 +232,7 @@ impl GatePlan {
         options: &GateOptions,
         durations: &dyn DurationLookup,
         config: &GateConfig,
-        host_threads: u32,
+        room: Room,
     ) -> Result<Self, PlanError> {
         let decl = match resolve(source, gate)? {
             Resolved::Fallback(argv) => {
@@ -233,7 +242,13 @@ impl GatePlan {
                         step: step.clone(),
                     });
                 }
-                return Ok(fallback_plan(gate, argv, options, config, host_threads));
+                return Ok(fallback_plan(
+                    gate,
+                    argv,
+                    options,
+                    config,
+                    room.host_threads,
+                ));
             }
             Resolved::Declared(decl) => decl,
         };
@@ -248,7 +263,7 @@ impl GatePlan {
             });
         }
         let order = decl.gate_steps(gate, &options.steps).map_err(unknown)?;
-        let planner = Planner::new(source, decl, durations, config, host_threads, options.seed);
+        let planner = Planner::new(source, decl, durations, config, room, options.seed);
         let mut next_id = 0;
         let steps = order
             .iter()
@@ -383,7 +398,7 @@ pub(crate) struct Planner<'a> {
     decl: &'a RepoDecl,
     durations: &'a dyn DurationLookup,
     config: &'a GateConfig,
-    host_threads: u32,
+    room: Room,
     seed: u64,
 }
 
@@ -393,7 +408,7 @@ impl<'a> Planner<'a> {
         decl: &'a RepoDecl,
         durations: &'a dyn DurationLookup,
         config: &'a GateConfig,
-        host_threads: u32,
+        room: Room,
         seed: u64,
     ) -> Self {
         Self {
@@ -401,7 +416,7 @@ impl<'a> Planner<'a> {
             decl,
             durations,
             config,
-            host_threads,
+            room,
             seed,
         }
     }
@@ -414,9 +429,10 @@ impl<'a> Planner<'a> {
         shuffle: Option<u64>,
         next_id: &mut u32,
     ) -> Result<StepPlan, PlanError> {
-        let mut groups: Vec<(Vec<String>, bool)> = Vec::new();
+        let declared = self.threads(step);
+        let mut groups: Vec<(Vec<String>, bool, ThreadRange)> = Vec::new();
         if step.units.is_empty() {
-            groups.push((Vec::new(), false));
+            groups.push((Vec::new(), false, declared));
         } else {
             let units = expand_units(step, self.source.repo_root, self.source.go)
                 .map_err(PlanError::Units)?;
@@ -446,21 +462,39 @@ impl<'a> Planner<'a> {
                 .shard_target
                 .unwrap_or(self.config.shard_target);
             let max = max.min(self.config.max_shards);
-            for group in split_within(&parallel, &duration, target, min, max, shuffle.is_none()) {
-                groups.push((group, false));
+            let batches = split_within(
+                &parallel,
+                &duration,
+                target,
+                self.room.usable_threads,
+                min,
+                max,
+                shuffle.is_none(),
+            );
+            let planned = |units: &[String]| -> u128 {
+                units.iter().map(|unit| duration(unit).as_nanos()).sum()
+            };
+            let total = planned(&parallel);
+            let shared = batches.len() > 1 && total > 0;
+            for group in batches {
+                let threads = if shared {
+                    self.share(declared, planned(&group), total)
+                } else {
+                    declared
+                };
+                groups.push((group, false, threads));
             }
             if !serial_units.is_empty() {
-                groups.push((serial_units, true));
+                groups.push((serial_units, true, declared));
             }
         }
 
         let of = u32::try_from(groups.len()).unwrap_or(u32::MAX);
-        let threads = self.threads(step);
         let timeout = step_timeout(Some(step), Some(self.decl), self.config);
         let shards = groups
             .into_iter()
             .zip(1..)
-            .map(|((units, serial), shard)| {
+            .map(|((units, serial, threads), shard)| {
                 let id = ShardId(*next_id);
                 *next_id += 1;
                 ShardSpec {
@@ -502,10 +536,22 @@ impl<'a> Planner<'a> {
             .threads
             .or(self.decl.defaults.threads)
             .unwrap_or(ThreadRange { min: 1, max: 1 });
-        let host = self.host_threads.max(1);
+        let host = self.room.host_threads.max(1);
         ThreadRange {
             min: declared.min.min(host),
             max: declared.max.min(host),
+        }
+    }
+
+    /// Caps a batch at its part of the usable threads, by planned time, so that the batches
+    /// started first leave threads for the ones still waiting.
+    fn share(&self, declared: ThreadRange, planned: u128, total: u128) -> ThreadRange {
+        let part = (u128::from(self.room.usable_threads) * planned).div_ceil(total);
+        ThreadRange {
+            min: declared.min,
+            max: u32::try_from(part)
+                .unwrap_or(u32::MAX)
+                .clamp(declared.min, declared.max),
         }
     }
 }

@@ -12,6 +12,17 @@ use serde_json::Value;
 use crate::cli::McpArgs;
 use crate::{Ctx, Done, Failure};
 
+// Budgets in characters of the text sent, which an agent keeps in its context. Without them one
+// `status` reply measured 105,833 characters.
+/// The tool definitions and the instructions together.
+#[expect(
+    dead_code,
+    reason = "tests/mcp.rs holds this budget and cannot import from a binary"
+)]
+pub const DEFINITIONS_BUDGET: usize = 4_000;
+pub const REPLY_BUDGET: usize = 2_000;
+pub const LOG_BUDGET: usize = 4_000;
+
 pub struct Tool {
     pub name: &'static str,
     pub definition: fn() -> Value,

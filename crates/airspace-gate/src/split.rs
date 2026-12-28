@@ -1,22 +1,36 @@
 use std::time::Duration;
 
-/// Packs `units` into shards of about `shard_target` by longest-processing-time-first: the
-/// longest unit goes to the least-loaded shard, ties to the shard with fewer units, then the
-/// lower index. The count is `ceil(total / shard_target)` clamped to `1..=min(units, max_shards)`;
-/// each shard keeps its units in input order.
+/// A batch is planned shorter than this only when `shard_target` asks for it.
+pub const MIN_BATCH: Duration = Duration::from_secs(10);
+
+/// Packs `units` into shards by longest-processing-time-first: the longest unit goes to the
+/// least-loaded shard, ties to the shard with fewer units, then the lower index. The count is
+/// `ceil(total / target)` clamped to `1..=min(units, max_shards)`, where the target is
+/// `total / usable_threads`, at least [`MIN_BATCH`] and at most `shard_target`. Each shard keeps
+/// its units in input order.
 pub fn split_units(
     units: &[String],
     duration: &dyn Fn(&str) -> Duration,
     shard_target: Duration,
+    usable_threads: u32,
     max_shards: u32,
 ) -> Vec<Vec<String>> {
-    split_within(units, duration, shard_target, 1, max_shards, true)
+    split_within(
+        units,
+        duration,
+        shard_target,
+        usable_threads,
+        1,
+        max_shards,
+        true,
+    )
 }
 
 pub(crate) fn split_within(
     units: &[String],
     duration: &dyn Fn(&str) -> Duration,
     shard_target: Duration,
+    usable_threads: u32,
     min_shards: u32,
     max_shards: u32,
     longest_first: bool,
@@ -26,7 +40,9 @@ pub(crate) fn split_within(
     }
     let durations: Vec<u128> = units.iter().map(|unit| duration(unit).as_nanos()).collect();
     let total: u128 = durations.iter().sum();
-    let target = shard_target.as_nanos();
+    // Rounded up, so that the share alone never asks for more shards than there are threads.
+    let share = total.div_ceil(u128::from(usable_threads.max(1)));
+    let target = share.max(MIN_BATCH.as_nanos()).min(shard_target.as_nanos());
     let wanted = if target == 0 {
         u32::MAX
     } else {

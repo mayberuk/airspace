@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use airspace_decl::{CallerGo, LintGate, ResourceDecl, SerialFile, load_repo};
 use airspace_gate::{
-    CancelReason, GateOptions, GatePlan, GateRun, GateSource, PortLease, Program, Prove,
+    CancelReason, GateOptions, GatePlan, GateRun, GateSource, PortLease, Program, Prove, Room,
     RunContext, ShardId, ShardKind, ShardOutcome, ShardSpec, SplitMix64, plan_prove, plan_repro,
 };
 use airspace_model::{
@@ -1126,6 +1126,15 @@ impl Engine {
         }
     }
 
+    fn room(&self) -> Room {
+        let host_threads = self.facts.threads;
+        let headroom = self.deps.config.cpu.headroom_threads;
+        Room {
+            host_threads,
+            usable_threads: thread_ceiling(&self.controls.profile, host_threads, headroom),
+        }
+    }
+
     fn plan_gate(
         &self,
         request: &Request,
@@ -1140,7 +1149,7 @@ impl Engine {
                 .map(Duration::from_millis)
         };
         let config = &self.deps.config.gate;
-        let threads = self.facts.threads;
+        let room = self.room();
         let mut prove = None;
         let plan = match request {
             Request::SubmitGate {
@@ -1162,7 +1171,7 @@ impl Engine {
                     },
                     &durations,
                     config,
-                    threads,
+                    room,
                 )
                 .map_err(plan_error)?
             }
@@ -1193,7 +1202,7 @@ impl Engine {
                             },
                             &durations,
                             config,
-                            threads,
+                            room,
                         )
                         .map_err(plan_error)
                     })
@@ -1229,7 +1238,7 @@ impl Engine {
                         "original shard environment unavailable, resubmit the gate",
                     ));
                 }
-                plan_repro(source, &manifest.gate, shard, config).map_err(plan_error)?
+                plan_repro(source, &manifest.gate, shard, config, room).map_err(plan_error)?
             }
             _ => unreachable!(),
         };

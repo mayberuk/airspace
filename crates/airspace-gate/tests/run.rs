@@ -6,10 +6,15 @@ use std::time::Duration;
 use airspace_decl::{GoLister, SerialFile, parse_repo};
 use airspace_gate::{
     CancelReason, Followups, GateOptions, GatePlan, GateRun, GateSource, InterruptKind, Outcome,
-    ResourceInterruption, Retry, RunContext, ShardId, ShardKind, ShardOutcome, ShardSpec,
+    ResourceInterruption, Retry, Room, RunContext, ShardId, ShardKind, ShardOutcome, ShardSpec,
     StepEnded,
 };
 use airspace_model::{GateConfig, Guard};
+
+const ROOM: Room = Room {
+    host_threads: 8,
+    usable_threads: 1,
+};
 
 struct FakeGo(usize);
 
@@ -58,7 +63,7 @@ fn plan(text: &str, gate: &str, units: usize, serial: &str) -> GatePlan {
         &GateOptions::default(),
         &durations,
         &config(),
-        8,
+        ROOM,
     )
     .expect("plan")
 }
@@ -703,7 +708,7 @@ fn the_fallback_step_runs_as_the_whole_gate() {
         &GateOptions::default(),
         &|_: &str, _: &str| None,
         &config(),
-        8,
+        ROOM,
     )
     .unwrap();
     let mut run = GateRun::new(plan, context(3));

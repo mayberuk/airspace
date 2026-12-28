@@ -56,7 +56,7 @@ fn ten_times_the_target_plans_ten_shards_packed_longest_first() {
     let borrowed: Vec<(&str, Duration)> = units.iter().map(|(n, d)| (n.as_str(), *d)).collect();
     let (list, map) = units_with(&borrowed);
 
-    let shards = split_units(&list, &lookup(&map), secs(60), 64);
+    let shards = split_units(&list, &lookup(&map), secs(60), 1, 64);
 
     // Longest first: the ten 40 s units open shards 1-10 in input order, the ten 15 s units then
     // fill shards 1-10 (all at 40 s), and the ten 5 s units likewise; each shard keeps input order.
@@ -85,14 +85,14 @@ fn a_millisecond_past_ten_targets_plans_eleven_shards() {
     let borrowed: Vec<(&str, Duration)> = units.iter().map(|(n, d)| (n.as_str(), *d)).collect();
     let (list, map) = units_with(&borrowed);
 
-    assert_eq!(split_units(&list, &lookup(&map), secs(60), 64).len(), 11);
+    assert_eq!(split_units(&list, &lookup(&map), secs(60), 1, 64).len(), 11);
 }
 
 #[test]
 fn the_shard_count_never_exceeds_the_unit_count() {
     let (list, map) = units_with(&[("a", secs(200)), ("b", secs(200)), ("c", secs(200))]);
 
-    let shards = split_units(&list, &lookup(&map), secs(60), 64);
+    let shards = split_units(&list, &lookup(&map), secs(60), 1, 64);
 
     assert_eq!(shards, vec![names(&["a"]), names(&["b"]), names(&["c"])]);
 }
@@ -103,7 +103,7 @@ fn the_shard_count_never_exceeds_max_shards_and_stays_balanced() {
     let borrowed: Vec<(&str, Duration)> = units.iter().map(|(n, d)| (n.as_str(), *d)).collect();
     let (list, map) = units_with(&borrowed);
 
-    let shards = split_units(&list, &lookup(&map), secs(60), 4);
+    let shards = split_units(&list, &lookup(&map), secs(60), 1, 4);
 
     // Packing longest first into four shards ends every shard at 600 s / 4.
     assert_eq!(shards.len(), 4);
@@ -116,7 +116,7 @@ fn the_shard_count_never_exceeds_max_shards_and_stays_balanced() {
 fn units_shorter_than_one_target_share_one_shard() {
     let (list, map) = units_with(&[("a", secs(10)), ("b", secs(20)), ("c", secs(29))]);
 
-    let shards = split_units(&list, &lookup(&map), secs(60), 64);
+    let shards = split_units(&list, &lookup(&map), secs(60), 1, 64);
 
     assert_eq!(shards, vec![names(&["a", "b", "c"])]);
 }
@@ -126,7 +126,7 @@ fn zero_durations_still_make_one_shard() {
     let (list, map) = units_with(&[("a", secs(0)), ("b", secs(0))]);
 
     assert_eq!(
-        split_units(&list, &lookup(&map), secs(60), 64),
+        split_units(&list, &lookup(&map), secs(60), 1, 64),
         vec![names(&["a", "b"])]
     );
 }
@@ -136,7 +136,7 @@ fn a_zero_target_spreads_equal_units_one_per_shard() {
     let (list, map) = units_with(&[("a", secs(0)), ("b", secs(0)), ("c", secs(0))]);
 
     // Equal loads go to the shard holding fewer units, so no shard is left empty.
-    let shards = split_units(&list, &lookup(&map), secs(0), 64);
+    let shards = split_units(&list, &lookup(&map), secs(0), 1, 64);
 
     assert_eq!(shards, vec![names(&["a"]), names(&["b"]), names(&["c"])]);
 }
@@ -151,7 +151,7 @@ fn the_longest_unit_goes_first_whatever_its_name() {
     ]);
 
     // 120 s is two targets: d opens shard 1, then a, b and c each go to the lighter shard 2.
-    let shards = split_units(&list, &lookup(&map), secs(60), 64);
+    let shards = split_units(&list, &lookup(&map), secs(60), 1, 64);
 
     assert_eq!(shards, vec![names(&["d"]), names(&["a", "b", "c"])]);
 }
@@ -159,7 +159,47 @@ fn the_longest_unit_goes_first_whatever_its_name() {
 #[test]
 fn no_units_make_no_shards() {
     let map = BTreeMap::new();
-    assert_eq!(split_units(&[], &lookup(&map), secs(60), 64).len(), 0);
+    assert_eq!(split_units(&[], &lookup(&map), secs(60), 1, 64).len(), 0);
+}
+
+/// Thirty files of 5 s, 150 s in all.
+fn short_files() -> (Vec<String>, BTreeMap<String, Duration>) {
+    let units: Vec<(String, Duration)> = (0..30)
+        .map(|index| (format!("u{index:02}"), secs(5)))
+        .collect();
+    let borrowed: Vec<(&str, Duration)> = units.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+    units_with(&borrowed)
+}
+
+#[test]
+fn the_shard_count_follows_the_usable_threads_between_the_floor_and_the_target() {
+    let (list, map) = short_files();
+
+    for (target, usable, batches) in [
+        // 150 s over 30 threads is 5 s, raised to the 10 s floor.
+        (secs(60), 30, 15),
+        // 75 s is lowered to the 60 s target.
+        (secs(60), 2, 3),
+        // 37.5 s lies between them.
+        (secs(60), 4, 4),
+        // A target under the floor is used as it is.
+        (secs(5), 30, 30),
+        (secs(5), 2, 30),
+        // No usable thread plans like one.
+        (secs(60), 0, 3),
+    ] {
+        let shards = split_units(&list, &lookup(&map), target, usable, 64);
+        assert_eq!(shards.len(), batches, "{target:?} {usable}");
+    }
+}
+
+#[test]
+fn a_total_that_does_not_divide_evenly_plans_no_more_shards_than_threads() {
+    let units: Vec<String> = (0..100).map(|index| format!("u{index}")).collect();
+
+    let shards = split_units(&units, &|_| secs(1), secs(60), 3, 64);
+
+    assert_eq!(shards.len(), 3);
 }
 
 proptest! {
@@ -167,6 +207,7 @@ proptest! {
     fn every_unit_lands_in_exactly_one_shard_within_the_bounds(
         millis in proptest::collection::vec(0u64..120_000, 0..40),
         target_ms in 1u64..120_000,
+        usable in 0u32..200,
         max_shards in 1u32..20,
     ) {
         let list: Vec<String> = (0..millis.len()).map(|index| format!("u{index}")).collect();
@@ -176,7 +217,13 @@ proptest! {
             .zip(millis.iter().map(|ms| Duration::from_millis(*ms)))
             .collect();
 
-        let shards = split_units(&list, &lookup(&map), Duration::from_millis(target_ms), max_shards);
+        let shards = split_units(
+            &list,
+            &lookup(&map),
+            Duration::from_millis(target_ms),
+            usable,
+            max_shards,
+        );
 
         let mut seen: Vec<String> = shards.iter().flatten().cloned().collect();
         seen.sort();
@@ -188,9 +235,14 @@ proptest! {
         prop_assert!(shards.iter().all(|shard| !shard.is_empty()));
         if !list.is_empty() {
             let total: u64 = millis.iter().sum();
-            let wanted = usize::try_from(total.div_ceil(target_ms)).unwrap();
-            let upper = list.len().min(max_shards as usize);
-            prop_assert_eq!(shards.len(), wanted.clamp(1, upper));
+            let upper = list.len().min(max_shards as usize) as u64;
+            // The target never passes `shard_target` and never drops under the smaller of it and
+            // 10 s, and only `shard_target` can ask for more batches than there are threads.
+            let at_target = total.div_ceil(target_ms);
+            let count = shards.len() as u64;
+            prop_assert!(count >= at_target.clamp(1, upper));
+            prop_assert!(count <= total.div_ceil(target_ms.min(10_000)).clamp(1, upper));
+            prop_assert!(count <= at_target.max(u64::from(usable)).max(1));
         }
     }
 }

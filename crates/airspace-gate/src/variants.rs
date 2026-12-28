@@ -6,7 +6,7 @@ use airspace_model::{GateConfig, Guard, ManifestShard};
 
 use crate::guard::GuardRule;
 use crate::plan::{
-    DurationLookup, GatePlan, GateSource, PlanError, Planner, PortLease, Program, Resolved,
+    DurationLookup, GatePlan, GateSource, PlanError, Planner, PortLease, Program, Resolved, Room,
     ShardEnv, ShardId, ShardKind, ShardSpec, StepPlan, resolve, serial_units, step_timeout,
 };
 
@@ -59,7 +59,7 @@ pub fn plan_prove(
     prove: &Prove<'_>,
     durations: &dyn DurationLookup,
     config: &GateConfig,
-    host_threads: u32,
+    room: Room,
 ) -> Result<GatePlan, PlanError> {
     let decl = source.decl.ok_or_else(|| PlanError::NoDeclaration {
         gate: prove.step.to_owned(),
@@ -71,7 +71,7 @@ pub fn plan_prove(
         });
     }
     let seed = prove.base_seed.wrapping_add(u64::from(prove.run));
-    let planner = Planner::new(source, decl, durations, config, host_threads, seed);
+    let planner = Planner::new(source, decl, durations, config, room, seed);
     let mut next_id = 0;
     let mut steps = Vec::new();
     for id in needs_closure(decl, prove.step) {
@@ -111,11 +111,13 @@ pub fn plan_prove(
 
 /// One shard of a stored gate, alone, with its recorded units, environment, port blocks, thread
 /// range and seed; the command, dir and resources come from `gate`'s current declaration.
+/// `_room` matches the other planners: a recorded shard is never sized again.
 pub fn plan_repro(
     source: &GateSource<'_>,
     gate: &str,
     manifest: &ManifestShard,
     config: &GateConfig,
+    _room: Room,
 ) -> Result<GatePlan, PlanError> {
     let unknown_step = || PlanError::UnknownStep {
         gate: gate.to_owned(),

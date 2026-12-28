@@ -5,9 +5,11 @@ use std::time::Duration;
 
 use airspace_decl::{GoLister, RepoDecl, SerialFile, Substitution, parse_repo};
 use airspace_gate::{
-    GateOptions, GatePlan, GateSource, PlanError, PortLease, Program, ShardEnv, ShardId, ShardKind,
+    GateOptions, GatePlan, GateSource, PlanError, PortLease, Program, Room, ShardEnv, ShardId,
+    ShardKind,
 };
 use airspace_model::{GateConfig, Guard, ManifestShard, ThreadRange};
+use proptest::prelude::*;
 
 const REPO: &str = "/repo";
 
@@ -97,7 +99,11 @@ fn build(
         fallback_argv: None,
         go: lister,
     };
-    GatePlan::build(&source, serial, "unit", options, durations, config, 32)
+    let room = Room {
+        host_threads: 32,
+        usable_threads: 1,
+    };
+    GatePlan::build(&source, serial, "unit", options, durations, config, room)
 }
 
 #[test]
@@ -493,7 +499,10 @@ unit = ["unit", "lint"]
         &options,
         &unknown,
         &config(),
-        4,
+        Room {
+            host_threads: 4,
+            usable_threads: 1,
+        },
     )
     .unwrap();
 
@@ -603,7 +612,10 @@ fn fallback_plan(
         options,
         &unknown,
         &config(),
-        12,
+        Room {
+            host_threads: 12,
+            usable_threads: 4,
+        },
     )
 }
 
@@ -747,4 +759,176 @@ fn a_shard_substitution_fills_what_the_plan_knows() {
         plan.steps[0].shards[0].substitution(Path::new(REPO)).units,
         None
     );
+}
+
+/// Plans the `unit` step over files of the given seconds, on a 32-thread host.
+fn plan_files(
+    text: &str,
+    seconds: &[u64],
+    usable_threads: u32,
+    serial: &SerialFile,
+) -> Vec<airspace_gate::ShardSpec> {
+    let decl = decl(text);
+    let lister = go(seconds.len());
+    let durations = |_: &str, unit: &str| {
+        let index: usize = unit.trim_start_matches("./u").parse().unwrap();
+        Some(Duration::from_secs(seconds[index]))
+    };
+    let source = GateSource {
+        repo_root: Path::new(REPO),
+        decl: Some(&decl),
+        fallback_argv: None,
+        go: &lister,
+    };
+    let room = Room {
+        host_threads: 32,
+        usable_threads,
+    };
+    let mut plan = GatePlan::build(
+        &source,
+        serial,
+        "unit",
+        &GateOptions::default(),
+        &durations,
+        &config(),
+        room,
+    )
+    .unwrap();
+    plan.steps.pop().unwrap().shards
+}
+
+fn threaded(threads: &str) -> String {
+    UNIT_STEP.replace("units = [", &format!("threads = {threads}\nunits = ["))
+}
+
+fn range(min: u32, max: u32) -> ThreadRange {
+    ThreadRange { min, max }
+}
+
+fn ranges(shards: &[airspace_gate::ShardSpec]) -> Vec<ThreadRange> {
+    shards.iter().map(|shard| shard.threads).collect()
+}
+
+#[test]
+fn a_step_is_split_for_the_usable_threads_not_the_host() {
+    for (usable, batches) in [(30, 15), (2, 3)] {
+        let shards = plan_files(UNIT_STEP, &[5; 30], usable, &no_serial());
+        assert_eq!(shards.len(), batches, "{usable}");
+    }
+    let short = UNIT_STEP.replace(
+        "version = 1\n",
+        "version = 1\n[defaults]\nshard_target = \"5s\"\n",
+    );
+    assert_eq!(plan_files(&short, &[5; 30], 30, &no_serial()).len(), 30);
+}
+
+#[test]
+fn the_longest_file_is_planned_in_the_first_batch() {
+    let mut seconds = [5; 23];
+    seconds[7] = 40;
+
+    let shards = plan_files(UNIT_STEP, &seconds, 30, &no_serial());
+
+    assert_eq!(shards.len(), 15);
+    assert_eq!(shards[0].shard, 1);
+    assert_eq!(shards[0].units, units(&["./u07"]));
+}
+
+#[test]
+fn a_batch_of_a_split_step_gets_its_share_of_the_usable_threads() {
+    // 150 s in 13 files, longest first, so each file is its own batch in this order.
+    let seconds = [40, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 7, 3];
+
+    // 30 threads over 150 s is one thread for every 5 s, rounded up.
+    for (threads, long, ten, seven, three) in [
+        (
+            "\"1..8\"",
+            range(1, 8),
+            range(1, 2),
+            range(1, 2),
+            range(1, 1),
+        ),
+        (
+            "\"4..6\"",
+            range(4, 6),
+            range(4, 4),
+            range(4, 4),
+            range(4, 4),
+        ),
+        (
+            "\"1..16\"",
+            range(1, 8),
+            range(1, 2),
+            range(1, 2),
+            range(1, 1),
+        ),
+        ("3", range(3, 3), range(3, 3), range(3, 3), range(3, 3)),
+    ] {
+        let shards = plan_files(&threaded(threads), &seconds, 30, &no_serial());
+
+        let mut expected = vec![long];
+        expected.extend([ten; 10]);
+        expected.extend([seven, three]);
+        assert_eq!(ranges(&shards), expected, "{threads}");
+    }
+
+    let shards = plan_files(UNIT_STEP, &seconds, 30, &no_serial());
+    assert_eq!(ranges(&shards), [range(1, 1); 13]);
+}
+
+#[test]
+fn a_step_of_one_batch_keeps_its_declared_most_threads() {
+    let shards = plan_files(&threaded("\"1..8\""), &[4, 4], 2, &no_serial());
+
+    assert_eq!(ranges(&shards), [range(1, 8)]);
+}
+
+#[test]
+fn serial_files_neither_take_a_share_nor_lose_threads() {
+    let serial = serial(
+        "version = 1\n[[serial]]\nstep = \"unit\"\nunit = \"./u02\"\nreason = \"r\"\nsince = 2026-12-10\n",
+    );
+
+    let shards = plan_files(&threaded("\"1..32\""), &[30, 10, 500], 8, &serial);
+
+    // Only the 40 s that are split count: 8 threads give 6 to 30 s and 2 to 10 s.
+    assert_eq!(ranges(&shards), [range(1, 6), range(1, 2), range(1, 32)]);
+    assert_eq!(shards[2].kind, ShardKind::Serial);
+}
+
+#[test]
+fn files_planned_at_no_time_keep_the_declared_threads() {
+    let text = threaded("\"1..8\"").replace("units = [", "shards = 2\nunits = [");
+    let text = text.replace("shards = 2", "shards = \"2..2\"");
+
+    let shards = plan_files(&text, &[0, 0], 30, &no_serial());
+
+    assert_eq!(ranges(&shards), [range(1, 8), range(1, 8)]);
+}
+
+proptest! {
+    #[test]
+    fn a_plan_keeps_every_file_once_and_stays_within_all_three_bounds(
+        seconds in proptest::collection::vec(0u64..90, 1..24),
+        usable in 0u32..64,
+        min in 1u32..6,
+        extra in 0u32..6,
+    ) {
+        let max = min + extra;
+        let text = UNIT_STEP.replace("units = [", &format!("shards = \"{min}..{max}\"\nunits = ["));
+
+        let shards = plan_files(&text, &seconds, usable, &no_serial());
+
+        let mut planned: Vec<String> = shards.iter().flat_map(|shard| shard.units.clone()).collect();
+        planned.sort();
+        let expected: Vec<String> = packages(seconds.len())
+            .iter()
+            .map(|name| format!("./{name}"))
+            .collect();
+        prop_assert_eq!(planned, expected);
+        let files = u32::try_from(seconds.len()).unwrap();
+        let count = u32::try_from(shards.len()).unwrap();
+        prop_assert!(count <= files.min(max).min(config().max_shards));
+        prop_assert!(count >= files.min(min));
+    }
 }
