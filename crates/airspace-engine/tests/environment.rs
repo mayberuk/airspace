@@ -995,7 +995,18 @@ fn assert_not_stored(dir: &Path) {
         if path.is_dir() {
             assert_not_stored(&path);
         } else {
-            let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                // The estimates writer thread renames its temporary file under a live engine.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && path.extension().is_some_and(|extension| extension == "tmp") =>
+                {
+                    continue;
+                }
+                Err(error) => panic!("read {}: {error}", path.display()),
+            };
+            let text = String::from_utf8_lossy(&bytes);
             for needle in [
                 CALLER_HOME,
                 CALLER_PATH,
