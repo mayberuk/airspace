@@ -4,8 +4,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use airspace_engine::{Engine, EngineError, InputStore as _};
+use airspace_host::{CgroupSupport, Controllers, GroupLimits, MemoryLimits};
 use airspace_model::RequestId;
-use airspace_proto::{Guard, Request, RequestOptions};
+use airspace_proto::{Amount, AskedLimits, Guard, Request, RequestOptions};
 use airspace_store::RunManifest;
 use sim_support::{KeptInputs, Sim};
 
@@ -255,6 +256,97 @@ fn a_run_counts_as_a_job_around_the_gate() {
         refusal(&sim, &mut engine, gate(&sim, "four"), &parent),
         threads_message("four", &parent, 4, 5)
     );
+}
+
+const LIMITED: &str = r#"
+version = 1
+[steps.wide]
+run = "wide"
+threads = "1..8"
+[steps.outer]
+run = "outer"
+limit = { cpu = 3, memory = "1GiB" }
+[steps.four]
+run = "four"
+threads = 4
+[gates]
+wide = ["wide"]
+outer = ["outer"]
+four = ["four"]
+"#;
+
+fn limits(cpu: Option<f64>, memory: Option<f64>) -> RequestOptions {
+    RequestOptions {
+        limits: Some(AskedLimits {
+            cpu: cpu.map(Amount::Exact),
+            memory: memory.map(Amount::Exact),
+        }),
+        ..RequestOptions::default()
+    }
+}
+
+#[test]
+fn a_gate_inside_a_limited_job_stays_within_the_limits_of_that_job() {
+    const GIB: u64 = 1 << 30;
+    let support = CgroupSupport {
+        controllers: Controllers {
+            cpu: true,
+            memory: true,
+            pids: true,
+        },
+        can_create_child: true,
+    };
+    let two = 2.0 * 1_073_741_824.0;
+    let own = |cpu, memory| limits(cpu, memory);
+    for (outer_step, asked, cpus, memory, threads) in [
+        (false, own(None, None), 3.0, 2 * GIB, 3),
+        (false, own(Some(2.0), None), 2.0, 2 * GIB, 2),
+        (false, own(Some(6.0), Some(4.0 * two)), 3.0, 2 * GIB, 3),
+        (true, own(None, None), 3.0, GIB, 3),
+        (true, own(Some(2.0), Some(two)), 2.0, GIB, 2),
+    ] {
+        let sim = Sim::new(
+            &format!("{CPU}[memory]\nmode = 'shadow'\n[enforcement]\nconflicts = []\n"),
+            Some(support),
+        );
+        sim.declaration(LIMITED);
+        let mut engine = sim.open();
+        let parent = if outer_step {
+            start(&sim, &mut engine, "outer", None)
+        } else {
+            let options = limits(Some(3.0), Some(two));
+            engine
+                .submit_run_with(sim.run(1, 1, false, true), &options, Some(sim.stdio()))
+                .unwrap();
+            started(&sim, &mut engine)
+        };
+        let options = RequestOptions {
+            parent_job: Some(parent.clone()),
+            ..asked
+        };
+        let id = engine
+            .submit_gate_with(gate(&sim, "wide"), &options)
+            .unwrap();
+        let inner = started(&sim, &mut engine);
+        let running = engine.status().running;
+        let entry = running.iter().find(|entry| entry.job == inner).unwrap();
+        assert_eq!(entry.threads, threads);
+        assert_eq!(
+            sim.groups.as_ref().unwrap().request_limits()[id.as_str()],
+            GroupLimits {
+                cpus: Some(cpus),
+                memory: Some(MemoryLimits {
+                    max_bytes: memory,
+                    swap_max_bytes: 0,
+                }),
+                weight: None,
+            }
+        );
+        assert_eq!(
+            refusal(&sim, &mut engine, gate(&sim, "four"), &parent),
+            format!("step four needs 4 threads, and job {parent} around it allows 3 CPUs")
+        );
+    }
 }
 
 #[test]

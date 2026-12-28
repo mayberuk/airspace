@@ -12,12 +12,15 @@ use std::time::{Duration, Instant};
 use airspace_engine::{Engine, EngineDeps};
 use airspace_host::fake::{FakeCgroups, fake_holder_id};
 use airspace_host::{
-    CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Controllers, ExitRecord, HolderId,
-    HolderState, HostError, LeafId, LeafSettings, LinuxHost, MemoryLimits, NOT_LAUNCHED,
+    CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Controllers, ExitRecord, GroupLimits,
+    HolderId, HolderState, HostError, LeafId, LeafSettings, LinuxHost, MemoryLimits, NOT_LAUNCHED,
     ShimProgram, Signal, SystemClock,
 };
 use airspace_model::RequestId;
-use airspace_proto::{EnforcementState, Guard, Message, Outcome, Request, Response};
+use airspace_proto::{
+    Amount, AskedLimits, EnforcementState, Guard, Message, Outcome, Request, RequestOptions,
+    Response,
+};
 use serde_json::json;
 use sim_support::{Sim, outcome};
 
@@ -236,6 +239,70 @@ fn a_run_with_a_stated_size_waits_for_a_limit_and_names_what_prevents_it() {
             }),
             "{cause}"
         );
+    }
+}
+
+#[test]
+fn a_job_with_a_processor_limit_waits_while_none_can_be_set() {
+    for (state, cause) in [
+        (HolderState::NotActive, "NotActive"),
+        (refused(), "another daemon already uses it"),
+        (HolderState::Unknown, "Unknown"),
+    ] {
+        for stated_by_step in [true, false] {
+            let (sim, groups) = sim_in(state.clone());
+            let limit = if stated_by_step {
+                "limit = { cpu = 1.5 }"
+            } else {
+                ""
+            };
+            sim.declaration(&format!(
+                "version = 1\n[steps.unit]\nrun = 'unit'\n{limit}\n[gates]\ndefault = ['unit']\n"
+            ));
+            let mut engine = sim.open();
+            let options = RequestOptions {
+                limits: (!stated_by_step).then_some(AskedLimits {
+                    cpu: Some(Amount::Exact(1.5)),
+                    memory: None,
+                }),
+                ..RequestOptions::default()
+            };
+            let id = engine
+                .submit_gate_with(sim.gate(Guard::Off), &options)
+                .unwrap();
+            for _ in 0..3 {
+                sim.tick(&mut engine, RECHECK);
+            }
+            assert_eq!(sim.spawner.spawns(), [], "{cause}");
+            let wait = &engine.queue()[0];
+            assert_eq!(wait.reason, "cpu");
+            assert!(
+                wait.detail.starts_with("no CPU limit can be set: ") && wait.detail.contains(cause),
+                "{}",
+                wait.detail
+            );
+
+            groups.set_holder(ready(4242));
+            sim.tick(&mut engine, RECHECK);
+            assert_eq!(sim.spawner.spawns().len(), 1, "{cause}");
+            let limits = if stated_by_step {
+                groups.leaf_limits()
+            } else {
+                assert_eq!(
+                    groups.request_limits().into_keys().collect::<Vec<_>>(),
+                    [id.to_string()]
+                );
+                groups.request_limits()
+            };
+            assert_eq!(
+                limits.into_values().collect::<Vec<_>>(),
+                [GroupLimits {
+                    cpus: Some(1.5),
+                    ..GroupLimits::default()
+                }],
+                "{cause}"
+            );
+        }
     }
 }
 
@@ -1002,7 +1069,12 @@ fn a_real_command_refused_twice_runs_once_and_reads_all_of_its_input() {
         if let Some(result) = result {
             break result;
         }
-        assert!(Instant::now() < deadline, "the run did not finish");
+        assert!(
+            Instant::now() < deadline,
+            "the run did not finish, queue = {:?}, running = {:?}",
+            engine.queue(),
+            engine.status().running
+        );
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(result, (Outcome::Passed, 0));

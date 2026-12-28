@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::io::{BufReader, Cursor, ErrorKind};
 
 use airspace_proto::{
-    AcceptedState, Amount, AskedLimits, EnforcementState, ExitCode, GateState, Guard, JobKind,
-    MAX_LINE_BYTES, MemoryMode, Message, NeedKind, NewWork, Outcome, PressureState, Priority,
-    ProfileSource, Request, RequestOptions, Response, RunResult, ServerFacts, Severity, ShardState,
-    StepState, WaitEvent, check_reason, is_write, read_frame, read_line, remote_allowed,
-    server_hello, server_hello_with, write_line, write_request,
+    AcceptedState, Amount, AskedLimits, EnforcementState, ExitCode, Finish, GateState, Guard,
+    JobKind, MAX_LINE_BYTES, MemoryMode, Message, NeedKind, NewWork, Outcome, PressureState,
+    Priority, ProfileSource, Request, RequestOptions, Response, RunResult, ServerFacts, Severity,
+    ShardResult, ShardState, StepState, UseSummary, WaitEvent, check_reason, is_write, read_frame,
+    read_line, remote_allowed, server_hello, server_hello_with, write_line, write_request,
 };
 use serde_json::{Value, json};
 
@@ -1368,6 +1368,106 @@ fn only_options_that_change_what_runs_change_the_fingerprint() {
         hashed(&format!(r#"{RUN_LINE}{{"caller_env":{{"K":"V"}}}}"#))
     );
     assert_eq!(Request::Status {}.fingerprint_with(&every_option()), None);
+
+    let limited = |cpu, memory| RequestOptions {
+        limits: Some(AskedLimits { cpu, memory }),
+        ..without_env.clone()
+    };
+    assert_eq!(
+        request.fingerprint_with(&limited(None, None)),
+        hashed(RUN_LINE),
+        "limits that state nothing"
+    );
+    assert_eq!(
+        request.fingerprint_with(&limited(
+            Some(Amount::Exact(2.5)),
+            Some(Amount::Exact(1024.0))
+        )),
+        hashed(&format!(
+            r#"{RUN_LINE}{{"limits":{{"cpu":2.5,"memory":1024.0}}}}"#
+        ))
+    );
+}
+
+#[test]
+fn a_submission_carries_its_limits_beside_the_request() {
+    let line = |request: &str| {
+        format!(
+            r#"{{"type":"with_options","options":{{"limits":{{"cpu":2.5,"memory":"2GiB"}}}},"request":{request}}}"#
+        ) + "\n"
+    };
+    let gate = concat!(
+        r#"{"type":"submit_gate","submission_token":"t-1","repo":"/repo","gate":"default","#,
+        r#""steps":[],"base":null,"env":{},"fallback_argv":null,"fail_fast":false,"#,
+        r#""deadline_ms":null,"guard":"off","label":null,"client":null}"#
+    );
+    for request in [RUN_LINE, gate] {
+        let frame = read_frame(&mut line(request).as_bytes()).unwrap().unwrap();
+        assert_eq!(
+            frame.options,
+            RequestOptions {
+                limits: Some(AskedLimits {
+                    cpu: Some(Amount::Exact(2.5)),
+                    memory: Some(Amount::Exact(2_147_483_648.0)),
+                }),
+                ..RequestOptions::default()
+            },
+            "{request}"
+        );
+        assert_eq!(
+            frame.message,
+            serde_json::from_str::<Message>(request).unwrap()
+        );
+    }
+}
+
+#[test]
+fn results_say_what_was_used_and_older_ones_say_nothing() {
+    type Read = fn(Value) -> (Option<UseSummary>, Value);
+    let used = json!({"cpu_seconds":12.5,"cpu_peak":3.75,"cpu_limit":4.0,
+        "memory_peak":123_456_789,"waited_ms":250});
+    let expected = UseSummary {
+        cpu_seconds: 12.5,
+        cpu_peak: 3.75,
+        cpu_limit: Some(4.0),
+        memory_peak: 123_456_789,
+        waited_ms: 250,
+    };
+    let run = json!({"type":"run_result","proto":1,"id":"r-1","outcome":"passed","exit_code":0,
+        "waited_ms":250,"wall_ms":1234,"peak_bytes":123_456_789});
+    let shard = json!({"shard":1,"of":1,"serial":false,"units":[],"threads":1,"attempts":1,
+        "outcome":"passed","exit_code":0,"duration_ms":5,"log":"","peak_bytes":123_456_789,
+        "waits":[]});
+    let finish = json!({"outcome":"passed","cause":"passed","exit_code":0,"signal":null,
+        "log":null,"run_dir":"/runs/r-1","started_at":null,"ended_at":null});
+    let as_run: Read = |row| {
+        let result: RunResult = serde_json::from_value(row).unwrap();
+        (result.used, serde_json::to_value(result).unwrap())
+    };
+    let as_shard: Read = |row| {
+        let result: ShardResult = serde_json::from_value(row).unwrap();
+        (result.used, serde_json::to_value(result).unwrap())
+    };
+    let as_finish: Read = |row| {
+        let finish: Finish = serde_json::from_value(row).unwrap();
+        (finish.used, serde_json::to_value(finish).unwrap())
+    };
+    for (mut row, parse) in [(run, as_run), (shard, as_shard), (finish, as_finish)] {
+        let read = |row: &Value| {
+            let (used, written) = parse(row.clone());
+            assert_eq!(&written, row);
+            used
+        };
+        assert_eq!(read(&row), None, "{row}");
+        row["used"] = used.clone();
+        assert_eq!(read(&row), Some(expected), "{row}");
+        row["used"].as_object_mut().unwrap().remove("cpu_limit");
+        let unlimited = UseSummary {
+            cpu_limit: None,
+            ..expected
+        };
+        assert_eq!(read(&row), Some(unlimited), "{row}");
+    }
 }
 
 #[test]

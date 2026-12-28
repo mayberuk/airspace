@@ -8,7 +8,7 @@ use airspace_gate::{
     GateOptions, GatePlan, GateSource, PlanError, PortLease, Program, Room, ShardEnv, ShardId,
     ShardKind,
 };
-use airspace_model::{GateConfig, Guard, ManifestShard, ThreadRange};
+use airspace_model::{Amounts, GateConfig, Guard, ManifestShard, ThreadRange};
 use proptest::prelude::*;
 
 const REPO: &str = "/repo";
@@ -539,7 +539,8 @@ run = "go test {units} -p {threads}"
 units = ["go:./..."]
 uses = ["mysql", "e2e-ports"]
 threads = "2..6"
-mem = "2GiB"
+request = { cpu = 0.5, memory = "2GiB" }
+limit = { cpu = 4, memory = "3GiB" }
 env = { PORT = "{port_base}" }
 dir = "svc"
 timeout = "20m"
@@ -564,6 +565,10 @@ unit = ["unit", "lint"]
         go: &lister,
     };
 
+    let room = Room {
+        host_threads: 4,
+        usable_threads: 1,
+    };
     let plan = GatePlan::build(
         &source,
         &no_serial(),
@@ -571,10 +576,7 @@ unit = ["unit", "lint"]
         &options,
         &unknown,
         &config(),
-        Room {
-            host_threads: 4,
-            usable_threads: 1,
-        },
+        room,
     )
     .unwrap();
 
@@ -583,6 +585,16 @@ unit = ["unit", "lint"]
     assert_eq!(unit.units, units(&["./u00", "./u01"]));
     assert_eq!(unit.threads, ThreadRange { min: 2, max: 4 });
     assert_eq!(unit.uses, ["mysql", "e2e-ports"]);
+    let amount = |cpu, gib: u64| Amounts {
+        cpu: Some(cpu),
+        memory: Some(gib << 30),
+    };
+    let amounts = (amount(0.5, 2), amount(4.0, 3));
+    let declared = |step: &str| {
+        let step = &decl.steps[step];
+        (step.request, step.limit)
+    };
+    assert_eq!(declared(&unit.step), amounts);
     assert_eq!(unit.mem_prior, Some(2 << 30));
     assert!(unit.rerunnable);
     assert!(!unit.raise_memory);
@@ -605,8 +617,18 @@ unit = ["unit", "lint"]
     assert_eq!(lint.timeout, Duration::from_secs(600));
     assert!(!lint.rerunnable);
     assert_eq!(lint.mem_prior, None);
+    assert_eq!(
+        declared(&lint.step),
+        (Amounts::default(), Amounts::default())
+    );
     assert_eq!(lint.id, ShardId(1));
     assert_eq!(unit.id, ShardId(0));
+
+    let stored = unit.manifest(BTreeMap::new(), BTreeMap::new());
+    let repro = airspace_gate::plan_repro(&source, "unit", &stored, &config(), room).unwrap();
+    let repeated = &repro.steps[0].shards[0];
+    assert_eq!(declared(&repeated.step), amounts, "a repro");
+    assert_eq!(repeated.mem_prior, Some(2 << 30));
 }
 
 #[test]

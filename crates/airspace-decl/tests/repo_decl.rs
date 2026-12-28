@@ -5,7 +5,7 @@ use std::time::Duration;
 use airspace_decl::{
     DeclError, LintGate, REPO_FILE, RepoDecl, ResourceDecl, Shards, UnitPattern, load_repo,
 };
-use airspace_model::{Guard, ThreadRange};
+use airspace_model::{Amounts, Guard, ThreadRange};
 use tempfile::TempDir;
 
 const EXAMPLE: &str = r#"version = 1                       # required
@@ -151,6 +151,16 @@ fn contracts_example_parses_every_declared_setting() {
     assert_eq!(unit.threads, Some(ThreadRange { min: 2, max: 6 }));
     assert_eq!(unit.mem, Some(2 * 1024 * 1024 * 1024));
     assert_eq!(
+        (unit.request, unit.limit),
+        (
+            Amounts {
+                cpu: None,
+                memory: Some(2 * 1024 * 1024 * 1024)
+            },
+            Amounts::default()
+        )
+    );
+    assert_eq!(
         unit.env,
         BTreeMap::from([("WEBAPP_E2E_PORT_BASE".to_owned(), "{port_base}".to_owned())])
     );
@@ -214,12 +224,104 @@ fn threads_and_sizes_accept_each_documented_form() {
         Some(ThreadRange { min: 4, max: 4 })
     );
     assert_eq!(decl.steps["a"].mem, Some(1024));
+    assert_eq!(decl.steps["a"].request.memory, Some(1024));
     assert_eq!(
         decl.steps["b"].threads,
         Some(ThreadRange { min: 2, max: 2 })
     );
     assert_eq!(decl.steps["b"].mem, Some(1_610_612_736));
+    assert_eq!(decl.steps["b"].request.memory, Some(1_610_612_736));
     assert_eq!(decl.lint.gate, LintGate::Fail);
+}
+
+#[test]
+fn a_step_states_what_it_normally_uses_and_the_most_it_may_use() {
+    const MIB: u64 = 1 << 20;
+    let amounts = |cpu, memory| Amounts { cpu, memory };
+    for (lines, request, limit) in [
+        (
+            "request = { cpu = 0.5, memory = \"400MiB\" }\nlimit = { cpu = 4, memory = \"2Gi\" }",
+            amounts(Some(0.5), Some(400 * MIB)),
+            amounts(Some(4.0), Some(2048 * MIB)),
+        ),
+        (
+            "mem = \"1GiB\"\nrequest = { cpu = 2 }\nlimit = { cpu = 2, memory = \"1GiB\" }",
+            amounts(Some(2.0), Some(1024 * MIB)),
+            amounts(Some(2.0), Some(1024 * MIB)),
+        ),
+        (
+            "limit = { memory = 1048576 }",
+            Amounts::default(),
+            amounts(None, Some(MIB)),
+        ),
+        ("request = {}", Amounts::default(), Amounts::default()),
+    ] {
+        let decl = parsed(&format!("version = 1\n[steps.a]\nrun = \"x\"\n{lines}\n"));
+        let step = &decl.steps["a"];
+        assert_eq!((step.request, step.limit), (request, limit), "{lines}");
+    }
+}
+
+#[test]
+fn a_step_that_contradicts_itself_is_refused_with_the_line_and_both_values() {
+    for (lines, line, key, message) in [
+        (
+            "request = { memory = \"1GiB\" }\nmem = \"1GiB\"",
+            "mem = \"1GiB\"",
+            "mem",
+            "mem and request.memory are the same setting; state only one of them",
+        ),
+        (
+            "request = { cpu = 4 }\nlimit = { cpu = 3.5 }",
+            "limit =",
+            "limit.cpu",
+            "the limit of 3.5 CPUs is below the request of 4 CPUs",
+        ),
+        (
+            "request = { memory = \"2GiB\" }\nlimit = { memory = \"512MiB\" }",
+            "limit =",
+            "limit.memory",
+            "the limit of 512MiB is below the request of 2GiB",
+        ),
+        (
+            "mem = \"2GiB\"\nlimit = { memory = \"1GiB\" }",
+            "limit =",
+            "limit.memory",
+            "the limit of 1GiB is below the request of 2GiB",
+        ),
+        (
+            "limit = { memory = 0 }",
+            "limit =",
+            "limit.memory",
+            "a memory limit must be above 0",
+        ),
+        (
+            "request = { memory = \"400m\" }",
+            "request =",
+            "request.memory",
+            "400m means 0.4 bytes in Kubernetes; write 400MiB",
+        ),
+        (
+            "limit = { cpu = 0 }",
+            "limit =",
+            "limit.cpu",
+            "cpu must be a number of CPUs above 0",
+        ),
+        (
+            "request = { cpu = nan }",
+            "request =",
+            "request.cpu",
+            "cpu must be a number of CPUs above 0",
+        ),
+    ] {
+        let text = format!("version = 1\n[steps.a]\nrun = \"x\"\n{lines}\n");
+        let found = text.lines().position(|row| row.starts_with(line)).unwrap() + 1;
+        let error = load(&text).1.unwrap_err();
+        assert_eq!(
+            (error.line, error.key.as_str(), error.message.as_str()),
+            (Some(found), format!("steps.a.{key}").as_str(), message)
+        );
+    }
 }
 
 #[test]
