@@ -92,8 +92,9 @@ pub(crate) struct Job {
     pub(crate) wait: Option<airspace_proto::QueueEntry>,
     pub(crate) wait_since: Option<Timestamp>,
     pub(crate) waits: Vec<airspace_proto::ShardWait>,
-    // The scheduler charges reservation.threads. Commands and gate limits use granted_threads.
     pub(crate) reservation: Option<Candidate>,
+    // A gate cap counts the grant, so only the host budget sees a larger start charge.
+    host_charge: Option<u32>,
     // Provisioning reports an adjusted age to charge the requested CPU share.
     pub(crate) reserved_ms: u64,
     pub(crate) amounts: crate::requests::StepAmounts,
@@ -129,6 +130,12 @@ impl Job {
         ))
     }
 
+    fn set_start_threads(&mut self, threads: u32, gate_limited: bool) {
+        let granted = self.granted_threads.unwrap();
+        self.host_charge = (gate_limited && threads > granted).then_some(threads);
+        self.reservation.as_mut().unwrap().threads = if gate_limited { granted } else { threads };
+    }
+
     pub(crate) fn restore_instances(&mut self, instances: Vec<String>) {
         self.instances = instances;
     }
@@ -155,6 +162,7 @@ impl Job {
             wait_since: None,
             waits: Vec::new(),
             reservation: None,
+            host_charge: None,
             reserved_ms: 0,
             amounts: crate::requests::StepAmounts::default(),
             provisioned_from: 0,
@@ -707,9 +715,9 @@ impl Engine {
     fn refresh_start_charges(&mut self) {
         let full_ms = millis(self.deps.config.cpu.start_charge);
         for job in self.jobs.values_mut() {
-            let Some(reservation) = &mut job.reservation else {
+            if job.reservation.is_none() {
                 continue;
-            };
+            }
             let (Some(granted), Some(requested)) = (job.granted_threads, job.amounts.cpu) else {
                 continue;
             };
@@ -722,11 +730,15 @@ impl Engine {
                 job.reserved_ms = self.time.ms.saturating_sub(adjusted);
                 (Some(0.0), adjusted)
             };
-            reservation.threads = if charge.charged(charge.reserved, used, age) > 0.0 {
+            let threads = if charge.charged(charge.reserved, used, age) > 0.0 {
                 charge.reserved
             } else {
                 granted
             };
+            job.set_start_threads(
+                threads,
+                self.controls.gate_limits.contains_key(&job.spec.request),
+            );
         }
     }
 
@@ -799,17 +811,23 @@ impl Engine {
         if let Some((resource, detail)) = self.pool_wait(&self.jobs[&id]) {
             return Ok(Some((WaitReason::Resource(resource), detail)));
         }
-        // A batch spends grants as it is planned. An earlier start can have charged more.
+        // Planned grants can miss larger charges from capped gates or earlier starts in this batch.
         if self.jobs.values().any(|other| {
-            other.provisioned_from == self.time.ms
-                && other
-                    .reservation
-                    .as_ref()
-                    .is_some_and(|reservation| Some(reservation.threads) > other.granted_threads)
+            other.reservation.as_ref().is_some_and(|reservation| {
+                other.host_charge.is_some()
+                    || (other.provisioned_from == self.time.ms
+                        && Some(reservation.threads) > other.granted_threads)
+            })
         }) {
-            let available =
-                self.scheduler
-                    .available(&self.snapshot, &self.controls, &self.sched_running());
+            let mut running = self.sched_running();
+            for entry in &mut running {
+                if let Some(threads) = self.jobs[&entry.job].host_charge {
+                    entry.threads = threads;
+                }
+            }
+            let available = self
+                .scheduler
+                .available(&self.snapshot, &self.controls, &running);
             if available.threads < f64::from(job.spec.threads.min) {
                 return Ok(Some((
                     WaitReason::Cpu,
@@ -1579,7 +1597,10 @@ impl Engine {
         let job = self.jobs.get_mut(id).unwrap();
         let charge = job.start_charge(millis(self.deps.config.cpu.start_charge));
         if let Some(charge) = &charge {
-            job.reservation.as_mut().unwrap().threads = charge.reserved;
+            job.set_start_threads(
+                charge.reserved,
+                self.controls.gate_limits.contains_key(&request_id),
+            );
         }
         job.running = Some(Running {
             pid,
