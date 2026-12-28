@@ -6,21 +6,24 @@ use std::fs::{self, File};
 use std::io::Write as _;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixListener;
+use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc::Receiver};
 use std::time::{Duration, Instant};
 
 use airspace_engine::{Engine, EngineDeps};
-use airspace_host::fake::{FakeCgroups, fake_holder_id};
+use airspace_host::fake::{FakeCgroups, FakeHost, fake_holder_id};
 use airspace_host::{
-    CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Controllers, ExitRecord, GroupLimits,
-    HolderId, HolderState, HostError, LeafId, LeafSettings, LinuxHost, MemoryLimits, NOT_LAUNCHED,
-    ShimProgram, Signal, SystemClock,
+    CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Controllers, CpuTimes, ExitRecord,
+    GroupLimits, HeldRequest, HeldShim, HolderId, HolderState, HostError, HostProbe, LeafId,
+    LeafSettings, LinuxHost, MemInfo, MemoryLimits, NOT_LAUNCHED, Pressure, SessionUsage,
+    ShimProgram, Signal, SpawnRequest, Spawned, Spawner, StartToken, SystemClock,
 };
-use airspace_model::RequestId;
+use airspace_model::{HostFacts, RequestId};
 use airspace_proto::{
     Amount, AskedLimits, EnforcementState, Guard, Message, Outcome, Request, RequestOptions,
     Response,
 };
+use rustix::process::{Pid, WaitOptions, kill_process, waitpid};
 use serde_json::json;
 use sim_support::{Sim, outcome};
 
@@ -999,6 +1002,90 @@ fn shim_entry() {
     }
 }
 
+struct RealRun {
+    resources: Arc<FakeHost>,
+    linux: LinuxHost,
+    shims: Mutex<Vec<Spawned>>,
+}
+
+impl HostProbe for RealRun {
+    fn facts(&self) -> Result<HostFacts, HostError> {
+        self.resources.facts()
+    }
+
+    fn cpu_times(&self) -> Result<BTreeMap<u32, CpuTimes>, HostError> {
+        self.resources.cpu_times()
+    }
+
+    fn meminfo(&self) -> Result<MemInfo, HostError> {
+        self.resources.meminfo()
+    }
+
+    fn pressure(&self) -> Result<Pressure, HostError> {
+        self.resources.pressure()
+    }
+
+    fn start_token(&self, pid: u32) -> Result<Option<StartToken>, HostError> {
+        self.linux.start_token(pid)
+    }
+
+    fn boot_id(&self) -> Result<String, HostError> {
+        self.linux.boot_id()
+    }
+
+    fn session_usage(&self, sid: u32) -> Result<SessionUsage, HostError> {
+        self.linux.session_usage(sid)
+    }
+}
+
+impl Spawner for RealRun {
+    fn spawn(&self, _: SpawnRequest) -> Result<Spawned, HostError> {
+        panic!("a run must be held before launch")
+    }
+
+    fn hold_run(&self, request: HeldRequest, argv: &[String]) -> Result<HeldShim, HostError> {
+        let held = self.linux.hold_run(request, argv)?;
+        self.shims.lock().unwrap().push(held.spawned.clone());
+        Ok(held)
+    }
+
+    fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
+        self.linux.signal_session(sid, signal)
+    }
+
+    fn read_exit(&self, path: &Path) -> Result<Option<ExitRecord>, HostError> {
+        self.linux.read_exit(path)
+    }
+}
+
+impl Drop for RealRun {
+    fn drop(&mut self) {
+        let shims = self
+            .shims
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for shim in shims {
+            let Some(pid) = i32::try_from(shim.pid).ok().and_then(Pid::from_raw) else {
+                continue;
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while self.linux.start_token(shim.pid).ok().flatten().as_ref()
+                == Some(&shim.start_token)
+                && matches!(waitpid(Some(pid), WaitOptions::NOHANG), Ok(None))
+            {
+                // The command may still be starting. Its session leader stays to reap it.
+                let _ = self.linux.signal_session(shim.pid, Signal::KILL);
+                if Instant::now() >= deadline {
+                    let _ = kill_process(pid, Signal::KILL);
+                    let _ = waitpid(Some(pid), WaitOptions::empty());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 #[test]
 fn a_real_command_refused_twice_runs_once_and_reads_all_of_its_input() {
     let sim = Sim::new(CONFIG, None);
@@ -1016,14 +1103,18 @@ fn a_real_command_refused_twice_runs_once_and_reads_all_of_its_input() {
         "--",
         "__shim",
     ];
-    let host = Arc::new(LinuxHost::with_roots(
-        "/proc",
-        "/sys",
-        ShimProgram {
-            program: std::env::current_exe().unwrap(),
-            args: entry.map(OsString::from).to_vec(),
-        },
-    ));
+    let host = Arc::new(RealRun {
+        resources: sim.host.clone(),
+        linux: LinuxHost::with_roots(
+            "/proc",
+            "/sys",
+            ShimProgram {
+                program: std::env::current_exe().unwrap(),
+                args: entry.map(OsString::from).to_vec(),
+            },
+        ),
+        shims: Mutex::default(),
+    });
     let mut engine = Engine::open(EngineDeps {
         cgroups: Some(groups),
         spawner: host.clone(),
@@ -1037,7 +1128,7 @@ fn a_real_command_refused_twice_runs_once_and_reads_all_of_its_input() {
         unreachable!()
     };
     let ran = sim.dir.path().join("ran");
-    let script = format!("echo ran >> '{}'; cat", ran.display());
+    let script = format!("echo ran >> '{}'; exec cat", ran.display());
     *argv = vec!["/bin/sh".into(), "-c".into(), script];
     env.insert("PATH".into(), "/usr/bin:/bin".into());
     for (key, path) in [
