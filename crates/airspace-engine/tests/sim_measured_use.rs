@@ -10,8 +10,8 @@ use airspace_engine::{Engine, EngineDeps};
 use airspace_host::fake::{FAKE_FIRST_PID, FakeClock, FakeHost};
 use airspace_host::{CgroupSupport, CgroupUsage, Clock, Controllers, SessionUsage};
 use airspace_model::{CpuList, HostFacts, HostSnapshot, MachineConfig, PressureLine};
-use airspace_proto::{Guard, Message};
-use sim_support::{GIB, Sim};
+use airspace_proto::{Guard, Message, Request};
+use sim_support::{GIB, Sim, control};
 
 const EVERY_SAMPLE: &str = "[sampler]\nhistory_interval = '1ms'\n";
 const STEP_MS: u64 = 250;
@@ -67,8 +67,10 @@ impl World {
         let mut sim = Sim::new("", Some(support()));
         sim.host = Arc::new(FakeHost::new(facts.clone(), snapshot(&facts, 0.0, 0.0)));
         let text = format!("{EVERY_SAMPLE}{config}");
-        let config =
+        let mut config =
             MachineConfig::resolve_with_state_dir(Some(&text), &facts, &sim.state).unwrap();
+        config.queue.starts_per_sample = u32::MAX;
+        config.memory.mode = airspace_model::MemoryMode::Shadow;
         let clock = Arc::new(SetClock {
             clock: sim.clock.clone(),
             offset_ms: AtomicI64::new(0),
@@ -565,10 +567,19 @@ fn seeded_jobs_never_overcommit_the_machine_and_never_wait_beside_a_free_thread(
         (seed >> 16) % below
     };
     for other in 0..4 {
-        let mut world = World::new(THREADS, "[cpu]\nmax_jobs = 1000\n");
+        let mut world = World::new(THREADS, "[cpu]\nmax_jobs = 1000\nheadroom_threads = 0\n");
+        // An explicit hold keeps one thread free and prevents borrowing at capacity.
+        control(
+            &mut world.engine,
+            Request::HoldThreads {
+                purpose: "outside work".into(),
+                threads: 1,
+                for_ms: Some(3_600_000),
+                until: None,
+            },
+        );
         world.other = f64::from(other);
         world.run_for(2);
-        // One of the 16 threads is kept free.
         let usable = f64::from(THREADS - 1 - other);
         let mut started = 0;
         for _ in 0..30 {

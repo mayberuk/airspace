@@ -221,7 +221,9 @@ impl World {
     }
 
     /// What has to hold however the daemon was treated.
-    fn check(&self) {
+    fn check(&mut self) {
+        // Join the estimate writer before it can rename a file between listing and reading it.
+        self.kill();
         for path in files(&self.sim.state) {
             let Some(bytes) = sim_support::read_listed(&path) else {
                 continue;
@@ -243,7 +245,7 @@ impl World {
     }
 
     /// Checks that nothing is left of any instance, and of any file in secret memory.
-    fn check_torn_down(&self) {
+    fn check_torn_down(&mut self) {
         self.check();
         assert_eq!(
             self.records("instance_created").len(),
