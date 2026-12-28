@@ -316,7 +316,9 @@ fn parse_pid_stat(text: &str) -> Option<PidStat> {
         zombie: *fields.first()? == "Z",
         pgrp: pid_field(5)?,
         session: pid_field(6)?,
-        cpu_ticks: field(14)? + field(15)?,
+        // Fields 16 and 17 gain an exited child only as it is reaped, so a sum over live
+        // processes holds each time once.
+        cpu_ticks: field(14)? + field(15)? + field(16)? + field(17)?,
         starttime: field(22)?,
     })
 }
