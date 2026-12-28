@@ -1326,8 +1326,6 @@ fn a_lost_profile_list_reading_recovers_on_the_next_reading_of_the_stream() {
 
 #[test]
 fn refusals_keep_entered_limits_and_unknown_outcomes_reload_the_values() {
-    use std::process::Command;
-
     let scratch = tempfile::tempdir().unwrap();
     let context = ctx(None);
     let snapshot = Snapshot {
@@ -1355,13 +1353,19 @@ fn refusals_keep_entered_limits_and_unknown_outcomes_reload_the_values() {
     changed.profiles.push(custom);
     let new_page = render_with(snapshot.status, changed, None, &context).unwrap();
     let next = json!(["list", "editor"].map(|id| json!({"id": id, "html": region(&new_page, id)})));
+    assert_browser_cases(scratch.path(), &document, &next, PROFILE_BROWSER_CASES);
+}
+
+fn assert_browser_cases(scratch: &std::path::Path, document: &str, next: &Value, cases: &str) {
+    use std::process::Command;
+
     let html = document
         .replace(r#"<script src="/assets/app.js" defer></script>"#, "")
         .replace("</body>", &format!(
-            "<script>{PROFILE_BROWSER_SETUP} const next = {next};</script><script>{}</script><script>{PROFILE_BROWSER_CASES}</script></body>",
+            "<script>{PROFILE_BROWSER_SETUP} const next = {next};</script><script>{}</script><script>{cases}</script></body>",
             include_str!("../assets/js/base.js"),
         ));
-    let file = scratch.path().join("profiles.html");
+    let file = scratch.join("profiles.html");
     std::fs::write(&file, html).unwrap();
     let browser =
         std::env::var_os("AIRSPACE_TEST_CHROME").unwrap_or_else(|| "google-chrome".into());
@@ -1377,12 +1381,12 @@ fn refusals_keep_entered_limits_and_unknown_outcomes_reload_the_values() {
         ])
         .arg(format!(
             "--user-data-dir={}",
-            scratch.path().join("chrome").display()
+            scratch.join("chrome").display()
         ))
         .arg(format!("file://{}", file.display()))
-        .env("AIRSPACE_STATE_DIR", scratch.path().join("state"))
-        .env("AIRSPACE_SOCKET", scratch.path().join("socket"))
-        .env("AIRSPACE_CONFIG", scratch.path().join("config"))
+        .env("AIRSPACE_STATE_DIR", scratch.join("state"))
+        .env("AIRSPACE_SOCKET", scratch.join("socket"))
+        .env("AIRSPACE_CONFIG", scratch.join("config"))
         .output();
     let output = match output {
         Err(error)
@@ -1560,4 +1564,162 @@ fn a_config_set_or_profile_use_that_never_answers_ends_as_no_answer() {
             }),
         ]
     );
+}
+
+#[test]
+fn a_typed_value_is_kept_only_when_the_change_is_refused() {
+    let scratch = tempfile::tempdir().unwrap();
+    let context = ctx(None);
+    let snapshot = Snapshot {
+        status: support::limits_status_fixture(),
+        profiles: support::limits_profiles_fixture(),
+    };
+    let page = render_with(
+        snapshot.status.clone(),
+        snapshot.profiles.clone(),
+        None,
+        &context,
+    )
+    .unwrap();
+    let document = airspace_web::pages::shell::document(&page, &snapshot, &context).to_string();
+    let next = json!(region(&page, "list"));
+    assert_browser_cases(scratch.path(), &document, &next, ENTRY_BROWSER_CASES);
+}
+
+const ENTRY_BROWSER_CASES: &str = r"
+(async () => {
+  const find = selector => document.querySelector(selector);
+  const check = (value, expected, label) => {
+    if (JSON.stringify(value) !== JSON.stringify(expected)) throw Error(label + ': ' + JSON.stringify(value));
+  };
+  const flush = async () => { for (let turn = 0; turn < 8; turn++) await Promise.resolve(); };
+  const name = () => find('form.new-profile input');
+  const enter = value => {
+    name().value = value;
+    name().dispatchEvent(new Event('input', {bubbles: true}));
+  };
+  const add = () => find('form.new-profile').requestSubmit();
+  let readings = 0;
+  const reading = () => feed.regions([{id: 'list',
+    html: next.replace('</ul>', '<li>' + ++readings + '</li></ul>')}]);
+  const refusal = {status: 400, ok: false, json: async () => ({code: 'bad_request', message: 'Refused'})};
+  const success = {status: 200, ok: true};
+
+  enter('travel');
+  reply = refusal;
+  add();
+  await flush();
+  reading();
+  check(name().value, 'travel', 'a refused name is kept');
+
+  reply = success;
+  add();
+  await flush();
+  check(name().value, '', 'an added name is cleared');
+  reading();
+  check(name().value, '', 'an added name stays cleared');
+
+  let answer;
+  reply = new Promise(resolve => { answer = resolve; });
+  enter('studio');
+  add();
+  reading();
+  answer(success);
+  await flush();
+  check(name().value, '', 'a name added after a newer reading is cleared');
+  reading();
+
+  enter('draft');
+  reading();
+  check(name().value, 'draft', 'a name not yet sent survives a reading');
+
+  const form = () => find('form[data-profile-limits]');
+  const held = form().elements.cpu.defaultValue;
+  form().elements.cpu.value = '2.5';
+  form().requestSubmit();
+  await flush();
+  check(form().elements.cpu.value, held, 'applied limits give way to the values that hold');
+  check(name().value, 'draft', 'another write leaves the name alone');
+  document.documentElement.dataset.profileBrowser = 'pass';
+})().catch(error => { document.documentElement.dataset.profileBrowser = error.message; });
+";
+
+#[test]
+fn a_named_profile_shows_loading_while_the_first_reading_is_held() {
+    for (name, expected) in [("gaming", "<h2>gaming</h2>"), ("missing", "Not found")] {
+        let (reply, held) = mpsc::channel();
+        let backend = ScriptedBackend::script([
+            (Request::Status {}, Reply::Wait(held)),
+            (
+                Request::ProfileList {},
+                Response::Profiles(support::profiles_fixture()).into(),
+            ),
+        ]);
+        let addr = run(&backend);
+        let mut socket = connect(addr);
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            socket,
+            "GET /profiles/{name} HTTP/1.1\r\nHost: {addr}\r\n{}\r\n\r\n",
+            support::TEST_AUTH
+        )
+        .unwrap();
+        backend.wait_for_calls(1);
+
+        let mut response = BufReader::new(socket);
+        let mut received = String::new();
+        while !received.contains("Loading profiles") {
+            assert_ne!(
+                response
+                    .read_line(&mut received)
+                    .expect("a named profile should show loading before the first daemon reply"),
+                0
+            );
+        }
+        assert!(!received.contains(expected));
+
+        reply
+            .send(Message::Response(Response::Status(Box::new(
+                support::status_fixture(),
+            ))))
+            .unwrap();
+        let mut settled = String::new();
+        response.read_to_string(&mut settled).unwrap();
+        assert!(settled.contains(expected), "{name}: {settled}");
+        backend.assert_calls(&READS);
+    }
+}
+
+#[test]
+fn a_fractional_cpu_limit_is_rounded_wherever_it_is_shown() {
+    let context = ctx(None);
+    let cpu = 12.0 * 0.35;
+    let mut snapshot = Snapshot {
+        status: support::limits_status_fixture(),
+        profiles: support::limits_profiles_fixture(),
+    };
+    let active = snapshot.status.profile.name.clone();
+    snapshot.status.facts.profile.as_mut().unwrap().cpu = cpu;
+    snapshot
+        .profiles
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.name == active)
+        .unwrap()
+        .cpu = cpu;
+    let page = render_with(
+        snapshot.status.clone(),
+        snapshot.profiles.clone(),
+        None,
+        &context,
+    )
+    .unwrap();
+    let document = airspace_web::pages::shell::document(&page, &snapshot, &context).to_string();
+
+    assert!(document.contains("of 4.2 CPUs"), "{document}");
+    assert!(list_row(&region(&page, "list"), &active).contains("4.2 CPUs"));
+    assert!(!words(&document).contains("4.19999"), "{document}");
+    assert!(document.contains(r#"name="cpu" value="4.2""#), "{document}");
 }

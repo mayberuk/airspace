@@ -6,6 +6,7 @@ use airspace_model::format_size;
 use airspace_proto::{NewWork, Priority, ProfileDoc, ProfilesDoc};
 use serde_json::json;
 
+use super::now::cpu_count;
 use super::{Ctx, Page, PageError, PageRequest, Reach, Region, Tab, fmt, shell, svg};
 use crate::html::{Html, attr, esc};
 
@@ -109,7 +110,7 @@ fn list(doc: &ProfilesDoc, selected: Option<&ProfileDoc>, threads: u32, ctx: &Ct
             let _ = write!(
                 rows,
                 r#"<li{class}><a class="nm" href="{href}" data-profile="{name}"{aria}>{name}{marks}</a><p class="pc">{} CPUs · {memory}</p><p class="pc">{} CPUs · {margin} kept free</p><p class="pc">{policy}{built_in_sep}{built_in}</p></li>"#,
-                profile.cpu,
+                cpu_count(profile.cpu),
                 profile.keep_free_cpu,
                 built_in_sep = if profile.built_in { " · " } else { "" },
             );
@@ -237,7 +238,7 @@ fn other_limits(profile: &ProfileDoc, base: &str, policy: &str) -> String {
     let args = attr(&json!({ "name": base }).to_string());
     let command = attr(&format!("aspc profile use {}", shell_word(base)));
     let cpu = if profile.cpu > 0.0 {
-        profile.cpu.to_string()
+        denoised(profile.cpu)
     } else {
         String::new()
     };
@@ -260,6 +261,11 @@ fn other_limits(profile: &ProfileDoc, base: &str, policy: &str) -> String {
     )
 }
 
+// For values a person can submit or run again: drops float noise and keeps finer limits.
+fn denoised(cpus: f64) -> String {
+    ((cpus * 1000.0).round() / 1000.0).to_string()
+}
+
 fn profile_dials(profile: &ProfileDoc, threads: u32, mem_total: u64) -> String {
     let name = &profile.name;
     let mut dials = String::new();
@@ -280,10 +286,10 @@ fn profile_dials(profile: &ProfileDoc, threads: u32, mem_total: u64) -> String {
             &stepper(
                 name,
                 "cpu",
-                &current.to_string(),
+                &denoised(current),
                 (below > 0.0).then(|| below.to_string()),
                 (above <= f64::from(threads)).then(|| above.to_string()),
-                &format!("{current} CPUs"),
+                &format!("{} CPUs", cpu_count(current)),
                 ("Lower CPU limit", "Raise CPU limit"),
             ),
         );
@@ -551,7 +557,7 @@ fn toml_block(profile: &ProfileDoc, config_path: &Path) -> String {
     let string = |value: &str| format!(r#"<span class="s">{}</span>"#, esc(&toml_string(value)));
     line("keep_cpus", string(&profile.keep_cpus));
     if has_limits(profile) {
-        line("cpu", profile.cpu.to_string());
+        line("cpu", denoised(profile.cpu));
         line("memory", string(&gib(profile.memory_bytes)));
         line("keep_free.cpu", profile.keep_free_cpu.to_string());
         line("keep_free.memory", string(&gib(profile.margin_bytes)));

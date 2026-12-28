@@ -807,12 +807,9 @@ fn submit_run_without_exactly_three_descriptors_is_refused() {
     );
     assert_eq!(reply["type"], "error");
     assert_eq!(reply["code"], "bad_request");
-    assert!(
-        reply["message"]
-            .as_str()
-            .unwrap()
-            .contains("submit_run requires three descriptors, or none with `follow`"),
-        "{reply}"
+    assert_eq!(
+        reply["message"],
+        "submit_run requires three descriptors, or none with `follow`"
     );
 
     let follow = json!({"type": "with_options", "options": {"follow": true},

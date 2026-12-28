@@ -329,6 +329,15 @@
     };
   }
 
+  // A reading carries over changed inputs, so only a refused entry may stay changed.
+  function discardEntry(control) {
+    const key = control.closest("[data-write-feedback]")?.dataset.writeFeedback;
+    for (const group of document.querySelectorAll("[data-write-feedback]")) {
+      if (group.dataset.writeFeedback !== key) continue;
+      for (const input of group.querySelectorAll("input[type=text]")) input.value = input.defaultValue;
+    }
+  }
+
   async function post(control, stepper) {
     const op = control.dataset.op;
     const key = keyFor(control);
@@ -380,7 +389,10 @@
     } finally {
       write.waiting = true;
       if (refused) unlock(key, write);
-      else awaitReading();
+      else {
+        discardEntry(control);
+        awaitReading();
+      }
     }
   }
 

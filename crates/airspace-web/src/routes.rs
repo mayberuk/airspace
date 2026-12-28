@@ -145,7 +145,7 @@ pub(crate) fn route<'a>(
         };
     };
 
-    let snapshot = if request.path == "/profiles" {
+    let snapshot = if request.path.split('/').nth(1) == Some("profiles") {
         let (send, reading) = mpsc::channel();
         let read_backend = Arc::clone(backend);
         let _ = thread::Builder::new()
@@ -158,7 +158,7 @@ pub(crate) fn route<'a>(
             Ok(snapshot) => snapshot,
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(QueryError::Unavailable),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                return stream_profiles(request, backend, ctx, reading, access);
+                return stream_profiles(request, backend, ctx, params, reading, access);
             }
         }
     } else {
@@ -171,6 +171,7 @@ fn stream_profiles<'a>(
     request: Request,
     backend: &'a Arc<dyn Backend>,
     ctx: Ctx,
+    params: Vec<String>,
     reading: mpsc::Receiver<Result<Snapshot, QueryError>>,
     access: auth::Access<'a>,
 ) -> Response<'a> {
@@ -181,6 +182,7 @@ fn stream_profiles<'a>(
         writeln!(writer, "{}", shell::profiles_loading())?;
         writer.flush()?;
 
+        let path = request.path;
         let body = reading
             .recv()
             .ok()
@@ -190,15 +192,19 @@ fn stream_profiles<'a>(
                     backend,
                     snapshot: &snapshot,
                     ctx: &ctx,
-                    params: Vec::new(),
+                    params,
                     query: request.query,
-                })
-                .ok()?;
-                Some(shell::page_body(&page, &snapshot, &ctx))
+                });
+                match page {
+                    Ok(page) => Some((shell::page_body(&page, &snapshot, &ctx), true)),
+                    Err(PageError::NotFound) => Some((shell::not_found_body(&path), false)),
+                    Err(_) => None,
+                }
             });
 
-        let body = if access.check(body.is_some()) {
-            body.unwrap_or_else(|| shell::offline_body(&ctx))
+        let refresh = body.as_ref().is_some_and(|(_, refresh)| *refresh);
+        let body = if access.check(refresh) {
+            body.map_or_else(|| shell::offline_body(&ctx), |(body, _)| body)
         } else {
             shell::login_body(false)
         };
