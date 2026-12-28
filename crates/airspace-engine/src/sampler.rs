@@ -197,6 +197,7 @@ impl Engine {
             };
             self.decisions_log.append(&serde_json::json!({
                 "ts": self.time.wall, "kind": "disk", "would": would, "enforced": true,
+                "memory_rule": self.deps.config.memory.mode,
                 "job": null, "detail": detail, "blocked_tasks": reading.blocked_tasks,
                 "io_full_avg10": reading.full_pct, "late_ms": late_ms,
             }))?;

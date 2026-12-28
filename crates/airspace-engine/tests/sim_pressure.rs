@@ -34,6 +34,99 @@ fn pressure(sim: &Sim, engine: &mut airspace_engine::Engine, total_us: u64, ms: 
 }
 
 #[test]
+fn memory_admission_in_enforce_uses_host_room_above_the_gaming_total() {
+    let sim = Sim::new(
+        "memory.mode='enforce'\nmemory.unknown_estimate='5GiB'",
+        None,
+    );
+    let mut engine = sim.open();
+    sim_support::control(
+        &mut engine,
+        airspace_proto::Request::ProfileUse {
+            name: "gaming".into(),
+            for_ms: None,
+            until: None,
+        },
+    );
+    sim.host.set_snapshot(Sim::snapshot(0, 5 * GIB));
+    sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 250);
+    assert_eq!(engine.queue()[0].reason, "memory");
+    sim.host.set_snapshot(Sim::snapshot(0, 16 * GIB));
+    sim.tick(&mut engine, 250);
+    assert_eq!(sim.spawner.running(), [1000]);
+}
+
+#[test]
+fn memory_admission_counts_a_minute_of_waiting_as_one_start() {
+    let sim = Sim::new("memory.desktop_cushion='2GiB'", None).with_machine_defaults();
+    let mut engine = sim.open();
+    sim.host.set_snapshot(Sim::snapshot(0, GIB));
+    sim.start_beside(&mut engine);
+    sim.submit_run(&mut engine, 1, 1);
+    for _ in 0..240 {
+        sim.tick(&mut engine, 250);
+    }
+    assert_eq!(engine.queue()[0].reason, "memory");
+    let history = engine.history_source().read(1, None).unwrap();
+    assert_eq!(history.memory_rule.as_deref(), Some("hold"));
+    assert_eq!(history.memory.waited_starts, 1);
+    assert_eq!(
+        sim.rows("decisions.jsonl")
+            .iter()
+            .filter(|row| row["would"] == "wait")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn memory_admission_stops_backfill_after_the_age_limit() {
+    for max_jobs in [2, 8] {
+        let sim = Sim::new(
+            &format!(
+                "memory.min_runs_for_tail=1\nmemory.unknown_estimate='6GiB'\n\
+                 memory.desktop_cushion='2GiB'\nqueue.backfill_age_limit='500ms'\n\
+                 cpu.max_jobs={max_jobs}"
+            ),
+            None,
+        )
+        .with_machine_defaults();
+        let mut engine = sim.open();
+        let seed = sim.start_beside(&mut engine);
+        sim.finish(seed, 0);
+        sim.tick(&mut engine, 250);
+        sim.host.set_snapshot(Sim::snapshot(0, 4 * GIB));
+        let running = sim.start_beside(&mut engine);
+        let mut large = sim.run(1, 1, false, true);
+        let airspace_proto::Request::SubmitRun { argv, .. } = &mut large else {
+            unreachable!()
+        };
+        *argv = vec!["true".into()];
+        let older = engine.submit_run(large, sim.stdio()).unwrap();
+        let _events = engine.attach(older.clone(), None).unwrap();
+        sim.tick(&mut engine, 250);
+        assert_eq!(engine.queue()[0].reason, "memory");
+        let early = sim.start_beside(&mut engine);
+        sim.finish(early, 0);
+        let (later, _) = sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, 250);
+        assert_eq!(sim.spawner.running(), [running]);
+        assert_eq!(
+            engine
+                .queue()
+                .iter()
+                .map(|entry| (entry.id.as_str(), entry.reason.as_str()))
+                .collect::<Vec<_>>(),
+            [(older.as_str(), "memory"), (later.as_str(), "age_limit")]
+        );
+        sim.finish(running, 0);
+        sim.tick(&mut engine, 250);
+        assert_eq!(engine.status().running[0].id, older.as_str());
+    }
+}
+
+#[test]
 fn default_holds_a_second_start_until_memory_returns() {
     let sim = Sim::new(
         "memory.desktop_cushion='2GiB'\nmemory.unknown_estimate='3GiB'",

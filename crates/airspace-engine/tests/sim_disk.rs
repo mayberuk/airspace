@@ -163,6 +163,36 @@ fn blocked_tasks_hold_heavy_and_unknown_but_one_recorded_small_peak_is_light() {
 }
 
 #[test]
+fn memory_admission_does_not_count_disk_holds_as_memory_waits() {
+    let (sim, host, mut engine) = open("memory.mode='shadow'");
+    host.read(None, Some(10.0));
+    sim.start_beside(&mut engine);
+    let (waiting, _) = sim.submit_run(&mut engine, 1, 1);
+    for _ in 0..10 {
+        sim.tick(&mut engine, 250);
+    }
+    assert_eq!(
+        engine.queue()[0].detail,
+        "the disk is stalled: 10% of the time full"
+    );
+    let waits = sim.rows("waits.jsonl");
+    assert_eq!(
+        waits
+            .iter()
+            .filter(|row| row["id"] == waiting.as_str())
+            .count(),
+        1
+    );
+    let history = engine.history_source().read(1, None).unwrap();
+    assert_eq!(history.memory.waited_starts, 0);
+    assert_eq!(history.memory.shadow_waited_starts, Some(0));
+    let rows = sim.rows("decisions.jsonl");
+    assert_eq!(rows.iter().filter(|row| row["would"] == "wait").count(), 0);
+    let trip = rows.iter().find(|row| row["kind"] == "disk").unwrap();
+    assert_eq!(trip["memory_rule"], "shadow");
+}
+
+#[test]
 fn full_pressure_paces_unknown_starts_even_after_exit_and_never_overlaps_them() {
     let (sim, host, mut engine) = open("");
     host.read(None, Some(10.0));

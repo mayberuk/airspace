@@ -94,6 +94,7 @@ pub struct Engine {
     pub(crate) ledger: Ledger,
     pub(crate) waits_log: AppendLog,
     pub(crate) decisions_log: AppendLog,
+    logged_memory_waits: BTreeSet<JobId>,
     pub(crate) utilisation_log: AppendLog,
     pub(crate) estimates: Estimates,
     pub(crate) estimate_writer: EstimateWriter,
@@ -266,6 +267,7 @@ impl Engine {
         let mut engine = Self {
             waits_log: AppendLog::open(&deps.state_dir, WAIT_LOG, rotate)?,
             decisions_log: AppendLog::open(&deps.state_dir, "decisions.jsonl", rotate)?,
+            logged_memory_waits: BTreeSet::new(),
             utilisation_log: AppendLog::open(&deps.state_dir, "utilisation.jsonl", rotate)?,
             estimates: Estimates::load_with_history_runs(
                 &deps.state_dir,
@@ -472,6 +474,9 @@ impl Engine {
         } else {
             reconciling.then_some((WaitReason::Reconciling, "waiting for restarted jobs"))
         };
+        self.logged_memory_waits
+            .retain(|id| self.jobs.get(id).is_some_and(|job| job.wait.is_some()));
+        let mut memory_claim = None;
         let mut starts_left = self.deps.config.queue.starts_per_sample;
         let mut deferred = BTreeMap::new();
         let mut positions = BTreeMap::new();
@@ -505,9 +510,12 @@ impl Engine {
                 if !self.jobs.contains_key(&id) {
                     continue;
                 }
-                if let Some(wait) =
-                    self.candidate_wait(candidate, held.as_ref(), &mut starts_left)?
-                {
+                if let Some(wait) = self.candidate_wait(
+                    candidate,
+                    held.as_ref(),
+                    &mut starts_left,
+                    &mut memory_claim,
+                )? {
                     self.scheduler.remove(&id);
                     deferred.insert(id, wait);
                     rejected = true;
@@ -593,6 +601,7 @@ impl Engine {
         candidate: airspace_sched::Candidate,
         held: Option<&(WaitReason, &str)>,
         starts_left: &mut u32,
+        memory_claim: &mut Option<RequestId>,
     ) -> Result<Option<(WaitReason, String)>, EngineError> {
         if let Some((reason, detail)) = held {
             return Ok(Some((reason.clone(), String::from(*detail))));
@@ -601,7 +610,6 @@ impl Engine {
         if let Some(wait) = self.launch_wait(id) {
             return Ok(Some(wait));
         }
-        // Before the memory assessment, which would log a decision at every tick of the wait.
         if stated_limit_size(&self.jobs[id].spec).is_some()
             && let Some(cause) = self.no_limit_cause()
         {
@@ -617,15 +625,6 @@ impl Engine {
             )));
         }
         let sensitive = self.disk_sensitive(&self.jobs[id]);
-        let estimate = self.job_estimate(&self.jobs[id]);
-        let mut assessment = self.memory.assess(
-            id,
-            &estimate,
-            &self.snapshot,
-            &self.memory_growth(),
-            &[],
-            self.time.ms,
-        );
         if sensitive
             && self
                 .sampler
@@ -633,18 +632,41 @@ impl Engine {
                 .holds_heavy_or_unknown(self.time.ms, millis(self.deps.config.disk.heavy_gap))
             && let Some(detail) = self.sampler.disk_wait.clone()
         {
-            assessment.decision.would = airspace_memory::Would::Wait;
-            assessment.decision.enforced = true;
-            assessment.decision.detail.clone_from(&detail);
-            self.record_decision(&assessment.decision)?;
             return Ok(Some((WaitReason::Pressure, detail)));
         }
-        self.record_decision(&assessment.decision)?;
+        if let Some(older) = memory_claim {
+            return Ok(Some((
+                WaitReason::AgeLimit,
+                format!("waiting for memory for older request {older}"),
+            )));
+        }
+        let estimate = self.job_estimate(&self.jobs[id]);
+        let assessment = self.memory.assess(
+            id,
+            &estimate,
+            &self.snapshot,
+            &self.memory_growth(),
+            &[],
+            self.time.ms,
+        );
         if let MemVerdict::Wait { reason, detail } = assessment.verdict
             && assessment.decision.enforced
         {
+            if !self.logged_memory_waits.contains(id) {
+                self.record_decision(&assessment.decision)?;
+                self.logged_memory_waits.insert(id.clone());
+            }
+            let job = &self.jobs[id];
+            if reason == WaitReason::Memory
+                && self.deps.config.memory.mode == MemoryMode::Hold
+                && self.time.ms.saturating_sub(job.enqueued_ms)
+                    > millis(self.deps.config.queue.backfill_age_limit)
+            {
+                *memory_claim = Some(job.spec.request.clone());
+            }
             return Ok(Some((reason, detail)));
         }
+        self.record_decision(&assessment.decision)?;
         let id = id.clone();
         let wait = self.admit_candidate(candidate, estimate)?;
         if self
