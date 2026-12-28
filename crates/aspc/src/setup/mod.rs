@@ -659,7 +659,7 @@ fn desk_limit(config: &MachineConfig) -> u32 {
     config
         .profiles
         .get("desk")
-        .map_or(0, |desk| desk.max_threads)
+        .map_or(0, airspace_model::Profile::whole_cpus)
 }
 
 fn ask_switch(

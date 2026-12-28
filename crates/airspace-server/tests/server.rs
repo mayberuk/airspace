@@ -401,7 +401,7 @@ fn hello_with_protocol_one_answers_the_protocol_range_version_and_pid() {
             "type": "hello", "proto": 1, "min_proto": 1, "submission_tokens": true, "submission_fingerprints": true,
             "repro_env_guard": true, "server_version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
             "server": {"commit": airspace_build::COMMIT, "state_dir": fixture.state,
-                "options": ["caller_env", "reason", "follow", "rejoin_ms", "parent_job"],
+                "options": ["caller_env", "reason", "follow", "rejoin_ms", "parent_job", "limits"],
                 "status_pages": true,
                 "why_pages": true,
                 "why_tokens": true,
@@ -420,6 +420,7 @@ fn options_the_daemon_does_not_take_are_refused_by_name_and_nothing_is_accepted(
         (json!({"max_cores": 2}), "`max_cores`"),
         (json!({"follow": true, "max_cores": 2}), "`max_cores`"),
         (json!({"follow": true, "rejoin_ms": 1_800_001}), "1800000"),
+        (json!({"limits":{"cpu":1}}), "limits are not supported here"),
     ] {
         let reply =
             fixture.ask(&json!({"type": "with_options", "options": options, "request": submit}));
@@ -436,6 +437,15 @@ fn options_the_daemon_does_not_take_are_refused_by_name_and_nothing_is_accepted(
     client.send(&json!({"type": "with_options", "options": {"max_cores": 2},
         "request": {"type": "hello", "proto": 1, "client": "test", "client_version": "0"}}));
     assert_eq!(client.recv().unwrap()["code"], "bad_request");
+    assert_eq!(client.recv(), None);
+    let mut client = fixture.raw();
+    client.send(
+        &json!({"type":"with_options","options":{"limits":{"memory":"auto"}},
+        "request":{"type":"hello","proto":1,"client":"test","client_version":"0"}}),
+    );
+    let reply = client.recv().unwrap();
+    assert_eq!(reply["code"], "bad_request");
+    assert_eq!(reply["message"], "limits are not supported here");
     assert_eq!(client.recv(), None);
 
     let ledger = fs::read_to_string(fixture.state.join("ledger.jsonl")).unwrap_or_default();

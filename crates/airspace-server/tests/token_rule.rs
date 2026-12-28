@@ -296,6 +296,61 @@ fn code(response: &Response) -> &str {
 }
 
 #[test]
+fn custom_totals_require_a_write_token_and_only_apply_to_profile_use() {
+    let fixture = Fixture::new();
+    let token = fixture.mint(false);
+    let ask = |token: Option<&str>, request| {
+        let options = serde_json::from_value(serde_json::json!({"limits":{"cpu":2.5}})).unwrap();
+        let reply = fixture
+            .handle()
+            .dispatch_options(
+                Caller::Remote {
+                    token: token.map(str::to_owned),
+                },
+                Message::Request(request),
+                options,
+            )
+            .unwrap();
+        let Message::Response(response) = reply.recv_timeout(WAIT).unwrap() else {
+            panic!()
+        };
+        response
+    };
+    let switch = || Request::ProfileUse {
+        name: "gaming".into(),
+        for_ms: None,
+        until: None,
+    };
+    assert_eq!(code(&ask(None, switch())), "token_required");
+    assert_eq!(code(&ask(Some("invalid"), switch())), "forbidden");
+    assert_eq!(fixture.controls(), []);
+    for request in [
+        Request::Status {},
+        Request::History { days: 1 },
+        hold_starts(),
+    ] {
+        let Response::Error { code, message } = ask(Some(&token), request) else {
+            panic!()
+        };
+        assert_eq!(
+            (code.as_str(), message.as_str()),
+            ("bad_request", "limits are not supported here")
+        );
+    }
+    assert!(!fixture.starts_held());
+    let _ = ask(Some(&token), switch());
+    let Response::Profiles(doc) = fixture.local(Request::ProfileList {}) else {
+        panic!()
+    };
+    assert_eq!(doc.active.name, "custom");
+    let row = doc.profiles.iter().find(|p| p.name == "custom").unwrap();
+    assert_eq!(
+        (row.cpu, row.memory_bytes, row.new_work),
+        (2.5, 4 * GIB, airspace_proto::NewWork::HoldHeavy)
+    );
+}
+
+#[test]
 fn remote_reads_need_no_token() {
     let fixture = Fixture::new();
     for token in [None, Some("not-a-token")] {

@@ -76,6 +76,7 @@ pub fn summarise_before(
     })?;
 
     Ok(HistoryDoc {
+        memory_rule: None,
         from: from.to_string(),
         to: now.to_string(),
         days,

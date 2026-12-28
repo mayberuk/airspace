@@ -24,6 +24,40 @@ fn started(pid: u32) -> LedgerRecord {
 }
 
 #[test]
+fn profile_rows_with_and_without_resolved_custom_values_reopen() {
+    let root = tempdir().unwrap();
+    let state = root.path();
+    fs::write(state.join(LEDGER),concat!(r#"{"v":1,"rec":{"type":"profile_set","ts":"1970-01-01T00:00:00Z","name":"desk","source":"default","until":null}}"#,"\n")).unwrap();
+    let (mut ledger, records) = Ledger::open(state).unwrap();
+    assert!(
+        matches!(&records[..],[LedgerRecord::ProfileSet { name, custom: None, .. }] if name == "desk")
+    );
+    let host = airspace_model::HostFacts {
+        threads: 8,
+        mem_total: 16 << 30,
+        name: "test".into(),
+        l3_cpu0: Default::default(),
+    };
+    let mut profile = airspace_model::MachineConfig::resolve_with_state_dir(None, &host, state)
+        .unwrap()
+        .profiles
+        .remove("gaming")
+        .unwrap();
+    profile.cpu = 2.5;
+    let record = LedgerRecord::ProfileSet {
+        ts: Timestamp::UNIX_EPOCH,
+        name: "custom".into(),
+        source: airspace_model::ProfileSource::Set,
+        until: None,
+        custom: Some(profile),
+    };
+    ledger.append(record.clone()).unwrap();
+    drop(ledger);
+    let (_, records) = Ledger::open(state).unwrap();
+    assert_eq!(records[1], record);
+}
+
+#[test]
 fn reopen_preserves_order_and_duplicates() {
     let root = tempdir().unwrap();
     let state = root.path().join("state");

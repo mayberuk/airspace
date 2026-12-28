@@ -36,13 +36,39 @@ fn resolved(text: &str) -> MachineConfig {
 }
 
 #[test]
+fn profile_edits_use_the_spelling_already_present() {
+    let modern =
+        "[profiles.gaming]\ncpu = 7.5 # cpu\nkeep_free = { cpu = 1, memory = '3GiB' } # keep\n";
+    let edited = set(Some(modern), "profiles.gaming.max_threads", "8");
+    assert_eq!(edited, modern.replace("7.5", "8"));
+    let changed = set(Some(&edited), "profiles.gaming.margin", "4GiB");
+    assert_eq!(changed, edited.replace("'3GiB'", "\"4GiB\""));
+    let legacy = "[profiles.gaming]\nmax_threads = 7\nmargin = 32 # keep\n";
+    let changed = set(Some(legacy), "profiles.gaming.cpu", "25%");
+    assert_eq!(changed, legacy.replace("= 7", "= \"25%\""));
+    assert_eq!(
+        set(Some(legacy), "profiles.gaming.keep_free.memory", "64"),
+        legacy.replace("32", "64")
+    );
+    let edited = set(None, "profiles.work.keep_free.cpu", "4");
+    let edited = set(Some(&edited), "profiles.work.keep_free.memory", "2GiB");
+    let edited = set(Some(&edited), "profiles.work.memory", "50%");
+    let edited = set(Some(&edited), "profiles.work.cpu", "7.5");
+    let p = &resolved(&edited).profiles["work"];
+    assert_eq!(
+        (p.cpu, p.memory, p.keep_free_cpu, p.margin),
+        (7.5, 30 * GIB, 4, 2 * GIB)
+    );
+}
+
+#[test]
 fn new_profile_key_creates_its_table_and_keeps_every_comment() {
     let edited = set(Some(COMMENTED), "profiles.gaming.max_threads", "12");
     assert_eq!(
         edited,
         format!("{COMMENTED}\n[profiles.gaming]\nmax_threads = 12\n")
     );
-    assert_eq!(resolved(&edited).profiles["gaming"].max_threads, 12);
+    assert!((resolved(&edited).profiles["gaming"].cpu - 12.0).abs() < f64::EPSILON);
 }
 
 #[test]
@@ -124,7 +150,7 @@ fn dotted_and_inline_parents_keep_their_style() {
         "{edited}"
     );
     let gaming = &resolved(&edited).profiles["gaming"];
-    assert_eq!((gaming.max_threads, gaming.margin), (12, 8 * GIB));
+    assert_eq!((gaming.cpu, gaming.margin), (12.0, 8 * GIB));
 }
 
 #[test]
@@ -150,11 +176,11 @@ fn unknown_keys_fail_validation() {
 
 #[test]
 fn whole_result_is_validated() {
-    let error = set_machine_key(Some(COMMENTED), "profile.default", "gaming", &host()).unwrap_err();
+    let error = set_machine_key(Some(COMMENTED), "profile.default", "quiet", &host()).unwrap_err();
     assert_eq!(error.key, "profile.default");
-    let with_gaming = set(Some(COMMENTED), "profiles.gaming.max_threads", "12");
-    let edited = set(Some(&with_gaming), "profile.default", "gaming");
-    assert_eq!(resolved(&edited).profile.default, "gaming");
+    let with_quiet = set(Some(COMMENTED), "profiles.quiet.max_threads", "12");
+    let edited = set(Some(&with_quiet), "profile.default", "quiet");
+    assert_eq!(resolved(&edited).profile.default, "quiet");
 }
 
 #[test]

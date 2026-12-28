@@ -14,7 +14,18 @@ const SINGLE: &str = "version = 1\n[steps.unit]\nrun = 'test {units}'\nunits = [
 
 #[test]
 fn profile_duration_expires_exactly_and_replays() {
-    let sim = Sim::new("[profiles.work]\nmax_threads = 3\n", None);
+    let sim = Sim::new(
+        "[profiles.work]\nmax_threads = 3\n",
+        Some(airspace_host::CgroupSupport {
+            controllers: airspace_host::Controllers {
+                cpu: true,
+                memory: true,
+                pids: true,
+            },
+            can_create_child: true,
+        }),
+    );
+    let groups = sim.groups.as_ref().unwrap();
     let mut engine = sim.open();
     control(
         &mut engine,
@@ -33,9 +44,11 @@ fn profile_duration_expires_exactly_and_replays() {
         ),
         ("work", ProfileSource::Set, Some("2026-12-11T01:00:00Z"))
     );
+    assert_eq!(groups.jobs_limits(), [None, Some(3.0)]);
     drop(engine);
     let mut engine = sim.open();
     assert_eq!(engine.status().mode, "work");
+    assert_eq!(groups.jobs_limits(), [None, Some(3.0), Some(3.0)]);
     sim.tick(&mut engine, 3_599_999);
     assert_eq!(engine.status().mode, "work");
     sim.tick(&mut engine, 1);
@@ -48,6 +61,7 @@ fn profile_duration_expires_exactly_and_replays() {
         ),
         ("desk", ProfileSource::Default, None)
     );
+    assert_eq!(groups.jobs_limits().last(), Some(&None));
     let records = sim.rows("ledger.jsonl");
     let profiles = records
         .iter()

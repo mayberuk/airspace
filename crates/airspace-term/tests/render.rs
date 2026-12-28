@@ -713,6 +713,7 @@ fn progress_reports_final_outcomes_with_their_own_state_colour() {
 
 fn report_doc() -> HistoryDoc {
     HistoryDoc {
+        memory_rule: None,
         from: "2026-12-10T00:00:00Z".into(),
         to: "2026-12-12T00:00:00Z".into(),
         days: 2,

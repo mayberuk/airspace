@@ -257,6 +257,17 @@ fn a_job_is_charged_for_the_use_it_has_not_shown_until_its_charge_fades() {
 }
 
 #[test]
+fn fractional_use_counts_against_a_fractional_limit() {
+    for (used, room) in [(0.5, 7), (0.51, 6)] {
+        let (mut sched, controls) = scheduler(32, "[profiles.desk]\ncpu = 7.5\n");
+        sched.enqueue(job("next", "g2", 1, 32), vec![], 0);
+        let active = running("first", 1, Some(used), 6001);
+        let p = plan_at(&mut sched, &spread(32, used), 0, &controls, &[active]);
+        assert_eq!(granted(&p), [("next", room)]);
+    }
+}
+
+#[test]
 fn a_young_job_leaves_room_only_beyond_its_whole_grant() {
     // 32 CPUs - 2 headroom - 0.5 in use by j1, less what it has not shown of its 8 threads.
     for (age_ms, room) in [(4_000, 22), (5_000, 25), (6_000, 29)] {
@@ -520,11 +531,10 @@ proptest! {
             .filter(|&cpu| kept[usize::try_from(cpu).unwrap()])
             .map(|cpu| cpu.to_string())
             .collect();
-        let toml = format!(
-            "[profiles.desk]\nkeep_cpus = \"{}\"\nmax_threads = {max_threads}\n",
-            keep.join(",")
-        );
+        let toml = format!("[profiles.desk]\nkeep_cpus = \"{}\"\n", keep.join(","));
         let (mut sched, mut controls) = scheduler(threads, &toml);
+        controls.profile.cpu = f64::from(max_threads);
+        controls.profile.cpu_stated = true;
         if held > 0 {
             controls.holds.threads.insert(
                 "build".into(),
@@ -578,11 +588,10 @@ proptest! {
             .filter(|&cpu| kept[usize::try_from(cpu).unwrap()])
             .map(|cpu| cpu.to_string())
             .collect();
-        let toml = format!(
-            "[profiles.desk]\nkeep_cpus = \"{}\"\nmax_threads = {max_threads}\n",
-            keep.join(",")
-        );
+        let toml = format!("[profiles.desk]\nkeep_cpus = \"{}\"\n", keep.join(","));
         let (mut sched, mut controls) = scheduler(threads, &toml);
+        controls.profile.cpu = f64::from(max_threads);
+        controls.profile.cpu_stated = true;
         if held > 0 {
             controls.holds.threads.insert(
                 "build".into(),
