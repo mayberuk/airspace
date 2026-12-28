@@ -1,0 +1,10 @@
+{#- The install line and the setup prompt, shown in the opening and again beside the airfield. #}
+<div class="get">
+{%- if home.hero.action is starting_with(pat="```") %}
+<button type="button" class="cmd" data-copy="install"><code>{{ home.hero.action | split(pat="
+") | nth(n=1) }}</code><span class="tag">{% include "partials/icon-copy.html" %}<span aria-live="polite">Copy</span></span></button>
+{%- else %}
+<span class="install">{{ home.hero.action | markdown(inline=true) | safe }}</span>
+{%- endif %}
+<div class="or"><span>{{ w.hero.agent_lead }}</span><button type="button" class="btn" data-copy="machine">{% include "partials/icon-copy.html" %}<span aria-live="polite">{{ w.hero.agent_button }}</span></button>{% if closing %}<a class="btn starred" href="{{ config.extra.repo }}">{% include "partials/icon-star.html" %}{{ w.close.star }}</a>{% endif %}</div>
+</div>

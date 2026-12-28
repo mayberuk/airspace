@@ -7,6 +7,10 @@ The source is at https://github.com/mayberuk/airspace.
 The dashboard bundles two fonts, Inter and JetBrains Mono, under the SIL Open Font License 1.1.
 Their license texts are in crates/airspace-web/assets/fonts/.
 
+The website also serves B612, under the SIL Open Font License 1.1; its license text is
+site/static/fonts/OFL-B612.txt. The language icons on the website's home page are from Simple Icons
+(https://simpleicons.org), under CC0 1.0.
+
 Release archives carry third-party notices in licenses/.
 
 Commit 34fd1c6 in this repository's history is not covered by this license. None of its lines remain in the current source.

@@ -303,6 +303,29 @@ One hairline-gridded track per shard, bars in passed, running or failed colour; 
 ### States
 Empty, lost contact, view only, a late change, a passing gate and the profile menu are each a short bold label plus at most one quiet fragment, with a 16px icon. Lost contact reads "Offline · 14 s" with the last reading time. View only shows the token field itself, with the command as its placeholder. A passing gate shows its time against the one-at-a-time time as two bars. Profiles in the list and the menu show a 32-step bar of the threads airspace may use, "30/32" and the margin, with a hold mark for held heavy starts.
 
+## The home page
+
+The website's home page follows everything above, with a display face, a drawing and fills of its own. The documentation pages and the dashboard do not use them.
+
+**Display face.** B612 700, a face drawn for cockpit displays, for headings, the preset names, the agent names on the machine picture, the line above the simulation and the line over each strip (-0.035em on headings and preset names, -0.02em on the two kinds of line). B612 400 appears only on the "+" before "Name yours". Both cuts are served from the site under the SIL Open Font License 1.1. Body text stays Inter and commands stay JetBrains Mono.
+
+**The machine picture.** An 8-core machine: one lane per core, one block per test file, filled in its agent's colour and marked with the file's language icon. A running block is at full strength and a finished one fades to about an eighth, so running work is always what stands out. A failed block is coral. The core kept for you is dimmer, carries keystroke marks and says so. The two strips under it draw one square per core and moment, filled in a run's colour or hollow when the core is idle. Both say that they are a drawing or a simulation, never a benchmark.
+
+**Agent fills.** Five fills that tell agents apart, never a state: a0 to a4, with `on-a` for text on them.
+
+| Token | Light | Dark |
+| --- | --- | --- |
+| a0 | `#7CBF77` | `#8FD08A` |
+| a1 | `#6DB5AA` | `#86C3BA` |
+| a2 | `#E0BE66` | `#E9CF8A` |
+| a3 | `#E29F78` | `#E8B08C` |
+| a4 | `#9DB49B` | `#DDF0D8` |
+| on-a | `#10190F` | `#10190F` |
+
+**Surfaces and scenery.** `band` is the one filled section (with `band-ink`, `band-2` and `band-line`), `sheet` the panel on it, `scope` the machine's ground. `cloud`, `tower-a`, `tower-b`, `glass`, `dusk`, `hill`, `land`, `tarmac`, `paint` and `jet` belong to the sky, the control tower and the airfield. All are in `site/static/css/tokens.css`.
+
+**Both schemes.** The page follows the system, and its header switch can hold the other. `tokens.css` writes each colour once, as `light-dark(light, dark)`. The departures board stays dark in both, so `home.css` gives it the dark values.
+
 ## Do's and Don'ts
 
 ### Do:
