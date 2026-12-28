@@ -1085,10 +1085,10 @@ fn follow(
                     waited_ms,
                     wall_ms,
                     peak_bytes,
+                    used: None,
                 };
                 stream.drain_output(None);
-                *ctx.closing.borrow_mut() = Closing::of(&result);
-                return finish_run(stream, &result, options.report.as_deref());
+                return finish_run(ctx, stream, result, options.report.as_deref());
             }
             event => {
                 if ctx.json && json_events && is_gate_event(&event) {
@@ -1128,35 +1128,41 @@ fn announce_seeds(stream: &mut Stream<'_>, id: &str, runs: u32, seed: Option<u64
 }
 
 #[derive(Serialize)]
-struct Report<'a, T> {
+struct GateReport<'a> {
     #[serde(flatten)]
-    result: &'a T,
+    result: &'a GateResult,
     #[serde(skip_serializing_if = "Option::is_none")]
     used: Option<airspace_proto::UseSummary>,
 }
 
-fn with_usage<'a, T>(stream: &mut Stream<'_>, id: &str, result: &'a T) -> Report<'a, T> {
-    let used = if matches!(stream, Stream::Daemon { conn, .. } if !conn.server.why_pages) {
-        None
-    } else {
-        match stream.query(Request::WhyPage {
-            id: id.into(),
-            after: None,
-            limit: 1,
-        }) {
-            Ok(Response::WhyPage { used, .. }) => used,
-            _ => None,
-        }
+fn usage(stream: &mut Stream<'_>, id: &str) -> Option<airspace_proto::UseSummary> {
+    if matches!(stream, Stream::Daemon { conn, .. } if !conn.server.why_pages) {
+        return None;
+    }
+    let page = Request::WhyPage {
+        id: id.into(),
+        after: None,
+        limit: 1,
     };
-    Report { result, used }
+    match stream.query(page) {
+        Ok(Response::WhyPage { finish, .. }) => finish?.used,
+        _ => None,
+    }
 }
 
-fn finish_run(stream: &mut Stream<'_>, result: &RunResult, report: Option<&Path>) -> Done {
+fn finish_run(
+    ctx: &Ctx,
+    stream: &mut Stream<'_>,
+    mut result: RunResult,
+    report: Option<&Path>,
+) -> Done {
+    *ctx.closing.borrow_mut() = Closing::of(&result);
     if let Some(reason) = &result.reason {
         print_err(format_args!("aspc: {reason}"));
     }
     if let Some(path) = report {
-        write_report(path, &with_usage(stream, &result.id, result))?;
+        result.used = usage(stream, &result.id);
+        write_report(path, &result)?;
     }
     if result.outcome == Outcome::Queued {
         print_following(&result.id);
@@ -1265,7 +1271,10 @@ fn finish_gate(
         closing.gate = line.map(GateClosing::Full);
     }
     if ctx.json || options.report.is_some() {
-        let report = with_usage(stream, &result.id, &result);
+        let report = GateReport {
+            result: &result,
+            used: usage(stream, &result.id),
+        };
         if ctx.json {
             print_following(&json_line(&report)?);
         }
@@ -2104,6 +2113,7 @@ fn run_direct(ctx: &Ctx, command: &[String], report: Option<&Path>, id: String) 
         waited_ms: 0,
         wall_ms: millis(started.elapsed()),
         peak_bytes: 0,
+        used: None,
     };
     if let Some(report) = report {
         write_report(report, &result)?;

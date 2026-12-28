@@ -813,18 +813,7 @@ impl<'de> Deserialize<'de> for Size {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         match scalar(deserializer, "a byte count or a size such as \"2GiB\"")? {
             Scalar::Int(bytes) => Ok(Self(bytes)),
-            Scalar::Text(text) => {
-                let text = text.trim_end();
-                let size = if ["Ki", "Mi", "Gi", "Ti"]
-                    .iter()
-                    .any(|unit| text.ends_with(unit))
-                {
-                    parse_size(&format!("{text}B"))
-                } else {
-                    parse_size(text)
-                };
-                size.map(Self).map_err(de::Error::custom)
-            }
+            Scalar::Text(text) => parse_size(&text).map(Self).map_err(de::Error::custom),
         }
     }
 }

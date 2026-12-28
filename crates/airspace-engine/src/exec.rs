@@ -713,6 +713,11 @@ impl Engine {
         Some(used)
     }
 
+    pub(crate) fn job_use(&self, job: &Job) -> Option<UseSummary> {
+        job.used
+            .or_else(|| read_use(&use_path(&self.run_dir(&job.spec.request), &job.spec.id)))
+    }
+
     pub(crate) fn memory_growth(&self) -> Vec<Growth> {
         self.jobs
             .values()
@@ -2286,10 +2291,7 @@ impl Engine {
     pub(crate) fn record_gate_use(&self, id: &RequestId) {
         let request = &self.requests[id];
         let jobs = self.jobs.values().filter(|job| job.spec.request == *id);
-        let dir = self.run_dir(id);
-        let used: Vec<_> = jobs
-            .filter_map(|job| job.used.or_else(|| read_use(&use_path(&dir, &job.spec.id))))
-            .collect();
+        let used: Vec<_> = jobs.filter_map(|job| self.job_use(job)).collect();
         if used.is_empty() {
             return;
         }
@@ -2303,7 +2305,7 @@ impl Engine {
             memory_peak,
             waited_ms: request.wait_ms,
         };
-        write_use(&request_use_path(&dir), &summary);
+        write_use(&request_use_path(&self.run_dir(id)), &summary);
     }
 
     pub(crate) fn poll_completed_jobs(

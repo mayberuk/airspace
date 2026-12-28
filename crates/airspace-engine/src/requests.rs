@@ -34,7 +34,7 @@ use rustix::fs::{Mode, OFlags};
 
 use crate::engine::{Time, add_ms, elapsed, millis};
 use crate::exec::relay::{Client, Follow, Output, OutputFiles, RunOf};
-use crate::exec::{Job, StopReason, atomic_write, limit_name, smaller};
+use crate::exec::{Job, StopReason, atomic_write, limit_name, read_use, request_use_path, smaller};
 use crate::{CallerKind, Engine, EngineError, FollowFiles, Stdio};
 
 const MAX_PROVE_RUNS: u32 = 100;
@@ -2537,6 +2537,7 @@ impl Engine {
             waited_ms: self.requests[id].wait_ms,
             wall_ms,
             peak_bytes,
+            used: read_use(&request_use_path(&self.run_dir(id))),
         }
     }
 }
@@ -3709,7 +3710,7 @@ mod step_limits {
             waited_ms,
         };
         let summary = |engine: &mut Engine| {
-            let Response::WhyPage { used, .. } = control(
+            let Response::WhyPage { finish, .. } = control(
                 engine,
                 Request::WhyPage {
                     id: id.to_string(),
@@ -3719,7 +3720,7 @@ mod step_limits {
             ) else {
                 panic!("expected why page")
             };
-            used
+            finish.unwrap().used
         };
         assert_eq!(summary(&mut engine), Some(used));
         drop(engine);
@@ -3823,7 +3824,8 @@ mod step_limits {
                 );
             }
             let Response::WhyPage {
-                used: Some(all), ..
+                finish: Some(finish),
+                ..
             } = control(
                 &mut engine,
                 Request::WhyPage {
@@ -3833,8 +3835,9 @@ mod step_limits {
                 },
             )
             else {
-                panic!("missing gate usage")
+                panic!("missing gate finish")
             };
+            let all = finish.used.expect("gate usage");
             if restart {
                 assert!((all.cpu_seconds - 5.5).abs() < 0.01);
                 continue;
