@@ -558,9 +558,13 @@ the current attempt. A prior attempt with the same token could still be running.
   "memory_model":"shadow|enforce","pressure":"open|paused|stopping",
   "host":{"threads","busy_threads","mem_total","mem_available","psi_mem_some_avg10","psi_mem_full_avg10"},
   "running":[{"id","job","kind":"run|shard","repo","gate","step","shard","of","threads","started_at","mem_current","label","argv"}],
-  "queued":[{"position","id","job","kind","repo","gate","step","shard","since","reason","detail"}],
-  "conflicts":[{"name","active"}]}`. `queue` returns `{"type":"queue","entries":[…same as queued…]}`;
-  `why` returns `{"type":"why","id","waits":[wait records]}`, and `finish` once the request has ended.
+  "queued":[{"position","id","job","kind","repo","gate","step","shard","since","reason","detail","need","label","command","threads"}],
+  "conflicts":[{"name","active"}]}`. Every queued entry includes `need`, described under the status
+  additions below. `label` appears only for runs with a label. `command` lists a run's program and
+  arguments and is omitted for shards or when the list is empty. `threads` is the fewest threads
+  the job starts with, regardless of what it waits for, and is omitted when this value is unavailable.
+  `queue` returns `{"type":"queue","entries":[…same as queued…]}`. `why` returns
+  `{"type":"why","id","waits":[wait records]}`, and `finish` once the request has ended.
 - `why`'s `finish`:
   `{"step","shard","outcome","cause","exit_code","signal","log","run_dir","run_dir_gone","started_at","ended_at","shards":[…],"more_shards"}`.
   `cause` is one plain sentence. `log` is absent for a gate. `run_dir_gone` is present only when the
