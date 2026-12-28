@@ -1385,6 +1385,10 @@ fn a_status_over_one_frame_is_named_and_can_still_be_read_in_pages() {
             owner
         })
         .collect();
+    fixture.running_pid();
+    fixture
+        .clock
+        .advance(fixture.machine().memory.startup_settle);
     wait_for("both jobs", || {
         (fixture.jobs.fake.running().len() == 2).then_some(())
     });
