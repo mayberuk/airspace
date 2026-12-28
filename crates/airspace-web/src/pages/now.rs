@@ -32,6 +32,11 @@ const MAX_PIPS: u64 = 32;
 
 const SERIAL_REASON: &str = "fails when run beside other shards; passes alone";
 
+pub(super) fn cpu_count(cpus: f64) -> String {
+    let count = format!("{cpus:.1}");
+    count.strip_suffix(".0").unwrap_or(&count).to_owned()
+}
+
 pub(super) fn limits_reading(status: &airspace_proto::StatusDoc) -> Option<(String, String)> {
     let profile = status.facts.profile.as_ref().filter(|profile| {
         super::profiles::has_limits(profile) && profile.name == status.profile.name
@@ -43,8 +48,6 @@ pub(super) fn limits_reading(status: &airspace_proto::StatusDoc) -> Option<(Stri
             .map(|job| f64::from(job.threads))
             .sum()
     });
-    let cpu = format!("{cpu_used:.1}");
-    let cpu = cpu.strip_suffix(".0").unwrap_or(&cpu);
     let memory = status.facts.memory_used.unwrap_or_else(|| {
         status
             .running
@@ -59,8 +62,9 @@ pub(super) fn limits_reading(status: &airspace_proto::StatusDoc) -> Option<(Stri
         .filter(|((_, used_unit), (_, limit_unit))| used_unit == limit_unit)
         .map_or(memory_used.as_str(), |((amount, _), _)| amount);
     let summary = format!(
-        "{cpu} of {} CPUs · {memory_used} of {memory_limit}",
-        profile.cpu
+        "{} of {} CPUs · {memory_used} of {memory_limit}",
+        cpu_count(cpu_used),
+        cpu_count(profile.cpu),
     );
     let mut notes = Vec::new();
     if cpu_used > profile.cpu {

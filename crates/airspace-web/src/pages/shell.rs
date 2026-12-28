@@ -45,6 +45,13 @@ pub(crate) fn profiles_loading() -> Html {
     ))
 }
 
+pub(crate) fn not_found_body(path: &str) -> Html {
+    Html::raw(format!(
+        r#"<main class="body"><strong>Not found</strong> · {} <a href="/">Now</a></main>"#,
+        Html::text(path),
+    ))
+}
+
 pub(crate) fn offline_body(ctx: &Ctx) -> Html {
     let offline = states::offline_banner(ctx, None, false);
     Html::raw(format!(

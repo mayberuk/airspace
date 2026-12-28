@@ -176,13 +176,9 @@ fn serve(
     lint: Option<Result<GateLint, EngineError>>,
 ) -> Result<Dispatched, EngineError> {
     if matches!(request, Request::SubmitRun { .. }) && stdio.is_some() == options.follow {
-        let transport = "submit_run requires three descriptors, or none with `follow`";
-        let message = if options.limits.is_some() {
-            format!("limits are not supported here. {transport}")
-        } else {
-            transport.into()
-        };
-        return Err(EngineError::BadRequest(message));
+        return Err(EngineError::BadRequest(
+            "submit_run requires three descriptors, or none with `follow`".into(),
+        ));
     }
     let (id, stdio) = if let Some(id) = engine.existing_submission_with(&request, options)? {
         if let Some(events) = engine.queued_retry(&id) {
