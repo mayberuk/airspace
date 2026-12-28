@@ -456,7 +456,14 @@ impl Profile {
 }
 
 pub fn cpu_share(threads: u32, fraction: f64) -> f64 {
-    (f64::from(threads) * fraction).max(1.0)
+    let share = f64::from(threads) * fraction;
+    // 29% of 100 threads multiplies to 28.999999999999996, which `whole_cpus` would cut to 28.
+    let nearest = share.round();
+    if (share - nearest).abs() < 1e-9 {
+        nearest.max(1.0)
+    } else {
+        share.max(1.0)
+    }
 }
 
 #[allow(

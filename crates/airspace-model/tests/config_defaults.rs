@@ -1282,3 +1282,12 @@ features = ["event", "fs", "mm", "net", "param", "pipe", "process", "rand", "thr
         toml::from_str(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
     }
 }
+
+#[test]
+fn a_percentage_of_the_threads_loses_no_processor_to_rounding() {
+    for (threads, percent, whole) in [(100, 29, 29), (100, 57, 57), (100, 58, 58), (32, 50, 16)] {
+        let share = airspace_model::cpu_share(threads, f64::from(percent) / 100.0);
+        assert_eq!(share.floor(), f64::from(whole), "{percent}% of {threads}");
+    }
+    assert_eq!(airspace_model::cpu_share(10, 0.25).floor(), 2.0);
+}

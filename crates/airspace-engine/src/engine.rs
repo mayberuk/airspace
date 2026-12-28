@@ -31,6 +31,7 @@ pub(crate) struct EstimateWriter {
     pub(crate) dirty: bool,
     next_ms: u64,
     writing: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    stack_size: Option<usize>,
 }
 
 impl EstimateWriter {
@@ -52,12 +53,18 @@ impl EstimateWriter {
         }
         let data = estimates.to_bytes()?;
         let path = state.join("estimates.json");
-        self.writing = Some(
-            std::thread::Builder::new()
-                .name("estimates".into())
-                .spawn(move || crate::exec::atomic_write(&path, &data))?,
-        );
-        self.dirty = false;
+        let mut writer = std::thread::Builder::new().name("estimates".into());
+        if let Some(bytes) = self.stack_size {
+            writer = writer.stack_size(bytes);
+        }
+        // A host out of threads costs one save, not the daemon: the estimates stay dirty.
+        match writer.spawn(move || crate::exec::atomic_write(&path, &data)) {
+            Ok(writing) => {
+                self.writing = Some(writing);
+                self.dirty = false;
+            }
+            Err(error) => eprintln!("airspace: could not save estimates: {error}"),
+        }
         self.next_ms = now.saturating_add(5_000);
         Ok(())
     }
@@ -656,7 +663,25 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::{daemon_owner, service_unit};
+    use super::{EstimateWriter, Estimates, daemon_owner, service_unit};
+
+    #[test]
+    fn a_writer_thread_that_cannot_start_leaves_the_estimates_to_be_saved_again() {
+        let state = tempfile::tempdir().unwrap();
+        let estimates = Estimates::load(state.path()).unwrap();
+        let mut writer = EstimateWriter {
+            dirty: true,
+            // No host can map a stack this large, so the start fails as it does out of threads.
+            stack_size: Some(usize::MAX / 2),
+            ..EstimateWriter::default()
+        };
+        writer.save_due(&estimates, state.path(), 0).unwrap();
+        assert!(writer.dirty);
+        writer.stack_size = None;
+        writer.save_due(&estimates, state.path(), 5_000).unwrap();
+        writer.collect();
+        assert!(state.path().join("estimates.json").is_file());
+    }
 
     #[test]
     fn the_daemon_record_names_the_unit_in_its_cgroup_file() {

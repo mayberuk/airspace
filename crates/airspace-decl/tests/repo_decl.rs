@@ -701,3 +701,11 @@ fn unknown_gate_is_rejected() {
     assert_eq!(error.key, "gates.nightly");
     assert_eq!(error.file, decl.file);
 }
+
+#[test]
+fn a_report_in_a_folder_outside_the_repository_is_refused() {
+    for folder in ["{tmpdir}", "{gatedir}"] {
+        let text = format!("version = 1\n[steps.a]\nrun = 'test'\nreport = '{folder}/r.xml'\n");
+        expect_error(&text, "report =", "steps.a.report");
+    }
+}

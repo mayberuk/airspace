@@ -312,8 +312,12 @@ impl RawRepo {
             }
             let step = raw.get_ref();
             step.validate(source, &key, &self.steps, &resources)?;
-            if let (Some(root), Some(report)) = (root, &step.report)
-                && step.report_escapes(root, report.get_ref())
+            // Both folders lie outside the repository, where no report is read from.
+            if let Some(report) = &step.report
+                && (["{tmpdir}", "{gatedir}"]
+                    .iter()
+                    .any(|folder| report.get_ref().starts_with(folder))
+                    || root.is_some_and(|root| step.report_escapes(root, report.get_ref())))
             {
                 return Err(source.error(
                     Some(report.span()),
