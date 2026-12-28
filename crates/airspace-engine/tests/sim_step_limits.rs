@@ -520,6 +520,38 @@ fn a_repeated_submission_with_other_limits_is_a_conflict() {
 }
 
 #[test]
+fn waiting_status_preserves_run_details_and_minimum_threads_for_runs_and_shards() {
+    let sim = sim(FREE);
+    groups(&sim).set_holder(HolderState::NotActive);
+    declare(&sim, &[("unit", "threads = '3..6'")]);
+    let mut engine = sim.open();
+    let options = limits(Some(4.0), None);
+    let mut request = sim.run(2, 5, false, true);
+    let Request::SubmitRun { label, argv, .. } = &mut request else {
+        unreachable!()
+    };
+    *label = Some("report".into());
+    let command = argv.clone();
+    let run = engine
+        .submit_run_with(request, &options, Some(sim.stdio()))
+        .unwrap();
+    let _events = engine.attach(run.clone(), None).unwrap();
+    let (gate, _gate_events) = submit(&sim, &mut engine, &options);
+    sim.tick(&mut engine, 1);
+
+    let queued = engine.status().queued;
+    assert_eq!(queued.len(), 2);
+    let waiting = |id: &RequestId| queued.iter().find(|row| row.id == id.as_str()).unwrap();
+    let run = waiting(&run);
+    assert_eq!(run.label.as_deref(), Some("report"));
+    assert_eq!(run.command, command);
+    assert_eq!(run.threads, Some(2));
+    let shard = waiting(&gate);
+    assert_eq!(shard.step.as_deref(), Some("unit"));
+    assert_eq!(shard.threads, Some(3));
+}
+
+#[test]
 fn a_limit_that_can_never_be_set_is_refused_with_the_cause() {
     let without_memory = CgroupSupport {
         controllers: Controllers {
