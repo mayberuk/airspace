@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use support::{Scope, TestDaemon};
 
 /// Two threads at most, so a job holding one leaves exactly one for a gate inside it.
-const CAP: &str = "[profiles.desk]\nmax_threads = 2\n";
+const CAP: &str = "max_threads = 2\n";
 
 const DECLARATION: &str = r"version = 1
 [steps.small]
@@ -29,11 +29,14 @@ small = ['small']
 big = ['big']
 ";
 
-fn scope_with(config: &str, declaration: &str) -> Scope {
+fn scope_with(profile_settings: &str, declaration: &str) -> Scope {
     let scope = Scope::new();
     let machine = scope.path("machine.toml");
     let text = fs::read_to_string(&machine).unwrap();
-    fs::write(&machine, format!("{text}{config}")).unwrap();
+    let profiles = ["desk", "gaming", "server"]
+        .map(|name| format!("[profiles.{name}]\n{profile_settings}"))
+        .concat();
+    fs::write(&machine, format!("{text}{profiles}")).unwrap();
     fs::write(scope.repo().join("airspace.toml"), declaration).unwrap();
     scope
 }
