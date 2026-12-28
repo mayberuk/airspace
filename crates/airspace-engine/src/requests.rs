@@ -2655,7 +2655,8 @@ mod tests {
             &format!(
                 "{CPU}[profiles.desk]\nmax_threads = 4\n\
                  [profiles.night]\nmax_threads = 8\nkeep_cpus = '6-7'\n\
-                 [profiles.gaming]\nmax_threads = 2\n"
+                 [profiles.gaming]\nmax_threads = 2\n\
+                 [profiles.server]\nmax_threads = 4\n"
             ),
             None,
         );
