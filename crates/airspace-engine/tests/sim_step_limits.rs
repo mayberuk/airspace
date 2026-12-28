@@ -1223,6 +1223,71 @@ fn gaming_holds_a_job_that_was_heavy_before_and_states_no_memory() {
 }
 
 #[test]
+fn a_gate_thread_limit_counts_grants_while_the_host_charges_cpu_requests() {
+    let config = format!("{CHARGED}[queue]\nstarts_per_sample = 1\n[profiles.desk]\ncpu = 20\n");
+    let mut sim = sim(&config);
+    let mut facts = Sim::facts();
+    facts.threads = 20;
+    let mut snapshot = Sim::snapshot(0, 16 * GIB);
+    snapshot.cpu_busy = (0..20).map(|cpu| (cpu, 0.0)).collect();
+    sim.host = Arc::new(airspace_host::fake::FakeHost::new(facts.clone(), snapshot));
+    let mut engine = Engine::open(EngineDeps {
+        config: airspace_model::MachineConfig::resolve_with_state_dir(
+            Some(&config),
+            &facts,
+            &sim.state,
+        )
+        .unwrap(),
+        ..sim.deps()
+    })
+    .unwrap();
+    let step = "threads = 1\nrequest = { cpu = 4 }";
+    declare(
+        &sim,
+        &[
+            ("a", step),
+            ("b", step),
+            ("c", step),
+            ("d", step),
+            ("e", step),
+        ],
+    );
+    let (id, _events) = submit(&sim, &mut engine, &RequestOptions::default());
+    control(
+        &mut engine,
+        Request::Limit {
+            id: id.to_string(),
+            threads: Some(4),
+        },
+    );
+    for _ in 0..5 {
+        sim.tick(&mut engine, 250);
+    }
+    let status = engine.status();
+    assert_eq!(status.queued[0].reason, "gate_limit");
+    assert_eq!(status.running.len(), 4);
+    assert!(status.running.iter().all(|job| job.threads == 1));
+    assert_eq!(status.gates[0].limit, Some(4));
+
+    let (run, _events) = sim.submit_run(&mut engine, 5, 5);
+    sim.tick(&mut engine, 250);
+    assert!(
+        engine
+            .queue()
+            .iter()
+            .any(|job| job.id == run.as_str() && job.reason == "cpu")
+    );
+    sim.tick(&mut engine, 6_000);
+    assert!(
+        engine
+            .status()
+            .running
+            .iter()
+            .any(|job| job.id == run.as_str())
+    );
+}
+
+#[test]
 fn requested_resources_above_the_default_grant_charge_each_shard_until_the_charge_fades() {
     let sim = sim(CHARGED);
     let step = "request = { cpu = 4 }\nlimit = { cpu = 5, memory = '2GiB' }";
