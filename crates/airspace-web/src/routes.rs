@@ -197,10 +197,10 @@ fn stream_profiles<'a>(
                 Some(shell::page_body(&page, &snapshot, &ctx))
             });
 
-        let body = if !access.check(body.is_some()) {
-            shell::login_body(false)
-        } else {
+        let body = if access.check(body.is_some()) {
             body.unwrap_or_else(|| shell::offline_body(&ctx))
+        } else {
+            shell::login_body(false)
         };
         write!(writer, "{body}</body></html>")
     })
