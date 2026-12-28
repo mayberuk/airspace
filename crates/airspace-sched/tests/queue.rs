@@ -221,24 +221,28 @@ fn full_machine_credit_is_limited_by_the_deficit_and_others_excess() {
             .collect();
 
         let plan = sched.plan(&snapshot(busy), 60_000, &controls, &running, &all_free);
-        let grants: Vec<_> = plan
-            .candidates
-            .iter()
-            .map(|candidate| (candidate.job.as_str(), candidate.threads))
-            .collect();
-        if expected == 0 {
-            assert_eq!(grants, [], "{name}");
-            assert_eq!(reasons(&plan), [("next", 1, wait.into())], "{name}");
-            if name == "max jobs" {
-                assert_eq!(
-                    plan.waits[0].detail.as_deref(),
-                    Some("2 jobs is the most at once here")
-                );
-            }
-        } else {
-            assert_eq!(grants, [("next", expected)], "{name}");
-            assert_eq!(plan.waits, [], "{name}");
+        assert_credit_outcome(&plan, name, expected, wait);
+    }
+}
+
+fn assert_credit_outcome(plan: &SchedPlan, name: &str, expected_threads: u32, wait_reason: &str) {
+    let grants: Vec<_> = plan
+        .candidates
+        .iter()
+        .map(|candidate| (candidate.job.as_str(), candidate.threads))
+        .collect();
+    if expected_threads == 0 {
+        assert_eq!(grants, [], "{name}");
+        assert_eq!(reasons(plan), [("next", 1, wait_reason.into())], "{name}");
+        if name == "max jobs" {
+            assert_eq!(
+                plan.waits[0].detail.as_deref(),
+                Some("2 jobs is the most at once here")
+            );
         }
+    } else {
+        assert_eq!(grants, [("next", expected_threads)], "{name}");
+        assert_eq!(plan.waits, [], "{name}");
     }
 }
 
@@ -253,7 +257,7 @@ fn credit_uses_the_fractional_profile_cap_at_capacity() {
 
     assert_eq!(started(&plan), ["next"]);
     assert_eq!(plan.candidates[0].threads, 4);
-    assert!(plan.waits.is_empty());
+    assert_eq!(plan.waits, []);
 }
 
 #[test]
@@ -272,7 +276,7 @@ fn named_cpu_holds_leave_no_credit() {
 
     let plan = sched.plan(&snapshot(29), 60_000, &controls, &running, &all_free);
 
-    assert!(plan.candidates.is_empty());
+    assert_eq!(plan.candidates, []);
     assert_eq!(reasons(&plan), [("next", 1, "held".into())]);
 }
 
@@ -322,7 +326,7 @@ fn only_one_job_uses_credit_and_control_waits_still_apply() {
                 "{name}"
             );
             assert!(
-                plan.waits.iter().all(|wait| wait.never_fits == !hold),
+                plan.waits.iter().all(|wait| wait.never_fits != hold),
                 "{name}"
             );
         }
