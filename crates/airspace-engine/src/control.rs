@@ -558,8 +558,7 @@ impl Engine {
             until,
         };
         if let Some(profile) = custom {
-            self.controls.active = active;
-            self.controls.profile = profile;
+            self.controls.use_limits(active, profile);
         } else {
             self.controls
                 .use_profile(&self.deps.config, active)
@@ -673,6 +672,7 @@ impl Engine {
 
     pub(crate) fn profiles(&self) -> ProfilesDoc {
         let active = &self.controls.active;
+        let limited = self.controls.limits_in_force();
         ProfilesDoc {
             active: ActiveProfileDoc {
                 name: active.name.clone(),
@@ -686,8 +686,8 @@ impl Engine {
                 .config
                 .profiles
                 .iter()
-                .filter(|(name, _)| active.name != "custom" || name.as_str() != "custom")
-                .chain((active.name == "custom").then_some((&active.name, &self.controls.profile)))
+                .filter(|(name, _)| !limited || **name != active.name)
+                .chain(limited.then_some((&active.name, &self.controls.profile)))
                 .map(|(name, profile)| self.profile_doc(name, profile))
                 .collect(),
         }
