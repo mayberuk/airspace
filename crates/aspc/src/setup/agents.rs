@@ -34,6 +34,8 @@ const MARKETPLACE: [&str; 5] = [
     "--json",
 ];
 const INSTALL: [&str; 4] = ["plugin", "install", PLUGIN, "--json"];
+const CLAUDE_MCP_ADD: [&str; 6] = ["mcp", "add", "--scope", "user", "airspace", "--"];
+const RUN_BY_HAND: &str = "to connect it by hand, run:\n  ";
 const CHOICES: [&str; 3] = [
     "Yes, read only: it can see the queue, waits, results and logs (recommended)",
     "Yes, and it may start and cancel its own jobs\n     Those jobs run as you, outside the \
@@ -46,12 +48,14 @@ pub enum Agent {
     Claude,
     Codex,
     Cursor,
+    ClaudeMcp,
 }
 
 impl Agent {
     fn name(self) -> &'static str {
         match self {
             Self::Claude => "Claude Code",
+            Self::ClaudeMcp => "Claude Code's MCP server",
             Self::Codex => "Codex",
             Self::Cursor => "Cursor",
         }
@@ -59,7 +63,7 @@ impl Agent {
 
     fn step(self) -> StepId {
         match self {
-            Self::Claude => StepId::Claude,
+            Self::Claude | Self::ClaudeMcp => StepId::Claude,
             Self::Codex => StepId::Codex,
             Self::Cursor => StepId::Cursor,
         }
@@ -70,16 +74,39 @@ impl Agent {
 pub enum Mode {
     Read,
     Submit,
+    ClaudeMcp { plugin: bool, submit: bool },
 }
 
-/// How to connect each [`Agent`], in its order; `None` leaves it. Claude Code has one way only.
 pub type Chosen = [Option<Mode>; 3];
+
+pub(super) fn claude_mcp_retry(detail: &str) -> Option<(&str, &str)> {
+    let (failure, command) = detail.rsplit_once(RUN_BY_HAND)?;
+    let failure = failure.strip_suffix("; ")?;
+    command
+        .starts_with("claude mcp add ")
+        .then_some((failure, command))
+}
+
+fn claude_access(submit: bool) -> Mode {
+    if submit { Mode::Submit } else { Mode::Read }
+}
+
+fn chosen_mode(agent: Agent, chosen: Chosen) -> Option<Mode> {
+    let claude = chosen[Agent::Claude as usize];
+    match (agent, claude) {
+        (Agent::Claude, Some(Mode::ClaudeMcp { plugin, .. })) => plugin.then_some(Mode::Read),
+        (Agent::ClaudeMcp, Some(Mode::ClaudeMcp { submit, .. })) => Some(claude_access(submit)),
+        (Agent::ClaudeMcp, _) => None,
+        _ => chosen[agent as usize],
+    }
+}
 
 /// What an agent has under the name airspace.
 pub enum Has {
     Nothing,
     Plugin,
     OtherPlugin(String),
+    ClaudeMcp,
     /// The command and its arguments; `None` when the entry runs no command.
     Entry(Option<Vec<String>>),
     /// Cursor, where setup writes nothing: its file exists, or else its folder is a link.
@@ -104,7 +131,7 @@ pub fn ask(terminal: &mut impl Ask, seen: &Seen) -> Result<Chosen, Failure> {
         if !has.asks() {
             continue;
         }
-        chosen[*agent as usize] = if *agent == Agent::Claude {
+        let mode = if *agent == Agent::Claude {
             let question = "Connect Claude Code? Its plugin sends heavy builds and tests through \
                             airspace.";
             terminal.confirm(question, true)?.then_some(Mode::Read)
@@ -116,6 +143,17 @@ pub fn ask(terminal: &mut impl Ask, seen: &Seen) -> Result<Chosen, Failure> {
                 _ => None,
             }
         };
+        if *agent == Agent::ClaudeMcp {
+            if let Some(mode) = mode {
+                let claude = &mut chosen[Agent::Claude as usize];
+                *claude = Some(Mode::ClaudeMcp {
+                    plugin: claude.is_some(),
+                    submit: mode == Mode::Submit,
+                });
+            }
+        } else {
+            chosen[*agent as usize] = mode;
+        }
     }
     Ok(chosen)
 }
@@ -188,6 +226,7 @@ impl Agents {
     pub fn look(&self) -> Seen {
         [
             (Agent::Claude, self.claude.is_some()),
+            (Agent::ClaudeMcp, self.claude.is_some()),
             (Agent::Codex, self.codex.is_some()),
             (Agent::Cursor, self.cursor.is_some()),
         ]
@@ -200,11 +239,11 @@ impl Agents {
     /// The steps for what was chosen, and what to tell the person about the rest. `chosen` is
     /// `None` when nobody was asked, which connects nothing.
     pub fn plan(&self, seen: &Seen, chosen: Option<Chosen>) -> (Vec<Step>, Vec<String>) {
-        let (mut steps, mut notes) = (Vec::new(), Vec::new());
+        let (mut steps, mut notes): (Vec<Step>, _) = (Vec::new(), Vec::new());
         for (agent, has) in seen {
             let agent = *agent;
             let mode = match chosen {
-                Some(chosen) => match chosen[agent as usize] {
+                Some(chosen) => match chosen_mode(agent, chosen) {
                     None if has.asks() => continue,
                     mode => mode.unwrap_or(Mode::Read),
                 },
@@ -218,6 +257,13 @@ impl Agents {
             if let Some(note) = self.left_alone(agent, has, mode) {
                 notes.push(note);
             } else if chosen.is_some() {
+                if agent == Agent::ClaudeMcp
+                    && let Some(plugin) = steps.last_mut().filter(|step| step.id == StepId::Claude)
+                {
+                    plugin.title.push_str(" and connect its MCP server");
+                    plugin.commands.extend(self.commands(agent, mode));
+                    continue;
+                }
                 steps.push(Step {
                     id: agent.step(),
                     title: self.title(agent, mode),
@@ -234,6 +280,23 @@ impl Agents {
     /// Reads the agent again before writing, so that an entry made while the person was deciding
     /// is not overwritten.
     pub fn connect(&self, agent: Agent, mode: Mode) -> (State, String) {
+        let Mode::ClaudeMcp { plugin, submit } = mode else {
+            return self.connect_one(agent, mode);
+        };
+        let plugin = plugin.then(|| self.connect_one(Agent::Claude, Mode::Read));
+        let (state, detail) = self.connect_one(Agent::ClaudeMcp, claude_access(submit));
+        let Some((plugin_state, plugin_detail)) = plugin else {
+            return (state, detail);
+        };
+        let state = match (plugin_state, state) {
+            (State::Failed, _) | (_, State::Failed) => State::Failed,
+            (State::Done, _) | (_, State::Done) => State::Done,
+            _ => State::Skipped,
+        };
+        (state, format!("{plugin_detail}\n{detail}"))
+    }
+
+    fn connect_one(&self, agent: Agent, mode: Mode) -> (State, String) {
         let has = self.has(agent);
         if let Some(note) = self.left_alone(agent, &has, mode) {
             let state = if matches!(has, Has::Unread(_)) {
@@ -245,6 +308,7 @@ impl Agents {
         }
         let outcome = match agent {
             Agent::Claude => self.add_plugin(),
+            Agent::ClaudeMcp => self.add_to_claude(mode),
             Agent::Codex => self.add_to_codex(mode),
             Agent::Cursor => self.create_for_cursor(mode),
         };
@@ -264,10 +328,11 @@ impl Agents {
             Has::Nothing => return None,
             Has::Plugin => format!("{name} has the airspace plugin already."),
             Has::OtherPlugin(id) => format!(
-                "{name} has another plugin named airspace, {}. Setup connects nothing, because \
-                 two hooks would both rewrite commands.",
+                "{name} has another plugin named airspace, {}. Setup leaves the plugin as it is, \
+                 because two hooks would both rewrite commands.",
                 plain(id)
             ),
+            Has::ClaudeMcp => "Claude Code already has an airspace MCP server.".to_owned(),
             Has::Entry(Some(entry)) if *entry == self.server(agent, mode) => {
                 format!("{name} is connected already.")
             }
@@ -301,11 +366,13 @@ impl Agents {
                 self.by_hand(agent, mode)
             ),
             Has::Unread(why) => {
-                let first = if agent == Agent::Codex {
-                    "run `codex mcp get airspace` first, because adding replaces an entry of that \
-                     name without asking; then "
-                } else {
-                    ""
+                let first = match agent {
+                    Agent::Codex => {
+                        "run `codex mcp get airspace` first, because adding replaces an \
+                        entry of that name without asking; then "
+                    }
+                    Agent::ClaudeMcp => "check `claude mcp get airspace` first; then ",
+                    _ => "",
                 };
                 format!("{name}: {why}; {first}{}", self.by_hand(agent, mode))
             }
@@ -325,12 +392,14 @@ impl Agents {
     }
 
     fn title(&self, agent: Agent, mode: Mode) -> String {
-        let how = match mode {
-            Mode::Read => "read only",
-            Mode::Submit => "and let it start and cancel jobs",
+        let how = if mode == Mode::Submit {
+            "and let it start and cancel jobs"
+        } else {
+            "read only"
         };
         match agent {
             Agent::Claude => "Connect Claude Code: add the airspace plugin".to_owned(),
+            Agent::ClaudeMcp => format!("Connect Claude Code's MCP server, {how}"),
             Agent::Codex => format!("Connect Codex, {how}"),
             Agent::Cursor => format!(
                 "Connect Cursor, {how}: create {} with",
@@ -345,6 +414,11 @@ impl Agents {
                 format!("claude {}", MARKETPLACE.join(" ")),
                 format!("claude {}", INSTALL.join(" ")),
             ],
+            Agent::ClaudeMcp => vec![format!(
+                "claude {} {}",
+                CLAUDE_MCP_ADD.join(" "),
+                words(&self.server(agent, mode))
+            )],
             Agent::Codex => vec![format!(
                 "codex mcp add airspace -- {}",
                 words(&self.server(agent, mode))
@@ -362,7 +436,7 @@ impl Agents {
                 file.display()
             )
         } else {
-            format!("to connect it by hand, run:\n  {commands}")
+            format!("{RUN_BY_HAND}{commands}")
         }
     }
 
@@ -386,6 +460,7 @@ impl Agents {
     fn has(&self, agent: Agent) -> Has {
         match agent {
             Agent::Claude => self.claude_has(),
+            Agent::ClaudeMcp => self.claude_mcp_has(),
             Agent::Codex => self.codex_has(),
             Agent::Cursor => self.cursor_has(),
         }
@@ -411,6 +486,26 @@ impl Agents {
             .filter_map(|plugin| plugin["id"].as_str())
             .find(|id| id.starts_with("airspace@"))
             .map_or(Has::Nothing, |id| Has::OtherPlugin(id.to_owned()))
+    }
+
+    fn claude_mcp_has(&self) -> Has {
+        let what = "claude mcp get airspace";
+        let ran = match self.run(self.claude.as_deref(), what, &["mcp", "get", "airspace"]) {
+            Ok(ran) => ran,
+            Err(why) => return Has::Unread(why),
+        };
+        match ran.status.code() {
+            Some(0) => Has::ClaudeMcp,
+            Some(1)
+                if [&ran.stdout, &ran.stderr].iter().any(|output| {
+                    last_line(output)
+                        .is_some_and(|line| line.starts_with("No MCP server named \"airspace\"."))
+                }) =>
+            {
+                Has::Nothing
+            }
+            _ => Has::Unread(ran.failure(what)),
+        }
     }
 
     fn codex_has(&self) -> Has {
@@ -468,6 +563,19 @@ impl Agents {
             }
         }
         Ok("Claude Code has the airspace plugin; new sessions load it".to_owned())
+    }
+
+    fn add_to_claude(&self, mode: Mode) -> Result<String, String> {
+        let server = self.server(Agent::ClaudeMcp, mode);
+        let mut args = CLAUDE_MCP_ADD.to_vec();
+        args.extend(server.iter().map(String::as_str));
+        let what = "claude mcp add";
+        let ran = self.run(self.claude.as_deref(), what, &args)?;
+        if ran.status.success() {
+            Ok("Claude Code is connected to the airspace MCP server".to_owned())
+        } else {
+            Err(ran.failure(what))
+        }
     }
 
     fn add_to_codex(&self, mode: Mode) -> Result<String, String> {

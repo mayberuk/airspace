@@ -11,6 +11,145 @@ use airspace_store::{Ledger, LedgerRecord, RequestResult, StoreError, summarise}
 use jiff::Timestamp;
 use tempfile::tempdir;
 
+#[test]
+fn the_report_groups_refusals_and_suggests_values_from_the_most_recent_runs() {
+    use serde_json::json;
+    use std::fmt::Write as _;
+
+    let state = tempdir().unwrap();
+    let dir = state.path();
+    let at = "2026-12-10T01:00:00Z";
+    let last = "2026-12-10T01:01:00Z";
+    let refusal = |time, target, client, result| {
+        json!({"v":1,"rec":{
+            "type":"control","ts":time,"op":"limit","caller":"local","target":target,
+            "client":client,"result":result
+        }})
+    };
+    let refused = refusal(at, "g-1", "aspc", "limit is in force");
+    let mut records = vec![refused; 5818];
+    records.extend([
+        refusal(last, "g-1", "aspc", "limit is in force"),
+        refusal(at, "g-1", "mcp", "limit is in force"),
+        refusal(at, "g-2", "aspc", "limit is in force"),
+        refusal(at, "g-1", "aspc", "different error"),
+        refusal(at, "g-1", "aspc", "applied"),
+        refusal("2026-12-08T01:00:00Z", "g-1", "aspc", "limit is in force"),
+    ]);
+    for index in 0_u64..=100 {
+        let mut sample = shard(vec![], 1000);
+        sample.peak_bytes = if index == 0 { 100_000 } else { index };
+        let record = gate(&format!("g-sample-{index}"), at, 1000, vec![sample]);
+        records.push(json!({"v":1,"rec":record}));
+    }
+    let record = gate("g-small", at, 1000, vec![shard(vec![], 1000)]);
+    let mut short = serde_json::to_value(record).unwrap();
+    short["result"]["steps"][0]["step"] = json!("short");
+    records.push(json!({"v":1,"rec":short}));
+    let mut ledger = String::new();
+    for row in &records {
+        writeln!(ledger, "{row}").unwrap();
+    }
+    fs::write(dir.join("ledger.jsonl"), ledger).unwrap();
+    fs::write(
+        dir.join("utilisation.jsonl"),
+        concat!(
+            "{\"ts\":\"2026-12-10T01:02:00Z\",\"threads\":8,\"busy_avg\":3,",
+            "\"idle_waiting_ms\":100,\"idle_waiting_thread_ms\":200,",
+            "\"missed_starts\":{\"cpu\":100,\"memory\":600}}\n",
+            "{\"ts\":\"2026-12-10T01:03:00Z\",\"threads\":8,\"busy_avg\":3,",
+            "\"idle_waiting_ms\":700,\"idle_waiting_thread_ms\":1400}\n",
+        ),
+    )
+    .unwrap();
+
+    let report = summarise(dir, 1, ts("2026-12-11T00:00:00Z")).unwrap();
+    assert_eq!(
+        serde_json::to_value(&report.refused_calls).unwrap(),
+        json!([
+            {"op":"limit","target":"g-1","client":"aspc","result":"limit is in force","count":5819,
+                "first":at,"last":last},
+            {"op":"limit","target":"g-1","client":"aspc","result":"different error","count":1,
+                "first":at,"last":at},
+            {"op":"limit","target":"g-1","client":"mcp","result":"limit is in force","count":1,
+                "first":at,"last":at},
+            {"op":"limit","target":"g-2","client":"aspc","result":"limit is in force","count":1,
+                "first":at,"last":at}
+        ])
+    );
+    assert_eq!(
+        serde_json::to_value(&report.suggested_values).unwrap(),
+        json!([
+            {"repo":"/repo","step":"short","runs":1,"missing":9},
+            {"repo":"/repo","step":"test","runs":101,
+                "lines":["request.memory = \"95\"","limit.memory = \"200\""]}
+        ])
+    );
+    assert_eq!(report.hourly[0].idle_waiting_ms, Some(800));
+    assert_eq!(report.hourly[0].idle_waiting_thread_ms, Some(1600));
+    assert_eq!(
+        report.hourly[0].missed_start_totals(),
+        Some((1400, Some("cpu")))
+    );
+}
+
+#[test]
+fn suggestions_use_measured_cpu_and_raise_memory_for_a_killed_attempt() {
+    use serde_json::json;
+
+    let state = tempdir().unwrap();
+    let dir = state.path();
+    let at = "2026-12-10T01:00:00Z";
+    let mut ledger = String::new();
+    for index in 1_u32..=10 {
+        let request = format!("g-{index}");
+        let job = format!("{request}-1");
+        let mut sample = shard(vec![], 1000);
+        sample.peak_bytes = 80;
+        let oom = (index == 10).then_some(
+            "memory_cap: the kernel killed this step for memory; it reached its limit of 120 bytes",
+        );
+        let rows = [
+            json!({"type":"job_queued","job":{"id":job,"request":request,"kind":"shard",
+                "argv":["true"],"cwd":"/repo","env":{},"threads":{"min":1,"max":1},
+                "preemptible":false,"rerunnable":false,"step":"test","seed":0},"ts":at}),
+            json!({"type":"job_started","ts":at,"job":job,"pid":1,
+                "start_token":{"boot_id":"boot","starttime":1}}),
+            json!({"type":"job_finished","ts":at,"job":job,
+                "outcome":if oom.is_some() { "resource_interrupted" } else { "passed" },
+                "reason":oom,"exit_code":0,"duration_ms":1000,"peak_bytes":80}),
+            serde_json::to_value(gate(&request, at, 1000, vec![sample])).unwrap(),
+        ];
+        for row in rows {
+            use std::fmt::Write as _;
+            writeln!(ledger, "{}", json!({"v":1,"rec":row})).unwrap();
+        }
+        let run_dir = dir.join("runs").join(request);
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            run_dir.join(format!("{job}.used.json")),
+            json!({
+                "cpu_seconds":0.25,"cpu_peak":f64::from(index) / 10.0,"memory_peak":80,"waited_ms":0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        if oom.is_some() {
+            fs::write(run_dir.join(format!("{job}.launch.json")), r#"{"cap":120}"#).unwrap();
+        }
+    }
+    fs::write(dir.join("ledger.jsonl"), ledger).unwrap();
+    let history = summarise(dir, 1, ts("2026-12-11T00:00:00Z")).unwrap();
+    assert_eq!(
+        serde_json::to_value(&history.suggested_values).unwrap(),
+        json!([
+            {"repo":"/repo","step":"test","runs":10,"lines":[
+                "request.cpu = 0.55", "request.memory = \"150\"", "limit.memory = \"300\""
+            ]}
+        ])
+    );
+}
+
 fn ts(value: &str) -> Timestamp {
     value.parse().unwrap()
 }
@@ -213,6 +352,7 @@ fn seven_days_roll_up_utc_thread_use_and_hold_windows() {
                 held_avg: 0.0,
                 idle_waiting_ms: None,
                 idle_waiting_thread_ms: None,
+                missed_starts: None,
             },
             HourlyUse {
                 hour: "2026-12-10T10:00:00Z".into(),
@@ -221,6 +361,7 @@ fn seven_days_roll_up_utc_thread_use_and_hold_windows() {
                 held_avg: 4.5,
                 idle_waiting_ms: None,
                 idle_waiting_thread_ms: None,
+                missed_starts: None,
             },
             HourlyUse {
                 hour: "2026-12-10T11:00:00Z".into(),
@@ -229,6 +370,7 @@ fn seven_days_roll_up_utc_thread_use_and_hold_windows() {
                 held_avg: 1.5,
                 idle_waiting_ms: None,
                 idle_waiting_thread_ms: None,
+                missed_starts: None,
             },
         ]
     );
@@ -549,6 +691,7 @@ fn missing_active_files_do_not_hide_rotated_data() {
             held_avg: 0.0,
             idle_waiting_ms: None,
             idle_waiting_thread_ms: None,
+            missed_starts: None,
         }]
     );
     assert_eq!(

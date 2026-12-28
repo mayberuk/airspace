@@ -92,6 +92,94 @@ fn queued_jobs(engine: &Engine) -> Vec<String> {
 }
 
 #[test]
+fn status_measures_capacity_under_the_gaming_profile() {
+    use airspace_host::fake::FakeHost;
+    use airspace_host::{CgroupSupport, Controllers};
+    use airspace_model::MachineConfig;
+    use std::sync::Arc;
+
+    let sim = Sim::new(
+        "",
+        Some(CgroupSupport {
+            controllers: Controllers {
+                cpu: true,
+                memory: true,
+                pids: true,
+            },
+            can_create_child: true,
+        }),
+    );
+    let groups = sim.groups.as_ref().unwrap();
+    groups.set_unit_limits(
+        [
+            ("airspace.service", "CPUQuotaPerSecUSec=1s"),
+            ("airspace-jobs.service", "CPUQuotaPerSecUSec=6s500ms"),
+            ("airspace-jobs.service", "AllowedCPUs=4-11"),
+            ("airspace-jobs.service", "MemoryMax=8589934592"),
+        ]
+        .map(|(unit, limit)| (unit.to_owned(), limit.to_owned()))
+        .to_vec(),
+    );
+    let mut facts = Sim::facts();
+    facts.threads = 32;
+    facts.mem_total = 64 * sim_support::GIB;
+    let mut snapshot = Sim::snapshot(0, 32 * sim_support::GIB);
+    snapshot.mem_total = facts.mem_total;
+    snapshot.cpu_busy = (0..32)
+        .map(|cpu| (cpu, if cpu == 5 { 0.5 } else { 0.0 }))
+        .collect();
+    let host = Arc::new(FakeHost::new(facts.clone(), snapshot));
+    let config = MachineConfig::resolve_with_state_dir(
+        Some("[cpu]\nheadroom_threads = 1\n[enforcement]\nconflicts = []\n"),
+        &facts,
+        &sim.state,
+    )
+    .unwrap();
+    let mut engine = Engine::open(airspace_engine::EngineDeps {
+        host,
+        config,
+        ..sim.deps()
+    })
+    .unwrap();
+    control(
+        &mut engine,
+        Request::ProfileUse {
+            name: "gaming".into(),
+            for_ms: None,
+            until: None,
+        },
+    );
+    sim.tick(&mut engine, 1_000);
+    let status = short(&mut engine);
+    let cpu = status.facts.cpu.unwrap();
+    assert_eq!(
+        (
+            cpu.total,
+            cpu.usable,
+            cpu.limit,
+            cpu.reserved,
+            cpu.used,
+            cpu.used_elsewhere,
+            cpu.free_to_start,
+        ),
+        (32.0, 6.5, 8.0, 1.0, 0.0, 0.5, 6.5)
+    );
+    let memory = status.facts.memory.unwrap();
+    assert_eq!(
+        [
+            memory.total,
+            memory.usable,
+            memory.limit,
+            memory.used,
+            memory.used_elsewhere,
+            memory.free_to_start
+        ],
+        [64, 8, 16, 0, 32, 8].map(|gib| gib * sim_support::GIB)
+    );
+    assert_eq!(status.profile.name, "gaming");
+}
+
+#[test]
 fn the_short_form_cuts_each_list_and_counts_it_in_full() {
     for queued in [0_u32, 20, 21] {
         let sim = Sim::new(ONE_THREAD, None);
@@ -105,6 +193,18 @@ fn the_short_form_cuts_each_list_and_counts_it_in_full() {
 
         let mut expected = full.clone();
         expected.queued.truncate(20);
+        expected.facts.queued_jobs = expected
+            .queued
+            .iter()
+            .map(|row| {
+                let shown = airspace_proto::QueuedJobStatus {
+                    label: None,
+                    argv: vec!["true".into()],
+                    threads: 1,
+                };
+                (row.job.clone(), shown)
+            })
+            .collect();
         expected.facts.totals = Some(StatusTotals {
             running: 1,
             queued,

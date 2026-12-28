@@ -9,12 +9,13 @@ use airspace_gate::{Program, ShardKind};
 use airspace_host::{ExitRecord, NOT_LAUNCHED};
 use airspace_model::{JobId, Priority, ProfileSource, RequestId, WaitReason};
 use airspace_proto::{
-    AcceptedState, DoctorCheck, DoctorDoc, Finish, GateDetail, GateResult, GateState, GateSummary,
-    GuardResult, GuardSkip, HeldBy, HoldsStatus, HostStatus, JobKind, LogChunk, MemoryMode, Need,
-    NeedKind, Outcome, PressureState, ProfileStatus, QueueEntry, ResourceInterruption, Response,
-    RunningEntry, SerialProposal, SerialSummary, ShardResult, ShardState, ShardSummary,
-    ShardTimeline, ShardWait, StartsHold, StatusDoc, StatusFacts, StatusSection, StatusTotals,
-    StepDetail, StepResult, StepState, StepSummary, ThreadsHold, WaitEvent, WaitRecord,
+    AcceptedState, DoctorCheck, DoctorDoc, Finish, GateDetail, GateProgress, GateResult, GateState,
+    GateSummary, GuardResult, GuardSkip, HeldBy, HoldsStatus, HostStatus, JobKind, LogChunk,
+    MemoryMode, Need, NeedKind, Outcome, PressureState, ProfileStatus, QueueEntry, QueuedJobStatus,
+    ResourceInterruption, ResourceUse, Response, RunningEntry, SerialProposal, SerialSummary,
+    ShardResult, ShardState, ShardSummary, ShardTimeline, ShardWait, StartsHold, StatusDoc,
+    StatusFacts, StatusSection, StatusTotals, StepDetail, StepResult, StepState, StepSummary,
+    ThreadsHold, WaitEvent, WaitRecord,
 };
 use airspace_store::history::{Scan, visit_logs};
 use airspace_store::{LedgerRecord, RequestResult, StoreError};
@@ -48,7 +49,8 @@ impl Engine {
             .values()
             .filter_map(running_entry)
             .collect::<Vec<_>>();
-        let facts = self.status_facts(available.jobs_used, &running);
+        let queued = self.queue();
+        let facts = self.status_facts(available, &running, &queued);
         let gates = self
             .requests
             .iter()
@@ -101,7 +103,7 @@ impl Engine {
                 psi_mem_full_avg10: snapshot.psi_memory.full.map(|line| line.avg10),
             },
             running,
-            queued: self.queue(),
+            queued,
             conflicts: self.enforcement.conflicts.clone(),
             sampled_at: snapshot.sampled_at.to_string(),
             free_threads: available.free_threads,
@@ -134,21 +136,170 @@ impl Engine {
         }
     }
 
-    fn status_facts(&self, cpu_used: f64, running: &[RunningEntry]) -> StatusFacts {
+    fn status_facts(
+        &self,
+        available: airspace_sched::Available,
+        running: &[RunningEntry],
+        queued: &[QueueEntry],
+    ) -> StatusFacts {
         let memory_used = running
             .iter()
             .map(|job| job.mem_current)
             .fold(0, u64::saturating_add);
+        let (cpu, memory) = self.resource_use(available, memory_used);
+        let running_cpu = running
+            .iter()
+            .filter_map(|entry| {
+                let process = self.jobs.get(&JobId(entry.job.clone()))?.running.as_ref()?;
+                let (used, _) = process.watch.cpu.at(self.time.ms);
+                Some((entry.job.clone(), used?))
+            })
+            .collect();
+        let gate_progress = if cpu.free_to_start >= 1.0 {
+            self.gate_progress(running, queued)
+        } else {
+            BTreeMap::new()
+        };
         StatusFacts {
-            cpu_used: Some(cpu_used),
+            cpu: Some(cpu),
+            memory: Some(memory),
+            running_cpu,
+            gate_progress,
+            cpu_used: Some(available.jobs_used),
             memory_used: Some(memory_used),
             memory_rule: Some(crate::control::memory_rule(self.deps.config.memory.mode)),
             profile: Some(self.profile_doc(&self.controls.active.name, &self.controls.profile)),
             notes: self.notes(),
             totals: None,
+            queued_jobs: BTreeMap::new(),
             held: self.holders(),
             queued_survives_restart: Some(self.restart_survival()),
         }
+    }
+
+    fn resource_use(
+        &self,
+        available: airspace_sched::Available,
+        memory_used: u64,
+    ) -> (ResourceUse<f64>, ResourceUse<u64>) {
+        let profile = &self.controls.profile;
+        let snapshot = &self.snapshot;
+        let total_cpu = f64::from(self.facts.threads);
+        let mut usable_cpu = total_cpu;
+        let mut allowed_cpus = None;
+        let mut usable_memory = snapshot.mem_total;
+        if let Some(groups) = &self.deps.cgroups {
+            let grouped = groups.shim_procs().is_some();
+            for (unit, limit) in groups.unit_limits() {
+                if unit.ends_with("-jobs.service") != grouped {
+                    continue;
+                }
+                if let Some(quota) = limit
+                    .strip_prefix("CPUQuotaPerSecUSec=")
+                    .and_then(|value| airspace_model::parse_duration(value).ok())
+                {
+                    usable_cpu = usable_cpu.min(quota.as_secs_f64());
+                }
+                if let Some(cpus) = limit
+                    .strip_prefix("AllowedCPUs=")
+                    .and_then(|value| airspace_model::CpuList::parse(value).ok())
+                {
+                    let count = count(
+                        snapshot
+                            .cpu_busy
+                            .keys()
+                            .filter(|&&id| cpus.contains(id))
+                            .count(),
+                    );
+                    usable_cpu = usable_cpu.min(f64::from(count));
+                    allowed_cpus = Some(cpus);
+                }
+                if let Some(bytes) = limit
+                    .strip_prefix("MemoryMax=")
+                    .and_then(|value| value.parse::<u64>().ok())
+                {
+                    usable_memory = usable_memory.min(bytes);
+                }
+            }
+        }
+        let busy: f64 = snapshot.cpu_busy.values().sum();
+        let idle_allowed: f64 = snapshot
+            .cpu_busy
+            .iter()
+            .filter(|&(&id, _)| {
+                !profile.keep_cpus.contains(id)
+                    && allowed_cpus.as_ref().is_none_or(|cpus| cpus.contains(id))
+            })
+            .map(|(_, busy)| (1.0 - busy).clamp(0.0, 1.0))
+            .sum();
+        let held_cpu = f64::from(available.held_threads) + f64::from(profile.keep_free_cpu);
+        let starting = available.jobs_unseen;
+        let held = self.controls.holds.starts.is_some()
+            || profile.new_work == airspace_model::NewWork::HoldAll;
+        let cpu_free = available
+            .threads
+            .min(idle_allowed - held_cpu - starting)
+            .min(usable_cpu - available.jobs_used - starting)
+            .max(0.0);
+        let memory_debits = self.memory.debits();
+        let memory_free = snapshot
+            .mem_available
+            .saturating_sub(profile.margin)
+            .min(
+                profile
+                    .memory
+                    .min(usable_memory)
+                    .saturating_sub(memory_used),
+            )
+            .saturating_sub(memory_debits);
+        (
+            ResourceUse {
+                total: total_cpu,
+                usable: usable_cpu,
+                limit: profile.cpu,
+                reserved: held_cpu + f64::from(available.kept_threads),
+                used: available.jobs_used,
+                used_elsewhere: (busy - available.jobs_used).max(0.0),
+                free_to_start: if held { 0.0 } else { cpu_free },
+            },
+            ResourceUse {
+                total: snapshot.mem_total,
+                usable: usable_memory,
+                limit: profile.memory,
+                reserved: profile.margin.saturating_add(memory_debits),
+                used: memory_used,
+                used_elsewhere: snapshot
+                    .mem_total
+                    .saturating_sub(snapshot.mem_available)
+                    .saturating_sub(memory_used),
+                free_to_start: if held { 0 } else { memory_free },
+            },
+        )
+    }
+
+    fn gate_progress(
+        &self,
+        running: &[RunningEntry],
+        queued: &[QueueEntry],
+    ) -> BTreeMap<String, GateProgress> {
+        let waiting: std::collections::BTreeSet<_> = queued.iter().map(|job| &job.id).collect();
+        let mut progress = BTreeMap::<String, GateProgress>::new();
+        for entry in running
+            .iter()
+            .filter(|row| row.kind == JobKind::Shard && !waiting.contains(&row.id))
+        {
+            let remaining = self.jobs.get(&JobId(entry.job.clone())).and_then(|job| {
+                let (elapsed, estimate) = planned_time(job, self.time.wall)?;
+                estimate.checked_sub(elapsed).filter(|&ms| ms > 0)
+            });
+            let gate = progress.entry(entry.id.clone()).or_insert(GateProgress {
+                running: 0,
+                remaining_ms: Some(0),
+            });
+            gate.running += 1;
+            gate.remaining_ms = gate.remaining_ms.zip(remaining).map(|(a, b)| a.max(b));
+        }
+        progress
     }
 
     /// How a finished request ended, from the ledger and its run folder, so it survives a restart.
@@ -331,6 +482,7 @@ impl Engine {
         Some(who(client, *pid, reason.as_deref()))
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn status_page(
         &self,
         section: Option<StatusSection>,
@@ -350,8 +502,39 @@ impl Engine {
             });
             doc.running.truncate(limit);
             doc.queued.truncate(limit);
+            doc.facts.queued_jobs = doc
+                .queued
+                .iter()
+                .filter_map(|row| {
+                    let job = self.jobs.get(&JobId(row.job.clone()))?;
+                    let mut label = job.spec.label.clone().filter(|label| !label.is_empty());
+                    if let Some(label) = &mut label {
+                        cut_status_text(label);
+                    }
+                    let mut argv = match &label {
+                        None => status_argv(job),
+                        Some(_) => Vec::new(),
+                    };
+                    cut_argv(&mut argv);
+                    let threads = job.spec.threads.min;
+                    Some((
+                        row.job.clone(),
+                        QueuedJobStatus {
+                            label,
+                            argv,
+                            threads,
+                        },
+                    ))
+                })
+                .collect();
             doc.gates.truncate(limit);
             doc.serial.truncate(limit);
+            doc.facts
+                .running_cpu
+                .retain(|id, _| doc.running.iter().any(|row| &row.job == id));
+            doc.facts
+                .gate_progress
+                .retain(|id, _| doc.gates.iter().any(|row| &row.id == id));
             doc.running
                 .iter_mut()
                 .for_each(|row| cut_argv(&mut row.argv));
@@ -987,12 +1170,8 @@ impl Engine {
                                 .get(&shard.id)
                                 .and_then(|id| self.jobs.get(id))
                                 .and_then(|job| {
-                                    let process = job.running.as_ref()?;
-                                    let duration = job.estimate_ms?;
-                                    Some(progress(
-                                        elapsed(process.started, self.time.wall),
-                                        duration,
-                                    ))
+                                    let (elapsed, estimate) = planned_time(job, self.time.wall)?;
+                                    Some(progress(elapsed, estimate))
                                 });
                             ShardSummary {
                                 shard: timeline.shard,
@@ -1299,10 +1478,7 @@ fn running_entry(job: &Job) -> Option<RunningEntry> {
         started_at: running.started.to_string(),
         mem_current: running.resident,
         label: spec.label.clone(),
-        argv: match job.shard.as_ref().map(|shard| &shard.program) {
-            Some(Program::Shell(_)) => Vec::new(),
-            _ => spec.argv.clone(),
-        },
+        argv: status_argv(job),
     })
 }
 
@@ -1315,6 +1491,13 @@ fn waiting_entry(job: &Job) -> Option<QueueEntry> {
         entry.command.clone_from(&spec.argv);
     }
     Some(entry)
+}
+
+fn status_argv(job: &Job) -> Vec<String> {
+    match job.shard.as_ref().map(|shard| &shard.program) {
+        Some(Program::Shell(_)) => Vec::new(),
+        _ => job.spec.argv.clone(),
+    }
 }
 
 fn job_kind(job: &Job) -> JobKind {
@@ -1394,6 +1577,13 @@ fn step_wall<'a>(jobs: impl Iterator<Item = &'a Job>) -> u64 {
 )]
 fn progress(elapsed: u64, estimate: u64) -> f64 {
     (elapsed as f64 / estimate.max(1) as f64).min(1.0)
+}
+
+fn planned_time(job: &Job, now: Timestamp) -> Option<(u64, u64)> {
+    Some((
+        elapsed(job.running.as_ref()?.started, now),
+        job.estimate_ms?,
+    ))
 }
 
 impl Engine {
@@ -1660,15 +1850,19 @@ fn running_key(job: &Job) -> (Reverse<Option<Timestamp>>, (usize, String)) {
 
 fn cut_argv(argv: &mut Vec<String>) {
     const ARGS: usize = 12;
-    const BYTES: usize = 200;
     argv.truncate(ARGS);
-    for arg in argv.iter_mut().filter(|arg| arg.len() > BYTES) {
+    argv.iter_mut().for_each(cut_status_text);
+}
+
+fn cut_status_text(text: &mut String) {
+    const BYTES: usize = 200;
+    if text.len() > BYTES {
         let mut end = BYTES - '…'.len_utf8();
-        while !arg.is_char_boundary(end) {
+        while !text.is_char_boundary(end) {
             end -= 1;
         }
-        arg.truncate(end);
-        arg.push('…');
+        text.truncate(end);
+        text.push('…');
     }
 }
 
@@ -1989,6 +2183,79 @@ fn signal_name(signal: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::requests::sim_support::{Sim, control};
+    use airspace_proto::Request;
+
+    #[test]
+    fn status_summary_pages_include_waiting_job_names_and_minimum_threads() {
+        let sim = Sim::new("[cpu]\nstart_charge = '0s'\nwindow = '1ms'\n", None);
+        let mut engine = sim.open();
+        control(
+            &mut engine,
+            Request::HoldStarts {
+                for_ms: Some(1_000),
+                until: None,
+            },
+        );
+        let mut named = sim.run(2, 3, false, true);
+        let Request::SubmitRun { label, .. } = &mut named else {
+            unreachable!()
+        };
+        *label = Some("check".into());
+        let named = engine.submit_run(named, sim.stdio()).unwrap();
+        let plain = engine
+            .submit_run(sim.run(1, 2, false, true), sim.stdio())
+            .unwrap();
+        for id in [&named, &plain] {
+            engine.attach(id.clone(), None).unwrap();
+        }
+        sim.tick(&mut engine, 2);
+
+        let Response::Status(doc) = control(
+            &mut engine,
+            Request::StatusPage {
+                section: None,
+                after: None,
+                limit: 2,
+            },
+        ) else {
+            panic!("expected a status summary")
+        };
+        let job = |id: &RequestId| {
+            doc.queued
+                .iter()
+                .find(|row| row.id == id.as_str())
+                .unwrap()
+                .job
+                .clone()
+        };
+        assert_eq!(
+            doc.facts.queued_jobs,
+            BTreeMap::from([
+                (
+                    job(&named),
+                    QueuedJobStatus {
+                        label: Some("check".into()),
+                        argv: vec![],
+                        threads: 2
+                    }
+                ),
+                (
+                    job(&plain),
+                    QueuedJobStatus {
+                        label: None,
+                        argv: vec![
+                            "printf".into(),
+                            "%s".into(),
+                            "two words".into(),
+                            String::new()
+                        ],
+                        threads: 1
+                    }
+                ),
+            ])
+        );
+    }
 
     #[test]
     fn a_gate_failed_by_lint_says_so() {

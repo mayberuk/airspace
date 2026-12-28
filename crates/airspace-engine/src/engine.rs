@@ -10,6 +10,7 @@ use airspace_model::{HostFacts, HostSnapshot, JobId, MemoryMode, RequestId, Wait
 use airspace_proto::{PendingProposal, WaitRecord};
 use airspace_provision::Pools;
 use airspace_sched::{Controls, RunningJob, Scheduler};
+use airspace_store::ledger::{JobTime, Pace, ProfileTime, TimeSpent};
 use airspace_store::{
     AppendLog, DaemonOwner, Estimates, Ledger, LedgerRecord, StateDirLock, StoreError,
     lock_state_dir, read_owner, write_owner,
@@ -17,7 +18,7 @@ use airspace_store::{
 use jiff::{SignedDuration, Timestamp};
 
 use crate::enforce::Enforcement;
-use crate::exec::{HookProcess, Job, RecordedExits, Running, StopReason};
+use crate::exec::{HookAction, HookProcess, Job, RecordedExits, Running, StopReason};
 use crate::inputs::{InputStore, Keeping};
 use crate::maintenance::UPGRADING;
 use crate::prune::{Pruning, mark_pruned};
@@ -26,11 +27,16 @@ use crate::requests::{Forgotten, RequestState};
 use crate::sampler::Sampler;
 use crate::{EngineDeps, EngineError};
 
+/// The most one sample may add to a time limit's clock, so that a suspended machine or a stalled
+/// daemon cannot use the limit up. The sampler bounds its own times by the same amount.
+pub(crate) const MAX_SAMPLE_GAP_MS: u64 = 5_000;
+
 #[derive(Default)]
 pub(crate) struct EstimateWriter {
     pub(crate) dirty: bool,
     next_ms: u64,
     writing: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    stack_size: Option<usize>,
 }
 
 impl EstimateWriter {
@@ -52,12 +58,18 @@ impl EstimateWriter {
         }
         let data = estimates.to_bytes()?;
         let path = state.join("estimates.json");
-        self.writing = Some(
-            std::thread::Builder::new()
-                .name("estimates".into())
-                .spawn(move || crate::exec::atomic_write(&path, &data))?,
-        );
-        self.dirty = false;
+        let mut writer = std::thread::Builder::new().name("estimates".into());
+        if let Some(bytes) = self.stack_size {
+            writer = writer.stack_size(bytes);
+        }
+        // A host out of threads costs one save, not the daemon: the estimates stay dirty.
+        match writer.spawn(move || crate::exec::atomic_write(&path, &data)) {
+            Ok(writing) => {
+                self.writing = Some(writing);
+                self.dirty = false;
+            }
+            Err(error) => eprintln!("airspace: could not save estimates: {error}"),
+        }
         self.next_ms = now.saturating_add(5_000);
         Ok(())
     }
@@ -100,6 +112,10 @@ pub struct Engine {
     pub(crate) estimate_writer: EstimateWriter,
     pub(crate) reports: crate::exec::Reports,
     pub(crate) time: Time,
+    /// Up to when the clocks of the gates and jobs count.
+    pub(crate) settled: Time,
+    /// A clock left time out that a later daemon would take for time that passed.
+    clocks_jumped: bool,
     pub(crate) sampler: Sampler,
     pub(crate) snapshot: HostSnapshot,
     pub(crate) pressure: Pressure,
@@ -221,6 +237,129 @@ pub(crate) fn add_ms(ts: Timestamp, ms: u64) -> Option<Timestamp> {
         .ok()
 }
 
+/// How much of its time limit a job has used.
+pub(crate) struct JobClock {
+    pub(crate) counted: Duration,
+    start: Pace,
+    changes: Vec<ProfileTime>,
+    /// What the job's last row says is in force.
+    pub(crate) recorded: Pace,
+    /// What was added since the job was last seen to run, so that it may have ended meanwhile.
+    unseen: Vec<(u64, Pace)>,
+}
+
+impl JobClock {
+    pub(crate) fn new(start: Pace) -> Self {
+        Self {
+            counted: Duration::ZERO,
+            recorded: start.clone(),
+            start,
+            changes: Vec::new(),
+            unseen: Vec::new(),
+        }
+    }
+
+    pub(crate) fn restored(time: JobTime) -> Self {
+        Self {
+            counted: Duration::from_millis(time.counted_ms),
+            start: time.start,
+            changes: time.changes,
+            recorded: time.now,
+            unseen: Vec::new(),
+        }
+    }
+
+    fn time(&self, now: Pace) -> JobTime {
+        JobTime {
+            counted_ms: millis(self.counted),
+            start: self.start.clone(),
+            now,
+            changes: self.changes.clone(),
+        }
+    }
+
+    pub(crate) fn add(&mut self, ms: u64, pace: &Pace) {
+        self.counted += self.share(ms, pace);
+        if pace.profile != self.start.profile && ms > 0 {
+            match self.held(pace) {
+                Some(at) => self.changes[at].ms += ms,
+                None => self.changes.push(ProfileTime {
+                    profile: pace.profile.clone(),
+                    ms,
+                }),
+            }
+        }
+        self.unseen.push((ms, pace.clone()));
+    }
+
+    pub(crate) fn seen_running(&mut self) {
+        self.unseen.clear();
+    }
+
+    /// Takes out what was added after the job had ended.
+    pub(crate) fn end(&mut self, mut since_end: u64) {
+        while let Some((added, pace)) = self.unseen.pop() {
+            let over = since_end.min(added);
+            since_end -= over;
+            self.counted = self.counted.saturating_sub(self.share(over, &pace));
+            if let Some(at) = self.held(&pace) {
+                self.changes[at].ms -= over;
+                if self.changes[at].ms == 0 {
+                    self.changes.remove(at);
+                }
+            }
+        }
+    }
+
+    fn held(&self, pace: &Pace) -> Option<usize> {
+        self.changes
+            .iter()
+            .position(|change| change.profile == pace.profile)
+    }
+
+    /// What `ms` count for. A limit of 0 only keeps new jobs from starting, so it slows none.
+    fn share(&self, ms: u64, pace: &Pace) -> Duration {
+        let slowed = pace.cpu > 0.0 && pace.cpu < self.start.cpu;
+        let share = if slowed {
+            pace.cpu / self.start.cpu
+        } else {
+            1.0
+        };
+        Duration::from_millis(ms).mul_f64(share)
+    }
+}
+
+/// `None` when the profile stayed the one that the job started under.
+pub(crate) fn profile_note(changes: &[ProfileTime]) -> Option<String> {
+    let held: Vec<_> = changes
+        .iter()
+        .map(|change| format!("{} for {}", change.profile, spell(change.ms)))
+        .collect();
+    (!held.is_empty()).then(|| {
+        format!(
+            "the profile changed to {} while this ran",
+            held.join(" and ")
+        )
+    })
+}
+
+pub(crate) fn spell(ms: u64) -> String {
+    if ms < 1_000 {
+        return format!("{ms} ms");
+    }
+    let seconds = ms / 1_000;
+    [
+        (seconds / 3_600, "h"),
+        (seconds / 60 % 60, "m"),
+        (seconds % 60, "s"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, unit)| format!("{count} {unit}"))
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
 impl Engine {
     pub fn open(deps: EngineDeps) -> Result<Self, EngineError> {
         Self::open_keeping(deps, None)
@@ -281,6 +420,8 @@ impl Engine {
             facts,
             boot_id,
             time,
+            settled: time,
+            clocks_jumped: false,
             ledger,
             sampler,
             snapshot,
@@ -342,8 +483,11 @@ impl Engine {
     pub fn tick(&mut self) -> Result<(), EngineError> {
         self.time = Time::read(&self.deps);
         (self.snapshot, self.pressure) = self.sampler.sample(&self.deps, self.time)?;
+        // Before the profile can expire, since the time until now passed under it.
+        self.settle_clocks();
         self.expire_controls()?;
         self.poll_jobs()?;
+        self.record_clocks();
         self.poll_reports()?;
         self.estimate_writer
             .save_due(&self.estimates, &self.deps.state_dir, self.time.ms)?;
@@ -389,10 +533,113 @@ impl Engine {
     }
 
     pub(crate) fn append(&mut self, record: LedgerRecord) -> Result<(), EngineError> {
-        if !self.replaying {
-            self.ledger.append(record)?;
+        if self.replaying {
+            return Ok(());
         }
+        // Both are recorded before the limit they set applies.
+        if matches!(
+            record,
+            LedgerRecord::ProfileSet { .. } | LedgerRecord::ConfigSet { .. }
+        ) {
+            self.settle_clocks();
+        }
+        self.ledger.append(record)?;
         Ok(())
+    }
+
+    pub(crate) fn pace(&self) -> Pace {
+        Pace {
+            profile: self.controls.active.name.clone(),
+            cpu: self.controls.profile.cpu,
+        }
+    }
+
+    /// Brings the clocks of all gates and jobs up to now. Has to come before anything ends a job or
+    /// changes the profile, since what runs and the limit now are taken to have held since the last
+    /// time.
+    pub(crate) fn settle_clocks(&mut self) {
+        let before = std::mem::replace(&mut self.settled, self.time);
+        let passed = self.time.ms.saturating_sub(before.ms);
+        let shown = self.time.wall.duration_since(before.wall).as_millis();
+        self.clocks_jumped |= passed > MAX_SAMPLE_GAP_MS
+            || shown.abs_diff(i128::from(passed)) > u128::from(MAX_SAMPLE_GAP_MS);
+        let gap = passed.min(MAX_SAMPLE_GAP_MS);
+        if gap == 0 {
+            return;
+        }
+        let pace = self.pace();
+        let mut ran: BTreeMap<&RequestId, u64> = BTreeMap::new();
+        for job in self.jobs.values_mut().filter(|job| job.running.is_some()) {
+            if let Some(clock) = &mut job.clock {
+                clock.add(gap, &pace);
+            }
+        }
+        for job in self.jobs.values().filter(|job| job.running.is_some()) {
+            ran.insert(&job.spec.request, gap);
+        }
+        for hook in &self.hooks {
+            let HookAction::Setup { job, .. } = &hook.action else {
+                continue;
+            };
+            // During an upgrade a setup that ended stays in the list until the next daemon.
+            let exit = self.deps.spawner.read_exit(&hook.running.exit);
+            let since_end = exit
+                .ok()
+                .flatten()
+                .map_or(0, |exit| elapsed(exit.ended_at, self.time.wall));
+            if let Some(job) = self.jobs.get(job) {
+                let longest = ran.entry(&job.spec.request).or_default();
+                *longest = (*longest).max(gap.saturating_sub(since_end));
+            }
+        }
+        for (id, request) in &mut self.requests {
+            if request.gate.is_some() && request.result.is_none() && request.cancellation.is_none()
+            {
+                let ran = ran.get(id).copied().unwrap_or(0);
+                request.time.ran_ms += ran;
+                request.time.waited_ms += gap - ran;
+            }
+        }
+    }
+
+    /// Writes down the clock of each running job that a later daemon could not work out from its
+    /// last row and the time since.
+    fn record_clocks(&mut self) {
+        let jumped = self.clocks_jumped;
+        let pace = self.pace();
+        let due: Vec<JobId> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| {
+                let changed = |clock: &JobClock| jumped || clock.recorded != pace;
+                let running = job.running.as_ref();
+                running.is_some_and(|run| !run.watch.emptied)
+                    && job.clock.as_ref().is_some_and(changed)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            let running = self.jobs[&id].running.as_ref().unwrap();
+            let row = self.start_row(&id, running);
+            if let Err(error) = self.append(row) {
+                eprintln!("airspace: warning: a restart may count time wrongly: {error}");
+                return;
+            }
+            let clock = self.jobs.get_mut(&id).unwrap().clock.as_mut();
+            clock.unwrap().recorded = pace.clone();
+        }
+        self.clocks_jumped = false;
+    }
+
+    pub(crate) fn time_spent(&self, id: &JobId) -> TimeSpent {
+        let job = &self.jobs[id];
+        let request = &self.requests[&job.spec.request];
+        TimeSpent {
+            at: self.time.wall,
+            boot: self.boot_time(self.time.ms),
+            job: job.clock.as_ref().map(|clock| clock.time(self.pace())),
+            gate: request.gate.is_some().then_some(request.time),
+        }
     }
 
     pub(crate) fn sched_running(&self) -> Vec<RunningJob> {
@@ -656,7 +903,25 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::{daemon_owner, service_unit};
+    use super::{EstimateWriter, Estimates, daemon_owner, service_unit};
+
+    #[test]
+    fn a_writer_thread_that_cannot_start_leaves_the_estimates_to_be_saved_again() {
+        let state = tempfile::tempdir().unwrap();
+        let estimates = Estimates::load(state.path()).unwrap();
+        let mut writer = EstimateWriter {
+            dirty: true,
+            // No host can map a stack this large, so the start fails as it does out of threads.
+            stack_size: Some(usize::MAX / 2),
+            ..EstimateWriter::default()
+        };
+        writer.save_due(&estimates, state.path(), 0).unwrap();
+        assert!(writer.dirty);
+        writer.stack_size = None;
+        writer.save_due(&estimates, state.path(), 5_000).unwrap();
+        writer.collect();
+        assert!(state.path().join("estimates.json").is_file());
+    }
 
     #[test]
     fn the_daemon_record_names_the_unit_in_its_cgroup_file() {

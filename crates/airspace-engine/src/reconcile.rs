@@ -11,18 +11,20 @@ use airspace_proto::{Outcome, ShardWait, WaitEvent, WaitRecord};
 use airspace_provision::{HookOutput, InstanceRecord};
 use airspace_sched::{Candidate, Holder, ResourceKey, ResourceKind};
 use airspace_store::history::{Scan, visit_logs};
-use airspace_store::ledger::{BootTime, JobGroup};
+use airspace_store::ledger::{BootTime, GateTime, JobGroup, JobTime, TimeSpent};
 use airspace_store::{LedgerRecord, RequestResult, RunManifest};
 use jiff::Timestamp;
 
 use crate::control::STARTS;
-use crate::engine::{Time, elapsed, millis};
+use crate::engine::{JobClock, MAX_SAMPLE_GAP_MS, Time, elapsed, millis, profile_note};
 use crate::exec::{
     Finished, HookAction, HookRecord, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, LaunchRecord,
     ProcessState, Running, Stop, StopReason, TIMEOUT, Watch, exit_path, lost, recorded_stop,
 };
 use crate::inputs::{LaunchInputs, refill, refused};
-use crate::requests::{Caller, Inputs, MISSING_ENV, Submission, inputs_lost, safe_component};
+use crate::requests::{
+    Caller, Deadline, Inputs, MISSING_ENV, Submission, inputs_lost, safe_component,
+};
 use crate::{Engine, EngineError};
 
 pub(crate) const WAIT_LOG: &str = "waits.jsonl";
@@ -85,6 +87,59 @@ struct Replay {
     inputs: HashMap<RequestId, Result<LaunchInputs, String>>,
     /// The waits of the jobs of ended requests whose jobs are still shown.
     ended_waits: HashMap<JobId, Vec<ShardWait>>,
+    clocks: Clocks,
+}
+
+/// The clocks of the gates that have not ended and of the jobs that run, as last recorded.
+#[derive(Default)]
+struct Clocks {
+    gates: HashMap<RequestId, GateClock>,
+    jobs: HashMap<JobId, (Moment, JobTime)>,
+    gate_of: HashMap<JobId, RequestId>,
+}
+
+struct GateClock {
+    time: GateTime,
+    at: Moment,
+    /// The last moment that the engine's clock can place.
+    placed_ms: Option<u64>,
+    /// Jobs that run or are being set up.
+    running: BTreeSet<JobId>,
+}
+
+#[derive(Clone, Copy)]
+struct Moment {
+    wall: Timestamp,
+    /// On the engine's clock, which setting the wall clock does not move.
+    ms: Option<u64>,
+}
+
+impl Moment {
+    fn since(self, earlier: Self) -> u64 {
+        match (self.ms, earlier.ms) {
+            (Some(now), Some(then)) => now.saturating_sub(then),
+            _ => elapsed(earlier.wall, self.wall),
+        }
+    }
+}
+
+impl GateClock {
+    fn until(&self, now: Moment) -> u64 {
+        let most = now.ms.zip(self.placed_ms);
+        let most = most.map_or(u64::MAX, |(now, placed)| now.saturating_sub(placed));
+        now.since(self.at).min(most)
+    }
+
+    fn go_on(&mut self, to: Moment) {
+        let passed = self.until(to);
+        if self.running.is_empty() {
+            self.time.waited_ms += passed;
+        } else {
+            self.time.ran_ms += passed;
+        }
+        self.at = to;
+        self.placed_ms = to.ms.or(self.placed_ms);
+    }
 }
 
 struct SavedInstance {
@@ -137,6 +192,7 @@ impl Engine {
         unreadable_runs: &BTreeSet<RequestId>,
     ) -> Result<(), EngineError> {
         self.use_boot_clock();
+        self.settled = self.time;
         let mut replay = Replay::default();
         let mut unrequeued = BTreeMap::new();
         for record in &mut records {
@@ -174,9 +230,15 @@ impl Engine {
         self.restore_waits(&records, &mut replay)?;
         self.replaying = true;
         for record in records {
+            self.replay_clocks(&record, &mut replay);
             self.replay_record(record, &mut replay, unreadable_runs)?;
         }
         self.replaying = false;
+        for (id, clock) in &replay.clocks.gates {
+            if let Some(request) = self.requests.get_mut(id) {
+                request.time = clock.time;
+            }
+        }
         for (job, (ts, reason)) in unrequeued {
             self.append(LedgerRecord::JobRequeued { ts, job, reason })?;
         }
@@ -185,7 +247,9 @@ impl Engine {
         self.restore_instances(replay.instances)?;
         self.restore_pending(replay.ready)?;
         self.recovering = true;
-        self.restore_running()?;
+        // After the cancels, which stop a gate's clock.
+        let ran = self.count_downtime(replay.clocks)?;
+        self.restore_running(&ran)?;
         self.reconciling_until = self.time.ms.saturating_add(30_000);
         self.dispose_orphans()?;
         self.settle_requests()?;
@@ -258,6 +322,157 @@ impl Engine {
         Ok(())
     }
 
+    fn moment(&self, spent: &TimeSpent) -> Moment {
+        Moment {
+            wall: spent.at,
+            ms: self.engine_ms(spent.boot.as_ref()),
+        }
+    }
+
+    fn replay_clocks(&self, record: &LedgerRecord, replay: &mut Replay) {
+        let clocks = &mut replay.clocks;
+        let (ts, job, spent, runs) = match record {
+            LedgerRecord::RequestSubmitted {
+                ts,
+                id,
+                request,
+                boot,
+                ..
+            } => {
+                let is_gate = !matches!(**request, airspace_proto::Request::SubmitRun { .. });
+                if is_gate && !replay.completed.contains_key(id) {
+                    let ms = self.engine_ms(boot.as_ref());
+                    let clock = GateClock {
+                        time: GateTime::default(),
+                        at: Moment { wall: *ts, ms },
+                        placed_ms: ms,
+                        running: BTreeSet::new(),
+                    };
+                    clocks.gates.insert(id.clone(), clock);
+                }
+                return;
+            }
+            LedgerRecord::JobQueued { job, .. } => {
+                if clocks.gates.contains_key(&job.request) {
+                    clocks.gate_of.insert(job.id.clone(), job.request.clone());
+                }
+                return;
+            }
+            // Its setup starts at once.
+            LedgerRecord::InstanceCreated {
+                ts, job: Some(job), ..
+            } => (ts, job, None, true),
+            LedgerRecord::JobStarted { ts, job, spent, .. } => (ts, job, spent.as_ref(), true),
+            LedgerRecord::JobFinished { ts, job, spent, .. } => (ts, job, spent.as_ref(), false),
+            LedgerRecord::JobRequeued { ts, job, reason } if reason == NOT_LAUNCHED => {
+                (ts, job, None, false)
+            }
+            _ => return,
+        };
+        let at = spent.map_or(
+            Moment {
+                wall: *ts,
+                ms: None,
+            },
+            |spent| self.moment(spent),
+        );
+        let time = spent.and_then(|spent| spent.job.clone());
+        match time.filter(|_| runs) {
+            Some(time) => clocks.jobs.insert(job.clone(), (at, time)),
+            None => clocks.jobs.remove(job),
+        };
+        let gate = clocks.gate_of.get(job);
+        let Some(clock) = gate.and_then(|id| clocks.gates.get_mut(id)) else {
+            return;
+        };
+        clock.go_on(at);
+        if let Some(time) = spent.and_then(|spent| spent.gate) {
+            clock.time = time;
+        }
+        if runs {
+            clock.running.insert(job.clone());
+        } else {
+            clock.running.remove(job);
+        }
+    }
+
+    /// Goes on with the clocks from where the last rows left them, through the time that no daemon
+    /// ran. Returns how long its gate had run by the end of each job that has ended.
+    fn count_downtime(&mut self, clocks: Clocks) -> Result<HashMap<JobId, u64>, EngineError> {
+        let now = Moment {
+            wall: self.time.wall,
+            ms: Some(self.time.ms),
+        };
+        let mut ran = HashMap::<RequestId, u64>::new();
+        let mut ran_by_end = HashMap::new();
+        let running: Vec<_> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.running.is_some())
+            .map(|(id, job)| (id.clone(), job.spec.request.clone()))
+            .collect();
+        let pace = self.pace();
+        for (id, request) in running {
+            let mut process = self.jobs.get_mut(&id).unwrap().running.take().unwrap();
+            let state = self.process_state(&mut process);
+            let started = process.started;
+            let job = self.jobs.get_mut(&id).unwrap();
+            job.running = Some(process);
+            let state = state?;
+            let mut clock = if let Some((at, time)) = clocks.jobs.get(&id) {
+                // A switch just before the end of the earlier daemon has no row of the job yet. A
+                // default changed in the machine file is no switch, and leaves the past as it was.
+                let switched = self.profile_set_at.is_some_and(|set| set >= at.wall);
+                let last = if switched {
+                    pace.clone()
+                } else {
+                    time.now.clone()
+                };
+                let mut clock = JobClock::restored(time.clone());
+                clock.add(ran_until(&state, now.since(*at), now), &last);
+                clock
+            } else {
+                let mut clock = JobClock::new(pace.clone());
+                clock.add(ran_until(&state, elapsed(started, now.wall), now), &pace);
+                clock
+            };
+            // Any time after the end is left out already.
+            clock.seen_running();
+            job.clock = Some(clock);
+            if let Some(gate) = clocks.gates.get(&request) {
+                let passed = ran_until(&state, gate.until(now), now);
+                let longest = ran.entry(request).or_default();
+                *longest = (*longest).max(passed);
+                if matches!(state, ProcessState::Finished(_)) {
+                    ran_by_end.insert(id, gate.time.ran_ms + passed);
+                }
+            }
+        }
+        let mut hooks = std::mem::take(&mut self.hooks);
+        for hook in &mut hooks {
+            let HookAction::Setup { job, .. } = &hook.action else {
+                continue;
+            };
+            let request = &self.jobs[job].spec.request;
+            if let Some(gate) = clocks.gates.get(request) {
+                let state = self.process_state(&mut hook.running)?;
+                let passed = ran_until(&state, gate.until(now), now);
+                let longest = ran.entry(request.clone()).or_default();
+                *longest = (*longest).max(passed);
+            }
+        }
+        self.hooks = hooks;
+        for (id, gate) in clocks.gates {
+            let request = self.requests.get_mut(&id);
+            if let Some(request) = request.filter(|request| request.cancellation.is_none()) {
+                let ran = ran.remove(&id).unwrap_or(0);
+                request.time.ran_ms += ran;
+                request.time.waited_ms += gate.until(now).saturating_sub(ran);
+            }
+        }
+        Ok(ran_by_end)
+    }
+
     fn is_retained(&self, finished: Timestamp) -> bool {
         elapsed(finished, self.time.wall) < millis(self.deps.config.queue.result_retention)
     }
@@ -301,8 +516,10 @@ impl Engine {
                 start_token,
                 leaf,
                 group,
+                ..
             } => {
-                if self.jobs.contains_key(&job) {
+                // A second row of one start only has a later time.
+                if self.jobs.get(&job).is_some_and(|job| job.running.is_none()) {
                     self.restore_start(
                         &job,
                         ts,
@@ -323,10 +540,15 @@ impl Engine {
                 exit_code,
                 duration_ms,
                 peak_bytes,
+                spent,
                 ..
             } => {
                 if self.jobs.contains_key(&job) {
+                    let time = spent.and_then(|spent| spent.job);
                     let finish = Finished {
+                        profile_note: time
+                            .filter(|_| outcome == Outcome::Failed)
+                            .and_then(|time| profile_note(&time.changes)),
                         reason,
                         at: ts,
                         code: exit_code,
@@ -789,7 +1011,7 @@ impl Engine {
         Ok(())
     }
 
-    fn restore_running(&mut self) -> Result<(), EngineError> {
+    fn restore_running(&mut self, ran_by_end: &HashMap<JobId, u64>) -> Result<(), EngineError> {
         let running: Vec<_> = self
             .jobs
             .iter()
@@ -811,10 +1033,13 @@ impl Engine {
                 }
                 ProcessState::Finished(exit) => {
                     let request = self.jobs[&id].spec.request.clone();
-                    let deadline = self.requests[&request].deadline;
-                    if let (Some(exit), Some(deadline)) = (&exit, deadline)
-                        && exit.ended_at >= deadline
-                    {
+                    let passed = exit.as_ref().zip(self.requests[&request].deadline);
+                    if passed.is_some_and(|(exit, deadline)| match deadline {
+                        Deadline::At(at) => exit.ended_at >= at,
+                        Deadline::Running(most) => {
+                            ran_by_end.get(&id).is_some_and(|ran| *ran >= most)
+                        }
+                    }) {
                         self.cancel_request(&request, StopReason::Deadline)?;
                     }
                     let unreadable = self.read_unwatched_group(&id);
@@ -843,7 +1068,7 @@ impl Engine {
                     finish.duration,
                     finish.peak,
                 );
-                result.reason.clone_from(&finish.reason);
+                result.reason = finish.told();
                 self.finish_request(&id, RequestResult::Run(result))?;
             }
         }
@@ -1143,6 +1368,18 @@ impl Engine {
             self.start_teardown(teardown)?;
         }
         Ok(())
+    }
+}
+
+/// How much of the time until `now` a process ran for. One that ended unseen may have ended at any
+/// moment, for example with the machine, so it counts for no more than one sample does.
+fn ran_until(state: &ProcessState, passed: u64, now: Moment) -> u64 {
+    match state {
+        ProcessState::Running => passed,
+        ProcessState::Finished(Some(exit)) => {
+            passed.saturating_sub(elapsed(exit.ended_at, now.wall))
+        }
+        ProcessState::Finished(None) => passed.min(MAX_SAMPLE_GAP_MS),
     }
 }
 

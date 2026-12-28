@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use airspace_proto::{ExitCode, Response};
 use airspace_store::summarise;
@@ -12,7 +13,7 @@ use crate::output::print_out;
 use crate::{Ctx, Done, Failure};
 
 pub fn report(ctx: &Ctx, days: u32) -> Done {
-    let named = daemon_state_dir(ctx);
+    let (named, rule) = daemon_history_context(ctx);
     let dir = named.as_ref().unwrap_or(&ctx.paths.state_dir);
     let unreadable = |error: &dyn std::fmt::Display| {
         Failure::new(
@@ -26,7 +27,8 @@ pub fn report(ctx: &Ctx, days: u32) -> Done {
     {
         return Err(unreadable(&error));
     }
-    let history = summarise(dir, days, Timestamp::now()).map_err(|error| unreadable(&error))?;
+    let mut history = summarise(dir, days, Timestamp::now()).map_err(|error| unreadable(&error))?;
+    history.memory_rule = rule;
     if ctx.json {
         if *dir != ctx.paths.state_dir {
             eprintln!("aspc: reporting on {}", dir.display());
@@ -42,16 +44,30 @@ pub fn report(ctx: &Ctx, days: u32) -> Done {
     Ok(ExitCode::Success)
 }
 
-fn daemon_state_dir(ctx: &Ctx) -> Option<PathBuf> {
+fn daemon_history_context(ctx: &Ctx) -> (Option<PathBuf>, Option<String>) {
     match client::connect(&ctx.socket) {
-        Ok(Connect::Ready(conn)) => conn.server.state_dir.map(PathBuf::from),
-        Ok(Connect::Absent) => None,
+        Ok(Connect::Ready(conn)) => {
+            let named = conn.server.state_dir.clone().map(PathBuf::from);
+            let paged = conn.server.status_pages;
+            drop(conn);
+            let rule = paged
+                .then(|| {
+                    crate::render::read_status(
+                        &ctx.socket,
+                        Instant::now() + crate::render::STATUS_BUDGET,
+                    )
+                })
+                .and_then(Result::ok)
+                .map(|status| airspace_term::board::memory_rule(&status).to_owned());
+            (named, rule)
+        }
+        Ok(Connect::Absent) => (None, None),
         Err(failure) => {
             eprintln!(
                 "aspc: {}; reporting on the default state folder",
                 failure.message
             );
-            None
+            (None, None)
         }
     }
 }

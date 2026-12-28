@@ -15,7 +15,7 @@ fn cli_cases() {
 
 mod fake_daemon {
     use std::fs::File;
-    use std::io::{IoSliceMut, Write as _};
+    use std::io::{IoSliceMut, Read as _, Write as _};
     use std::mem::MaybeUninit;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -93,6 +93,31 @@ mod fake_daemon {
                 reply["repro_env_guard"] = json!(flag);
             }
             self.send(&reply);
+        }
+
+        pub fn hello_for_limits(&mut self, options: &[&str], why_pages: bool) {
+            let (request, fds) = self.line();
+            assert_eq!(
+                request,
+                json!({"type":"hello","client":"aspc","proto":1,"client_version":env!("CARGO_PKG_VERSION")})
+            );
+            assert!(fds.is_empty());
+            self.send(
+                &json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,
+                "submission_fingerprints":true,"server_version":env!("CARGO_PKG_VERSION"),"pid":1,
+                "server":{"options":options,"why_pages":why_pages}}),
+            );
+        }
+
+        pub fn expect_closed(&mut self) {
+            self.stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(
+                self.stream.read(&mut [0]).unwrap(),
+                0,
+                "a refused request was sent"
+            );
         }
 
         pub fn hello_listing_caller_env(&mut self) {
@@ -657,7 +682,7 @@ fn run_hands_its_stdio_to_the_daemon_and_exits_with_the_commands_status() {
         assert_eq!(request["type"], "submit_run");
         assert_eq!(request["argv"], json!(["cargo", "test"]));
         assert_eq!(request["threads"], json!({"min": 2, "max": 4}));
-        assert_eq!(request["mem_bytes"], 512 * 1024 * 1024);
+        assert_eq!(request["mem_bytes"], Value::Null);
         assert_eq!(request["preemptible"], false);
         assert_eq!(request["fail_fast"], false);
         assert_eq!(request["label"], "tests");
@@ -682,8 +707,6 @@ fn run_hands_its_stdio_to_the_daemon_and_exits_with_the_commands_status() {
                 "run",
                 "--threads",
                 "2..4",
-                "--mem",
-                "512MiB",
                 "--no-preempt",
                 "--label",
                 "tests",
@@ -707,6 +730,149 @@ fn run_hands_its_stdio_to_the_daemon_and_exits_with_the_commands_status() {
         json!({"type": "run_result", "proto": 1, "id": "r-1", "outcome": "failed",
             "exit_code": 3, "waited_ms": 5, "wall_ms": 10, "peak_bytes": 99})
     );
+}
+
+#[test]
+fn run_and_gate_send_exact_limits_in_options() {
+    for memory in ["--memory", "--mem"] {
+        let daemon = Daemon::start(vec![script(|peer| {
+            peer.hello_for_limits(&["follow", "limits"], false);
+            let (message, fds) = peer.line();
+            assert_eq!(message["type"], "with_options");
+            assert_eq!(
+                message["options"],
+                json!({"follow":true,"limits":{"cpu":4.0,"memory":2_147_483_648.0}})
+            );
+            assert_eq!(message["request"]["type"], "submit_run");
+            assert_eq!(message["request"]["argv"], json!(["true"]));
+            assert_eq!(message["request"]["mem_bytes"], Value::Null);
+            assert!(fds.is_empty());
+            peer.send(&run_finished(1));
+        })]);
+        let output = daemon.aspc(&["run", "--cpus", "4", memory, "2GiB", "--", "true"]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(output.stdout, b"");
+        assert_eq!(stderr(&output), "aspc: r-1 exited 0\n");
+    }
+
+    let daemon = Daemon::start(vec![script(|peer| {
+        peer.hello_for_limits(&["limits"], false);
+        let (message, fds) = peer.line();
+        assert_eq!(message["type"], "with_options");
+        assert_eq!(
+            message["options"],
+            json!({"limits":{"cpu":2.5,"memory":1_073_741_824.0}})
+        );
+        assert_eq!(message["request"]["type"], "submit_gate");
+        assert_eq!(message["request"]["gate"], "default");
+        assert!(fds.is_empty());
+        peer.send(&json!({"type":"gate_finished","id":"g-1",
+                         "result":gate_result("g-1","passed",0,&json!([]))}));
+    })]);
+    let repo = repo_with(&daemon, DECLARATION);
+    let output = daemon
+        .command(
+            &repo,
+            &["gate", "--cpus", "2.5", "--memory", "1GiB", "default"],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+#[test]
+fn old_daemon_receives_no_limited_submission() {
+    for args in [
+        &["run", "--cpus", "4", "--", "true"][..],
+        &["run", "--memory", "2GiB", "--", "true"],
+        &["gate", "--cpus", "4", "test", "--", "true"],
+        &["profile", "use", "--cpu", "50%"],
+    ] {
+        let daemon = Daemon::start(vec![script(|peer| {
+            peer.hello_for_limits(&["follow"], false);
+            peer.expect_closed();
+        })]);
+        let output = daemon.aspc(args);
+        let stderr = stderr(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(if args[0] == "profile" { 64 } else { 78 }),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("requires airspace {}", env!("CARGO_PKG_VERSION"))),
+            "{stderr}"
+        );
+        assert!(stderr.contains("limits"), "{stderr}");
+        assert_eq!(daemon.received().len(), 1);
+    }
+}
+
+fn run_finished(wall_ms: u64) -> Value {
+    json!({"type":"run_finished","id":"r-1","outcome":"passed","exit_code":0,
+           "waited_ms":4000,"wall_ms":wall_ms,"peak_bytes":99})
+}
+
+#[test]
+fn usage_summary_obeys_the_duration_json_and_report_rules() {
+    for (wall_ms, json_output, report, shown) in [
+        (4999, false, false, false),
+        (5000, false, false, true),
+        (5001, false, false, true),
+        (5000, true, false, false),
+        (5000, false, true, false),
+    ] {
+        let mut scripts = vec![script(move |peer| {
+            peer.hello_for_limits(&["follow"], true);
+            let (message, fds) = peer.line();
+            assert_eq!(message["options"], json!({"follow":true}));
+            assert_eq!(message["request"]["type"], "submit_run");
+            assert_eq!(message["request"]["argv"], json!(["true"]));
+            assert!(fds.is_empty());
+            peer.send(&run_finished(wall_ms));
+        })];
+        let used = json!({"cpu_seconds":9.5,"cpu_peak":6.2,"cpu_limit":8.0,
+                          "memory_peak":99,"waited_ms":4217});
+        if shown || report {
+            let usage = used.clone();
+            scripts.push(script(move |peer| {
+                let (request, fds) = peer.request();
+                assert_eq!(request, json!({"type":"why_page","id":"r-1","limit":1}));
+                assert!(fds.is_empty());
+                let finish = json!({"outcome":"passed","cause":"passed","exit_code":0,
+                    "signal":null,"log":null,"run_dir":"/run/r-1",
+                    "started_at":"2000-01-01T00:00:00Z","ended_at":"2000-01-01T00:00:01Z",
+                    "used":usage});
+                peer.send(&json!({"type":"why_page","id":"r-1","state":"finished",
+                                  "waits":[],"next":null,"finish":finish}));
+            }));
+        }
+        let daemon = Daemon::start(scripts);
+        let path = daemon.path("report.json");
+        let mut args = vec!["run"];
+        if json_output {
+            args.push("--json");
+        }
+        if report {
+            args.extend(["--report", path.to_str().unwrap()]);
+        }
+        args.extend(["--", "true"]);
+        let output = daemon.aspc(&args);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(
+            stderr(&output),
+            if shown {
+                "used 1.9 of 8 CPUs, peak 6.2, waited 4 s\naspc: r-1 exited 0\n"
+            } else {
+                "aspc: r-1 exited 0\n"
+            }
+        );
+        if report {
+            let value: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(value["used"], used);
+        }
+    }
 }
 
 #[test]
@@ -756,7 +922,7 @@ fn run_finished_with_a_reason_tells_the_caller() {
             "reason": "memory_cap: the kernel killed this run for memory"}),
         );
     })]);
-    let output = daemon.aspc(&["run", "--mem", "64MiB", "--", "true"]);
+    let output = daemon.aspc(&["run", "--", "true"]);
     assert_eq!(output.status.code(), Some(71), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("aspc: memory_cap: the kernel killed this run for memory\n"),
@@ -781,6 +947,25 @@ fn a_gate_stopped_for_memory_tells_the_caller_why() {
     assert!(
         stderr(&output)
             .contains("aspc: gate g-8 unit shard 1: memory_cap: the kernel killed this step\n"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_gate_past_its_deadline_tells_the_caller_how_long_it_ran_and_waited() {
+    let daemon = Daemon::start(vec![script(|peer| {
+        peer.request();
+        peer.send(&json!({"type": "accepted", "id": "g-9", "state": "queued"}));
+        let mut result = gate_result("g-9", "deadline", 74, &json!([]));
+        result["resource_interruptions"] = json!([{"step": "", "shard": 0,
+            "kind": "deadline", "detail": "ran 10 m of the 10 m allowed; waited 42 m"}]);
+        peer.send(&json!({"type": "gate_finished", "id": "g-9", "result": result}));
+    })]);
+    let repo = repo_with(&daemon, DECLARATION);
+    let output = daemon.command(&repo, &["gate"]).output().unwrap();
+    assert!(
+        stderr(&output).contains("aspc: gate g-9: ran 10 m of the 10 m allowed; waited 42 m\n"),
         "{}",
         stderr(&output)
     );

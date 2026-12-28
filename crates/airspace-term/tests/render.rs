@@ -720,6 +720,8 @@ fn progress_reports_final_outcomes_with_their_own_state_colour() {
 fn report_doc() -> HistoryDoc {
     HistoryDoc {
         memory_rule: None,
+        refused_calls: vec![],
+        suggested_values: vec![],
         from: "2026-12-10T00:00:00Z".into(),
         to: "2026-12-12T00:00:00Z".into(),
         days: 2,
@@ -736,6 +738,7 @@ fn report_doc() -> HistoryDoc {
                 held_avg: 0.0,
                 idle_waiting_ms: None,
                 idle_waiting_thread_ms: None,
+                missed_starts: None,
             },
             HourlyUse {
                 hour: "2026-12-10T23:00:00Z".into(),
@@ -744,6 +747,7 @@ fn report_doc() -> HistoryDoc {
                 held_avg: 0.0,
                 idle_waiting_ms: None,
                 idle_waiting_thread_ms: None,
+                missed_starts: None,
             },
             HourlyUse {
                 hour: "bad date".into(),
@@ -752,6 +756,7 @@ fn report_doc() -> HistoryDoc {
                 held_avg: 0.0,
                 idle_waiting_ms: None,
                 idle_waiting_thread_ms: None,
+                missed_starts: None,
             },
         ],
         held_windows: vec![
@@ -816,7 +821,8 @@ fn report_lists_measured_totals_and_pads_hours_across_days() {
       2026-12-10  3.1s · cpu 1.9s · hold 1.2s
     slowest units
       project  unit  ./pkg  41s median · 2 runs
-    memory model  shadow · 2 days recorded (7 needed) · 1 paused · 3 waited · 1 stopped
+    memory model
+      shadow · 2 days recorded (7 needed) · 1 paused · 3 waited · 1 stopped
       11:00  r-abc  2.0G
     ");
     let ansi = render_report(&doc, Level::Ansi256);
@@ -877,6 +883,91 @@ fn report_prints_idle_waiting_hours_and_shadow_decisions() {
          \n  would have paused starts 1 time (shadow)\
          \n  would have stopped 1 job (shadow)"
     ));
+}
+
+#[test]
+fn measured_capacity_and_gate_progress_fit_at_both_terminal_widths() {
+    use airspace_proto::{GateProgress, ResourceUse};
+
+    let mut doc = status();
+    doc.profile.name = "gaming".into();
+    doc.facts.cpu = Some(ResourceUse {
+        total: 32.0,
+        usable: 24.0,
+        limit: 8.0,
+        reserved: 2.0,
+        used: 0.4,
+        used_elsewhere: 11.0,
+        free_to_start: 7.0,
+    });
+    doc.facts.memory = Some(ResourceUse {
+        total: 32 * GIB,
+        usable: 24 * GIB,
+        limit: 8 * GIB,
+        reserved: 2 * GIB,
+        used: GIB,
+        used_elsewhere: 11 * GIB,
+        free_to_start: 7 * GIB,
+    });
+    doc.facts.memory_rule = Some("hold".into());
+    let mut job = doc.running[0].clone();
+    job.threads = 1;
+    job.repo = Some(format!("/work/{}", "wide-repo".repeat(10)));
+    doc.running = vec![job];
+    doc.facts
+        .running_cpu
+        .insert(doc.running[0].job.clone(), 0.4);
+    doc.facts.gate_progress.insert(
+        "g-1".into(),
+        GateProgress {
+            running: 8,
+            remaining_ms: Some(22_000),
+        },
+    );
+    doc.facts.gate_progress.insert(
+        "g-2".into(),
+        GateProgress {
+            running: 1,
+            remaining_ms: None,
+        },
+    );
+    let narrow = render_board(&doc, 80, Level::None);
+    let snapshot = narrow
+        .lines()
+        .skip(1)
+        .take(5)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_snapshot!(snapshot, @r"
+    cpu  32 total · 24 usable · 8 limit (gaming)
+      2 reserved · 0.4 used · 11 used elsewhere · 7 free to start
+    memory  32.0G total · 24.0G usable · 8.0G limit (gaming)
+      2.0G reserved · 1.0G used · 11.0G used elsewhere · 7.0G free to start
+    memory rule hold
+    ");
+    for width in [80, 120] {
+        let plain = render_board(&doc, width, Level::None);
+        assert_eq!(
+            plain.lines().skip(1).take(5).collect::<Vec<_>>().join("\n"),
+            snapshot
+        );
+        assert!(plain.contains("0.4 of 1"), "{plain}");
+        assert!(
+            plain.contains(
+                "▶ g-1 · 8 batches running, 0 waiting\n  the longest has 22 s left as planned"
+            ),
+            "{plain}"
+        );
+        assert!(
+            plain.contains(
+                "▶ g-2 · 1 batch running, 0 waiting\n  progress inside the command is not known"
+            ),
+            "{plain}"
+        );
+        let colour = render_board(&doc, width, Level::Ansi256);
+        only_foreground(&colour);
+        assert!(colour.contains("\u{1b}[38;5;114m▶\u{1b}[39m"));
+    }
 }
 
 #[test]

@@ -9,6 +9,8 @@ hourly use (UTC)
 held windows  0
 waiting per day (UTC)
 slowest units
-memory model  shadow · 0 days recorded (7 needed) · 0 paused · 0 waited · 0 stopped
+memory model
+  shadow · 0 days recorded (7 needed) · 0 paused · 0 waited · 0 stopped
+Nothing was recorded yet
 """
 stderr = ""

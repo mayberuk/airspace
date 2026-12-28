@@ -1395,12 +1395,11 @@ fn switch_question(hint: &str) -> String {
 
 /// The limit question of a machine whose config leaves one thread free.
 fn limit_question() -> String {
-    let limit = threads() - 1;
-    let half = (threads() / 2).max(1);
+    let server = threads();
+    let limit = server - 1;
+    let half = (f64::from(server) / 2.0).max(1.0);
     format!(
-        "How much of this machine may airspace use?\n  1  Most of it: {limit} threads, with 1 \
-         left for you (recommended)\n  2  Half of it: {half} threads\n  3  Another number of \
-         threads\nChoice [1]:"
+        "How much of this machine may airspace use?\n  1  desk ({limit} CPUs, recommended)\n  2  50% ({half} CPUs)\n  3  A percentage or number of CPUs\n  4  server ({server} CPUs)\nChoice [1]:"
     )
 }
 
@@ -1419,15 +1418,14 @@ fn existing() -> Fixture {
 #[test]
 fn a_terminal_asks_each_question_in_order_and_plans_the_answers() {
     let fixture = existing();
-    let limit = threads() - 1;
-    let how_many = format!("How many threads (1 to {limit})?");
+    let how_many = "CPU limit (for example 25% or 4)?";
     let switch = switch_question("[Y/n]");
 
     let (code, stdout, seen) = fixture.on_terminal(
         &[],
         &[
             ("Choice [1]:", "3\n"),
-            (&how_many, "1\n"),
+            (how_many, "1.5\n"),
             (START, "n\n"),
             (LINGER, "y\n"),
             (&switch, "yes\n"),
@@ -1438,12 +1436,12 @@ fn a_terminal_asks_each_question_in_order_and_plans_the_answers() {
 
     assert_eq!(code, 0, "{stdout}{seen}");
     let expected = format!(
-        "{} 3\n{how_many} 1\n{START} n\n{LINGER} y\n{switch} yes\n{RUNNERS} 1\n{AGREE} \n",
+        "{} 3\n{how_many} 1.5\n{START} n\n{LINGER} y\n{switch} yes\n{RUNNERS} 1\n{AGREE} \n",
         limit_question()
     );
     assert_eq!(seen, expected);
     assert!(
-        stdout.contains("config set profiles.desk.max_threads 1\n"),
+        stdout.contains("config set profiles.desk.cpu 1.5\n"),
         "{stdout}"
     );
     assert!(
@@ -1474,10 +1472,8 @@ fn only_a_clear_no_about_ci_runners_plans_the_switch() {
 
         assert_eq!(code, 0, "{stdout}{seen}");
         assert!(stdout.contains(&format!("waits for {WAITS}")), "{stdout}");
-        let half = (threads() / 2).max(1);
-        assert_eq!(
-            stdout.contains(&format!("max_threads {half}\n")),
-            half != threads() - 1,
+        assert!(
+            stdout.contains("config set profiles.desk.cpu 50%\n"),
             "{stdout}"
         );
         assert!(stdout.contains("Start airspace now"), "{stdout}");
@@ -1568,48 +1564,45 @@ fn an_older_bundle_is_announced_and_defaults_to_no() {
 }
 
 #[test]
-fn a_clean_machine_can_be_left_stopped_and_a_stated_limit_is_offered() {
-    let fixture = Fixture::new();
-    fixture.bundle("0.1.0");
-    fs::write(
-        fixture.path("machine.toml"),
+fn a_bundle_keeps_a_stated_profile_or_cpu_limit_without_asking() {
+    for config in [
         "[profiles.desk]\nmax_threads = 1\n",
-    )
-    .unwrap();
-    let install = fixture.install_lines(Some("--no-start"));
-    let half = (threads() / 2).max(1);
-    let limit = format!(
-        "How much of this machine may airspace use?\n  1  Keep the present limit: 1 threads \
-         (recommended)\n  2  Half of it: {half} threads\n  3  Another number of threads\n\
-         Choice [1]:"
-    );
+        "profiles.desk.cpu = \"25%\"\n",
+        "[profiles.desk]\ncpu = 2.5\n",
+        "[profiles.desk]\ncpu = \"auto\"\n",
+        "profile.default = 'server'\n",
+        "[profile]\ndefault = 'desk'\n",
+    ] {
+        let fixture = Fixture::new();
+        fixture.bundle("0.1.0");
+        fs::write(fixture.path("machine.toml"), config).unwrap();
+        let install = fixture.install_lines(Some("--no-start"));
 
-    let (code, stdout, seen) = fixture.on_terminal(
-        &[],
-        &[
-            (&limit, "\n"),
-            (START, "no\n"),
-            (LINGER, "n\n"),
-            (AGREE, "no\n"),
-        ],
-    );
+        let (code, stdout, seen) =
+            fixture.on_terminal(&[], &[(START, "no\n"), (LINGER, "n\n"), (AGREE, "no\n")]);
 
-    assert_eq!(code, 0, "{stdout}{seen}");
-    let steps = indented(&install);
-    assert!(
-        stdout.ends_with(&format!(
-            "This is what setup will do:\n1. Install airspace 0.1.0 without starting it\n{steps}\
-             nothing was changed\n"
-        )),
-        "{stdout}"
-    );
+        assert_eq!(code, 0, "{stdout}{seen}");
+        assert!(!seen.contains("How much of this machine"), "{seen}");
+        let steps = indented(&install);
+        assert!(
+            stdout.ends_with(&format!(
+                "This is what setup will do:\n1. Install airspace 0.1.0 without starting it\n{steps}\
+                 nothing was changed\n"
+            )),
+            "{stdout}"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.path("machine.toml")).unwrap(),
+            config
+        );
+    }
 }
 
 #[test]
 fn three_unusable_answers_or_the_end_of_input_stop_setup() {
     let limit = "Choice [1]:";
     let cases: [&[(&str, &str)]; 4] = [
-        &[(limit, "x\n"), (limit, "0\n"), (limit, "4\n")],
+        &[(limit, "x\n"), (limit, "0\n"), (limit, "5\n")],
         &[
             (limit, "\n"),
             (START, "maybe\n"),
@@ -1861,7 +1854,7 @@ fn upgrade_command(fixture: &Fixture) -> String {
 #[test]
 fn a_yes_installs_starts_checks_and_runs_a_first_job() {
     let fixture = clean();
-    let how_many = format!("How many threads (1 to {})?", threads() - 1);
+    let how_many = "CPU limit (for example 25% or 4)?";
     fs::write(
         fixture.path("machine.toml"),
         "[cpu]\nheadroom_threads = 1\n",
@@ -1872,7 +1865,7 @@ fn a_yes_installs_starts_checks_and_runs_a_first_job() {
         &[],
         &[
             ("Choice [1]:", "3\n"),
-            (&how_many, "1\n"),
+            (how_many, "25%\n"),
             (START, "\n"),
             (LINGER, "\n"),
             (AGREE, "yes\n"),
@@ -1910,7 +1903,9 @@ fn a_yes_installs_starts_checks_and_runs_a_first_job() {
     );
     // The daemon starts with the limit.
     let at_start = fs::read_to_string(fixture.run_file("config-at-start")).unwrap();
-    assert!(at_start.contains("max_threads = 1\n"), "{at_start}");
+    assert!(at_start.contains("cpu = \"25%\"\n"), "{at_start}");
+    let cpus = (f64::from(threads()) / 4.0).max(1.0);
+    assert!(stdout.contains(&format!("25% ({cpus} CPUs)")), "{stdout}");
     assert_eq!(fixture.requests(), [RUN_FIRST_JOB]);
 
     let kept = format!("lib/licenses/{NEW}");
@@ -2072,7 +2067,8 @@ fn the_same_answers_a_second_time_change_nothing() {
     assert_eq!(code, 0, "{stdout}{seen}");
     fixture.forget_calls();
 
-    let (code, stdout, seen) = fixture.on_terminal(&[], &answers[..1]);
+    let (code, stdout, seen) = fixture.on_terminal(&[], &[]);
+    assert!(!seen.contains("How much of this machine"), "{seen}");
 
     assert_eq!(code, 0, "{stdout}{seen}");
     assert!(stdout.ends_with("There is nothing to do.\n"), "{stdout}");
@@ -2153,7 +2149,7 @@ fn json_passes_the_lines_of_the_switch_on_except_its_result() {
 fn a_failed_installer_ends_setup_and_leaves_no_link() {
     let fixture = clean();
     fs::write(fixture.run_file("refuse"), "restart\n").unwrap();
-    let half = (threads() / 2).max(1);
+    let half = (f64::from(threads()) / 2.0).max(1.0);
 
     let (code, stdout, seen) = fixture.talk(
         &[],
@@ -2170,8 +2166,7 @@ fn a_failed_installer_ends_setup_and_leaves_no_link() {
     let why = "install.sh: airspaced did not start, so the links were removed";
     assert!(
         seen.ends_with(&format!(
-            "aspc: the install failed: {why}\ndone before that:\n  Limit airspace to {half} \
-             threads\nrunning setup again is safe\n"
+            "aspc: the install failed: {why}\ndone before that:\n  Limit airspace to 50% ({half} CPUs)\nrunning setup again is safe\n"
         )),
         "{seen}"
     );
@@ -2248,12 +2243,8 @@ fn a_limit_is_set_when_nobody_reads_stderr() {
     let (code, stdout, _) = parts(&child.wait_with_output().unwrap());
 
     assert_eq!(code, Some(0), "{stdout}");
-    let half = (threads() / 2).max(1);
     let config = fs::read_to_string(fixture.path("machine.toml")).unwrap();
-    assert!(
-        config.contains(&format!("max_threads = {half}\n")),
-        "{config}"
-    );
+    assert_eq!(config, "[profiles.desk]\ncpu = \"50%\"\n");
     assert_eq!(fixture.links(), fixture.links_to(NEW));
     assert_eq!(fixture.requests(), [RUN_FIRST_JOB]);
 }
@@ -2348,12 +2339,11 @@ fn an_existing_install_is_switched_by_the_upgrade_alone() {
 fn a_no_about_ci_runners_switches_and_a_limit_goes_to_the_daemon() {
     let fixture = serving();
     let switch = switch_question("[Y/n]");
-    let half = (threads() / 2).max(1);
 
     let (code, stdout, seen) = fixture.talk(
         &[],
         &[
-            ("Choice [1]:", "2\n"),
+            ("Choice [1]:", "4\n"),
             (LINGER, "n\n"),
             (&switch, "\n"),
             ("Choice [3]:", "1\n"),
@@ -2365,8 +2355,10 @@ fn a_no_about_ci_runners_switches_and_a_limit_goes_to_the_daemon() {
     assert_eq!(code, 0, "{stdout}{seen}");
     assert_eq!(fixture.links(), fixture.links_to(NEW));
     assert_eq!(fixture.changes(), SWITCH_CALLS);
-    let limit = format!("set \"profiles.desk.max_threads\" \"{half}\"");
-    assert_eq!(fixture.requests(), [&limit, RUN_FIRST_JOB]);
+    assert_eq!(
+        fixture.requests(),
+        ["set \"profile.default\" \"server\"", RUN_FIRST_JOB]
+    );
 }
 
 #[test]

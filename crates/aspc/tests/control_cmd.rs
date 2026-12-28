@@ -321,6 +321,61 @@ fn offline_config_creates_a_missing_file_and_rejects_malformed_edits() {
 }
 
 #[test]
+fn a_timed_custom_profile_uses_the_active_profile_as_its_base() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("machine.toml"), CONFIG).unwrap();
+    let _daemon = fixture.daemon();
+    let output = fixture.aspc(&["profile", "use", "gaming"]);
+    assert!(output.status.success(), "{output:?}");
+    let status = fixture.status();
+    let cpus = (status["host"]["threads"].as_f64().unwrap() / 2.0).max(1.0);
+    let earliest = Timestamp::now() + SignedDuration::from_hours(2);
+    let output = fixture.aspc(&[
+        "profile", "use", "--cpu", "50%", "--memory", "16GiB", "--for", "2h",
+    ]);
+    let latest = Timestamp::now() + SignedDuration::from_hours(2);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let status = fixture.status();
+    let until = status["profile"]["until"].as_str().unwrap();
+    let end: Timestamp = until.parse().unwrap();
+    assert!((earliest - SignedDuration::from_secs(1)..=latest).contains(&end));
+    assert_eq!(status["profile"]["name"], "custom");
+    assert_eq!(status["facts"]["profile"]["cpu"], cpus);
+    assert_eq!(status["facts"]["profile"]["memory_bytes"], 16_u64 << 30);
+    assert_eq!(status["facts"]["profile"]["new_work"], "hold-heavy");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains(&format!("custom · active until {until}")),
+        "{text}"
+    );
+    assert!(text.contains(&format!("50% ({cpus} CPUs)")), "{text}");
+    assert!(text.contains("16GiB"), "{text}");
+
+    let output = fixture.aspc(&["profile", "use", "--memory", "auto"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let status = fixture.status();
+    assert_eq!(status["facts"]["profile"]["cpu"], cpus);
+    assert_eq!(status["facts"]["profile"]["new_work"], "hold-heavy");
+    assert_eq!(
+        status["facts"]["profile"]["memory_bytes"],
+        status["host"]["mem_total"].as_u64().unwrap() - status["margin_bytes"].as_u64().unwrap()
+    );
+}
+
+#[test]
+fn config_sets_a_profile_cpu_percentage() {
+    let fixture = Fixture::new();
+    applied(
+        &fixture.aspc(&["config", "set", "profiles.gaming.cpu", "30%"]),
+        "no daemon; machine configuration updated",
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.path("machine.toml")).unwrap(),
+        "[profiles.gaming]\ncpu = \"30%\"\n"
+    );
+}
+
+#[test]
 fn offline_live_controls_refuse_without_creating_state() {
     let fixture = Fixture::new();
     for args in [

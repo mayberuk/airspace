@@ -1177,7 +1177,10 @@ fn result_wait_and_status_are_concurrent_and_finished_results_include_details() 
         let mut pending = Peer::expect(&listener, &first_page("r-1"));
         started.send(()).unwrap();
         answer_status(&listener);
-        Peer::expect(&listener, &first_page("r-2")).reply(&why_reply("r-2", vec![], run_finish()));
+        let mut finished = why_reply("r-2", vec![], run_finish());
+        finished["finish"]["used"] = json!({"cpu_seconds":3.25,"cpu_peak":1.5,"cpu_limit":2.5,
+            "memory_peak":2_097_152,"waited_ms":125});
+        Peer::expect(&listener, &first_page("r-2")).reply(&finished);
         pending.reply(&state_reply("r-1", "queued"));
         Peer::expect(&listener, &first_page("r-1")).reply(&why_reply("r-1", vec![], run_finish()));
     });
@@ -1192,11 +1195,14 @@ fn result_wait_and_status_are_concurrent_and_finished_results_include_details() 
     server.call(3, "result", json!({"id":"r-2"}));
     let mut results = [server.response(), server.response()];
     results.sort_by_key(|value| value["id"].as_u64());
+    let mut measured = run_result("r-2");
+    measured["used"] = json!({"cpu_seconds":3.25,"cpu_peak":1.5,"cpu_limit":2.5,
+        "memory_peak":2_097_152,"waited_ms":125});
     assert_eq!(
         results,
         [
             ok(1, complete(content(run_result("r-1")))),
-            ok(3, complete(content(run_result("r-2"))))
+            ok(3, complete(content(measured)))
         ]
     );
     server.finish();
@@ -2183,9 +2189,70 @@ fn definitions_and_instructions_with_submitting_on_fit_their_budget() {
     server.send(&modern(2, "tools/list", json!({})));
     let tools = server.response()["result"]["tools"].take();
     assert_eq!(tools.as_array().unwrap().len(), 8);
+    for name in ["run", "gate"] {
+        let tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap();
+        let properties = &tool["inputSchema"]["properties"];
+        assert_eq!(properties["cpus"]["type"], "number", "{name}");
+        assert_eq!(properties["memory"]["type"], "string", "{name}");
+        assert!(properties.get("mem").is_none(), "{name}");
+        assert!(
+            !tool["inputSchema"]["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field == "cpus" || field == "memory"),
+            "{name}"
+        );
+    }
     let length = instructions.chars().count() + tools.to_string().chars().count();
     assert!(length <= 4_000, "{length}");
     server.finish();
+}
+
+#[test]
+fn status_shows_the_active_limits_and_names_the_waiting_jobs() {
+    let mut status = status_reply();
+    status["profile"] = json!({"name":"gaming","source":"set","until":"2000-01-01T00:15:00Z"});
+    status["facts"]["profile"] = json!({"name":"gaming","builtin":true,"keep_cpus":"2",
+        "max_threads":4,"cpu":4.5,"memory_bytes":80,"keep_free_cpu":2,"built_in":true,
+        "enforced":true,"margin_bytes":20,"new_work":"start","priority":{}});
+    let mut labeled = queued_row(1, "profile");
+    labeled["need"]["kind"] = json!("profile");
+    let mut command = queued_row(2, "memory");
+    command["need"]["kind"] = json!("memory");
+    status["queued"] = json!([labeled, command, queued_row(3, "threads")]);
+    status["facts"]["totals"]["queued"] = json!(3);
+    status["facts"]["queued_jobs"] = json!({
+        "j-0001":{"label":"unit tests","argv":["true"],"threads":5},
+        "j-0002":{"argv":["cargo","test"],"threads":2}
+    });
+    with_daemon(
+        move |request| {
+            assert_eq!(*request, status_request());
+            status.clone()
+        },
+        |server| {
+            server.call(1, "status", json!({}));
+            let mut expected = status_summary();
+            expected["profile"] = json!({"name":"gaming","source":"set","until":"2000-01-01T00:15:00Z",
+                "limits":{"keep_cpus":"2","max_threads":4,"cpu":4.5,"memory_bytes":80,
+                    "keep_free_cpu":2,"built_in":true,"enforced":true,"margin_bytes":20,"new_work":"start"}});
+            expected["counts"]["waiting"] = json!(3);
+            expected["wait_reasons"] = json!([{"reason":"memory","count":1},
+                {"reason":"profile","count":1},{"reason":"threads","count":1}]);
+            expected["waiting"] = json!([
+                {"id":"r-0001","job":"j-0001","label":"unit tests","threads":5,"reason":"profile"},
+                {"id":"r-0002","job":"j-0002","label":"cargo test","threads":2,"reason":"memory"},
+                {"id":"r-0003","job":"j-0003","threads":4,"reason":"threads"}
+            ]);
+            assert_eq!(budgeted(&server.response(), 2_000), expected);
+        },
+    );
 }
 
 #[test]

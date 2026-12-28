@@ -426,6 +426,46 @@ pub struct ProfileConfig {
     pub default: String,
 }
 
+#[derive(Default)]
+pub struct ProfileSettings {
+    default_stated: bool,
+    profiles: BTreeMap<String, ProfileTable>,
+}
+
+impl ProfileSettings {
+    pub fn from_toml(text: &str) -> Option<Self> {
+        let table: MachineTable = toml::from_str(text).ok()?;
+        Some(Self {
+            default_stated: table.profile.default.is_some(),
+            profiles: table.profiles,
+        })
+    }
+
+    pub fn default_or_desk_cpu_stated(&self) -> bool {
+        self.default_stated
+            || self
+                .profiles
+                .get("desk")
+                .is_some_and(|desk| desk.cpu.is_some() || desk.max_threads.is_some())
+    }
+
+    pub fn percentages(&self, name: &str) -> (Option<&str>, Option<&str>) {
+        let source = self.profiles.get(name);
+        let desk = self.profiles.get("desk");
+        let inherited = desk.filter(|_| !matches!(name, "gaming" | "desk" | "server"));
+        let cpu = source
+            .and_then(ProfileTable::cpu_setting)
+            .or_else(|| inherited.and_then(ProfileTable::cpu_setting));
+        let memory = source
+            .and_then(|table| table.memory.as_ref())
+            .or_else(|| inherited.and_then(|table| table.memory.as_ref()));
+        let display = |value| {
+            percent_text(value).or_else(|| (name == "gaming" && value.is_none()).then_some("25%"))
+        };
+        (display(cpu), display(memory))
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ProfileSelection {
@@ -456,7 +496,14 @@ impl Profile {
 }
 
 pub fn cpu_share(threads: u32, fraction: f64) -> f64 {
-    (f64::from(threads) * fraction).max(1.0)
+    let share = f64::from(threads) * fraction;
+    // 29% of 100 threads multiplies to 28.999999999999996, which `whole_cpus` would cut to 28.
+    let nearest = share.round();
+    if (share - nearest).abs() < 1e-9 {
+        nearest.max(1.0)
+    } else {
+        share.max(1.0)
+    }
 }
 
 #[allow(
@@ -576,7 +623,17 @@ fn resolve_profiles(
     Ok(profiles)
 }
 
+fn percent_text(value: Option<&Spanned<toml::Value>>) -> Option<&str> {
+    value
+        .and_then(|value| value.get_ref().as_str())
+        .filter(|text| text.ends_with('%'))
+}
+
 impl ProfileTable {
+    fn cpu_setting(&self) -> Option<&Spanned<toml::Value>> {
+        self.cpu.as_ref().or(self.max_threads.as_ref())
+    }
+
     fn resolve(
         self,
         raw: &str,

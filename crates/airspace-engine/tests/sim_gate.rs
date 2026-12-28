@@ -47,7 +47,7 @@ fn dependencies_unlock_on_success_and_failed_need_skips_dependents() {
 }
 
 #[test]
-fn deadline_cancels_a_queued_gate_without_starting() {
+fn a_deadline_does_not_run_while_its_gate_is_queued() {
     let sim = Sim::new("", None);
     sim.host.set_snapshot(Sim::snapshot(8, 16 * GIB));
     sim.declaration(STEPS);
@@ -58,15 +58,17 @@ fn deadline_cancels_a_queued_gate_without_starting() {
     };
     *deadline_ms = Some(10);
     let id = engine.submit_gate(request).unwrap();
-    let events = engine.attach(id, None).unwrap();
+    let _events = engine.attach(id.clone(), None).unwrap();
     sim.tick(&mut engine, 9);
     assert!(engine.status().gates[0].started_at.is_none());
+    sim.tick(&mut engine, 1);
+    assert_eq!(engine.queue()[0].id, id.as_str());
     sim.tick(&mut engine, 1);
     assert_eq!(
         sim.spawner.spawns(),
         [] as [airspace_host::fake::FakeSpawn; 0]
     );
-    assert_eq!(outcome(&events), (Outcome::Deadline, 124));
+    assert_eq!(engine.queue()[0].id, id.as_str());
 }
 
 #[test]

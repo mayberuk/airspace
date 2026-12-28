@@ -391,7 +391,10 @@ fn stopping_a_job_whose_shim_is_gone_kills_its_group() {
             lose_shim(&sim, 1000);
             sim.tick(&mut engine, 1);
             if timeout {
-                sim.tick(&mut engine, 59_998);
+                for _ in 0..11 {
+                    sim.tick(&mut engine, 5_000);
+                }
+                sim.tick(&mut engine, 4_998);
                 assert_eq!(groups.kills(), [] as [String; 0]);
                 sim.tick(&mut engine, 1);
             } else {
@@ -445,7 +448,9 @@ fn a_command_that_enters_its_group_after_its_timeout_is_killed() {
     let (_, events) = start_gate(&sim, &mut engine, ONE_STEP);
     let leaf = leaf_of(&sim, 1000);
     groups.set_leaf_populated(&leaf, Some(false));
-    sim.tick(&mut engine, 60_000);
+    for _ in 0..12 {
+        sim.tick(&mut engine, 5_000);
+    }
     assert_eq!(groups.kills(), [leaf.as_str()]);
 
     groups.set_leaf_populated(&leaf, Some(true));

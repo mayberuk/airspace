@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
-use airspace_proto::{HistoryDoc, HistoryMemory, HourlyUse, MemoryMode};
+use airspace_proto::{HistoryDoc, HistoryMemory, HourlyUse};
 
-use crate::{Date, Level, Line, Role, duration, paint, repo_name, short_size, timestamp_ms};
+use crate::{
+    Date, Level, Line, Role, columns, duration, paint, repo_name, short_size, timestamp_ms,
+};
 
 pub fn render_report(history: &HistoryDoc, level: Level) -> String {
     let gates = &history.gates;
@@ -19,6 +21,16 @@ pub fn render_report(history: &HistoryDoc, level: Level) -> String {
     rows.push(paint("hourly use (UTC)", Role::Label, level));
     rows.extend(hourly_rows(history, level));
     rows.extend(idle_waiting_rows(history, level));
+    for hour in &history.hourly {
+        if let Some((ms, top)) = hour.missed_start_totals() {
+            let top = top.map_or_else(String::new, |reason| format!(" · top reason {reason}"));
+            rows.push(labelled(
+                level,
+                "missed starts",
+                &format!("{}  {}{top}", hour.hour, duration(ms)),
+            ));
+        }
+    }
     rows.push(labelled(
         level,
         "held windows",
@@ -65,14 +77,26 @@ pub fn render_report(history: &HistoryDoc, level: Level) -> String {
             ),
         ));
     }
+    rows.extend(memory_rows(history, level));
+    rows.extend(report_tables(history, level));
+    if history.is_empty() {
+        rows.push("Nothing was recorded yet".into());
+    }
+    rows.join("\n")
+}
+
+fn memory_rows(history: &HistoryDoc, level: Level) -> Vec<String> {
     let memory = &history.memory;
-    let mode = match memory.mode {
-        MemoryMode::Shadow => "shadow",
-        MemoryMode::Enforce => "enforce",
+    let mut rows = Vec::new();
+    let mode = history.memory_rule();
+    let memory_label = if history.memory_rule.is_some() {
+        "memory rule"
+    } else {
+        "memory model"
     };
     rows.push(labelled(
         level,
-        "memory model",
+        memory_label,
         &format!(
             "{mode} · {} recorded ({} needed) · {} paused · {} waited · {} stopped",
             counted(u64::from(memory.days_recorded), "day"),
@@ -97,7 +121,63 @@ pub fn render_report(history: &HistoryDoc, level: Level) -> String {
         rows.push(line.finish());
     }
     rows.extend(shadow_decisions(memory).map(|line| text_row(level, &format!("  {line}"))));
-    rows.join("\n")
+    rows
+}
+
+fn report_tables(history: &HistoryDoc, level: Level) -> Vec<String> {
+    let mut rows = Vec::new();
+    if !history.refused_calls.is_empty() {
+        rows.push(paint("refused calls", Role::Label, level));
+        for call in &history.refused_calls {
+            rows.push(text_row(
+                level,
+                &format!(
+                    "  {}  {}  {} · {}",
+                    call.op,
+                    call.target.as_deref().unwrap_or("—"),
+                    call.client,
+                    call.count
+                ),
+            ));
+            rows.push(text_row(
+                level,
+                &format!("    first {} · last {}", call.first, call.last),
+            ));
+            rows.push(text_row(level, &format!("    {}", call.result)));
+        }
+    }
+    if !history.suggested_values.is_empty() {
+        rows.push(paint("suggested values", Role::Label, level));
+        for values in &history.suggested_values {
+            rows.push(text_row(
+                level,
+                &format!(
+                    "  {}  {} · {}",
+                    values.repo,
+                    values.step,
+                    counted(values.runs, "run")
+                ),
+            ));
+            if let Some(missing) = values.missing {
+                rows.push(text_row(
+                    level,
+                    &format!(
+                        "    Needs {} more {}",
+                        missing,
+                        if missing == 1 { "run" } else { "runs" }
+                    ),
+                ));
+            } else {
+                rows.extend(
+                    values
+                        .lines
+                        .iter()
+                        .map(|line| text_row(level, &format!("    {line}"))),
+                );
+            }
+        }
+    }
+    rows
 }
 
 fn shadow_decisions(memory: &HistoryMemory) -> impl Iterator<Item = String> {
@@ -176,7 +256,14 @@ fn hours(ms: u64) -> String {
 }
 
 fn labelled(level: Level, label: &str, value: &str) -> String {
-    let mut line = Line::new(level, usize::MAX);
+    if columns(label) + 2 + columns(value) > 80 {
+        return format!(
+            "{}\n{}",
+            paint(label, Role::Label, level),
+            text_row(level, &format!("  {value}"))
+        );
+    }
+    let mut line = Line::new(level, 80);
     line.styled(label, Role::Label);
     line.plain("  ");
     line.plain(value);
@@ -184,9 +271,25 @@ fn labelled(level: Level, label: &str, value: &str) -> String {
 }
 
 fn text_row(level: Level, text: &str) -> String {
-    let mut line = Line::new(level, usize::MAX);
-    line.plain(text);
-    line.finish()
+    let mut lines = Vec::new();
+    let mut remaining = text;
+    while columns(remaining) > 80 {
+        let split = crate::column_widths(remaining)
+            .scan(0, |width, (offset, next)| {
+                *width += next;
+                Some((offset, *width))
+            })
+            .find(|&(_, width)| width > 80)
+            .map_or(remaining.len(), |(offset, _)| offset);
+        let mut line = Line::new(level, 80);
+        line.plain(&remaining[..split]);
+        lines.push(line.finish());
+        remaining = &remaining[split..];
+    }
+    let mut line = Line::new(level, 80);
+    line.plain(remaining);
+    lines.push(line.finish());
+    lines.join("\n")
 }
 
 fn hourly_rows(history: &HistoryDoc, level: Level) -> impl Iterator<Item = String> {

@@ -9,7 +9,9 @@ use std::thread;
 use std::time::Duration;
 
 use airspace_model::{CpuList, JobId, RequestId};
-use airspace_store::ledger::CompactionFailure;
+use airspace_store::ledger::{
+    BootTime, CompactionFailure, GateTime, JobTime, Pace, ProfileTime, TimeSpent,
+};
 use airspace_store::{Ledger, LedgerRecord, StoreError, lock_state_dir, lock_state_dir_blocking};
 use jiff::{Timestamp, civil::DateTime};
 use tempfile::tempdir;
@@ -131,6 +133,82 @@ fn a_submission_keeps_the_name_of_its_stored_inputs_only_when_it_has_one() {
     let parsed = |line: &str| serde_json::from_str::<serde_json::Value>(line).unwrap();
     let appended: Vec<_> = written.lines().skip(2).map(parsed).collect();
     assert_eq!(appended, [parsed(&with_name), parsed(&bare)]);
+}
+
+#[test]
+fn job_rows_with_and_without_the_time_spent_reopen_as_they_were() {
+    let start = r#""job":"s-1","pid":7,"start_token":{"boot_id":"b","starttime":3},"leaf":null"#;
+    let end = r#""job":"s-1","outcome":"failed","exit_code":1,"duration_ms":9,"peak_bytes":0"#;
+    let row = |kind: &str, fields: &str, spent: &str| {
+        format!(
+            r#"{{"v":1,"rec":{{"type":"{kind}","ts":"1970-01-01T00:00:00Z",{fields}{spent}}}}}"#
+        )
+    };
+    let full = r#","spent":{"at":"1970-01-01T00:04:00Z","boot":{"boot_id":"b","ms":240000},"job":{"counted_ms":60000,"start":{"profile":"desk","cpu":8.0},"now":{"profile":"gaming","cpu":2.0},"changes":[{"profile":"gaming","ms":240000}]},"gate":{"ran_ms":240000,"waited_ms":5000}}"#;
+    let least = r#","spent":{"at":"1970-01-01T00:04:00Z"}"#;
+    let written: Vec<String> = [("job_started", start), ("job_finished", end)]
+        .iter()
+        .flat_map(|(kind, fields)| ["", full, least].map(|spent| row(kind, fields, spent)))
+        .collect();
+    let root = tempdir().unwrap();
+    let state = root.path().join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join(LEDGER), written.join("\n") + "\n").unwrap();
+
+    let (mut ledger, records) = Ledger::open(&state).unwrap();
+
+    let spent = TimeSpent {
+        at: "1970-01-01T00:04:00Z".parse().unwrap(),
+        boot: Some(BootTime {
+            boot_id: "b".into(),
+            ms: 240_000,
+        }),
+        job: Some(JobTime {
+            counted_ms: 60_000,
+            start: Pace {
+                profile: "desk".into(),
+                cpu: 8.0,
+            },
+            now: Pace {
+                profile: "gaming".into(),
+                cpu: 2.0,
+            },
+            changes: vec![ProfileTime {
+                profile: "gaming".into(),
+                ms: 240_000,
+            }],
+        }),
+        gate: Some(GateTime {
+            ran_ms: 240_000,
+            waited_ms: 5_000,
+        }),
+    };
+    let bare = TimeSpent {
+        boot: None,
+        job: None,
+        gate: None,
+        ..spent.clone()
+    };
+    let read: Vec<Option<TimeSpent>> = records
+        .iter()
+        .map(|record| match record {
+            LedgerRecord::JobStarted { spent, .. } | LedgerRecord::JobFinished { spent, .. } => {
+                spent.clone()
+            }
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    let each = [None, Some(spent), Some(bare)];
+    assert_eq!(read, [each.clone(), each].concat());
+
+    for record in &records {
+        ledger.append(record).unwrap();
+    }
+    let parsed = |line: &str| serde_json::from_str::<serde_json::Value>(line).unwrap();
+    let stored = fs::read_to_string(state.join(LEDGER)).unwrap();
+    let appended: Vec<_> = stored.lines().skip(written.len()).map(parsed).collect();
+    let expected: Vec<_> = written.iter().map(|line| parsed(line)).collect();
+    assert_eq!(appended, expected);
 }
 
 #[test]

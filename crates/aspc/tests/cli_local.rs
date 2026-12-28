@@ -835,6 +835,21 @@ fn run_without_a_daemon_says_a_stated_size_is_not_applied() {
 }
 
 #[test]
+fn unmanaged_runs_refuse_exact_limits() {
+    let env = Env::new("");
+    for (flag, value) in [("--cpus", "4"), ("--memory", "2GiB")] {
+        let output = env.aspc(&["run", flag, value, "--", "printf", "must not run"]);
+        assert_eq!(output.status.code(), Some(69), "{output:?}");
+        assert_eq!(error_codes(&output), ["daemon_unreachable"]);
+        assert!(
+            stderr(&output).contains(&format!("cannot enforce {flag} without a daemon")),
+            "{output:?}"
+        );
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+}
+
+#[test]
 fn run_fallback_with_report_records_the_status() {
     let env = Env::new("");
     let report = env.path("run.json");

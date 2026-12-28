@@ -268,16 +268,10 @@ fn unusable_reports_explain_the_fallback_and_preserve_the_verdict() {
         ("parent", "outside"),
         ("xml", "invalid XML"),
         ("xml-passing", "invalid XML"),
-        ("absolute", "outside"),
         ("unmatched", "no matching"),
     ] {
         let sim = Sim::new("", None);
-        let report = if case == "absolute" {
-            "report = '{tmpdir}/results.xml'"
-        } else {
-            REPORT
-        };
-        declare(&sim, report, &["a.case"]);
+        declare(&sim, REPORT, &["a.case"]);
         let mut engine = sim.open();
         let id = submit(&sim, &mut engine);
         let path = sim.repo.join("tests/.junit/1-1-1.xml");
@@ -321,7 +315,7 @@ fn unusable_reports_explain_the_fallback_and_preserve_the_verdict() {
             "pipe" => rustix::fs::mkfifoat(rustix::fs::CWD, path, rustix::fs::Mode::RUSR).unwrap(),
             "xml" | "xml-passing" => write_report(&sim, &path, "<testsuite>"),
             "unmatched" => write_report(&sim, &path, "<testsuite/>"),
-            "missing" | "absolute" => {}
+            "missing" => {}
             _ => unreachable!(),
         }
         finish(&sim, &mut engine, &id, 13_000, i32::from(case == "xml"));

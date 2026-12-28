@@ -106,7 +106,7 @@ pub(crate) struct Sampler {
     interval_start_ms: u64,
     due_ms: Option<u64>,
     previous_sample_ms: Option<u64>,
-    idle_waiting_ms: u64,
+    missed_starts: BTreeMap<String, u64>,
     idle_waiting_thread_ms: u64,
 }
 
@@ -226,15 +226,36 @@ impl Engine {
             .map_or(0, |previous| {
                 self.time.ms.saturating_sub(previous).min(MAX_SAMPLE_GAP_MS)
             });
-        let for_a_thread = WaitReason::Cpu.code();
-        if idle > 0
-            && self
-                .queue()
-                .iter()
-                .any(|entry| entry.reason == for_a_thread)
-        {
-            self.sampler.idle_waiting_ms += gap;
+        if idle == 0 || gap == 0 || self.controls.holds.starts.is_some() {
+            return;
+        }
+        let cpu = WaitReason::Cpu.code();
+        let memory = WaitReason::Memory.code();
+        let pace = WaitReason::StartBurst.code();
+        let pressure = WaitReason::Pressure.code();
+        let queued = self.queue();
+        // A wait for a limit that cannot be set carries the CPU code and waits for no thread.
+        let cpu_waiting = queued
+            .iter()
+            .any(|entry| entry.reason == cpu && !entry.detail.starts_with("no CPU limit"));
+        if cpu_waiting {
             self.sampler.idle_waiting_thread_ms += gap * u64::from(idle);
+        }
+        // Give each sample to one reason, preserving the legacy CPU time when reasons overlap.
+        let reason = if cpu_waiting {
+            Some(cpu.as_ref())
+        } else {
+            queued.iter().find_map(|entry| {
+                let reason = entry.reason.as_str();
+                let eligible = reason == pace
+                    || reason == memory && entry.detail.starts_with("memory:")
+                    || reason == pressure
+                        && self.sampler.disk_wait.as_deref() != Some(entry.detail.as_str());
+                eligible.then_some(reason)
+            })
+        };
+        if let Some(reason) = reason {
+            *self.sampler.missed_starts.entry(reason.into()).or_default() += gap;
         }
     }
 
@@ -274,7 +295,8 @@ impl Engine {
             "running": self.jobs.values().filter(|job| job.running.is_some()).count(),
             "queued": queued,
             "disk_trips": sampler.disk_trips, "disk_clears": sampler.disk_clears,
-            "idle_waiting_ms": sampler.idle_waiting_ms,
+            "idle_waiting_ms": sampler.missed_starts.get(WaitReason::Cpu.code().as_ref()).copied().unwrap_or_default(),
+            "missed_starts": sampler.missed_starts,
             "idle_waiting_thread_ms": sampler.idle_waiting_thread_ms,
             "mode": self.controls.active.name, "enforcement": self.enforcement.doc.state,
         }))?;
@@ -287,7 +309,7 @@ impl Engine {
         sampler.mem_min = None;
         sampler.disk_trips = 0;
         sampler.disk_clears = 0;
-        sampler.idle_waiting_ms = 0;
+        sampler.missed_starts.clear();
         sampler.idle_waiting_thread_ms = 0;
         Ok(())
     }

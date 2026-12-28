@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use airspace_proto::{
     AcceptedState, ExitCode, Finish, GateSummary, JobKind, MAX_STATUS_PAGE, Message, NeedKind,
-    QueueEntry, Request, RequestOptions, Response, RunningEntry, SerialSummary, ServerFacts,
-    StatusDoc, StatusSection, StatusTotals, WaitRecord,
+    QueueEntry, QueuedJobStatus, Request, RequestOptions, Response, RunningEntry, SerialSummary,
+    ServerFacts, StatusDoc, StatusSection, StatusTotals, UseSummary, WaitEvent, WaitRecord,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -255,7 +255,7 @@ fn entry<T: DeserializeOwned>(row: Value) -> ReadResult<T> {
 fn slim(section: StatusSection, row: Value) -> ReadResult {
     Ok(match section {
         StatusSection::Running => running_row(&entry(row)?),
-        StatusSection::Queued => waiting_row(&entry(row)?),
+        StatusSection::Queued => waiting_row(&entry(row)?, None),
         StatusSection::Gates => gate_row(&entry(row)?),
         StatusSection::Serial => {
             let serial: SerialSummary = entry(row)?;
@@ -310,12 +310,14 @@ fn running_row(entry: &RunningEntry) -> Value {
     row
 }
 
-/// The daemon sends no label or command for a job that waits, and a thread count only when
-/// threads are what it waits for.
-fn waiting_row(entry: &QueueEntry) -> Value {
+fn waiting_row(entry: &QueueEntry, job: Option<&QueuedJobStatus>) -> Value {
     let step = (entry.gate.as_deref(), entry.step.as_deref(), entry.shard);
-    let mut row = job_row(&entry.id, &entry.job, None, &[], step);
-    if let (NeedKind::Threads, Some(threads)) = (entry.need.kind, entry.need.need) {
+    let label = job.and_then(|job| job.label.as_deref());
+    let argv = job.map_or(&[][..], |job| job.argv.as_slice());
+    let mut row = job_row(&entry.id, &entry.job, label, argv, step);
+    if let Some(job) = job {
+        row["threads"] = json!(job.threads);
+    } else if let (NeedKind::Threads, Some(threads)) = (entry.need.kind, entry.need.need) {
         row["threads"] = json!(threads);
     }
     row["reason"] = json!(entry.reason);
@@ -353,13 +355,19 @@ fn summary(call: &Call) -> ReadResult {
         .running
         .iter()
         .take(SUMMARY_ROWS)
-        .map(running_row)
+        .map(|entry| {
+            let mut row = running_row(entry);
+            if let Some(used) = doc.facts.running_cpu.get(&entry.job) {
+                row["cpu_used"] = json!(used);
+            }
+            row
+        })
         .collect();
     let waiting: Vec<_> = doc
         .queued
         .iter()
         .take(SUMMARY_ROWS)
-        .map(waiting_row)
+        .map(|row| waiting_row(row, doc.facts.queued_jobs.get(&row.job)))
         .collect();
     let cut = running.len() < totals.running as usize || waiting.len() < totals.queued as usize;
     let (reasons, counted) = wait_reasons(call, &doc, totals.queued as usize);
@@ -372,6 +380,15 @@ fn summary(call: &Call) -> ReadResult {
         "counts":{"running":totals.running,"waiting":totals.queued,"gates":totals.gates},
         "wait_reasons":reasons,"running":running,"waiting":waiting,
     });
+    if let Some(cpu) = doc.facts.cpu {
+        add_capacity(&mut answer["cpu"], &cpu, &doc.profile.name);
+    }
+    if let Some(memory) = doc.facts.memory {
+        add_capacity(&mut answer["memory_bytes"], &memory, &doc.profile.name);
+    }
+    if let Some(rule) = &doc.facts.memory_rule {
+        answer["memory_rule"] = json!(rule);
+    }
     if counted < totals.queued as usize {
         answer["wait_reasons_counted"] = json!(counted);
     }
@@ -391,13 +408,38 @@ fn summary(call: &Call) -> ReadResult {
     Ok(answer)
 }
 
+fn add_capacity<T: serde::Serialize>(
+    summary: &mut Value,
+    use_now: &airspace_proto::ResourceUse<T>,
+    profile: &str,
+) {
+    summary["usable"] = json!(use_now.usable);
+    summary["limit"] = json!(use_now.limit);
+    summary["limit_profile"] = json!(profile);
+    summary["reserved"] = json!(use_now.reserved);
+    summary["used"] = json!(use_now.used);
+    summary["used_elsewhere"] = json!(use_now.used_elsewhere);
+    summary["free_to_start"] = json!(use_now.free_to_start);
+}
+
 /// The profile in use, with its limits when the daemon lists it.
 fn profile(call: &Call, doc: &StatusDoc) -> Value {
     let mut profile = json!(doc.profile);
-    let Ok(Some(Response::Profiles(all))) = observe(call, &Request::ProfileList {}, None) else {
-        return profile;
-    };
-    let Some(used) = all.profiles.iter().find(|one| one.name == doc.profile.name) else {
+    let used = doc
+        .facts
+        .profile
+        .clone()
+        .filter(|one| one.name == doc.profile.name)
+        .or_else(|| {
+            let Ok(Some(Response::Profiles(all))) = observe(call, &Request::ProfileList {}, None)
+            else {
+                return None;
+            };
+            all.profiles
+                .into_iter()
+                .find(|one| one.name == doc.profile.name)
+        });
+    let Some(used) = used else {
         return profile;
     };
     let mut limits = json!(used);
@@ -544,6 +586,7 @@ pub(super) struct Progress {
     /// `None` from a daemon that does not report it.
     pub state: Option<AcceptedState>,
     pub finish: Option<Box<Finish>>,
+    used: Option<UseSummary>,
     pub gate: bool,
 }
 
@@ -556,6 +599,9 @@ impl Progress {
     pub fn answer(&self) -> ReadResult {
         if let Some(finish) = &self.finish {
             let mut answer = finished_result(&self.id, self.gate, finish);
+            if let Some(used) = self.used {
+                answer["used"] = json!(used);
+            }
             fit(&mut answer, &rest_of(&self.id), |answer| {
                 drop_shard(answer, "/failed_shards", "", "more_failed_shards")
             });
@@ -593,10 +639,29 @@ pub(super) fn progress(
             gate: id.starts_with("g-") || waits.iter().any(|wait| wait.kind == JobKind::Shard),
             id,
             state,
+            used: finish.as_ref().and_then(|finish| finish.used),
             finish,
         })),
         _ => Err(unexpected()),
     }
+}
+
+pub(super) fn profile_wait(call: &Call, handle: &str, until: Instant) -> Option<String> {
+    let request = Request::WhyPage {
+        id: handle.into(),
+        after: None,
+        limit: 1,
+    };
+    let Response::WhyPage {
+        state: Some(AcceptedState::Queued),
+        waits,
+        ..
+    } = observe(call, &request, Some(until)).ok()??
+    else {
+        return None;
+    };
+    let wait = waits.first()?;
+    (wait.event == WaitEvent::Wait && wait.reason == "profile").then(|| shorten(&wait.detail, 300))
 }
 
 /// The request that was submitted with this handle.

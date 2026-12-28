@@ -39,7 +39,7 @@ use rustix::event::{Timespec, poll};
 use rustix::rand::{GetRandomFlags, getrandom};
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{elapsed, millis};
+use crate::engine::{JobClock, elapsed, millis, profile_note};
 use crate::requests::{Inputs, inputs_lost, safe_component};
 use crate::sampler::CpuUse;
 use crate::{Engine, EngineError};
@@ -101,6 +101,8 @@ pub(crate) struct Job {
     pub(crate) amounts: crate::requests::StepAmounts,
     provisioned_from: u64,
     pub(crate) running: Option<Running>,
+    /// Set by the start, and kept after the end.
+    pub(crate) clock: Option<JobClock>,
     pub(crate) started: Option<Timestamp>,
     /// The start a requeue cleared, which a status page cursor may still stand on.
     pub(crate) requeued_start: Option<Timestamp>,
@@ -168,6 +170,7 @@ impl Job {
             amounts: crate::requests::StepAmounts::default(),
             provisioned_from: 0,
             running: None,
+            clock: None,
             started: None,
             requeued_start: None,
             finished: None,
@@ -201,6 +204,22 @@ pub(crate) struct Finished {
     pub(crate) outcome: Outcome,
     pub(crate) duration: u64,
     pub(crate) peak: u64,
+    /// For a job that failed: the profiles that came into force while it ran.
+    pub(crate) profile_note: Option<String>,
+}
+
+impl Finished {
+    /// The reason to tell the client of a run.
+    pub(crate) fn told(&self) -> Option<String> {
+        joined(self.reason.clone(), self.profile_note.as_deref())
+    }
+}
+
+fn joined(reason: Option<String>, note: Option<&str>) -> Option<String> {
+    match (reason, note) {
+        (Some(reason), Some(note)) => Some(format!("{reason}; {note}")),
+        (reason, note) => reason.or_else(|| note.map(str::to_owned)),
+    }
 }
 
 pub(crate) enum ProcessState {
@@ -1230,6 +1249,7 @@ impl Engine {
         self.scheduler.on_finished(id);
         let job = self.jobs.get_mut(id).unwrap();
         job.running = None;
+        job.clock = None;
         job.reservation = None;
         job.requeued_start = job.started.take().or(job.requeued_start);
         job.estimate_ms = None;
@@ -1620,18 +1640,6 @@ impl Engine {
             Err(error) => return Err(error.into()),
         };
         let Spawned { pid, start_token } = held.spawned.clone();
-        self.append(LedgerRecord::JobStarted {
-            ts: self.time.wall,
-            job: id.clone(),
-            pid,
-            start_token: JobStartToken {
-                boot_id: start_token.boot_id.clone(),
-                starttime: start_token.starttime,
-            },
-            leaf: leaf.as_ref().map(PathBuf::from),
-            group: group.clone(),
-        })
-        .map_err(LaunchError::Unrecorded)?;
         let job = self.jobs.get_mut(id).unwrap();
         let charge = job.start_charge(millis(self.deps.config.cpu.start_charge));
         if let Some(charge) = &charge {
@@ -1640,7 +1648,7 @@ impl Engine {
                 self.controls.gate_limits.contains_key(&request_id),
             );
         }
-        job.running = Some(Running {
+        let running = Running {
             pid,
             token: start_token,
             leaf,
@@ -1655,7 +1663,12 @@ impl Engine {
             oom_kills: 0,
             limit_ooms: 0,
             watch: Watch::launched(self.sampler.launched_now(self.time.ms), charge),
-        });
+        };
+        self.jobs.get_mut(id).unwrap().clock = Some(JobClock::new(self.pace()));
+        self.append(self.start_row(id, &running))
+            .map_err(LaunchError::Unrecorded)?;
+        let job = self.jobs.get_mut(id).unwrap();
+        job.running = Some(running);
         job.started = Some(self.time.wall);
         job.estimate_ms = record.estimate_ms;
         job.log = Some(record.log);
@@ -1683,6 +1696,22 @@ impl Engine {
         self.start_clients(&request_id);
         self.shard_event(id, ShardState::Running, None, None, None);
         Ok(())
+    }
+
+    /// The record of a job's start with the time it has used up to now.
+    pub(crate) fn start_row(&self, id: &JobId, running: &Running) -> LedgerRecord {
+        LedgerRecord::JobStarted {
+            ts: running.started,
+            job: id.clone(),
+            pid: running.pid,
+            start_token: JobStartToken {
+                boot_id: running.token.boot_id.clone(),
+                starttime: running.token.starttime,
+            },
+            leaf: running.leaf.as_ref().map(PathBuf::from),
+            group: running.group.clone(),
+            spent: Some(self.time_spent(id)),
+        }
     }
 
     fn capture(&self, log: &Path, exit: &Path) -> Result<Capture, LaunchError> {
@@ -2536,10 +2565,15 @@ impl Engine {
             self.recount_ooms(running)?;
             return Ok(state);
         }
-        let timeout = self.jobs[id]
+        if let Some(clock) = &mut self.jobs.get_mut(id).unwrap().clock {
+            clock.seen_running();
+        }
+        let job = &self.jobs[id];
+        let timeout = job
             .shard
             .as_ref()
-            .is_some_and(|shard| elapsed(running.started, self.time.wall) >= millis(shard.timeout));
+            .zip(job.clock.as_ref())
+            .is_some_and(|(shard, clock)| clock.counted >= shard.timeout);
         if timeout && running.stop.is_none() {
             self.signal_stop(running, StopReason::Timeout)?;
         }
@@ -2921,7 +2955,12 @@ impl Engine {
         failure: Option<(Outcome, i32, String)>,
     ) -> Result<(), EngineError> {
         self.report_left_processes(id);
+        self.settle_clocks();
         let finished_at = exit.map_or(self.time.wall, |exit| exit.ended_at);
+        if let Some(clock) = &mut self.jobs.get_mut(id).unwrap().clock {
+            clock.end(elapsed(finished_at, self.time.wall));
+        }
+        let spent = self.time_spent(id);
         let job = &self.jobs[id];
         let running = job.running.as_ref();
         let leaf = running.and_then(|run| run.leaf.clone());
@@ -2935,24 +2974,11 @@ impl Engine {
         }
         let used = self.note_use(job, peak, duration);
         let (outcome, code, shard_outcome, reason) = self.classify_job(job, stop, exit, failure);
-        let told = lost_mark(&shard_outcome)
-            .filter(|_| job.shard.is_some())
-            .or_else(|| {
-                let cut_short = matches!(
-                    shard_outcome,
-                    ShardOutcome::Interrupted { .. } | ShardOutcome::TimedOut
-                );
-                reason.as_deref().filter(|r| {
-                    job.shard.is_some() && cut_short
-                        || job.spec.kind == JobKind::Run
-                            && outcome == Outcome::Error
-                            && exit.is_some_and(|exit| exit.launch_error.is_some())
-                        || inputs_lost(r)
-                        || r.starts_with(LIMIT_REASON)
-                        || r.starts_with(LOST_REASON)
-                })
-            })
-            .map(str::to_owned);
+        let told = recorded_reason(job, outcome, &shard_outcome, reason.as_deref(), exit);
+        let changes = spent.job.as_ref().map(|job| job.changes.as_slice());
+        let note = changes
+            .filter(|_| outcome == Outcome::Failed)
+            .and_then(profile_note);
         let requeue = job
             .shard
             .as_ref()
@@ -2967,6 +2993,7 @@ impl Engine {
             duration_ms: duration,
             peak_bytes: peak,
             requeue: requeue.clone(),
+            spent: Some(spent),
         })?;
         if let Some(reason) = requeue {
             self.append(LedgerRecord::JobRequeued {
@@ -3000,6 +3027,7 @@ impl Engine {
             outcome,
             duration,
             peak,
+            profile_note: note.clone(),
         });
         let launch = self.remove_job_tmpdir(&job);
         if job.shard.is_some() {
@@ -3019,6 +3047,7 @@ impl Engine {
                 self.learn_job(id, &ReportTimes::new());
             }
         }
+        let reason = joined(reason, note.as_deref());
         self.dispatch_finish(id, &request_id, shard_outcome, reason)
     }
 
@@ -3098,7 +3127,7 @@ impl Engine {
                 );
             }
             let mut result = self.run_result(request_id, outcome, code, duration, peak);
-            result.reason.clone_from(&finished.reason);
+            result.reason = finished.told();
 
             self.finish_request(request_id, RequestResult::Run(result))?;
         }
@@ -3452,6 +3481,34 @@ fn requeue_reason<'a>(outcome: &ShardOutcome, reason: Option<&'a str>) -> Option
         } => Some("memory_cap"),
         _ => None,
     }
+}
+
+/// The part of a job's reason that its row in the ledger keeps.
+fn recorded_reason(
+    job: &Job,
+    outcome: Outcome,
+    shard_outcome: &ShardOutcome,
+    reason: Option<&str>,
+    exit: Option<&ExitRecord>,
+) -> Option<String> {
+    lost_mark(shard_outcome)
+        .filter(|_| job.shard.is_some())
+        .or_else(|| {
+            let cut_short = matches!(
+                shard_outcome,
+                ShardOutcome::Interrupted { .. } | ShardOutcome::TimedOut
+            );
+            reason.filter(|r| {
+                job.shard.is_some() && cut_short
+                    || job.spec.kind == JobKind::Run
+                        && outcome == Outcome::Error
+                        && exit.is_some_and(|exit| exit.launch_error.is_some())
+                    || inputs_lost(r)
+                    || r.starts_with(LIMIT_REASON)
+                    || r.starts_with(LOST_REASON)
+            })
+        })
+        .map(str::to_owned)
 }
 
 fn lost_mark(outcome: &ShardOutcome) -> Option<&'static str> {

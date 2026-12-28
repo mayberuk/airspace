@@ -1,4 +1,6 @@
-use airspace_proto::{EnforcementState, JobKind, NeedKind, QueueEntry, RunningEntry, StatusDoc};
+use airspace_proto::{
+    EnforcementState, JobKind, NeedKind, QueueEntry, ResourceUse, RunningEntry, StatusDoc,
+};
 
 use crate::{
     Level, Line, Role, columns, duration, gibibytes, paint, repo_name, short_size, timestamp_ms,
@@ -44,20 +46,37 @@ pub fn render_board_with_headroom(
         ),
         Role::Label,
     );
-    let mut rows = vec![
-        header.finish(),
-        cpu_row(status, width, level, headroom),
-        mem_row(status, width, level),
-        String::new(),
-    ];
+    let mut rows = vec![header.finish()];
+    if let Some(cpu) = cpu_capacity(status, width, level) {
+        rows.extend(cpu);
+    } else {
+        rows.push(cpu_row(status, width, level, headroom));
+    }
+    if let Some(memory) = memory_capacity(status, width, level) {
+        rows.extend(memory);
+    } else {
+        rows.push(mem_row(status, width, level));
+    }
+    if status.facts.memory_rule.is_some() || status.facts.memory.is_some() {
+        rows.push(heading(
+            &format!("memory rule {}", memory_rule(status)),
+            width,
+            level,
+        ));
+    }
+    rows.push(String::new());
+    if status.facts.cpu.is_some() && status.running.is_empty() && status.queued.is_empty() {
+        rows.push(heading("Nothing runs or waits", width, level));
+    }
     let sampled_at = timestamp_ms(&status.sampled_at);
     rows.push(heading("running", width, level));
     rows.extend(
         status
             .running
             .iter()
-            .map(|entry| running_row(entry, sampled_at, width, level)),
+            .map(|entry| running_row(entry, status, sampled_at, width, level)),
     );
+    rows.extend(gate_progress_rows(status, width, level));
     rows.push(heading("queued", width, level));
     rows.extend(
         status
@@ -91,6 +110,117 @@ fn heading(text: &str, width: usize, level: Level) -> String {
     let mut line = Line::new(level, width);
     line.styled(text, Role::Label);
     line.finish()
+}
+
+pub fn cpu_capacity(status: &StatusDoc, width: usize, level: Level) -> Option<[String; 2]> {
+    Some(capacity(
+        "cpu",
+        &status.profile.name,
+        status.facts.cpu?,
+        cpu_number,
+        width,
+        level,
+    ))
+}
+
+pub fn memory_capacity(status: &StatusDoc, width: usize, level: Level) -> Option<[String; 2]> {
+    Some(capacity(
+        "memory",
+        &status.profile.name,
+        status.facts.memory?,
+        short_size,
+        width,
+        level,
+    ))
+}
+
+fn capacity<T: Copy>(
+    name: &str,
+    profile: &str,
+    amount: ResourceUse<T>,
+    figure: impl Fn(T) -> String,
+    width: usize,
+    level: Level,
+) -> [String; 2] {
+    let width = width.min(80);
+    let mut limit = Line::new(level, width);
+    limit.styled(name, Role::Label);
+    limit.plain(&format!(
+        "  {} total · {} usable · {} limit ({profile})",
+        figure(amount.total),
+        figure(amount.usable),
+        figure(amount.limit)
+    ));
+    let mut use_line = Line::new(level, width);
+    use_line.plain(&format!(
+        "  {} reserved · {} used · {} used elsewhere · {} free to start",
+        figure(amount.reserved),
+        figure(amount.used),
+        figure(amount.used_elsewhere),
+        figure(amount.free_to_start)
+    ));
+    [limit.finish(), use_line.finish()]
+}
+
+fn cpu_number(value: f64) -> String {
+    format!("{value:.2}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .into()
+}
+
+pub fn running_cpu(status: &StatusDoc, entry: &RunningEntry) -> Option<String> {
+    if let Some(&used) = status.facts.running_cpu.get(&entry.job) {
+        return Some(format!("{} of {}", cpu_number(used), entry.threads));
+    }
+    status
+        .facts
+        .cpu
+        .as_ref()
+        .map(|_| format!("— of {}", entry.threads))
+}
+
+pub fn memory_rule(status: &StatusDoc) -> &str {
+    status
+        .facts
+        .memory_rule
+        .as_deref()
+        .unwrap_or(status.memory_model.as_str())
+}
+
+pub fn gate_progress_rows(
+    status: &StatusDoc,
+    width: usize,
+    level: Level,
+) -> impl Iterator<Item = String> {
+    status
+        .facts
+        .gate_progress
+        .iter()
+        .flat_map(move |(id, gate)| {
+            let mut row = Line::new(level, width.min(80));
+            row.styled(Role::Running.glyph(), Role::Running);
+            let batches = if gate.running == 1 {
+                "batch"
+            } else {
+                "batches"
+            };
+            row.plain(&format!(
+                " {id} · {} {batches} running, 0 waiting",
+                gate.running
+            ));
+            let progress = gate.remaining_ms.map_or_else(
+                || "progress inside the command is not known".to_owned(),
+                |ms| {
+                    let seconds = ms.div_ceil(1000);
+                    format!("the longest has {seconds} s left as planned")
+                },
+            );
+            let mut detail = Line::new(level, width.min(80));
+            detail.plain("  ");
+            detail.plain(&progress);
+            [row.finish(), detail.finish()]
+        })
 }
 
 fn cpu_row(status: &StatusDoc, width: usize, level: Level, headroom: u32) -> String {
@@ -179,10 +309,17 @@ fn shard_fields(line: &mut Line, step: Option<&str>, shard: Option<u32>, of: Opt
 
 fn running_row(
     entry: &RunningEntry,
+    status: &StatusDoc,
     sampled_at: Option<i64>,
     width: usize,
     level: Level,
 ) -> String {
+    let measured = running_cpu(status, entry);
+    let memory = short_size(entry.mem_current);
+    let elapsed = sampled_at.zip(timestamp_ms(&entry.started_at)).map_or_else(
+        || "—".into(),
+        |(sampled, started)| duration(u64::try_from(sampled - started).unwrap_or_default()),
+    );
     let mut line = Line::new(level, width);
     line.plain("  ");
     line.styled(Role::Running.glyph(), Role::Running);
@@ -192,14 +329,21 @@ fn running_row(
         .as_deref()
         .or((entry.kind == JobKind::Run).then_some("run"));
     let step = entry.step.as_deref().or(entry.label.as_deref());
-    job_fields(&mut line, &entry.id, entry.repo.as_deref(), gate);
-    shard_fields(&mut line, step, entry.shard, entry.of);
-    line.field(&format!("{} thr", entry.threads), 7, 2);
-    line.field(&short_size(entry.mem_current), 6, 2);
-    let elapsed = sampled_at.zip(timestamp_ms(&entry.started_at)).map_or_else(
-        || "—".into(),
-        |(sampled, started)| duration(u64::try_from(sampled - started).unwrap_or_default()),
-    );
+    if let Some(ref cpu) = measured {
+        let suffix_width =
+            (columns(cpu) + 2).max(7) + (columns(&memory) + 2).max(6) + columns(&elapsed).max(5);
+        let mut identity = Line::new(level, width.saturating_sub(6 + suffix_width));
+        job_fields(&mut identity, &entry.id, entry.repo.as_deref(), gate);
+        shard_fields(&mut identity, step, entry.shard, entry.of);
+        line.plain(identity.finish().trim_end());
+        line.plain("  ");
+    } else {
+        job_fields(&mut line, &entry.id, entry.repo.as_deref(), gate);
+        shard_fields(&mut line, step, entry.shard, entry.of);
+    }
+    let cpu = measured.unwrap_or_else(|| format!("{} thr", entry.threads));
+    line.field(&cpu, 7, 2);
+    line.field(&memory, 6, 2);
     line.cells(' ', 5usize.saturating_sub(columns(&elapsed)), None);
     line.plain(&elapsed);
     line.finish()

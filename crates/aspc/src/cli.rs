@@ -205,6 +205,30 @@ pub struct SubmissionArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct LimitArgs {
+    /// Limit the request to N CPUs (a decimal above 0)
+    #[arg(long, value_name = "N", value_parser = positive_cpu, allow_hyphen_values = true)]
+    pub cpus: Option<f64>,
+    /// Limit the request's memory to SIZE (for example 2GiB)
+    #[arg(long, value_name = "SIZE")]
+    pub memory: Option<String>,
+}
+
+pub fn positive_cpu(text: &str) -> Result<f64, &'static str> {
+    const FORM: &str = "expected a decimal above 0, such as 4 or 2.5";
+    if !text
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return Err(FORM);
+    }
+    text.parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or(FORM)
+}
+
+#[derive(Debug, Args)]
 pub struct RunArgs {
     #[command(flatten)]
     pub rejoin: RejoinArgs,
@@ -213,9 +237,10 @@ pub struct RunArgs {
     /// Threads as N or A..B.
     #[arg(long, value_name = "N|A..B")]
     pub threads: Option<String>,
-    /// Memory CMD needs, such as 8GiB; above it plus a margin the daemon's cgroup limit kills CMD.
-    /// Without it, the machine config's `unstated_ceiling` is the limit.
-    #[arg(long, value_name = "SIZE")]
+    #[command(flatten)]
+    pub limits: LimitArgs,
+    /// Another name for --memory
+    #[arg(long, value_name = "SIZE", conflicts_with = "memory")]
     pub mem: Option<String>,
     /// Name the job in status and history
     #[arg(long, value_name = "TEXT")]
@@ -261,6 +286,8 @@ pub struct GateArgs {
     pub rejoin: RejoinArgs,
     #[command(flatten)]
     pub submission: SubmissionArgs,
+    #[command(flatten)]
+    pub limits: LimitArgs,
     /// The gate to run, as airspace.toml declares it
     pub name: Option<String>,
     /// The repository to run in (default: the one holding the working directory)
@@ -422,8 +449,8 @@ pub enum ProfileCommand {
     },
     /// Switch profile, optionally until a time.
     Use {
-        /// The profile to switch to or use as the base for custom limits
-        name: String,
+        /// The profile to switch to or use as the base for custom limits (default: active profile)
+        name: Option<String>,
         /// Custom CPU limit as a number, percentage or auto
         #[arg(long, value_name = "AMOUNT")]
         cpu: Option<String>,
@@ -501,7 +528,10 @@ pub enum Section {
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
     Set {
-        /// The dotted name of the setting
+        /// The dotted name of the setting, such as profiles.gaming.cpu
+        #[arg(
+            long_help = "The dotted name of the setting, such as profiles.gaming.cpu, profiles.gaming.memory, profiles.gaming.keep_free.cpu, profiles.gaming.keep_free.memory or profile.default"
+        )]
         key: String,
         /// The new value
         #[arg(allow_hyphen_values = true)]

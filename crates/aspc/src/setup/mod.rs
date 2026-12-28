@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use airspace_model::{HostFacts, MachineConfig};
+use airspace_model::ProfileSettings;
 use airspace_proto::ExitCode;
 use airspace_term::Role;
 use serde_json::json;
@@ -24,7 +24,9 @@ use self::agents::{Agents, Running};
 use self::apply::{NOT_SWITCHED, State};
 use self::ask::Ask;
 use self::checks::{Check, Host, Installed};
-use self::plan::{Answers, Bundle, Change, Machine, Plan, Release, Step, StepId, Switch, word};
+use self::plan::{
+    Answers, Bundle, Change, Limit, Machine, Plan, Release, Step, StepId, Switch, word,
+};
 use crate::cli::SetupArgs;
 use crate::layout::{Layout, MANIFEST_FILE, Manifest, Version, io_failure, read_manifest};
 use crate::output::{print_err, print_following, print_out};
@@ -54,19 +56,38 @@ pub fn setup(ctx: &Ctx, args: &SetupArgs) -> Done {
         return Ok(ExitCode::Success);
     };
 
+    let mut claude_mcp_retry = None;
     let result = apply::apply(
         ctx,
         &agreed.plan,
         &agreed.answers,
         agreed.bundle.as_ref(),
-        &mut |step, state, detail| report(ctx, step, state, detail),
+        &mut |step, state, detail| {
+            let detail = if !ctx.json
+                && step == StepId::Claude
+                && state == State::Failed
+                && let Some((failure, command)) = agents::claude_mcp_retry(detail)
+            {
+                claude_mcp_retry = Some(command.to_owned());
+                failure
+            } else {
+                detail
+            };
+            report(ctx, step, state, detail);
+        },
     );
     let result = match result {
         // Whoever said that CI jobs may use airspace knows why the switch waits.
         Ok(NOT_SWITCHED) if agreed.asked => Ok(ExitCode::Success),
         other => other,
     };
-    finish(ctx, &layout, &agreed.plan, result)
+    let result = finish(ctx, &layout, &agreed.plan, result);
+    if let Some(command) = claude_mcp_retry {
+        print_following(&format!(
+            "To connect Claude Code's MCP server by hand, run:\n  {command}"
+        ));
+    }
+    result
 }
 
 /// Ends setup when a signal comes while it may be waiting for an answer: the handler only
@@ -233,7 +254,7 @@ fn agree(
     let mut answers = match &mut terminal {
         Some(terminal) => found.ask(terminal, &look.installed, bundle, fenced, args.no_ci_fence)?,
         None => Answers {
-            max_threads: None,
+            limit: None,
             start: true,
             linger: true,
             switch: if change == Change::Update {
@@ -315,6 +336,9 @@ fn look_again(
         return Err(Failure::new(REFUSED, UNCHANGED));
     }
     let found = Found::look(ctx)?;
+    if answers.limit.is_some() && found.limit_stated {
+        return Err(changed());
+    }
     let plan = now.plan(own, layout, &found, checks, answers, agent_steps)?;
     // Only what was shown was agreed to.
     if plan.steps.iter().any(|step| !shown.steps.contains(step)) {
@@ -564,8 +588,8 @@ fn find_bundle(
 /// What the questions and steps need beyond the checks.
 struct Found {
     threads: u32,
-    /// The present thread limit, and whether machine.toml states it.
-    limit: u32,
+    desk: f64,
+    server: f64,
     limit_stated: bool,
     /// A daemon answers.
     running: bool,
@@ -575,17 +599,17 @@ struct Found {
 impl Found {
     fn look(ctx: &Ctx) -> Result<Self, Failure> {
         let facts = local::host_facts()?;
-        let limit = desk_limit(&local::load_config(&ctx.paths, &facts)?);
-        // Only an explicit number stays the same on a host with more threads.
-        let larger = HostFacts {
-            threads: facts.threads.saturating_add(1024),
-            ..facts.clone()
-        };
-        let limit_stated = desk_limit(&local::load_config(&ctx.paths, &larger)?) == limit;
+        let text = local::read_config_text(&ctx.paths.config)?;
+        let config = local::resolve_config(&ctx.paths, &facts, text.as_deref())?;
+        let limit_stated = text
+            .as_deref()
+            .and_then(ProfileSettings::from_toml)
+            .is_some_and(|settings| settings.default_or_desk_cpu_stated());
         Ok(Self {
             threads: facts.threads,
             limit_stated,
-            limit,
+            desk: config.profiles["desk"].cpu,
+            server: config.profiles["server"].cpu,
             running: UnixStream::connect(&ctx.socket).is_ok(),
             linger_on: render::linger_state() == "on",
         })
@@ -599,10 +623,10 @@ impl Found {
         fenced: bool,
         no_ci_fence: bool,
     ) -> Result<Answers, Failure> {
-        let max_threads = if bundle.is_some() || !self.limit_stated {
-            self.ask_limit(terminal)?
-        } else {
+        let limit = if self.limit_stated {
             None
+        } else {
+            self.ask_limit(terminal)?
         };
         let change = plan::change(installed, bundle);
         let startable = change == Change::Install
@@ -624,7 +648,7 @@ impl Found {
             _ => Switch::NotNeeded,
         };
         Ok(Answers {
-            max_threads,
+            limit,
             start,
             linger,
             switch,
@@ -632,34 +656,26 @@ impl Found {
         })
     }
 
-    fn ask_limit(&self, terminal: &mut impl Ask) -> Result<Option<u32>, Failure> {
-        let limit = self.limit;
-        let half = (self.threads / 2).max(1);
-        let keep = if self.limit_stated {
-            format!("Keep the present limit: {limit} threads (recommended)")
-        } else {
-            let left = self.threads.saturating_sub(limit);
-            format!("Most of it: {limit} threads, with {left} left for you (recommended)")
-        };
-        let halved = format!("Half of it: {half} threads");
-        let chosen = match terminal.choose(
+    fn ask_limit(&self, terminal: &mut impl Ask) -> Result<Option<Limit>, Failure> {
+        let desk = format!("desk ({} CPUs, recommended)", self.desk);
+        let half = airspace_model::cpu_share(self.threads, 0.5);
+        let fifty = format!("50% ({half} CPUs)");
+        let server = format!("server ({} CPUs)", self.server);
+        match terminal.choose(
             "How much of this machine may airspace use?",
-            &[&keep, &halved, "Another number of threads"],
+            &[&desk, &fifty, "A percentage or number of CPUs", &server],
             0,
         )? {
-            0 => limit,
-            1 => half,
-            _ => terminal.number(&format!("How many threads (1 to {limit})?"), 1..=limit)?,
-        };
-        Ok((chosen != limit).then_some(chosen))
+            0 => Ok(None),
+            1 => Ok(Limit::desk_cpu("50%", self.threads)),
+            2 => terminal
+                .amount("CPU limit (for example 25% or 4)?", |text| {
+                    Limit::desk_cpu(text, self.threads)
+                })
+                .map(Some),
+            _ => Ok(Some(Limit::Server(self.server))),
+        }
     }
-}
-
-fn desk_limit(config: &MachineConfig) -> u32 {
-    config
-        .profiles
-        .get("desk")
-        .map_or(0, airspace_model::Profile::whole_cpus)
 }
 
 fn ask_switch(

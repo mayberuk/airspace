@@ -1760,3 +1760,26 @@ fn a_limited_job_waits_while_its_group_is_another_ones() {
     }
     assert_eq!(sim.spawner.spawns().len(), 1);
 }
+
+#[test]
+fn a_limit_that_cannot_be_set_is_no_missed_start() {
+    let sim = sim(&format!("{FREE}[sampler]\nhistory_interval = '1ms'\n"));
+    declare(&sim, &[("unit", "limit = { cpu = 1 }")]);
+    let state = HolderState::Refused("another daemon already uses it".into());
+    groups(&sim).set_holder(state);
+    let mut engine = sim.open();
+    submit(&sim, &mut engine, &RequestOptions::default());
+    sim.tick(&mut engine, 1_000);
+    sim.tick(&mut engine, 1_000);
+    assert!(
+        engine.queue()[0]
+            .detail
+            .starts_with("no CPU limit can be set")
+    );
+    let rows = sim.rows("utilisation.jsonl");
+    assert_ne!(rows.len(), 0);
+    for row in rows {
+        assert_eq!(row["idle_waiting_ms"], 0);
+        assert_eq!(row["missed_starts"], serde_json::json!({}));
+    }
+}

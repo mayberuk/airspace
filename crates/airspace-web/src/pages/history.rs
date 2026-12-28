@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
 use airspace_proto::{
-    DailyWait, HeldWindow, HistoryDoc, HistoryMemory, HourlyUse, MemoryMode, MemoryStop, Message,
-    Request, Response, SlowUnit,
+    DailyWait, HeldWindow, HistoryDoc, HistoryMemory, HourlyUse, MemoryStop, Message, Request,
+    Response, SlowUnit,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
@@ -42,7 +42,7 @@ pub fn render(request: &PageRequest<'_>) -> Result<Page, PageError> {
             hourly(&doc, host_threads, ctx),
             waiting(&doc.waiting_per_day, ctx),
             slowest(&doc.slowest_units),
-            memory(&doc.memory, ctx),
+            memory(&doc, ctx),
         ],
     })
 }
@@ -56,6 +56,12 @@ fn region(id: &str, html: String) -> Region {
 
 fn lede(doc: &HistoryDoc) -> Region {
     let gates = &doc.gates;
+    if doc.is_empty() {
+        return region(
+            "lede",
+            r#"<section class="lede" data-region="lede"><div class="bign">Nothing was recorded yet</div></section>"#.into(),
+        );
+    }
     if gates.count == 0 {
         return region(
             "lede",
@@ -212,6 +218,7 @@ fn hourly(doc: &HistoryDoc, host_threads: u32, ctx: &Ctx) -> Region {
     );
 
     let (key, summary) = week_key(busy_total, held_total, thread_total);
+    let missed = missed_starts(doc, ctx);
 
     let mut ylabels = String::new();
     for (top, value) in [(0, axis), (50, axis / 2.0), (100, 0.0)] {
@@ -233,7 +240,7 @@ fn hourly(doc: &HistoryDoc, host_threads: u32, ctx: &Ctx) -> Region {
     region(
         "hourly",
         format!(
-            r#"<section class="chart hourly" data-region="hourly"><h2>Threads in use, hourly</h2>{key}<div class="plot"><div class="ylab" aria-hidden="true">{ylabels}</div><svg class="area" viewBox="0 0 168 100" preserveAspectRatio="none" role="img" aria-label="{}">{drawing}</svg><div class="xlab" aria-hidden="true">{xlabels}</div></div></section>"#,
+            r#"<section class="chart hourly" data-region="hourly"><h2>Threads in use, hourly</h2>{key}<div class="plot"><div class="ylab" aria-hidden="true">{ylabels}</div><svg class="area" viewBox="0 0 168 100" preserveAspectRatio="none" role="img" aria-label="{}">{drawing}</svg><div class="xlab" aria-hidden="true">{xlabels}</div></div>{missed}</section>"#,
             attr(&summary),
         ),
     )
@@ -447,9 +454,91 @@ fn slowest(units: &[SlowUnit]) -> Region {
     )
 }
 
-fn memory(memory: &HistoryMemory, ctx: &Ctx) -> Region {
-    let enforcing = memory.mode == MemoryMode::Enforce;
-    let mode = if enforcing { "enforcing" } else { "watching" };
+fn missed_starts(doc: &HistoryDoc, ctx: &Ctx) -> String {
+    let mut rows = String::new();
+    for hour in &doc.hourly {
+        let Some((ms, reason)) = hour.missed_start_totals() else {
+            continue;
+        };
+        let when = local_time(&hour.hour, ctx);
+        let _ = write!(
+            rows,
+            "<tr><th scope=\"row\">{}</th><td>{}</td><td>{}</td></tr>",
+            Html::text(&when),
+            fmt::elapsed(ms),
+            Html::text(reason.unwrap_or("—"))
+        );
+    }
+    if rows.is_empty() {
+        return rows;
+    }
+    format!(
+        r#"<div class="history-records"><h3>Missed starts</h3><table class="slow"><thead><tr><th>Hour</th><th>Time</th><th>Top reason</th></tr></thead><tbody>{rows}</tbody></table></div>"#
+    )
+}
+
+fn local_time(raw: &str, ctx: &Ctx) -> String {
+    raw.parse::<Timestamp>().map_or_else(
+        |_| raw.to_owned(),
+        |time| {
+            time.to_zoned_datetime(ctx.zone.clone())
+                .strftime("%Y-%m-%d %H:%M:%S %:z")
+                .to_string()
+        },
+    )
+}
+
+fn report_rows(doc: &HistoryDoc, ctx: &Ctx) -> String {
+    let mut sections = String::new();
+    if !doc.refused_calls.is_empty() {
+        sections
+            .push_str("<div class=\"history-records\"><h2>Refused calls</h2><ul class=\"mlist\">");
+        for call in &doc.refused_calls {
+            let _ = write!(
+                sections,
+                "<li><b>{}</b><div>{} · {} · {}<br>{}<br>First {}<br>Last {}</div></li>",
+                call.count,
+                Html::text(&call.op),
+                Html::text(call.target.as_deref().unwrap_or("—")),
+                Html::text(&call.client),
+                Html::text(&call.result),
+                Html::text(&local_time(&call.first, ctx)),
+                Html::text(&local_time(&call.last, ctx))
+            );
+        }
+        sections.push_str("</ul></div>");
+    }
+    if !doc.suggested_values.is_empty() {
+        sections.push_str(
+            "<div class=\"history-records\"><h2>Suggested values</h2><ul class=\"mlist\">",
+        );
+        for values in &doc.suggested_values {
+            let _ = write!(
+                sections,
+                "<li><div>{} · {}<br>",
+                Html::text(&values.repo),
+                Html::text(&values.step)
+            );
+            if let Some(missing) = values.missing {
+                let noun = if missing == 1 { "run" } else { "runs" };
+                let _ = write!(sections, "Needs {missing} more {noun}");
+            } else {
+                for line in &values.lines {
+                    let _ = write!(sections, "<code>{}</code><br>", Html::text(line));
+                }
+            }
+            sections.push_str("</div></li>");
+        }
+        sections.push_str("</ul></div>");
+    }
+    sections
+}
+
+fn memory(doc: &HistoryDoc, ctx: &Ctx) -> Region {
+    let memory = &doc.memory;
+    let enforcing = doc.memory_rule() == "enforce";
+    let mode = Html::text(doc.memory_rule());
+    let report_rows = report_rows(doc, ctx);
     let ratio = fmt::ratio(memory.days_recorded, memory.days_required);
     let control = if enforcing {
         String::new()
@@ -486,7 +575,7 @@ fn memory(memory: &HistoryMemory, ctx: &Ctx) -> Region {
     region(
         "memory",
         format!(
-            r#"<section class="mem" data-region="memory"><div class="mem-head"><h2>Memory limits <span class="n">{mode} · {ratio} days</span></h2><span class="enf">{control}</span></div><div class="days" role="img" aria-label="{} of {} days recorded">{cells}</div><ul class="mlist">{list}</ul></section>"#,
+            r#"<section class="mem" data-region="memory"><div class="mem-head"><h2>Memory limits <span class="n">{mode} · {ratio} days</span></h2><span class="enf">{control}</span></div><div class="days" role="img" aria-label="{} of {} days recorded">{cells}</div><ul class="mlist">{list}</ul>{report_rows}</section>"#,
             memory.days_recorded, memory.days_required,
         ),
     )

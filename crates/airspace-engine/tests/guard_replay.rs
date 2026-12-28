@@ -538,7 +538,10 @@ fn a_timeout_is_still_a_timeout_after_a_restart_and_closes_the_plan_before_the_n
         let spawn = spawns.iter().rfind(|spawn| spawn.command == command);
         spawn.unwrap().pid
     };
-    world.sim.tick(&mut engine, 61_000);
+    for _ in 0..12 {
+        world.sim.tick(&mut engine, 5_000);
+    }
+    world.sim.tick(&mut engine, 1_000);
     world.sim.finish(pid_of(WHOLE), 143);
     world.sim.tick(&mut engine, 1);
     assert!(world.plan().get("declaration").is_none());

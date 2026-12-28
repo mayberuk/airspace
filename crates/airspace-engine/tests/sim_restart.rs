@@ -169,6 +169,34 @@ fn foreign_boot_or_recycled_token_reports_lost_and_never_signals() {
 }
 
 #[test]
+fn a_gate_has_the_time_after_a_restart_that_was_left_of_its_deadline() {
+    let sim = Sim::new("", None);
+    sim.declaration("version = 1\n[steps.unit]\nrun = 'unit'\n[gates]\ndefault = ['unit']\n");
+    let mut engine = sim.open();
+    let mut request = sim.gate(Guard::Off);
+    let Request::SubmitGate { deadline_ms, .. } = &mut request else {
+        unreachable!()
+    };
+    *deadline_ms = Some(20_000);
+    let id = engine.submit_gate(request).unwrap();
+    sim.tick(&mut engine, 0);
+    sim.tick(&mut engine, 4_000);
+    drop(engine);
+    sim.clock.advance(std::time::Duration::from_secs(9));
+
+    let mut engine = sim.open();
+    let events = engine.attach(id, None).unwrap();
+    sim.tick(&mut engine, 4_000);
+    sim.tick(&mut engine, 2_999);
+    assert_eq!(sim.spawner.signals(), []);
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.signals(), [(1000, Signal::TERM)]);
+    sim.finish(1000, 143);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Deadline, 124));
+}
+
+#[test]
 fn reconcile_releases_admission_after_thirty_seconds() {
     let sim = Sim::new("", None);
     let mut engine = sim.open();

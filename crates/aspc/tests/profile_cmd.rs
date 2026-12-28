@@ -67,8 +67,19 @@ fn list_shows_desk_and_the_defined_profile() {
     let env = Env::new();
     let output = env.aspc(&["profile", "list"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let lines: Vec<String> = stdout(&output).lines().map(str::to_owned).collect();
-    assert_eq!(lines, ["▶ desk · default · active", "· gaming", "· server"]);
+    let text = stdout(&output);
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(
+        lines[0].starts_with("▶ desk · default · active · built in · "),
+        "{text}"
+    );
+    assert!(
+        lines[1].starts_with("· gaming · built in · 2 CPUs · "),
+        "{text}"
+    );
+    assert!(lines[1].ends_with("new work hold-heavy"), "{text}");
+    assert!(lines[2].starts_with("· server · built in · "), "{text}");
 
     let doc = env.json(&["--json", "profile"]);
     assert_eq!(doc["type"], "profiles");
@@ -98,9 +109,9 @@ fn show_prints_one_profile_and_defaults_to_the_active_one() {
     let active = env.json(&["--json", "profile", "show"]);
     assert_eq!(active["name"], "desk");
     let text = stdout(&env.aspc(&["profile", "show", "gaming"]));
-    assert!(text.starts_with("gaming\n"), "{text}");
-    assert!(text.contains("max threads  2"), "{text}");
-    assert!(text.contains("new work     hold-heavy"), "{text}");
+    assert!(text.starts_with("gaming · built in\n"), "{text}");
+    assert!(text.contains("cpu          2 CPUs\n"), "{text}");
+    assert!(text.contains("new work     hold-heavy\n"), "{text}");
 }
 
 #[test]
@@ -177,6 +188,56 @@ fn undefined_profile_exits_64_with_unknown_profile() {
     }
     let status = env.json(&["--json", "status"]);
     assert_eq!(status["profile"]["name"], "desk");
+}
+
+#[test]
+fn configured_amounts_show_the_percentage_next_to_the_resolved_value() {
+    let env = Env::new();
+    fs::write(env.path("machine.toml"), format!(
+        "{MACHINE}\n[profiles.focus]\ncpu = '25%'\nmemory = '50%'\nkeep_free.cpu = 3\nkeep_free.memory = '2GiB'\nnew_work = 'hold-all'\n"
+    )).unwrap();
+    let host = env.json(&["--json", "status"]);
+    let cpus = (host["host"]["threads"].as_f64().unwrap() / 4.0).max(1.0);
+    let memory_bytes = (host["host"]["mem_total"].as_u64().unwrap() / 2).max(1 << 30);
+    let memory = airspace_model::format_size(memory_bytes);
+    let list = stdout(&env.aspc(&["profile", "list"]));
+    assert_eq!(
+        list.lines()
+            .find(|line| line.starts_with("· focus "))
+            .unwrap(),
+        format!(
+            "· focus · defined · 25% ({cpus} CPUs) · 50% ({memory}) · kept free 3 CPUs, 2GiB memory · new work hold-all"
+        ),
+    );
+    let shown = stdout(&env.aspc(&["profile", "show", "focus"]));
+    assert_eq!(
+        shown,
+        format!(
+            "focus · defined\ncpu          25% ({cpus} CPUs)\nmemory       50% ({memory})\nkept free    3 CPUs, 2GiB memory\nkeep cpus    none\nnew work     hold-all\npriority     none\n"
+        ),
+    );
+}
+
+#[test]
+fn name_or_amount_is_required_and_amounts_are_checked() {
+    let env = Env::new();
+    let output = env.aspc(&["profile", "use"]);
+    assert_eq!(output.status.code(), Some(64), "{output:?}");
+    assert_eq!(error_codes(&output), ["usage"]);
+    assert!(
+        stderr(&output).contains("aspc profile use --cpu 50%"),
+        "{output:?}"
+    );
+
+    for (flag, amount, accepted) in [
+        ("--cpu", "0%", "cpu must be a positive number"),
+        ("--memory", "0GiB", "memory must be a positive size"),
+    ] {
+        let output = env.aspc(&["profile", "use", flag, amount]);
+        assert_eq!(output.status.code(), Some(64), "{output:?}");
+        assert_eq!(error_codes(&output), ["usage"]);
+        assert!(stderr(&output).contains(accepted), "{output:?}");
+    }
 }
 
 #[test]
