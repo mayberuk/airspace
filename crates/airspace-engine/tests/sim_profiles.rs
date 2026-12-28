@@ -54,8 +54,8 @@ fn switching_a_full_gate_only_changes_the_group() {
     control(&mut engine, switch("desk"));
     assert_eq!(groups.jobs_limits(), [None, Some(2.0), None]);
     assert_eq!(sim.spawner.running(), running);
-    assert!(groups.kills().is_empty());
-    assert!(sim.spawner.signals().is_empty());
+    assert_eq!(groups.kills(), [] as [String; 0]);
+    assert_eq!(sim.spawner.signals(), []);
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn a_failed_group_write_and_an_absent_group_still_limit_starts() {
             assert_eq!(groups.jobs_limits().last(), Some(&Some(2.0)));
             let status = engine.status();
             assert!(status.facts.profile.unwrap().enforced);
-            assert!(status.facts.notes.is_empty());
+            assert_eq!(status.facts.notes, [] as [String; 0]);
             control(
                 &mut engine,
                 Request::ConfigSet {

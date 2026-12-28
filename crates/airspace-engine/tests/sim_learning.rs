@@ -531,10 +531,6 @@ mod interrupted_save {
     }
 
     fn interrupt_at_rename() {
-        #[cfg(target_arch = "x86_64")]
-        let syscalls = [82, 264, 316];
-        #[cfg(target_arch = "aarch64")]
-        let syscalls = [38, 38, 276];
         #[repr(C)]
         struct Instruction(u16, u8, u8, u32);
         #[repr(C)]
@@ -554,6 +550,11 @@ mod interrupted_save {
         const LOAD_SYSCALL: u16 = 0x20;
         const JUMP_IF_EQUAL: u16 = 0x15;
         const RETURN: u16 = 0x06;
+
+        #[cfg(target_arch = "x86_64")]
+        let syscalls = [82, 264, 316];
+        #[cfg(target_arch = "aarch64")]
+        let syscalls = [38, 38, 276];
         let filter = [
             Instruction(LOAD_SYSCALL, 0, 0, 0),
             Instruction(JUMP_IF_EQUAL, 2, 0, syscalls[0]),
