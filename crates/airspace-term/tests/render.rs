@@ -68,6 +68,9 @@ fn queue_entries() -> Vec<QueueEntry> {
             reason: "cpu".into(),
             detail: String::new(),
             need: need(NeedKind::Threads, 2, 1, 32),
+            label: None,
+            command: Vec::new(),
+            threads: None,
         },
         QueueEntry {
             position: 2,
@@ -85,6 +88,9 @@ fn queue_entries() -> Vec<QueueEntry> {
                 name: Some("mysql".into()),
                 ..need(NeedKind::Resource, 1, 0, 4)
             },
+            label: None,
+            command: Vec::new(),
+            threads: None,
         },
     ]
 }
