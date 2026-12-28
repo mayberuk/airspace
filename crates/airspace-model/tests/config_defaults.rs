@@ -778,7 +778,7 @@ mod workspace {
         ("airspace-build", "", "tempfile"),
         (
             "airspace-decl",
-            "airspace-model globset serde toml toml_edit",
+            "airspace-model blake3 globset serde toml toml_edit",
             "proptest tempfile",
         ),
         (
@@ -815,7 +815,7 @@ mod workspace {
         ),
         (
             "airspace-store",
-            "airspace-model airspace-proto jiff rustix serde serde_json",
+            "airspace-model airspace-proto jiff quick-xml rustix serde serde_json",
             "tempfile",
         ),
         ("airspace-term", "airspace-proto", "insta"),
@@ -833,7 +833,7 @@ mod workspace {
         (
             "aspc",
             "airspace-build airspace-decl airspace-engine airspace-gate airspace-host airspace-lint \
-             airspace-model airspace-proto airspace-store airspace-term clap jiff libc rustix serde serde_json",
+             airspace-model airspace-proto airspace-sched airspace-store airspace-term clap jiff libc rustix serde serde_json",
             "insta proptest tempfile trycmd",
         ),
     ];
@@ -873,6 +873,7 @@ insta = "=1.49.0"
 proptest = "=1.12.0"
 trycmd = "=1.2.1"
 httparse = "1.10"
+quick-xml = "=0.43.0"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
