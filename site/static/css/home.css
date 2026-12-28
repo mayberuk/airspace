@@ -242,7 +242,7 @@ footer .wrap { padding-block:.5rem 1.35rem; color:var(--ink); font-size:.9375rem
   .cores { height:9rem; }
   .onecore .them:nth-child(n+4) { display:none; } .onecore .them { font-size:.8125rem; gap:.4rem; }
 }
-@media (max-width:23.9em) { nav .gh { font-size:0; gap:0; } }
+@media (max-width:23.9em) { nav .gh { font-size:0; gap:0; } nav .end { gap:.55rem; } .btn { white-space:normal; } .sheet .top .seg { flex-wrap:wrap; } }
 @media (prefers-reduced-motion: reduce) { *,*::before,*::after { animation:none !important; transition:none !important; } .tower .beam { display:none; } }
 
 /* The prototype is one page on its own; these cover what the built site adds to it. */

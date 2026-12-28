@@ -60,11 +60,11 @@
 <div class="strips" id="strips">
 <p class="strip"><b>{{ w.strips.two }}</b> <span id="say-two">{{ w.strips.two_still }}</span></p>
 <div class="starts" id="starts" aria-hidden="true"></div>
-<canvas id="two" role="img" aria-label="{{ w.strips.two_picture }}"></canvas>
 {% set name = "two" %}{% include "partials/still-strip.html" %}
+<canvas id="two" role="img" aria-label="{{ w.strips.two_picture }}"></canvas>
 <p class="strip"><b>{{ w.strips.all }}</b> <span id="say-all">{{ w.strips.all_still }}</span></p>
-<canvas id="all" role="img" aria-label="{{ w.strips.all_picture }}"></canvas>
 {% set name = "all" %}{% include "partials/still-strip.html" %}
+<canvas id="all" role="img" aria-label="{{ w.strips.all_picture }}"></canvas>
 </div>
 <p class="key">{{ w.strips.key }}</p>
 <p class="ask">{{ w.strips.ask }} <code>{{ w.strips.command }}</code></p>
