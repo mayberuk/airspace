@@ -835,7 +835,7 @@ fn the_header_and_profile_menu_round_measured_cpu_use() {
         let header = shell::header(&snapshot, &ctx()).html.to_string();
         let reading = format!("{expected} of 32 CPUs · 16 of 64 GiB");
         assert!(
-            header.contains(&format!(r#"<span data-limit-reading>{reading}</span>"#)),
+            header.contains(&format!(r"<span data-limit-reading>{reading}</span>")),
             "profile menu should show {reading}"
         );
         assert!(
