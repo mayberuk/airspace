@@ -422,10 +422,10 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
 async function write() {
   for (let k = 0; demo; k = (k + 1) % IDEAS.length) {
     const [word, n] = IDEAS[k]; own.cores = n;
-    for (let i = 1; i <= word.length && demo; i++) { field.value = own.name = word.slice(0, i); dial('own'); await wait(70 + Math.random() * 60); }
+    for (let i = 1; i <= word.length && demo; i++) { while (paused) await wait(200); if (!demo) break; field.value = own.name = word.slice(0, i); dial('own'); await wait(70 + Math.random() * 60); }
     await wait(3200);
     while (paused || document.hidden) await wait(400);
-    for (let i = word.length - 1; i >= 0 && demo; i--) { field.value = own.name = word.slice(0, i); if (i) dial('own'); await wait(32); }
+    for (let i = word.length - 1; i >= 0 && demo; i--) { while (paused) await wait(200); if (!demo) break; field.value = own.name = word.slice(0, i); if (i) dial('own'); await wait(32); }
     if (demo) await wait(260);
     else if (chosen === 'own' && document.activeElement !== field) { field.value = own.name = word; dial('own'); }
     else if (chosen !== 'own') field.value = own.name = '';
