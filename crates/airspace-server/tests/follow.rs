@@ -473,6 +473,8 @@ fn a_run_keeps_its_input_and_output_when_the_daemon_is_killed() {
     }
     assert_eq!(chunk, b"before\n");
     daemon.restart();
+    // It may hold the input channel unread, and the shim serves one owner at a time.
+    drop(first);
 
     let attach = json!({"type": "attach", "id": id});
     let mut new = daemon.follow(&attach);
