@@ -83,6 +83,8 @@ impl Machine {
     }
 
     fn open(&self, sim: &mut Sim) -> Engine {
+        // As the daemon does: 128 jobs need more files than the 1024 an airspace job starts with.
+        airspace_host::raise_file_limit(8192).unwrap();
         let facts = HostFacts {
             name: "mixed load".into(),
             threads: self.threads,
