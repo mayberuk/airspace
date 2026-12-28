@@ -15,6 +15,7 @@ airspace-host = { path = "../airspace-host" }
 airspace-lint = { path = "../airspace-lint" }
 airspace-model = { path = "../airspace-model" }
 airspace-proto = { path = "../airspace-proto" }
+airspace-sched = { path = "../airspace-sched" }
 airspace-store = { path = "../airspace-store" }
 airspace-term = { path = "../airspace-term" }
 clap.workspace = true

@@ -7,13 +7,14 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use airspace_decl::{SerialFile, load_repo};
-use airspace_gate::{GateOptions, GatePlan, GateSource, ShardKind};
+use airspace_gate::{GateOptions, GatePlan, GateSource, Room, ShardKind};
 use airspace_model::{CpuList, HostFacts, MachineConfig};
 use airspace_proto::{
     DoctorCheck, DoctorDoc, EnforcementState, ExitCode, Finish, JobKind, MAX_STATUS_PAGE, Message,
     PROTOCOL, ProfileSource, QueueEntry, Request, Response, StatusDoc, StatusSection, WaitRecord,
     read_line, write_line,
 };
+use airspace_sched::{Controls, thread_ceiling};
 use airspace_term::{Level, LineInput, Role, paint, render_line};
 use rustix::fs::{Mode, OFlags};
 use serde::Serialize;
@@ -671,6 +672,14 @@ pub fn check(ctx: &Ctx, repo: Option<&Path>) -> Done {
     let config = local::load_config(&ctx.paths, &facts)?;
     let estimates = airspace_store::Estimates::load(&ctx.paths.state_dir).ok();
     let repo_key = repo.to_string_lossy().into_owned();
+    let room = Room {
+        host_threads: facts.threads,
+        usable_threads: thread_ceiling(
+            &Controls::new(&config).profile,
+            facts.threads,
+            config.cpu.headroom_threads,
+        ),
+    };
     let durations = |step: &str, unit: &str| {
         estimates
             .as_ref()
@@ -692,7 +701,7 @@ pub fn check(ctx: &Ctx, repo: Option<&Path>) -> Done {
             &GateOptions::default(),
             &durations,
             &config.gate,
-            facts.threads,
+            room,
         )
         .map_err(|error| Failure::new(ExitCode::DeclInvalid, error.to_string()))?;
         gates.push(CheckGate {

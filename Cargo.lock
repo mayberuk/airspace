@@ -271,6 +271,7 @@ dependencies = [
  "airspace-lint",
  "airspace-model",
  "airspace-proto",
+ "airspace-sched",
  "airspace-store",
  "airspace-term",
  "clap",
