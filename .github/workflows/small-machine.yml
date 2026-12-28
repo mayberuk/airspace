@@ -1,0 +1,129 @@
+name: small-machine
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["small-machine/**", "one-account*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # The same Ubuntu release as ubuntu-slim, so that the binaries find their glibc there.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: bf605db04172591d779b6d3d1b844470142d01d2
+
+      - name: Install stable toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - run: cargo build --release --locked -p aspc -p airspaced
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: binaries
+          path: |
+            target/release/aspc
+            target/release/airspaced
+          if-no-files-found: error
+          overwrite: true
+
+  trial:
+    needs: build
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - name: Show the machine
+        run: |
+          echo "cpus: $(nproc)"
+          free -h
+          for file in cpu.max memory.max; do
+            echo "$file: $(cat "/sys/fs/cgroup/$file" || echo unreadable)"
+          done
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: binaries
+          path: ${{ runner.temp }}/bin
+
+      - name: Start a private daemon
+        run: |
+          bin=$RUNNER_TEMP/bin
+          chmod +x "$bin/aspc" "$bin/airspaced"
+          private=$(mktemp -d)
+          export AIRSPACE_STATE_DIR="$private/state"
+          export AIRSPACE_SOCKET="$private/airspace.sock"
+          export AIRSPACE_CONFIG="$private/machine.toml"
+          {
+            echo "AIRSPACE_STATE_DIR=$AIRSPACE_STATE_DIR"
+            echo "AIRSPACE_SOCKET=$AIRSPACE_SOCKET"
+            echo "AIRSPACE_CONFIG=$AIRSPACE_CONFIG"
+            echo "DAEMON_LOG=$private/airspaced.log"
+          } >>"$GITHUB_ENV"
+          echo "$bin" >>"$GITHUB_PATH"
+          nohup "$bin/airspaced" >"$private/airspaced.log" 2>&1 &
+          daemon=$!
+          for _ in $(seq 100); do
+            [ -S "$AIRSPACE_SOCKET" ] && break
+            kill -0 "$daemon" || break
+            sleep 0.1
+          done
+          cat "$private/airspaced.log"
+          kill -0 "$daemon"
+          test -S "$AIRSPACE_SOCKET"
+
+      - name: Run a gate
+        run: |
+          repo=$(mktemp -d)
+          cd "$repo"
+          git init --quiet
+          cat >airspace.toml <<'TOML'
+          version = 1
+
+          [steps.first]
+          run = "printf 'first step ran\n'"
+
+          [steps.second]
+          run = "test -f airspace.toml && printf 'second step ran\n'"
+          needs = ["first"]
+
+          [gates]
+          default = ["first", "second"]
+          TOML
+          git add airspace.toml
+          git -c user.name=trial -c user.email=trial@example.invalid commit --quiet -m trial
+          # Without --no-local, aspc would run the gate itself when it cannot reach the daemon.
+          aspc gate --no-local --print-logs all >../gate.log 2>&1 &
+          gate=$!
+          for _ in $(seq 180); do
+            kill -0 "$gate" 2>/dev/null || break
+            sleep 1
+          done
+          if ! kill -0 "$gate" 2>/dev/null; then
+            status=0
+            wait "$gate" || status=$?
+            cat ../gate.log
+            exit "$status"
+          fi
+          echo '::error::the gate had not finished after 3 minutes'
+          cat ../gate.log
+          aspc status || true
+          aspc why "$(grep -om1 'g-[0-9T]*-[0-9]*' ../gate.log)" || true
+          kill "$gate"
+          exit 1
+
+      # Runs after a failed gate too, because its checks help to explain the failure.
+      - name: Run aspc doctor
+        # The container delegates no cgroups, which the install guide requires, so doctor fails here.
+        continue-on-error: true
+        if: ${{ !cancelled() && env.AIRSPACE_SOCKET != '' }}
+        run: aspc doctor
+
+      - name: Show the daemon log
+        if: ${{ !cancelled() && env.DAEMON_LOG != '' }}
+        run: cat "$DAEMON_LOG"
