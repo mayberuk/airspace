@@ -1,4 +1,4 @@
-# The home page's words. Those only a script shows are in static/js. site/tools/stage.py names the keys of [words] and refuses any other.
+# The home page's words. site/tools/stage.py names the keys of [words] and refuses any other.
 
 [hero]
 title = "The test scheduler for agentic devs."
