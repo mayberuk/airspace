@@ -685,6 +685,109 @@ mod fair_share_regression {
     }
 
     #[test]
+    fn aged_one_thread_port_batches_above_share_yield_the_next_freed_thread() {
+        let first_started_after_finish = [true, false].map(|enforced| {
+            let (mut sched, mut controls) = scheduler("[ports]\nrange = \"20000-20039\"\n");
+            controls.set_enforced(enforced);
+            for index in 1..=200 {
+                sched.enqueue(
+                    shard(&format!("old-{index}"), "old", index, 1, 1),
+                    vec![ResourceUse {
+                        name: "ports".into(),
+                        kind: ResourceKind::Ports(1),
+                        exact_base: None,
+                    }],
+                    0,
+                );
+            }
+            let initial = plan(&mut sched, 0, 0, &controls);
+            assert_eq!(initial.candidates.len(), 30);
+            let mut running_jobs: Vec<_> = initial
+                .candidates
+                .into_iter()
+                .map(|candidate| {
+                    sched.on_started(&candidate.job, candidate.threads, 0);
+                    RunningJob {
+                        job: candidate.job,
+                        ..running("old", 1, 1.0, AGE_LIMIT_MS + 1)
+                    }
+                })
+                .collect();
+            sched.on_finished(&running_jobs.pop().unwrap().job);
+            for index in 1..=20 {
+                sched.enqueue(
+                    shard(&format!("new-{index}"), "new", index, 1, 1),
+                    vec![],
+                    AGE_LIMIT_MS,
+                );
+            }
+
+            let pass = sched.plan(
+                &snapshot(29),
+                AGE_LIMIT_MS + 1,
+                &controls,
+                &running_jobs,
+                &all_free,
+            );
+
+            pass.candidates.into_iter().next().unwrap().job
+        });
+
+        assert_eq!(
+            first_started_after_finish.each_ref().map(JobId::as_str),
+            ["new-1"; 2]
+        );
+    }
+
+    #[test]
+    fn a_newer_gate_keeps_its_one_credit_start_while_aged_wide_batches_claim_freed_threads() {
+        let (mut sched, mut controls) = scheduler("");
+        controls.set_enforced(true);
+        for index in 1..=2 {
+            sched.enqueue(
+                shard(&format!("wide-{index}"), "old", index, 2, 2),
+                vec![],
+                0,
+            );
+            sched.enqueue(
+                shard(&format!("new-{index}"), "new", index, 1, 1),
+                vec![],
+                AGE_LIMIT_MS,
+            );
+        }
+
+        let full = sched.plan(
+            &snapshot(30),
+            AGE_LIMIT_MS,
+            &controls,
+            &[running("old", 30, 30.0, AGE_LIMIT_MS)],
+            &all_free,
+        );
+        assert_eq!(started(&full), ["new-1"]);
+        sched.on_started(&full.candidates[0].job, 1, AGE_LIMIT_MS);
+
+        let one_free = sched.plan(
+            &snapshot(29),
+            AGE_LIMIT_MS + 1,
+            &controls,
+            &[
+                running("old", 28, 28.0, AGE_LIMIT_MS + 1),
+                running("new", 1, 1.0, 1),
+            ],
+            &all_free,
+        );
+
+        assert!(one_free.candidates.is_empty());
+        let waiting = one_free
+            .waits
+            .iter()
+            .find(|wait| wait.job.as_str() == "new-2")
+            .unwrap();
+        assert_eq!(waiting.reason, WaitReason::AgeLimit);
+        assert_eq!(waiting.need.holder, Some(RequestId("old".into())));
+    }
+
+    #[test]
     fn an_aged_step_wider_than_its_gates_jobs_gathers_freed_threads() {
         let (mut sched, controls) = scheduler("");
         sched.enqueue(shard("wide", "a", 1, 8, 8), vec![], 0);
