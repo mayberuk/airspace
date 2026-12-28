@@ -107,9 +107,18 @@ fn list(doc: &ProfilesDoc, selected: Option<&ProfileDoc>, threads: u32, ctx: &Ct
             };
             let margin = fmt::size(profile.margin_bytes);
             let memory = fmt::size(profile.memory_bytes);
+            // Exact values, so the script can tell whether limits it sent are the ones in force.
+            let in_force = if is_active {
+                format!(
+                    r#" data-cpu-in-force="{}" data-memory-in-force="{}""#,
+                    profile.cpu, profile.memory_bytes,
+                )
+            } else {
+                String::new()
+            };
             let _ = write!(
                 rows,
-                r#"<li{class}><a class="nm" href="{href}" data-profile="{name}"{aria}>{name}{marks}</a><p class="pc">{} CPUs · {memory}</p><p class="pc">{} CPUs · {margin} kept free</p><p class="pc">{policy}{built_in_sep}{built_in}</p></li>"#,
+                r#"<li{class}><a class="nm" href="{href}" data-profile="{name}"{aria}>{name}{marks}</a><p class="pc"{in_force}>{} CPUs · {memory}</p><p class="pc">{} CPUs · {margin} kept free</p><p class="pc">{policy}{built_in_sep}{built_in}</p></li>"#,
                 cpu_count(profile.cpu),
                 profile.keep_free_cpu,
                 built_in_sep = if profile.built_in { " · " } else { "" },

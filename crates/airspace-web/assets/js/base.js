@@ -276,7 +276,21 @@
   }
 
   function keyFor(control) {
-    return JSON.stringify([control.dataset.op, control.dataset.args, control.dataset.cmd]);
+    // The limits form declares the same operation as the profile's Use form, but sends other arguments.
+    return JSON.stringify([control.dataset.op, control.dataset.args, control.dataset.cmd,
+      control.hasAttribute("data-profile-limits")]);
+  }
+
+  function sizeBytes(size) {
+    const match = /^(\d+(?:\.\d+)?)\s*(?:([KMGT])(?:iB|i)?)?$/.exec(size);
+    return match ? Math.floor(Number(match[1]) * 1024 ** " KMGT".indexOf(match[2] || " ")) : NaN;
+  }
+
+  // A percentage or "auto" resolves on the host, so no reading can confirm it here.
+  function inForce({cpu, memory}) {
+    const reading = document.querySelector("[data-cpu-in-force]");
+    return Boolean(reading) && Math.abs(Number(reading.dataset.cpuInForce) - cpu) < 0.001
+      && Number(reading.dataset.memoryInForce) === sizeBytes(memory);
   }
 
   function disable(control, write) {
@@ -298,7 +312,11 @@
     for (const [key, write] of pending) {
       if (!write.waiting) continue;
       unlock(key, write);
-      if (write.unknown) write.feedback?.("The outcome was unknown. The displayed values are current.");
+      if (write.unknown) {
+        write.feedback?.(write.args.limits && !inForce(write.args.limits)
+          ? "The outcome was unknown. The requested limits are not confirmed; the profile list shows the limits in force."
+          : "The outcome was unknown. The displayed values are current.");
+      }
     }
     for (const control of document.querySelectorAll("[data-op]")) {
       const write = pending.get(keyFor(control));
