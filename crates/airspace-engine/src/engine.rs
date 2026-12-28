@@ -512,7 +512,7 @@ impl Engine {
                 if let Some(wait) =
                     self.candidate_wait(candidate, held.as_ref(), &mut memory_claim)?
                 {
-                    self.scheduler.remove(&id);
+                    self.scheduler.set_aside(&id);
                     deferred.insert(id, wait);
                     rejected = true;
                 }
@@ -522,6 +522,7 @@ impl Engine {
             }
         };
 
+        self.scheduler.restore_set_aside();
         let mut remaining = Vec::with_capacity(deferred.len() + waits.len());
         for wait in waits {
             let (reason, detail, need) = match &held {
@@ -536,7 +537,9 @@ impl Engine {
             let Some(job) = self.jobs.get(&id) else {
                 continue;
             };
-            if job.ready_at.is_none() {
+            if job.ready_at.is_some() {
+                self.scheduler.remove(&id);
+            } else {
                 self.scheduler
                     .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
             }
@@ -652,11 +655,7 @@ impl Engine {
                 self.logged_memory_waits.insert(id.clone());
             }
             let job = &self.jobs[id];
-            if reason == WaitReason::Memory
-                && self.deps.config.memory.mode == MemoryMode::Hold
-                && self.time.ms.saturating_sub(job.enqueued_ms)
-                    > millis(self.deps.config.queue.backfill_age_limit)
-            {
+            if reason == WaitReason::Memory && self.scheduler.past_age_limit(id) {
                 *memory_claim = Some(job.spec.request.clone());
             }
             return Ok(Some((reason, detail)));
