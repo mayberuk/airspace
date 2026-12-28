@@ -24,7 +24,10 @@ use rustix::io::Errno;
 
 use crate::control::{STARTS_TARGET, profile_source};
 use crate::engine::{count, elapsed};
-use crate::exec::{HookAction, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, TIMEOUT};
+use crate::exec::{
+    HookAction, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, TIMEOUT, read_use, request_use_path,
+    use_path,
+};
 use crate::maintenance::UPGRADING;
 use crate::reconcile::WAIT_LOG;
 use crate::requests::{Forgotten, Gate, RequestState, bad, proto_outcome};
@@ -695,6 +698,9 @@ impl Engine {
             id: request.to_string(),
             state: Some(state),
             waits,
+            used: finish
+                .as_ref()
+                .and_then(|_| read_use(&request_use_path(&self.run_dir(request)))),
             finish,
             next,
             waits_cut,
@@ -923,6 +929,10 @@ impl Engine {
                 .and_then(|job| job.log.as_deref())
                 .map(|path| path.display().to_string()),
             waits: job.map_or_else(Vec::new, |job| job.waits.clone()),
+            used: job.filter(|job| job.finished.is_some()).and_then(|job| {
+                job.used
+                    .or_else(|| read_use(&use_path(&self.run_dir(&job.spec.request), &job.spec.id)))
+            }),
         }
     }
 
@@ -1369,6 +1379,8 @@ impl Engine {
         depth: u32,
         need: Option<airspace_sched::Need>,
     ) -> Result<(), EngineError> {
+        // A job the scheduler chose and the engine kept back was just queued anew.
+        let deferred = need.is_none();
         let code = reason.to_string();
         if self.jobs[id]
             .wait
@@ -1417,6 +1429,9 @@ impl Engine {
         let job = self.jobs.get_mut(id).unwrap();
         job.wait_since = Some(since);
         job.wait = Some(entry);
+        if deferred {
+            self.weigh_waiting(id);
+        }
         Ok(())
     }
 
@@ -1885,9 +1900,13 @@ fn cancelled_cause(by: Option<&str>) -> String {
 fn memory_cause(detail: &str) -> String {
     let detail = detail.trim();
     let over = detail == UNSTATED_LIMIT
-        || ["its limit was ", "its ceiling was "]
-            .iter()
-            .any(|limit| detail.contains(limit));
+        || [
+            "its limit was ",
+            "its ceiling was ",
+            "it reached its limit of ",
+        ]
+        .iter()
+        .any(|limit| detail.contains(limit));
     if over {
         format!("over its memory limit: {detail}")
     } else {

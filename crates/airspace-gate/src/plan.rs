@@ -516,7 +516,7 @@ impl<'a> Planner<'a> {
                     },
                     threads,
                     uses: step.uses.clone(),
-                    mem_prior: step.mem,
+                    mem_prior: step.request.memory,
                     raise_memory: false,
                     rerunnable: step.rerunnable,
                     timeout,
