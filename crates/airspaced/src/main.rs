@@ -201,7 +201,15 @@ fn run(flags: Flags, passed: Vec<(String, OwnedFd)>) -> Result<(), Failure> {
     let running = start(server, engine).map_err(|error| internal(&error))?;
     notify_ready();
     if dashboard.enabled {
-        match airspace_web::serve(web, running.handle.clone()) {
+        let retry = WebConfig::LAN_RETRY;
+        let lan = move |lan| match lan {
+            Ok(addr) => eprintln!("airspaced: dashboard http://{addr}"),
+            Err(error) => eprintln!(
+                "airspaced: dashboard LAN off, trying again every {} s — {error}",
+                retry.as_secs()
+            ),
+        };
+        match web.serve_reporting(running.handle.clone(), retry, lan) {
             Ok(web) => {
                 if dashboard.lan.is_some() {
                     eprintln!(
