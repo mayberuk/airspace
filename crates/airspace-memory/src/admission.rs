@@ -107,7 +107,9 @@ impl MemoryModel {
     }
 
     pub fn set_profile(&mut self, name: &str, total: u64) {
-        self.profile = Some((name.to_owned(), total));
+        if self.config.mode != MemoryMode::Enforce {
+            self.profile = Some((name.to_owned(), total));
+        }
     }
 
     pub fn cushion(&self) -> u64 {

@@ -75,8 +75,9 @@ pub fn summarise_before(
         }
     })?;
 
+    let (memory, memory_rule) = memory_history(scan, state_dir, &period)?;
     Ok(HistoryDoc {
-        memory_rule: None,
+        memory_rule,
         from: from.to_string(),
         to: now.to_string(),
         days,
@@ -85,7 +86,7 @@ pub fn summarise_before(
         held_windows: holds.into_iter().map(Hold::into_doc).collect(),
         waiting_per_day: waits.into_values().collect(),
         slowest_units: slowest_units(summary.unit_samples),
-        memory: memory_history(scan, state_dir, &period)?,
+        memory,
     })
 }
 
@@ -530,6 +531,8 @@ struct Wait {
 #[derive(Deserialize)]
 struct Decision {
     ts: Timestamp,
+    kind: Option<String>,
+    memory_rule: Option<String>,
     would: String,
     enforced: bool,
     job: Option<String>,
@@ -543,7 +546,7 @@ fn memory_history(
     scan: Scan<'_>,
     state: &Path,
     period: &Period,
-) -> Result<HistoryMemory, StoreError> {
+) -> Result<(HistoryMemory, Option<String>), StoreError> {
     let mut days = BTreeSet::new();
     let mut waited_starts = 0;
     let mut paused_starts = 0;
@@ -554,13 +557,21 @@ fn memory_history(
     let mut shadow_waited = BTreeSet::new();
     let mut shadow_stopped = BTreeSet::new();
     let mut latest = None;
+    let mut memory_rule = None;
+    let mut mode = MemoryMode::Shadow;
     visit_rows::<Decision>(scan, state, "decisions.jsonl", |row| {
-        if !period.contains(&row.ts) {
+        if !period.contains(&row.ts) || row.kind.as_deref() == Some("disk") {
             return;
         }
         days.insert(utc_day(row.ts));
-        if latest.is_none_or(|(ts, _)| row.ts >= ts) {
-            latest = Some((row.ts, row.enforced));
+        if latest.is_none_or(|ts| row.ts >= ts) {
+            latest = Some(row.ts);
+            memory_rule = row.memory_rule;
+            mode = match memory_rule.as_deref() {
+                Some("enforce") => MemoryMode::Enforce,
+                None if row.enforced => MemoryMode::Enforce,
+                _ => MemoryMode::Shadow,
+            };
         }
         match row.would.as_str() {
             "wait" if !row.enforced => shadow_waited.extend(row.job),
@@ -586,12 +597,8 @@ fn memory_history(
         }
     })?;
     stops.sort_by_key(|(ts, _)| *ts);
-    Ok(HistoryMemory {
-        mode: if latest.is_some_and(|(_, enforced)| enforced) {
-            MemoryMode::Enforce
-        } else {
-            MemoryMode::Shadow
-        },
+    let memory = HistoryMemory {
+        mode,
         days_recorded: days.len().try_into().expect("days fit in u32"),
         days_required: MEMORY_DAYS_REQUIRED,
         paused_starts,
@@ -600,5 +607,6 @@ fn memory_history(
         shadow_paused_starts: Some(shadow_paused_starts),
         shadow_waited_starts: Some(shadow_waited.len() as u64),
         shadow_stops: Some(shadow_stopped.len() as u64),
-    })
+    };
+    Ok((memory, memory_rule))
 }
