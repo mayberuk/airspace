@@ -9,6 +9,7 @@ use airspace_sched::{
     Controls, Need, NeedKind, ResourceKind, ResourceUse, RunningJob, SchedPlan, Scheduler, Wait,
 };
 use proptest::prelude::*;
+use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
 
 const AGE_LIMIT_MS: u64 = 600_000;
 
@@ -568,10 +569,10 @@ proptest! {
     }
 
     #[test]
-    fn finite_mixed_work_starts_within_the_age_limit_as_jobs_end(
+    fn finite_mixed_work_starts_within_one_limit_per_job_as_jobs_end(
         widths in proptest::collection::vec(1_u32..30, 1..8),
     ) {
-        let (mut sched, controls) = scheduler("");
+        let (mut sched, controls) = scheduler("[queue]\nbackfill_age_limit = \"60s\"\n");
         for index in 1..=29 {
             sched.enqueue(shard(&format!("first-{index}"), "gate", index, 1, 1), vec![], 0);
         }
@@ -582,6 +583,9 @@ proptest! {
         }
         prop_assert_eq!(running_jobs.len(), 29);
         let mut pending = std::collections::BTreeSet::new();
+        // One job ends each second, so the 29 jobs beside the lasting one take 29 s to make room,
+        // and at most two newcomers can have waited longer.
+        let bound_ms = u64::try_from(widths.len()).unwrap() * (60_000 + 1_000 + 29_000 + 2_000);
         for (i, width) in widths.into_iter().enumerate() {
             let id = format!("finite-{i}");
             sched.enqueue(shard(&id, "gate", 1, width, width), vec![], 0);
@@ -589,15 +593,15 @@ proptest! {
         }
 
         let mut arrivals = 0;
-        for now_ms in (AGE_LIMIT_MS + 1_000..=2 * AGE_LIMIT_MS).step_by(1_000) {
+        for now_ms in (1_000..=bound_ms).step_by(1_000) {
             if let Some((job, _)) = running_jobs.pop_front() {
                 sched.on_finished(&job);
             }
             while sched.queued().filter(|spec| spec.id.0.starts_with("new-")).count() < 2 {
                 arrivals += 1;
-                sched.enqueue(shard(&format!("new-{arrivals}"), "gate", 1, 1, 1), vec![], now_ms);
+                let id = format!("new-{arrivals}");
+                sched.enqueue(shard(&id, &id, 1, 1, 1), vec![], now_ms);
             }
-            // Another request keeps one thread for good, so the gate stays above its share.
             let mut running_now = vec![running("other", 1, 1.0, AGE_LIMIT_MS)];
             running_now.extend(running_jobs.iter().map(|(job, threads)| RunningJob {
                 job: job.clone(),
@@ -623,120 +627,93 @@ proptest! {
 mod fair_share_regression {
     use super::*;
 
+    /// A gate that filled the machine at 0 and has more batches queued, and a gate that arrives as
+    /// the first one passes the age limit.
+    fn busy_gate_and_newcomer(
+        toml: &str,
+        width: u32,
+        uses: &[ResourceUse],
+        enforced: bool,
+    ) -> (Scheduler, Controls, Vec<RunningJob>) {
+        let (mut sched, mut controls) = scheduler(toml);
+        controls.set_enforced(enforced);
+        for index in 1..=200 {
+            let id = format!("old-{index}");
+            sched.enqueue(shard(&id, "old", index, width, width), uses.to_vec(), 0);
+        }
+        let initial = plan(&mut sched, 0, 0, &controls);
+        assert_eq!(initial.candidates.len(), (30 / width) as usize);
+        let mut running_jobs = Vec::new();
+        for candidate in initial.candidates {
+            sched.on_started(&candidate.job, candidate.threads, 0);
+            running_jobs.push(RunningJob {
+                job: candidate.job,
+                ..running("old", width, f64::from(width), AGE_LIMIT_MS)
+            });
+        }
+        for index in 1..=20 {
+            let id = format!("new-{index}");
+            sched.enqueue(shard(&id, "new", index, width, width), vec![], AGE_LIMIT_MS);
+        }
+        (sched, controls, running_jobs)
+    }
+
+    fn start_after_one_finish(
+        sched: &mut Scheduler,
+        controls: &Controls,
+        running_jobs: &mut Vec<RunningJob>,
+        now_ms: u64,
+    ) -> Vec<String> {
+        sched.on_finished(&running_jobs.remove(0).job);
+        let busy = running_jobs.iter().map(|job| job.threads).sum();
+        let pass = sched.plan(&snapshot(busy), now_ms, controls, running_jobs, &all_free);
+        for candidate in &pass.candidates {
+            sched.on_started(&candidate.job, candidate.threads, now_ms);
+            let request = candidate.job.as_str().split('-').next().unwrap();
+            running_jobs.push(RunningJob {
+                job: candidate.job.clone(),
+                ..running(request, candidate.threads, f64::from(candidate.threads), 0)
+            });
+        }
+        started(&pass).into_iter().map(String::from).collect()
+    }
+
     #[test]
-    fn an_aged_gate_yields_to_the_new_gate() {
-        for width in [1, 2] {
-            for (busy, enforced) in [(30, true), (30 - width, false)] {
-                let (mut sched, mut controls) = scheduler("");
-                controls.set_enforced(enforced);
-                for index in 1..=200 {
-                    sched.enqueue(
-                        shard(&format!("old-{index}"), "old", index, width, width),
-                        vec![],
-                        0,
-                    );
-                }
-                let initial = plan(&mut sched, 0, 0, &controls);
-                assert_eq!(initial.candidates.len(), (30 / width) as usize);
-                let mut running_jobs = Vec::new();
-                for candidate in initial.candidates {
-                    sched.on_started(&candidate.job, candidate.threads, 0);
-                    running_jobs.push(RunningJob {
-                        job: candidate.job,
-                        ..running("old", width, f64::from(width), AGE_LIMIT_MS + 1)
-                    });
-                }
-                if busy < 30 {
-                    sched.on_finished(&running_jobs.pop().unwrap().job);
-                }
-                for index in 1..=20 {
-                    sched.enqueue(
-                        shard(&format!("new-{index}"), "new", index, width, width),
-                        vec![],
-                        AGE_LIMIT_MS,
-                    );
-                }
+    fn an_aged_gate_starts_one_job_then_yields_to_the_new_gate() {
+        for (width, next) in [(1, "old-31"), (2, "old-16")] {
+            let (mut sched, controls, mut jobs) = busy_gate_and_newcomer("", width, &[], false);
 
-                let pass = sched.plan(
-                    &snapshot(busy),
-                    AGE_LIMIT_MS + 1,
-                    &controls,
-                    &running_jobs,
-                    &all_free,
-                );
+            let order: Vec<_> = (1..=3)
+                .flat_map(|pass| {
+                    start_after_one_finish(&mut sched, &controls, &mut jobs, AGE_LIMIT_MS + pass)
+                })
+                .collect();
 
-                let context = format!("width {width}, busy {busy}");
-                if width == 1 {
-                    assert_eq!(started(&pass), ["new-1"], "{context}");
-                } else if busy < 30 {
-                    // A job needing more than one thread has first claim once it has aged.
-                    assert_eq!(started(&pass), ["old-16"], "{context}");
-                } else {
-                    assert!(pass.candidates.is_empty(), "{context}");
-                    let new = pass.waits.iter().find(|wait| wait.job.as_str() == "new-1");
-                    assert_eq!(
-                        new.map(|wait| &wait.reason),
-                        Some(&WaitReason::AgeLimit),
-                        "{context}"
-                    );
-                }
-            }
+            assert_eq!(order, [next, "new-1", "new-2"], "width {width}");
         }
     }
 
     #[test]
-    fn aged_one_thread_port_batches_above_share_yield_the_next_freed_thread() {
-        let first_started_after_finish = [true, false].map(|enforced| {
-            let (mut sched, mut controls) = scheduler("[ports]\nrange = \"20000-20039\"\n");
-            controls.set_enforced(enforced);
-            for index in 1..=200 {
-                sched.enqueue(
-                    shard(&format!("old-{index}"), "old", index, 1, 1),
-                    vec![ResourceUse {
-                        name: "ports".into(),
-                        kind: ResourceKind::Ports(1),
-                        exact_base: None,
-                    }],
-                    0,
-                );
-            }
-            let initial = plan(&mut sched, 0, 0, &controls);
-            assert_eq!(initial.candidates.len(), 30);
-            let mut running_jobs: Vec<_> = initial
-                .candidates
-                .into_iter()
-                .map(|candidate| {
-                    sched.on_started(&candidate.job, candidate.threads, 0);
-                    RunningJob {
-                        job: candidate.job,
-                        ..running("old", 1, 1.0, AGE_LIMIT_MS + 1)
-                    }
-                })
-                .collect();
-            sched.on_finished(&running_jobs.pop().unwrap().job);
-            for index in 1..=20 {
-                sched.enqueue(
-                    shard(&format!("new-{index}"), "new", index, 1, 1),
-                    vec![],
-                    AGE_LIMIT_MS,
-                );
-            }
+    fn an_aged_one_thread_port_batch_goes_first_whatever_its_share() {
+        for enforced in [true, false] {
+            let ports = [ResourceUse {
+                name: "ports".into(),
+                kind: ResourceKind::Ports(1),
+                exact_base: None,
+            }];
+            let toml = "[ports]\nrange = \"20000-20039\"\n";
+            let (mut sched, controls, mut jobs) = busy_gate_and_newcomer(toml, 1, &ports, enforced);
 
-            let pass = sched.plan(
-                &snapshot(29),
-                AGE_LIMIT_MS + 1,
-                &controls,
-                &running_jobs,
-                &all_free,
+            let first = start_after_one_finish(&mut sched, &controls, &mut jobs, AGE_LIMIT_MS + 1);
+            let second = start_after_one_finish(&mut sched, &controls, &mut jobs, AGE_LIMIT_MS + 2);
+
+            assert_eq!(first[0], "old-31", "enforced {enforced}");
+            assert!(
+                first.iter().chain(&second).any(|id| id == "new-1"),
+                "{first:?} {second:?}"
             );
-
-            pass.candidates.into_iter().next().unwrap().job
-        });
-
-        assert_eq!(
-            first_started_after_finish.each_ref().map(JobId::as_str),
-            ["new-1"; 2]
-        );
+            assert!(!second.contains(&"old-32".into()), "{second:?}");
+        }
     }
 
     #[test]
@@ -926,7 +903,8 @@ mod fair_share_regression {
             let first = plan(&mut sched, 0, 0, &controls);
             prop_assert_eq!(first.candidates.len(), 30);
             let mut running: Vec<_> = first.candidates.into_iter().map(|candidate| {
-                sched.on_started(&candidate.job, candidate.threads, 0);
+                // After the wide job was queued, so that the wide one has waited longer.
+                sched.on_started(&candidate.job, candidate.threads, 2_000);
                 RunningJob {
                     job: candidate.job,
                     ..running("narrow", 1, 1.0, AGE_LIMIT_MS + 1_000)
@@ -1000,4 +978,631 @@ fn a_started_job_leaves_the_queue() {
     assert_eq!(second.candidates, Vec::<airspace_sched::Candidate>::new());
     assert_eq!(second.waits, Vec::<airspace_sched::Wait>::new());
     assert_eq!(sched.queued().count(), 0);
+}
+
+mod request_clock {
+    use super::*;
+
+    const LIMIT_MS: u64 = 60_000;
+    const SHORT_LIMIT: &str = "[queue]\nbackfill_age_limit = \"60s\"\n";
+
+    fn slot(name: &str) -> ResourceUse {
+        ResourceUse {
+            name: name.into(),
+            kind: ResourceKind::Capacity(1),
+            exact_base: None,
+        }
+    }
+
+    fn holder_of<'a>(plan: &'a SchedPlan, job: &str) -> Option<&'a str> {
+        let wait = plan.waits.iter().find(|wait| wait.job.as_str() == job)?;
+        wait.need.holder.as_ref().map(RequestId::as_str)
+    }
+
+    struct Live {
+        job: JobId,
+        request: String,
+        threads: u32,
+        since_ms: u64,
+        until_ms: u64,
+    }
+
+    /// Runs what the scheduler starts, each job keeping its threads fully busy until it ends.
+    struct Machine {
+        sched: Scheduler,
+        controls: Controls,
+        live: Vec<Live>,
+        requests: BTreeMap<JobId, (String, u64)>,
+    }
+
+    impl Machine {
+        fn new(toml: &str, enforced: bool) -> Self {
+            let (sched, mut controls) = scheduler(toml);
+            controls.set_enforced(enforced);
+            Self {
+                sched,
+                controls,
+                live: Vec::new(),
+                requests: BTreeMap::new(),
+            }
+        }
+
+        fn queue(&mut self, spec: JobSpec, uses: Vec<ResourceUse>, lasts_ms: u64, now_ms: u64) {
+            let request = spec.request.as_str().to_owned();
+            self.requests.insert(spec.id.clone(), (request, lasts_ms));
+            assert!(self.sched.enqueue(spec, uses, now_ms));
+        }
+
+        fn threads(&self) -> u32 {
+            self.live.iter().map(|live| live.threads).sum()
+        }
+
+        fn finish(&mut self, now_ms: u64) {
+            let sched = &mut self.sched;
+            self.live.retain(|live| {
+                let runs = live.until_ms > now_ms;
+                if !runs {
+                    sched.on_finished(&live.job);
+                }
+                runs
+            });
+        }
+
+        fn start(&mut self, now_ms: u64) -> Vec<(String, u32)> {
+            let running: Vec<_> = self
+                .live
+                .iter()
+                .map(|live| RunningJob {
+                    job: live.job.clone(),
+                    ..running(
+                        &live.request,
+                        live.threads,
+                        f64::from(live.threads),
+                        now_ms - live.since_ms,
+                    )
+                })
+                .collect();
+            let busy = snapshot(self.threads());
+            let pass = self
+                .sched
+                .plan(&busy, now_ms, &self.controls, &running, &all_free);
+            pass.candidates
+                .into_iter()
+                .map(|candidate| {
+                    self.sched
+                        .on_started(&candidate.job, candidate.threads, now_ms);
+                    let (request, lasts_ms) = self.requests.remove(&candidate.job).unwrap();
+                    let id = candidate.job.as_str().to_owned();
+                    self.live.push(Live {
+                        job: candidate.job,
+                        request,
+                        threads: candidate.threads,
+                        since_ms: now_ms,
+                        until_ms: now_ms + lasts_ms,
+                    });
+                    (id, candidate.threads)
+                })
+                .collect()
+        }
+    }
+
+    /// 60 s jobs of two threads arrive as fast as 30 threads finish them, behind a backlog that
+    /// takes longer than the age limit, and one job of one thread is queued among them.
+    fn one_thread_wait(one_gate: bool, enforced: bool) -> Option<u64> {
+        const BACKLOG: u32 = 195;
+        const BETWEEN_MS: u64 = 4_000;
+        const ASKED_MS: u64 = 1_000_000;
+        // At worst every request queued before it goes first, and one job ends each 4 s.
+        const BOUND_MS: u64 = (BACKLOG as u64 + 1) * BETWEEN_MS;
+        let mut machine = Machine::new("", enforced);
+        let mut arrived = 0;
+        let mut arrive = |machine: &mut Machine, now_ms| {
+            arrived += 1;
+            let id = format!("wide-{arrived}");
+            let request = if one_gate { "gate" } else { &id };
+            let spec = shard(&id, request, arrived, 2, 2);
+            machine.queue(spec, vec![], 60_000, now_ms);
+        };
+        // The first 15 jobs end 4 s apart, so that one job ends at a time from then on.
+        for index in 1..=15 {
+            machine.live.push(Live {
+                job: JobId(format!("first-{index}")),
+                request: if one_gate {
+                    "gate".into()
+                } else {
+                    format!("first-{index}")
+                },
+                threads: 2,
+                since_ms: 0,
+                until_ms: index * BETWEEN_MS,
+            });
+        }
+        for _ in 0..BACKLOG {
+            arrive(&mut machine, 0);
+        }
+        for now_ms in (BETWEEN_MS..=ASKED_MS + BOUND_MS).step_by(4_000) {
+            arrive(&mut machine, now_ms);
+            if now_ms == ASKED_MS {
+                machine.queue(shard("single", "single", 1, 1, 1), vec![], 60_000, now_ms);
+            }
+            machine.finish(now_ms);
+            if machine.start(now_ms).iter().any(|(id, _)| id == "single") {
+                return Some(now_ms - ASKED_MS);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_one_thread_job_is_not_passed_forever_by_younger_wide_jobs() {
+        for one_gate in [true, false] {
+            for enforced in [true, false] {
+                let waited = one_thread_wait(one_gate, enforced);
+                assert!(waited.is_some(), "one gate {one_gate}, enforced {enforced}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_job_behind_its_requests_narrow_job_starts_within_two_limits() {
+        let mut machine = Machine::new(SHORT_LIMIT, false);
+        // `b` fills every thread but one; one of its jobs ends each second and another arrives.
+        for index in 1..=29 {
+            machine.live.push(Live {
+                job: JobId(format!("b-first-{index}")),
+                request: "b".into(),
+                threads: 1,
+                since_ms: 0,
+                until_ms: LIMIT_MS + 1_000 + index * 1_000,
+            });
+        }
+        machine.queue(shard("narrow", "a", 1, 1, 1), vec![], 1_000, 0);
+        machine.queue(shard("wide", "a", 2, 8, 8), vec![], 1_000, 0);
+        let first_ms = LIMIT_MS + 1_000;
+        machine.queue(shard("b-0", "b", 1, 1, 1), vec![], 29_000, first_ms);
+        assert_eq!(machine.start(first_ms), [("narrow".into(), 1)]);
+
+        // One more limit after that start, one second to pass it, and eight jobs that end.
+        let bound_ms = first_ms + LIMIT_MS + 1_000 + 8_000;
+        let mut b_starts = 0;
+        for (index, now_ms) in (1..).zip((first_ms + 1_000..=bound_ms).step_by(1_000)) {
+            let id = format!("b-{index}");
+            machine.queue(shard(&id, "b", 1, 1, 1), vec![], 29_000, now_ms);
+            machine.finish(now_ms);
+            let started = machine.start(now_ms);
+            if started.iter().any(|(id, _)| id == "wide") {
+                assert!(
+                    b_starts > 0,
+                    "nothing else ran while the wide job was young"
+                );
+                return;
+            }
+            b_starts += started.len();
+        }
+        panic!("the wide job had not started after {bound_ms} ms");
+    }
+
+    #[test]
+    fn an_aged_claim_leaves_no_credit_start() {
+        let (mut sched, mut controls) = scheduler("");
+        controls.set_enforced(true);
+        sched.enqueue(shard("wide", "old", 1, 2, 2), vec![], 0);
+        sched.enqueue(shard("new", "new", 1, 1, 1), vec![], AGE_LIMIT_MS);
+        let running = [running("old", 30, 30.0, AGE_LIMIT_MS)];
+
+        let young = sched.plan(&snapshot(30), AGE_LIMIT_MS, &controls, &running, &all_free);
+        let aged = sched.plan(
+            &snapshot(30),
+            AGE_LIMIT_MS + 1,
+            &controls,
+            &running,
+            &all_free,
+        );
+
+        assert_eq!(started(&young), ["new"]);
+        assert_eq!(started(&aged), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn an_aged_resource_job_just_below_its_share_keeps_its_resource_from_credit() {
+        let (mut sched, mut controls) = scheduler("");
+        controls.set_enforced(true);
+        sched.enqueue(shard("aged", "a", 1, 1, 1), vec![slot("db")], 0);
+        sched.enqueue(shard("later", "b", 1, 1, 1), vec![slot("db")], AGE_LIMIT_MS);
+        let running = [
+            running("a", 10, 9.5, AGE_LIMIT_MS),
+            running("c", 21, 20.5, AGE_LIMIT_MS),
+        ];
+
+        let pass = sched.plan(
+            &snapshot(30),
+            AGE_LIMIT_MS + 1,
+            &controls,
+            &running,
+            &all_free,
+        );
+
+        assert!(!started(&pass).contains(&"later"), "{:?}", reasons(&pass));
+    }
+
+    #[test]
+    fn an_aged_job_missing_one_need_holds_all_of_them() {
+        let (mut sched, controls) = scheduler("");
+        sched.enqueue(shard("aged", "a", 1, 8, 8), vec![slot("db")], 0);
+        sched.enqueue(shard("later", "b", 1, 1, 1), vec![slot("db")], 1);
+        sched.enqueue(shard("plain", "c", 1, 1, 1), vec![], 2);
+
+        let short_of_threads = plan(&mut sched, 26, AGE_LIMIT_MS + 1, &controls);
+
+        assert_eq!(started(&short_of_threads), Vec::<&str>::new());
+        assert_eq!(
+            reasons(&short_of_threads),
+            [
+                ("aged", 1, "cpu".into()),
+                ("later", 2, "age_limit".into()),
+                ("plain", 3, "age_limit".into()),
+            ]
+        );
+        assert_eq!(holder_of(&short_of_threads, "later"), Some("a"));
+
+        let (mut sched, controls) = scheduler("");
+        sched.enqueue(shard("user", "u", 1, 1, 1), vec![slot("db")], 0);
+        assert_eq!(started(&plan(&mut sched, 0, 0, &controls)), ["user"]);
+        sched.on_started(&JobId("user".into()), 1, 0);
+        sched.enqueue(
+            shard("aged", "a", 1, 8, 8),
+            vec![slot("db"), slot("cache")],
+            0,
+        );
+        sched.enqueue(shard("later", "b", 1, 1, 1), vec![slot("cache")], 1);
+        sched.enqueue(shard("spare", "c", 1, 2, 4), vec![], 2);
+        sched.enqueue(shard("plain", "d", 1, 1, 1), vec![], 3);
+
+        // Ten threads are free and eight of them are claimed.
+        let short_of_a_slot = plan(&mut sched, 20, AGE_LIMIT_MS + 1, &controls);
+
+        assert_eq!(started(&short_of_a_slot), ["spare"]);
+        assert_eq!(short_of_a_slot.candidates[0].threads, 2);
+        assert_eq!(
+            reasons(&short_of_a_slot),
+            [
+                ("aged", 1, "resource:db".into()),
+                ("later", 2, "age_limit".into()),
+                ("plain", 4, "age_limit".into()),
+            ]
+        );
+        assert_eq!(holder_of(&short_of_a_slot, "later"), Some("a"));
+        assert_eq!(holder_of(&short_of_a_slot, "plain"), Some("a"));
+
+        sched.on_finished(&JobId("user".into()));
+        let free = plan(&mut sched, 20, AGE_LIMIT_MS + 1, &controls);
+        assert_eq!(started(&free), ["aged", "spare"]);
+    }
+
+    #[test]
+    fn the_longest_waiting_request_goes_first() {
+        let (mut sched, controls) = scheduler("");
+        sched.enqueue(shard("x1", "x", 1, 8, 8), vec![], 0);
+        sched.enqueue(shard("x2", "x", 2, 8, 8), vec![], 0);
+        sched.enqueue(shard("y1", "y", 1, 8, 8), vec![], 50_000);
+        sched.on_started(&JobId("x1".into()), 8, 100_000);
+
+        // `x` was queued first, but it got a start after `y` was queued.
+        let pass = plan(&mut sched, 22, 100_000 + AGE_LIMIT_MS + 1, &controls);
+
+        assert_eq!(started(&pass), ["y1"]);
+        assert_eq!(reasons(&pass), [("x2", 2, "cpu".into())]);
+    }
+
+    #[test]
+    fn an_aged_low_priority_job_goes_before_a_high_priority_one() {
+        let (mut sched, controls) = scheduler("[profiles.desk]\npriority = { dp = \"high\" }\n");
+        sched.enqueue(shard("normal", "n", 1, 4, 4), vec![], 0);
+        let mut high = shard("high", "h", 1, 4, 4);
+        high.client = Some("dp".into());
+        sched.enqueue(high, vec![], 1_000);
+
+        // Six threads are free, so only one of them fits.
+        let young = plan(&mut sched, 24, AGE_LIMIT_MS, &controls);
+        let aged = plan(&mut sched, 24, AGE_LIMIT_MS + 1, &controls);
+
+        assert_eq!(started(&young), ["high"]);
+        assert_eq!(started(&aged), ["normal"]);
+    }
+
+    #[test]
+    fn a_held_request_past_the_limit_holds_nothing() {
+        for (name, toml, limit, held_threads, width, reason) in [
+            ("gate limit", "", Some(8), 0, 4, "gate_limit"),
+            (
+                "profile",
+                "[profiles.desk]\nnew_work = \"hold-heavy\"\n",
+                None,
+                0,
+                8,
+                "profile",
+            ),
+            // The hold leaves 20 threads at most, so no job that ends makes room for 21.
+            ("held threads", "", None, 10, 21, "cpu"),
+        ] {
+            let (mut sched, mut controls) = scheduler(toml);
+            if let Some(limit) = limit {
+                controls.gate_limits.insert(RequestId("a".into()), limit);
+            }
+            if held_threads > 0 {
+                controls.holds.threads.insert(
+                    "outside work".into(),
+                    airspace_model::ThreadsHold {
+                        threads: held_threads,
+                        until: "2026-12-11T12:01:00Z".parse().unwrap(),
+                    },
+                );
+            }
+            // A missing resource would be reported ahead of the missing threads.
+            let uses = if held_threads > 0 {
+                vec![]
+            } else {
+                vec![slot("db")]
+            };
+            sched.enqueue(shard("held", "a", 1, width, width), uses, 0);
+            sched.enqueue(shard("other", "b", 1, 1, 1), vec![slot("db")], 1);
+            let running = [running("a", 8, 8.0, AGE_LIMIT_MS)];
+
+            // One thread is free beside what is held for a purpose.
+            let pass = sched.plan(
+                &snapshot(29 - held_threads),
+                AGE_LIMIT_MS + 1_000,
+                &controls,
+                &running,
+                &all_free,
+            );
+
+            assert_eq!(started(&pass), ["other"], "{name}");
+            assert_eq!(reasons(&pass)[0].2, reason, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_hold_neither_earns_nor_loses_a_turn() {
+        let (mut sched, mut controls) = scheduler("");
+        sched.enqueue(shard("wide", "a", 1, 2, 2), vec![], 0);
+        assert_eq!(
+            started(&plan(&mut sched, 29, 0, &controls)),
+            Vec::<&str>::new()
+        );
+
+        controls.holds.starts = Some(airspace_model::StartsHold { until: None });
+        plan(&mut sched, 29, 200_000, &controls);
+        plan(&mut sched, 29, 5_000_000, &controls);
+        controls.holds.starts = None;
+        let released_ms = 9_000_000;
+        sched.enqueue(shard("b1", "b", 1, 1, 1), vec![], released_ms);
+
+        // 200 s of the limit had passed when the hold began, so 400 s are left.
+        let released = plan(&mut sched, 29, released_ms, &controls);
+        let last = plan(&mut sched, 29, released_ms + 400_000, &controls);
+        let past = plan(&mut sched, 29, released_ms + 400_001, &controls);
+
+        assert_eq!(started(&released), ["b1"]);
+        assert_eq!(started(&last), ["b1"]);
+        assert_eq!(started(&past), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_job_set_aside_keeps_its_requests_turn_and_clock() {
+        let (mut sched, controls) = scheduler("");
+        sched.enqueue(shard("a1", "a", 1, 1, 1), vec![], 0);
+        sched.enqueue(shard("a2", "a", 2, 1, 1), vec![], 0);
+        let first = plan(&mut sched, 0, AGE_LIMIT_MS + 1, &controls);
+        assert_eq!(started(&first), ["a1", "a2"]);
+        assert!(sched.past_age_limit(&JobId("a1".into())));
+
+        sched.set_aside(&JobId("a1".into()));
+        let without = plan(&mut sched, 0, AGE_LIMIT_MS + 1, &controls);
+        assert_eq!(started(&without), ["a2"]);
+        assert!(!sched.past_age_limit(&JobId("a2".into())));
+
+        sched.restore_set_aside();
+        plan(&mut sched, 0, AGE_LIMIT_MS + 2, &controls);
+        assert!(sched.past_age_limit(&JobId("a1".into())));
+    }
+
+    #[test]
+    fn a_start_that_never_ran_gives_the_wait_back() {
+        for (undone, expected) in [("a1", true), ("another", false)] {
+            let (mut sched, controls) = scheduler("");
+            sched.enqueue(shard("a1", "a", 1, 1, 1), vec![], 0);
+            sched.enqueue(shard("a2", "a", 2, 1, 1), vec![], 0);
+            sched.on_started(&JobId("a1".into()), 1, AGE_LIMIT_MS);
+
+            sched.undo_start(&RequestId("a".into()), &JobId(undone.into()));
+            plan(&mut sched, 0, AGE_LIMIT_MS + 1, &controls);
+
+            let past = sched.past_age_limit(&JobId("a2".into()));
+            assert_eq!(past, expected, "{undone}");
+        }
+    }
+
+    #[test]
+    fn a_restarted_scheduler_measures_from_the_last_start_it_is_told() {
+        let (mut sched, controls) = scheduler("");
+        sched.enqueue(shard("a2", "a", 2, 1, 1), vec![], 0);
+        sched.restore_start(&RequestId("a".into()), &JobId("a1".into()), 5_000);
+        let waiting = JobId("a2".into());
+
+        plan(&mut sched, 0, 5_000 + AGE_LIMIT_MS, &controls);
+        assert!(!sched.past_age_limit(&waiting));
+        plan(&mut sched, 0, 5_001 + AGE_LIMIT_MS, &controls);
+        assert!(sched.past_age_limit(&waiting));
+    }
+
+    #[derive(Clone, Debug)]
+    struct Planned {
+        width: u32,
+        lasts_s: u64,
+        uses_db: bool,
+        arrives_s: u64,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Mix {
+        enforced: bool,
+        spare_jobs: usize,
+        /// Requests with a fixed list of jobs; the first has a thread limit that much over its
+        /// widest job.
+        finite: Vec<Vec<Planned>>,
+        limit_over: u32,
+        /// Requests that always have more jobs of one width waiting.
+        endless: Vec<u32>,
+        newcomer_s: u64,
+    }
+
+    const LONGEST_S: u64 = 3;
+    const RANDOM_LIMIT_S: u64 = 30;
+
+    fn mixes() -> impl Strategy<Value = Mix> {
+        let job = (1_u32..=30, 1..=LONGEST_S, any::<bool>(), 0_u64..=90).prop_map(
+            |(width, lasts_s, uses_db, arrives_s)| Planned {
+                width,
+                lasts_s,
+                uses_db,
+                arrives_s,
+            },
+        );
+        (
+            any::<bool>(),
+            0_usize..=30,
+            proptest::collection::vec(proptest::collection::vec(job, 1..=5), 1..=4),
+            0_u32..=3,
+            proptest::collection::vec(1_u32..=4, 1..=3),
+            0_u64..=90,
+        )
+            .prop_map(
+                |(enforced, spare_jobs, finite, limit_over, endless, newcomer_s)| Mix {
+                    enforced,
+                    spare_jobs,
+                    finite,
+                    limit_over,
+                    endless,
+                    newcomer_s,
+                },
+            )
+    }
+
+    fn check_limits(machine: &Machine, mix: &Mix, max_jobs: usize, gate_limit: u32) {
+        assert!(machine.live.len() <= max_jobs);
+        let gate = machine
+            .live
+            .iter()
+            .filter(|live| live.request == "finite-0");
+        assert!(gate.map(|live| live.threads).sum::<u32>() <= gate_limit);
+        let db = |live: &&Live| live.job.as_str().ends_with("-db");
+        assert!(machine.live.iter().filter(db).count() <= 1);
+        if !mix.enforced {
+            assert!(machine.threads() <= 30);
+        }
+    }
+
+    fn run_mix(mix: &Mix) {
+        let requests = mix.finite.len() + mix.endless.len() + 1;
+        let max_jobs = requests + 1 + mix.spare_jobs;
+        let mut machine = Machine::new(
+            &format!(
+                "[cpu]\nmax_jobs = {max_jobs}\n[queue]\nbackfill_age_limit = \"{RANDOM_LIMIT_S}s\"\n"
+            ),
+            mix.enforced,
+        );
+        let widest = mix.finite[0].iter().map(|job| job.width).max().unwrap();
+        let gate_limit = widest + mix.limit_over;
+        machine
+            .controls
+            .gate_limits
+            .insert(RequestId("finite-0".into()), gate_limit);
+
+        // A request's clock may pause while its own jobs fill its limit, for one job's length. Once
+        // past the limit, each request that has waited longer starts once and is then behind it,
+        // and whatever a first job holds for is free once the running jobs end.
+        let one_start_s = LONGEST_S + RANDOM_LIMIT_S + 1 + requests as u64 * LONGEST_S;
+        let mut due = BTreeMap::new();
+        for (request, jobs) in mix.finite.iter().enumerate() {
+            for (index, job) in jobs.iter().enumerate() {
+                let db = if job.uses_db { "-db" } else { "" };
+                let id = format!("finite-{request}-{index}{db}");
+                // Each start of the request is one of these jobs, so the last start is this late.
+                let bound_s = job.arrives_s + jobs.len() as u64 * one_start_s;
+                due.insert(id, (request, index, bound_s));
+            }
+        }
+        let mut arrived = 0;
+        let mut newcomer_started = None;
+        let last_s = due.values().map(|&(.., bound_s)| bound_s).max().unwrap();
+        for now_s in 0..=last_s.max(mix.newcomer_s + one_start_s) {
+            let now_ms = now_s * 1_000;
+            for (id, &(request, index, _)) in &due {
+                let job = &mix.finite[request][index];
+                if job.arrives_s == now_s {
+                    let shard_index = u32::try_from(index).unwrap();
+                    let request = format!("finite-{request}");
+                    let spec = shard(id, &request, shard_index, job.width, job.width);
+                    let uses = if job.uses_db {
+                        vec![slot("db")]
+                    } else {
+                        vec![]
+                    };
+                    machine.queue(spec, uses, job.lasts_s * 1_000, now_ms);
+                }
+            }
+            for (request, &width) in mix.endless.iter().enumerate() {
+                let request = format!("endless-{request}");
+                let waiting = |machine: &Machine| {
+                    let queued = machine.sched.queued();
+                    queued
+                        .filter(|spec| spec.request.as_str() == request)
+                        .count()
+                };
+                while waiting(&machine) < 30 {
+                    arrived += 1;
+                    let spec = shard(&format!("{request}-{arrived}"), &request, 1, width, width);
+                    machine.queue(spec, vec![], LONGEST_S * 1_000, now_ms);
+                }
+            }
+            if now_s == mix.newcomer_s {
+                machine.queue(shard("newcomer", "new", 1, 1, 1), vec![], 1_000, now_ms);
+            }
+            machine.finish(now_ms);
+            for (id, _) in machine.start(now_ms) {
+                if let Some((.., bound_s)) = due.remove(&id) {
+                    assert!(
+                        now_s <= bound_s,
+                        "{id} started at {now_s} s, due {bound_s} s"
+                    );
+                } else if id == "newcomer" {
+                    newcomer_started = Some(now_s);
+                }
+            }
+            check_limits(&machine, mix, max_jobs, gate_limit);
+        }
+        assert!(due.is_empty(), "never started: {:?}", due.keys());
+        let waited_s = newcomer_started.expect("the newcomer started") - mix.newcomer_s;
+        assert!(
+            waited_s <= RANDOM_LIMIT_S,
+            "the newcomer waited {waited_s} s"
+        );
+    }
+
+    #[test]
+    fn every_job_starts_within_its_bound_and_no_limit_is_exceeded() {
+        let config = ProptestConfig {
+            cases: 100,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        };
+        let seeded = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
+        TestRunner::new_with_rng(config, seeded)
+            .run(&mixes(), |mix| {
+                run_mix(&mix);
+                Ok(())
+            })
+            .unwrap();
+    }
 }

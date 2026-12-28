@@ -88,6 +88,7 @@ pub(crate) struct Entry {
     pub(crate) uses: Vec<ResourceUse>,
     pub(crate) enqueued_ms: u64,
     pub(crate) seq: u64,
+    pub(crate) set_aside: bool,
 }
 
 #[derive(Debug)]
@@ -100,6 +101,7 @@ pub struct Scheduler {
     book: ResourceBook,
     last_start_ms: Option<u64>,
     proposed: BTreeMap<JobId, Vec<(ResourceKey, Grant)>>,
+    first: Vec<JobId>,
 }
 
 impl Scheduler {
@@ -114,6 +116,7 @@ impl Scheduler {
             book,
             last_start_ms: None,
             proposed: BTreeMap::new(),
+            first: Vec::new(),
         }
     }
 
@@ -128,17 +131,22 @@ impl Scheduler {
         let order = self
             .request_order
             .entry(spec.request.clone())
-            .or_insert(queue::RequestOrder {
-                submitted,
-                seen_ms: now_ms,
-            });
+            .or_insert(queue::RequestOrder::new(submitted));
         order.submitted = order.submitted.min(submitted);
+        if !self
+            .queue
+            .iter()
+            .any(|entry| entry.spec.request == spec.request)
+        {
+            order.waits_anew();
+        }
         self.queue.push(Entry {
             spec,
             peak: None,
             uses,
             enqueued_ms: now_ms,
             seq: self.next_seq,
+            set_aside: false,
         });
         true
     }
@@ -155,6 +163,40 @@ impl Scheduler {
         Some(self.queue.remove(index).spec)
     }
 
+    /// Tells a restarted scheduler when a queued request last got a start.
+    pub fn restore_start(&mut self, request: &RequestId, job: &JobId, started_ms: u64) {
+        if let Some(order) = self.request_order.get_mut(request) {
+            order.started(job, started_ms);
+        }
+    }
+
+    /// Gives a request its wait back when the job that got its last start never ran.
+    pub fn undo_start(&mut self, request: &RequestId, job: &JobId) {
+        if let Some(order) = self.request_order.get_mut(request) {
+            order.undo_start(job);
+        }
+    }
+
+    /// Leaves a planned job that cannot start on this sample out of further plans, until
+    /// `restore_set_aside`. It stays queued, so its request waits on as before.
+    pub fn set_aside(&mut self, job: &JobId) {
+        self.proposed.remove(job);
+        if let Some(entry) = self.queue.iter_mut().find(|entry| &entry.spec.id == job) {
+            entry.set_aside = true;
+        }
+    }
+
+    pub fn restore_set_aside(&mut self) {
+        for entry in &mut self.queue {
+            entry.set_aside = false;
+        }
+    }
+
+    /// Whether the last plan put this job first because its request is past the age limit.
+    pub fn past_age_limit(&self, job: &JobId) -> bool {
+        self.first.contains(job)
+    }
+
     pub fn queued(&self) -> impl Iterator<Item = &JobSpec> {
         self.queue.iter().map(|entry| &entry.spec)
     }
@@ -168,7 +210,7 @@ impl Scheduler {
         running: &[RunningJob],
         probe: &dyn PortProbe,
     ) -> SchedPlan {
-        let (plan, proposed) = queue::plan(
+        let outcome = queue::plan(
             &queue::Inputs {
                 config: &self.config,
                 host: &self.host,
@@ -183,8 +225,9 @@ impl Scheduler {
             },
             &mut self.request_order,
         );
-        self.proposed = proposed;
-        plan
+        self.proposed = outcome.proposed;
+        self.first = outcome.first;
+        outcome.plan
     }
 
     pub fn available(
@@ -200,6 +243,9 @@ impl Scheduler {
     pub fn on_started(&mut self, job: &JobId, _threads: u32, now_ms: u64) {
         if let Some(index) = self.queue.iter().position(|entry| &entry.spec.id == job) {
             let entry = self.queue.remove(index);
+            if let Some(order) = self.request_order.get_mut(&entry.spec.request) {
+                order.started(job, now_ms);
+            }
             let holder = Holder {
                 job: entry.spec.id.clone(),
                 request: entry.spec.request.clone(),
