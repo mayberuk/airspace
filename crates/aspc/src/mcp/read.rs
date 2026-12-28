@@ -605,14 +605,13 @@ pub(super) fn progress(
             state,
             waits,
             finish,
-            used,
             ..
         } => Ok(Some(Progress {
             gate: id.starts_with("g-") || waits.iter().any(|wait| wait.kind == JobKind::Shard),
             id,
             state,
+            used: finish.as_ref().and_then(|finish| finish.used),
             finish,
-            used,
         })),
         _ => Err(unexpected()),
     }

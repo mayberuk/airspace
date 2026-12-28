@@ -1310,6 +1310,7 @@ fn run_finished() -> Value {
         "waited_ms":0,"wall_ms":0,"peak_bytes":0})
 }
 
+#[allow(clippy::too_many_lines)]
 #[test]
 fn run_and_gate_submit_exactly_what_was_asked_for() {
     let fixture = Fixture::new();

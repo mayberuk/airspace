@@ -29,7 +29,7 @@ fn invalid_limits_fail_before_connecting_or_starting_the_command() {
                 stderr.contains("--cpus") && stderr.contains("decimal above 0"),
                 "{stderr}"
             );
-            assert!(output.stdout.is_empty());
+            assert_eq!(output.stdout, b"");
         }
     }
 
@@ -51,7 +51,7 @@ fn limit_help_and_alias_refusals() {
     let case = dir.path().join("limits.trycmd");
     std::fs::write(
         &case,
-        r#"```trycmd
+        r"```trycmd
 $ aspc run --help
 ...
       --cpus <N>                  Limit the request to N CPUs (a decimal above 0)
@@ -83,7 +83,7 @@ For more information, try '--help'.
 ERROR_CODE=usage
 
 ```
-"#,
+",
     )
     .unwrap();
     let path = |name| dir.path().join(name).to_string_lossy().into_owned();

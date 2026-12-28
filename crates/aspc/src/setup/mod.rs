@@ -623,10 +623,10 @@ impl Found {
         fenced: bool,
         no_ci_fence: bool,
     ) -> Result<Answers, Failure> {
-        let limit = if !self.limit_stated {
-            self.ask_limit(terminal)?
-        } else {
+        let limit = if self.limit_stated {
             None
+        } else {
+            self.ask_limit(terminal)?
         };
         let change = plan::change(installed, bundle);
         let startable = change == Change::Install

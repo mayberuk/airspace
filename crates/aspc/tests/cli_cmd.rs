@@ -741,7 +741,7 @@ fn run_and_gate_send_exact_limits_in_options() {
             assert_eq!(message["type"], "with_options");
             assert_eq!(
                 message["options"],
-                json!({"follow":true,"limits":{"cpu":4.0,"memory":2147483648.0}})
+                json!({"follow":true,"limits":{"cpu":4.0,"memory":2_147_483_648.0}})
             );
             assert_eq!(message["request"]["type"], "submit_run");
             assert_eq!(message["request"]["argv"], json!(["true"]));
@@ -751,7 +751,7 @@ fn run_and_gate_send_exact_limits_in_options() {
         })]);
         let output = daemon.aspc(&["run", "--cpus", "4", memory, "2GiB", "--", "true"]);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
         assert_eq!(stderr(&output), "aspc: r-1 exited 0\n");
     }
 
@@ -761,7 +761,7 @@ fn run_and_gate_send_exact_limits_in_options() {
         assert_eq!(message["type"], "with_options");
         assert_eq!(
             message["options"],
-            json!({"limits":{"cpu":2.5,"memory":1073741824.0}})
+            json!({"limits":{"cpu":2.5,"memory":1_073_741_824.0}})
         );
         assert_eq!(message["request"]["type"], "submit_gate");
         assert_eq!(message["request"]["gate"], "default");
