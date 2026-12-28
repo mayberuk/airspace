@@ -8,8 +8,10 @@ use std::sync::Arc;
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
+use crate::procfs::raise_oom_score;
 use crate::traits::{
-    CgroupLeaf, CgroupSupport, CgroupUsage, Controllers, HostError, LeafId, LeafSettings,
+    CgroupLeaf, CgroupSupport, CgroupUsage, Controllers, GroupLimits, HostError, LeafId,
+    LeafSettings, MemoryLimits,
 };
 
 const JOBS_GROUP: &str = "jobs";
@@ -21,6 +23,10 @@ const PROCS: &str = "cgroup.procs";
 const SUBTREE_CONTROL: &str = "cgroup.subtree_control";
 const SUBTREE_CONTROLLERS: &str = "+cpu +memory +pids";
 const MAX_CPU_WEIGHT: u64 = 10_000;
+const REQUEST_WEIGHT: u64 = 100;
+const CPU_PERIOD_USEC: u32 = 100_000;
+/// The kernel takes no smaller `cpu.max` quota.
+const MIN_CPU_QUOTA_USEC: f64 = 1000.0;
 const MAX_ID: usize = 200;
 const MAX_HASHED_ID: usize = 1024;
 
@@ -242,6 +248,33 @@ impl CgroupFs {
         Ok(removed)
     }
 
+    pub fn limit_jobs(&self, cpus: Option<f64>) -> Result<(), HostError> {
+        limit_cpus(&self.top.open(JOBS_GROUP)?, cpus)
+    }
+
+    pub fn limit_request(&self, request: &str, limits: &GroupLimits) -> Result<(), HostError> {
+        let group = LeafName::request_group(request)?;
+        limit(&self.top.open(JOBS_GROUP)?.open(&group)?, limits)
+    }
+
+    pub fn limit_leaf(&self, name: &str, limits: &GroupLimits) -> Result<(), HostError> {
+        limit(&self.leaf(name)?, limits)
+    }
+
+    /// A process that cannot be changed does not keep the others from being changed; the first
+    /// such failure is returned.
+    pub fn prefer_for_oom(&self, name: &str, adj: i32) -> Result<(), HostError> {
+        let leaf = self.leaf(name)?;
+        let procs = leaf
+            .read(PROCS)?
+            .ok_or_else(|| HostError::io(leaf.path.join(PROCS), io::ErrorKind::NotFound.into()))?;
+        let mut outcome = Ok(());
+        for pid in procs.lines().filter_map(|line| line.parse::<u32>().ok()) {
+            outcome = outcome.and(raise_oom_score(&pid.to_string(), adj));
+        }
+        outcome
+    }
+
     pub fn shim_procs(&self) -> Result<OwnedFd, HostError> {
         self.top.open(JOBS_GROUP)?.ensure(SHIMS_GROUP)?.open_procs()
     }
@@ -275,36 +308,62 @@ impl CgroupFs {
 }
 
 fn shape(leaf: &Folder, settings: &LeafSettings) -> Result<(), HostError> {
-    let weight = (u64::from(settings.threads) * 100).clamp(1, MAX_CPU_WEIGHT);
-    leaf.write("cpu.weight", &weight.to_string())?;
+    weigh(leaf, u64::from(settings.threads) * 100)?;
     if let Some(memory) = settings.memory {
-        leaf.write("memory.max", &memory.max_bytes.to_string())?;
-        leaf.write("memory.swap.max", &memory.swap_max_bytes.to_string())?;
-        leaf.write("memory.oom.group", "1")?;
+        limit_memory(leaf, memory)?;
     }
     Ok(())
 }
 
-/// A leaf's weight counts only against its siblings, so the request's group weighs as much as its
-/// leaves together. Jobs of different requests then share the processors by their own weights.
+/// Requests share the processors equally, however many jobs each one runs.
 fn share_out(request: &Folder) -> Result<(), HostError> {
-    let mut sum = 0_u64;
-    for job in request.children()? {
-        let weight = request
-            .open(&job)
-            .and_then(|leaf| leaf.read("cpu.weight"))
-            .ok()
-            .flatten();
-        sum = sum.saturating_add(
-            weight
-                .and_then(|text| text.trim().parse().ok())
-                .unwrap_or(0),
-        );
+    weigh(request, REQUEST_WEIGHT)
+}
+
+fn limit(group: &Folder, limits: &GroupLimits) -> Result<(), HostError> {
+    limit_cpus(group, limits.cpus)?;
+    if let Some(memory) = limits.memory {
+        limit_memory(group, memory)?;
     }
-    if sum == 0 {
-        return Ok(());
+    match limits.weight {
+        Some(weight) => weigh(group, weight.into()),
+        None => Ok(()),
     }
-    request.write("cpu.weight", &sum.min(MAX_CPU_WEIGHT).to_string())
+}
+
+fn limit_cpus(group: &Folder, cpus: Option<f64>) -> Result<(), HostError> {
+    let quota = match cpus {
+        None => "max".to_owned(),
+        Some(cpus) if cpus.is_finite() => {
+            let usec = (cpus * f64::from(CPU_PERIOD_USEC)).round();
+            format!("{:.0}", usec.max(MIN_CPU_QUOTA_USEC))
+        }
+        Some(cpus) => {
+            return Err(HostError::InvalidRequest(format!(
+                "a limit of {cpus} CPUs is no number"
+            )));
+        }
+    };
+    let value = format!("{quota} {CPU_PERIOD_USEC}");
+    group.set("cpu.max", &value, &value)
+}
+
+fn limit_memory(group: &Folder, memory: MemoryLimits) -> Result<(), HostError> {
+    let page = rustix::param::page_size() as u64;
+    for (file, bytes) in [
+        ("memory.max", memory.max_bytes),
+        ("memory.swap.max", memory.swap_max_bytes),
+    ] {
+        // The kernel keeps a memory limit in whole pages.
+        let kept = (bytes / page * page).to_string();
+        group.set(file, &bytes.to_string(), &kept)?;
+    }
+    group.set("memory.oom.group", "1", "1")
+}
+
+fn weigh(group: &Folder, weight: u64) -> Result<(), HostError> {
+    let weight = weight.clamp(1, MAX_CPU_WEIGHT).to_string();
+    group.set("cpu.weight", &weight, &weight)
 }
 
 fn populated(group: Result<Folder, HostError>) -> Option<bool> {
@@ -339,19 +398,23 @@ pub(crate) struct LeafName {
 }
 
 impl LeafName {
+    pub(crate) fn request_group(request: &str) -> Result<String, HostError> {
+        let request = if is_plain(request) {
+            request.to_owned()
+        } else {
+            digest(request)?
+        };
+        Ok(format!("{REQUEST_PREFIX}{request}"))
+    }
+
     pub(crate) fn of(id: &LeafId) -> Result<Self, HostError> {
         let job = if is_plain(&id.job) && can_name_a_group(&id.job) {
             id.job.clone()
         } else {
             digest(&id.job)?
         };
-        let request = if is_plain(&id.request) {
-            id.request.clone()
-        } else {
-            digest(&id.request)?
-        };
         Ok(Self {
-            request: format!("{REQUEST_PREFIX}{request}"),
+            request: Self::request_group(&id.request)?,
             job,
         })
     }
@@ -480,6 +543,22 @@ impl Folder {
         File::from(self.open_control(file)?)
             .write_all(value.as_bytes())
             .map_err(|err| HostError::io(self.path.join(file), err))
+    }
+
+    /// Writes a setting and reads it back, so that one the kernel did not take is never believed.
+    /// `kept` is what the kernel shows once it has taken `value`.
+    fn set(&self, file: &str, value: &str, kept: &str) -> Result<(), HostError> {
+        self.write(file, value)?;
+        let text = self.read(file)?.unwrap_or_default();
+        let read = text.trim_end();
+        if read == kept {
+            Ok(())
+        } else {
+            Err(HostError::parse(
+                self.path.join(file),
+                format!("wrote {value:?} but read back {read:?}"),
+            ))
+        }
     }
 
     fn read(&self, file: &str) -> Result<Option<String>, HostError> {

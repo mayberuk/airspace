@@ -73,6 +73,25 @@ pub trait Cgroups: Send + Sync {
     /// A unit's name and each memory, CPU or task limit set on it, for the daemon's unit and the
     /// holder.
     fn unit_limits(&self) -> Vec<(String, String)>;
+    /// The most CPUs that everything under `jobs/` may use together; `None` sets no limit.
+    fn limit_jobs(&self, _cpus: Option<f64>) -> Result<(), HostError> {
+        Err(cannot_limit())
+    }
+    /// `request` is the id as in [`LeafId::request`], and its group must exist already.
+    fn limit_request(&self, _request: &str, _limits: &GroupLimits) -> Result<(), HostError> {
+        Err(cannot_limit())
+    }
+    fn limit_leaf(&self, _name: &str, _limits: &GroupLimits) -> Result<(), HostError> {
+        Err(cannot_limit())
+    }
+    /// Raises the `oom_score_adj` of each process now in one leaf to `adj`, and lowers none.
+    fn prefer_for_oom(&self, _name: &str, _adj: i32) -> Result<(), HostError> {
+        Err(cannot_limit())
+    }
+}
+
+fn cannot_limit() -> HostError {
+    HostError::InvalidRequest("this host cannot set limits".into())
 }
 
 pub trait Spawner: Send + Sync {
@@ -235,6 +254,9 @@ impl PsiReading {
 pub struct Pressure {
     pub memory: PsiReading,
     pub cpu: PsiReading,
+    pub io: PsiReading,
+    /// Tasks now waiting for a disk, from `procs_blocked` in `/proc/stat`.
+    pub blocked_tasks: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -278,6 +300,20 @@ pub struct MemoryLimits {
     pub max_bytes: u64,
     pub swap_max_bytes: u64,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GroupLimits {
+    /// `None` removes the CPU limit.
+    pub cpus: Option<f64>,
+    /// `None` leaves the memory control files as they are.
+    pub memory: Option<MemoryLimits>,
+    /// `cpu.weight`, kept within 1..=10000; `None` leaves it as it is.
+    pub weight: Option<u32>,
+}
+
+/// The least `oom_score_adj` of a job's processes, so that the kernel ends them before the
+/// programs of the person using the machine.
+pub const JOB_OOM_SCORE: i32 = 300;
 
 /// The request and the job or hook that a leaf belongs to.
 #[derive(Clone, Debug, Eq, PartialEq)]

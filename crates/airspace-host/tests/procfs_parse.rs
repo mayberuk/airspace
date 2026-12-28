@@ -2,8 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use airspace_host::{
-    CpuTimes, HostError, HostProbe, LinuxHost, MemInfo, PsiLine, SessionUsage, ShimProgram,
-    StartToken,
+    CpuTimes, HostError, HostProbe, LinuxHost, MemInfo, PsiLine, PsiReading, SessionUsage,
+    ShimProgram, StartToken,
 };
 use airspace_model::CpuList;
 
@@ -224,6 +224,50 @@ fn absent_pressure_files_yield_no_reading_rather_than_an_error() {
     assert_eq!(pressure.memory.full, None);
     assert_eq!(pressure.cpu.some, None);
     assert_eq!(pressure.cpu.full, None);
+}
+
+#[test]
+fn blocked_tasks_and_disk_pressure_are_read_and_either_may_be_missing() {
+    const PSI_IO: &str = "\
+some avg10=3.50 avg60=2.00 avg300=1.00 total=777
+full avg10=2.50 avg60=1.50 avg300=0.50 total=555
+";
+    let line = |avg10, avg60, avg300, total_us| {
+        Some(PsiLine {
+            avg10,
+            avg60,
+            avg300,
+            total_us,
+        })
+    };
+    let disk = PsiReading {
+        some: line(3.5, 2.0, 1.0, 777),
+        full: line(2.5, 1.5, 0.5, 555),
+    };
+    let none = PsiReading::default();
+    for (stat_line, io_file, blocked, io) in [
+        ("procs_blocked 3\n", Some(PSI_IO), Some(3), disk),
+        ("procs_blocked 0\n", None, Some(0), none),
+        ("", Some(PSI_IO), None, disk),
+        ("procs_blocked many\n", Some("some avg10=1.0\n"), None, none),
+    ] {
+        let tree = Tree::new();
+        tree.proc("stat", &format!("{STAT}{stat_line}"));
+        tree.proc("pressure/memory", PSI_MEMORY);
+        tree.proc("pressure/cpu", PSI_CPU_SOME_ONLY);
+        if let Some(text) = io_file {
+            tree.proc("pressure/io", text);
+        }
+        let pressure = tree.host().pressure().unwrap();
+        assert_eq!(pressure.blocked_tasks, blocked, "{stat_line:?}");
+        assert_eq!(pressure.io, io, "{io_file:?}");
+        assert_eq!(pressure.memory.some.unwrap().total_us, 123_456_789);
+        assert_eq!(pressure.cpu.some.unwrap().total_us, 42);
+    }
+
+    let tree = Tree::new();
+    fs::remove_file(tree.proc_root.join("stat")).unwrap();
+    assert_eq!(tree.host().pressure().unwrap().blocked_tasks, None);
 }
 
 #[test]

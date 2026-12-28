@@ -18,7 +18,7 @@ use crate::cgroup::{CgroupFs, LeafName, is_gone};
 use crate::shim::place_in_group;
 use crate::spawn::keep_starting_file_limit;
 use crate::traits::{
-    CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, HostError, LeafId, LeafSettings,
+    CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, GroupLimits, HostError, LeafId, LeafSettings,
 };
 
 const SERVICE: &str = ".service";
@@ -582,6 +582,22 @@ impl Cgroups for HolderGroups {
 
     fn unit_limits(&self) -> Vec<(String, String)> {
         self.shared.state().limits.clone()
+    }
+
+    fn limit_jobs(&self, cpus: Option<f64>) -> Result<(), HostError> {
+        self.ready()?.limit_jobs(cpus)
+    }
+
+    fn limit_request(&self, request: &str, limits: &GroupLimits) -> Result<(), HostError> {
+        self.ready()?.limit_request(request, limits)
+    }
+
+    fn limit_leaf(&self, name: &str, limits: &GroupLimits) -> Result<(), HostError> {
+        self.folder_of(name, true)?.limit_leaf(name, limits)
+    }
+
+    fn prefer_for_oom(&self, name: &str, adj: i32) -> Result<(), HostError> {
+        self.folder_of(name, true)?.prefer_for_oom(name, adj)
     }
 }
 

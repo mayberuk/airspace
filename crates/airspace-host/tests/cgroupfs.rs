@@ -1,11 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use airspace_host::fake::FakeCgroups;
 use airspace_host::{
-    CgroupFs, CgroupUsage, Controllers, HostError, LeafId, LeafSettings, MemoryLimits,
+    CgroupFs, CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Controllers, GroupLimits, HolderId,
+    HolderState, HostError, JobStdio, LeafId, LeafSettings, LinuxHost, MemoryLimits, ShimProgram,
+    SpawnRequest, Spawner as _,
 };
 
 /// Every file and directory under `root`, mapped to its content (`None` for a directory).
@@ -173,7 +179,7 @@ fn a_leaf_without_memory_limits_gets_cpu_weight_only() {
                 "root/jobs/req-r-7/cgroup.subtree_control",
                 "+cpu +memory +pids"
             ),
-            ("root/jobs/req-r-7/cpu.weight", "400"),
+            ("root/jobs/req-r-7/cpu.weight", "100"),
             ("root/jobs/req-r-7/j-0001/cpu.weight", "400"),
             ("root/jobs/req-r-7/j-0001/cgroup.procs", ""),
         ])
@@ -208,7 +214,7 @@ fn a_leaf_with_memory_limits_also_gets_max_swap_max_and_oom_group() {
                 &format!("{request}/cgroup.subtree_control"),
                 "+cpu +memory +pids"
             ),
-            (&format!("{request}/cpu.weight"), "200"),
+            (&format!("{request}/cpu.weight"), "100"),
             (&format!("{request}/j-3/cpu.weight"), "200"),
             (&format!("{request}/j-3/memory.max"), "3221225472"),
             (&format!("{request}/j-3/memory.swap.max"), "8589934592"),
@@ -232,43 +238,31 @@ fn cpu_weight_is_100_per_thread_capped_at_10000_and_never_zero() {
         let leaf = cgroups
             .create_leaf(&id(&format!("t{count}"), "j"), &threads(count))
             .unwrap();
-        for group in [leaf.name.as_str(), &format!("req-t{count}")] {
-            assert_eq!(
-                layout.read(&format!("{group}/cpu.weight")),
-                expected,
-                "{group}"
-            );
-        }
+        let weight = |group: &str| layout.read(&format!("{group}/cpu.weight"));
+        assert_eq!(weight(&leaf.name), expected, "{count} threads");
+        assert_eq!(weight(&format!("req-t{count}")), "100", "{count} threads");
     }
 }
 
 #[test]
-fn two_requests_keep_the_shares_their_jobs_would_have_side_by_side() {
+fn a_requests_group_weighs_100_whatever_its_jobs_weigh_together() {
     let layout = Layout::new();
     let cgroups = layout.prepared();
-    for (request, job, count) in [("a", "j-1", 4), ("b", "j-2", 3), ("a", "j-3", 2)] {
+    for job in 1..=8 {
         cgroups
-            .create_leaf(&id(request, job), &threads(count))
+            .create_leaf(&id("a", &format!("j-{job}")), &threads(1))
             .unwrap();
     }
+    cgroups.create_leaf(&id("b", "j-9"), &threads(1)).unwrap();
     let weight = |group: &str| layout.read(&format!("{group}/cpu.weight"));
-    // Side by side, 400, 200 and 300 would give the jobs 4/9, 2/9 and 3/9 of the processors.
-    assert_eq!([weight("req-a"), weight("req-b")], ["600", "300"]);
-    assert_eq!(
-        [
-            weight("req-a/j-1"),
-            weight("req-a/j-3"),
-            weight("req-b/j-2")
-        ],
-        ["400", "200", "300"]
-    );
+    assert_eq!([weight("req-a"), weight("req-b")], ["100", "100"]);
+    assert_eq!(weight("req-a/j-8"), "100");
 
+    // A sum that the previous release left is replaced at the next change.
+    fs::write(layout.jobs().join("req-a/cpu.weight"), "800").unwrap();
     layout.clear("req-a/j-1");
     cgroups.remove("req-a/j-1").unwrap();
-    assert_eq!([weight("req-a"), weight("req-b")], ["200", "300"]);
-
-    cgroups.create_leaf(&id("a", "j-4"), &threads(99)).unwrap();
-    assert_eq!(weight("req-a"), "10000");
+    assert_eq!(weight("req-a"), "100");
 }
 
 #[test]
@@ -281,7 +275,7 @@ fn creating_an_existing_leaf_rewrites_its_settings() {
             .unwrap();
     }
     assert_eq!(layout.read("req-r/again/cpu.weight"), "300");
-    assert_eq!(layout.read("req-r/cpu.weight"), "300");
+    assert_eq!(layout.read("req-r/cpu.weight"), "100");
 }
 
 #[test]
@@ -480,6 +474,7 @@ fn remove_deletes_the_leaf_then_its_empty_request_and_a_missing_one_is_not_an_er
     assert!(layout.jobs().join("req-r/r2").is_dir());
     cgroups.remove("req-r/r1").unwrap();
     assert!(layout.jobs().join("req-r/r2").is_dir());
+    layout.clear("req-r");
     cgroups.remove("req-r/r2").unwrap();
     assert!(!layout.jobs().join("req-r").exists());
     cgroups.remove("req-r/r2").unwrap();
@@ -627,10 +622,12 @@ fn sweep_removes_only_empty_leaves_nobody_keeps_and_never_kills() {
             "req-c",
             "req-c/busy",
             "req-c/busy/cgroup.procs",
+            "req-c/cpu.weight",
             "shims",
         ]
     );
-    assert_eq!(layout.read("req-b/cpu.weight"), "300");
+    assert_eq!(layout.read("req-b/cpu.weight"), "100");
+    assert_eq!(layout.read("req-c/cpu.weight"), "100");
 }
 
 #[test]
@@ -695,6 +692,8 @@ fn a_name_that_is_not_a_leaf_is_refused_by_every_operation() {
             ("usage", cgroups.usage(name).map(drop)),
             ("kill", cgroups.kill(name)),
             ("remove", cgroups.remove(name)),
+            ("limit", cgroups.limit_leaf(name, &cpus(1.0))),
+            ("oom", cgroups.prefer_for_oom(name, 500)),
         ] {
             assert!(
                 matches!(result, Err(HostError::InvalidName(_))),
@@ -726,6 +725,15 @@ fn a_leaf_or_request_linked_outside_the_holder_is_refused_by_every_operation() {
             ("usage", cgroups.usage(name).map(drop)),
             ("kill", cgroups.kill(name)),
             ("remove", cgroups.remove(name)),
+            ("limit leaf", cgroups.limit_leaf(name, &cpus(1.0))),
+            ("limit request", {
+                if request == "link" {
+                    cgroups.limit_request(request, &cpus(1.0))
+                } else {
+                    Err(HostError::OutsideRoot(PathBuf::new()))
+                }
+            }),
+            ("oom", cgroups.prefer_for_oom(name, 500)),
         ] {
             assert!(
                 matches!(result, Err(HostError::OutsideRoot(_))),
@@ -743,6 +751,10 @@ fn a_jobs_group_linked_outside_the_holder_is_refused() {
     let cgroups = layout.cgroups();
     let before = snapshot(&layout.outside());
     assert!(matches!(cgroups.prepare(), Err(HostError::OutsideRoot(_))));
+    assert!(matches!(
+        cgroups.limit_jobs(Some(1.0)),
+        Err(HostError::OutsideRoot(_))
+    ));
     assert!(matches!(
         cgroups.create_leaf(&id("r", "j1"), &threads(1)),
         Err(HostError::OutsideRoot(_))
@@ -764,4 +776,452 @@ fn a_control_file_symlinked_outside_the_root_is_not_followed() {
         fs::read_to_string(layout.outside().join("victim")).unwrap(),
         "untouched"
     );
+}
+
+fn cpus(cpus: f64) -> GroupLimits {
+    GroupLimits {
+        cpus: Some(cpus),
+        ..GroupLimits::default()
+    }
+}
+
+/// A CPU is a period of 100000 microseconds, and the kernel takes no quota under 1000.
+#[test]
+fn the_jobs_group_gets_its_cpu_quota_in_microseconds_of_a_tenth_of_a_second() {
+    let layout = Layout::new();
+    let cgroups = layout.prepared();
+    for (limit, expected) in [
+        (Some(7.5), "750000 100000"),
+        (None, "max 100000"),
+        (Some(0.123_456), "12346 100000"),
+        (Some(0.001), "1000 100000"),
+        (Some(0.0), "1000 100000"),
+    ] {
+        let _ = fs::remove_file(layout.jobs().join("cpu.max"));
+        let before = layout.whole();
+        cgroups.limit_jobs(limit).unwrap();
+        assert_eq!(
+            written(&before, &layout.whole()),
+            map(&[("root/jobs/cpu.max", expected)]),
+            "{limit:?}"
+        );
+    }
+    let before = layout.whole();
+    for limit in [f64::NAN, f64::INFINITY] {
+        assert!(
+            matches!(
+                cgroups.limit_jobs(Some(limit)),
+                Err(HostError::InvalidRequest(_))
+            ),
+            "{limit}"
+        );
+    }
+    assert_eq!(layout.whole(), before);
+}
+
+#[test]
+fn a_request_and_a_job_get_their_limits_in_their_own_groups() {
+    let layout = Layout::new();
+    let cgroups = layout.prepared();
+    cgroups.create_leaf(&id("r", "j"), &threads(1)).unwrap();
+    cgroups.create_leaf(&id("a/b", "j"), &threads(1)).unwrap();
+    let all = GroupLimits {
+        cpus: Some(2.0),
+        memory: Some(MemoryLimits {
+            max_bytes: 3_221_225_472,
+            swap_max_bytes: 0,
+        }),
+        weight: Some(50),
+    };
+    let expected = |group: &str| {
+        map(&[
+            (&format!("{group}/cpu.max"), "200000 100000"),
+            (&format!("{group}/cpu.weight"), "50"),
+            (&format!("{group}/memory.max"), "3221225472"),
+            (&format!("{group}/memory.swap.max"), "0"),
+            (&format!("{group}/memory.oom.group"), "1"),
+        ])
+    };
+
+    let before = layout.whole();
+    cgroups.limit_request("r", &all).unwrap();
+    assert_eq!(
+        written(&before, &layout.whole()),
+        expected("root/jobs/req-r")
+    );
+    let before = layout.whole();
+    cgroups.limit_leaf("req-r/j", &all).unwrap();
+    assert_eq!(
+        written(&before, &layout.whole()),
+        expected("root/jobs/req-r/j")
+    );
+
+    // The request is named by its id, as a leaf's is, so an id that is no folder name still works.
+    let before = layout.whole();
+    cgroups.limit_request("a/b", &cpus(1.0)).unwrap();
+    assert_eq!(
+        written(&before, &layout.whole()),
+        map(&[(
+            "root/jobs/req-0da3cfa5f8b7fae9def4d324da969d3a/cpu.max",
+            "100000 100000"
+        )])
+    );
+
+    for (stated, kept) in [(0, "1"), (10_001, "10000")] {
+        let limits = GroupLimits {
+            weight: Some(stated),
+            ..GroupLimits::default()
+        };
+        cgroups.limit_leaf("req-r/j", &limits).unwrap();
+        assert_eq!(layout.read("req-r/j/cpu.weight"), kept, "{stated}");
+    }
+    cgroups
+        .limit_leaf("req-r/j", &GroupLimits::default())
+        .unwrap();
+    assert_eq!(layout.read("req-r/j/cpu.max"), "max 100000");
+    assert_eq!(layout.read("req-r/j/cpu.weight"), "10000");
+    assert_eq!(layout.read("req-r/j/memory.max"), "3221225472");
+}
+
+#[test]
+fn a_request_or_a_job_without_a_group_is_an_error_and_nothing_is_made() {
+    let layout = Layout::new();
+    let cgroups = layout.prepared();
+    layout.leaf("req-r/j", &[]);
+    let before = layout.whole();
+    for result in [
+        cgroups.limit_request("gone", &cpus(1.0)),
+        cgroups.limit_leaf("req-gone/j", &cpus(1.0)),
+        cgroups.limit_leaf("req-r/gone", &cpus(1.0)),
+        cgroups.prefer_for_oom("req-r/gone", 500),
+        // A folder without the kernel's list of processes is no group.
+        cgroups.prefer_for_oom("req-r/j", 500),
+    ] {
+        assert!(
+            matches!(&result, Err(HostError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound),
+            "{result:?}"
+        );
+    }
+    assert_eq!(layout.whole(), before);
+}
+
+/// Stands for a control file of which the kernel keeps something else than what was written: a
+/// pipe that gives `answer` to the next read. The thread returns what was written to it.
+fn answering(path: PathBuf, answer: String) -> thread::JoinHandle<String> {
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    thread::spawn(move || {
+        let written = fs::read_to_string(&path).unwrap();
+        fs::write(&path, answer).unwrap();
+        written
+    })
+}
+
+#[test]
+fn a_value_that_reads_back_differently_is_an_error_naming_the_file_and_both_values() {
+    let page = rustix::param::page_size() as u64;
+    let memory = |max_bytes| GroupLimits {
+        memory: Some(MemoryLimits {
+            max_bytes,
+            swap_max_bytes: 0,
+        }),
+        ..GroupLimits::default()
+    };
+    let weight = GroupLimits {
+        weight: Some(50),
+        ..GroupLimits::default()
+    };
+    for (file, limits, sent, answer) in [
+        (
+            "cpu.max",
+            cpus(7.5),
+            "750000 100000".to_owned(),
+            "max 100000".to_owned(),
+        ),
+        ("cpu.weight", weight, "50".to_owned(), "100".to_owned()),
+        (
+            "memory.max",
+            memory(3 * page),
+            (3 * page).to_string(),
+            "max".to_owned(),
+        ),
+        (
+            "memory.max",
+            memory(3 * page + 1),
+            (3 * page + 1).to_string(),
+            (2 * page).to_string(),
+        ),
+    ] {
+        let layout = Layout::new();
+        let cgroups = layout.prepared();
+        let path = layout.leaf("req-r/j", &[]).join(file);
+        let kernel = answering(path.clone(), format!("{answer}\n"));
+        let error = cgroups.limit_leaf("req-r/j", &limits).unwrap_err();
+        let text = error.to_string();
+        assert!(text.starts_with(&format!("{}: ", path.display())), "{text}");
+        assert!(text.contains(&format!("{sent:?}")), "{text}");
+        assert!(text.contains(&format!("{answer:?}")), "{text}");
+        assert_eq!(kernel.join().unwrap(), sent);
+    }
+}
+
+/// The kernel keeps a memory limit in whole pages, and ends each value it shows with a newline.
+#[test]
+fn a_memory_limit_that_the_kernel_rounds_down_to_a_page_is_taken() {
+    let page = rustix::param::page_size() as u64;
+    let layout = Layout::new();
+    let cgroups = layout.prepared();
+    let path = layout.leaf("req-r/j", &[]).join("memory.max");
+    let kernel = answering(path, format!("{}\n", 3 * page));
+    let limits = GroupLimits {
+        memory: Some(MemoryLimits {
+            max_bytes: 4 * page - 1,
+            swap_max_bytes: 0,
+        }),
+        ..GroupLimits::default()
+    };
+    cgroups.limit_leaf("req-r/j", &limits).unwrap();
+    assert_eq!(kernel.join().unwrap(), (4 * page - 1).to_string());
+}
+
+fn oom_score(process: u32) -> i32 {
+    let text = fs::read_to_string(format!("/proc/{process}/oom_score_adj")).unwrap();
+    text.trim().parse().unwrap()
+}
+
+#[test]
+fn every_process_of_a_leaf_is_preferred_for_the_oom_killer_and_none_is_lowered() {
+    let layout = Layout::new();
+    let cgroups = layout.prepared();
+    let sleep = || {
+        Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut children = [sleep(), sleep()];
+    let [first, second] = [children[0].id(), children[1].id()];
+    let inherited = oom_score(first);
+    // No process has the largest number, so it stands for one that ended since it was listed.
+    let procs = format!("{first}\n{}\n{second}\n", u32::MAX);
+    layout.leaf("req-r/j", &[("cgroup.procs", &procs)]);
+
+    let raised = cgroups.prefer_for_oom("req-r/j", inherited + 100);
+    let after_raise = [oom_score(first), oom_score(second)];
+    let lowered = cgroups.prefer_for_oom("req-r/j", inherited + 50);
+    let after_lower = [oom_score(first), oom_score(second)];
+    // The kernel takes nothing above 1000.
+    let refused = cgroups.prefer_for_oom("req-r/j", 2000);
+    for child in &mut children {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    raised.unwrap();
+    lowered.unwrap();
+    assert_eq!(after_raise, [inherited + 100; 2]);
+    assert_eq!(after_lower, [inherited + 100; 2]);
+    assert!(matches!(refused, Err(HostError::Io { .. })), "{refused:?}");
+}
+
+const SHIM_MARKER: &str = "__shim";
+
+/// Lets the score test below start a real shim from this test binary.
+#[test]
+fn shim_entry() {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    if let Some(at) = args.iter().position(|arg| arg == SHIM_MARKER) {
+        std::process::exit(airspace_host::shim_main(args[at + 1..].iter().cloned()));
+    }
+}
+
+/// The score a command sees when its shim inherited `score`, and what the shim did inherit: a
+/// test runner may not be allowed to lower its own as far as asked.
+fn scores_under_a_shim_started_at(score: i32) -> (i32, i32) {
+    let dir = tempfile::tempdir().unwrap();
+    let [inherited, log, exit_file] =
+        ["inherited", "job.log", "exit.json"].map(|name| dir.path().join(name));
+    let script = format!(
+        "echo {score} 2>/dev/null >/proc/self/oom_score_adj\n\
+         cat /proc/self/oom_score_adj >'{}'\n\
+         exec \"$@\"",
+        inherited.display()
+    );
+    let mut args: Vec<OsString> = vec!["-c".into(), script.into(), "sh".into()];
+    args.push(std::env::current_exe().unwrap().into());
+    args.extend(
+        [
+            "shim_entry",
+            "--exact",
+            "--quiet",
+            "--nocapture",
+            "--test-threads=1",
+            "--",
+            SHIM_MARKER,
+        ]
+        .map(OsString::from),
+    );
+    let shim = ShimProgram {
+        program: "/bin/sh".into(),
+        args,
+    };
+    let host = LinuxHost::with_roots("/proc", "/sys", shim);
+    host.spawn(SpawnRequest {
+        command: "echo score=$(cat /proc/self/oom_score_adj)".into(),
+        cwd: dir.path().to_path_buf(),
+        env: BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
+        stdio: JobStdio::Log(log.clone()),
+        exit_file: exit_file.clone(),
+        affinity: None,
+        cgroup_procs: None,
+        shim_procs: None,
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while host.read_exit(&exit_file).unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the command never ended");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let seen = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("score=")?.parse().ok())
+        .unwrap();
+    let inherited = fs::read_to_string(inherited).unwrap();
+    (seen, inherited.trim().parse().unwrap())
+}
+
+#[test]
+fn a_command_starts_with_an_oom_score_of_at_least_300() {
+    for asked in [100, 500] {
+        let (seen, inherited) = scores_under_a_shim_started_at(asked);
+        assert_eq!(seen, inherited.max(300), "shim started at {inherited}");
+    }
+}
+
+#[test]
+fn the_fake_holder_records_limits_and_refuses_what_the_real_one_refuses() {
+    let fake = FakeCgroups::new(CgroupSupport::default());
+    let not_ready = [
+        fake.limit_jobs(Some(1.0)),
+        fake.limit_request("r", &cpus(1.0)),
+    ];
+    assert!(
+        not_ready
+            .iter()
+            .all(|result| matches!(result, Err(HostError::NoHolder(_)))),
+        "{not_ready:?}"
+    );
+    fake.prepare().unwrap();
+    fake.create_leaf(&id("r", "j"), &threads(1)).unwrap();
+    fake.limit_jobs(Some(7.5)).unwrap();
+    fake.limit_jobs(None).unwrap();
+    fake.limit_request("r", &cpus(2.0)).unwrap();
+    fake.limit_leaf("req-r/j", &cpus(0.5)).unwrap();
+    fake.prefer_for_oom("req-r/j", 500).unwrap();
+
+    for result in [
+        fake.limit_request("gone", &cpus(1.0)),
+        fake.limit_leaf("req-r/gone", &cpus(1.0)),
+        fake.prefer_for_oom("req-r/gone", 500),
+    ] {
+        assert!(matches!(result, Err(HostError::Io { .. })), "{result:?}");
+    }
+    for name in NOT_LEAVES {
+        for result in [
+            fake.limit_leaf(name, &cpus(1.0)),
+            fake.prefer_for_oom(name, 500),
+        ] {
+            assert!(
+                matches!(result, Err(HostError::InvalidName(_))),
+                "{name:?}: {result:?}"
+            );
+        }
+    }
+    assert_eq!(fake.jobs_limits(), [Some(7.5), None]);
+    assert_eq!(
+        fake.request_limits(),
+        BTreeMap::from([("r".to_owned(), cpus(2.0))])
+    );
+    assert_eq!(
+        fake.leaf_limits(),
+        BTreeMap::from([("req-r/j".to_owned(), cpus(0.5))])
+    );
+    assert_eq!(fake.oom_preferences(), [("req-r/j".to_owned(), 500)]);
+}
+
+/// A host that was written before there were limits.
+struct Unlimited;
+
+impl Cgroups for Unlimited {
+    fn support(&self) -> Result<CgroupSupport, HostError> {
+        unimplemented!()
+    }
+    fn prepare(&self) -> Result<(), HostError> {
+        unimplemented!()
+    }
+    fn create_leaf(&self, _: &LeafId, _: &LeafSettings) -> Result<CgroupLeaf, HostError> {
+        unimplemented!()
+    }
+    fn usage(&self, _: &str) -> Result<CgroupUsage, HostError> {
+        unimplemented!()
+    }
+    fn kill(&self, _: &str) -> Result<(), HostError> {
+        unimplemented!()
+    }
+    fn remove(&self, _: &str) -> Result<(), HostError> {
+        unimplemented!()
+    }
+    fn holder(&self) -> HolderState {
+        unimplemented!()
+    }
+    fn refresh(&self) {
+        unimplemented!()
+    }
+    fn start_holder(&self) {
+        unimplemented!()
+    }
+    fn populated(&self) -> Option<bool> {
+        unimplemented!()
+    }
+    fn leaf_populated(&self, _: &str) -> Option<bool> {
+        unimplemented!()
+    }
+    fn adopt(&self, _: &str, _: &HolderId) -> bool {
+        unimplemented!()
+    }
+    fn sweep(&self, _: &BTreeSet<String>) -> Result<Vec<String>, HostError> {
+        unimplemented!()
+    }
+    fn shim_procs(&self) -> Option<std::sync::Arc<std::os::fd::OwnedFd>> {
+        unimplemented!()
+    }
+    fn leftovers(&self) -> Vec<(u32, String)> {
+        unimplemented!()
+    }
+    fn unit_limits(&self) -> Vec<(String, String)> {
+        unimplemented!()
+    }
+}
+
+#[test]
+fn a_host_without_limits_refuses_each_one() {
+    for result in [
+        Unlimited.limit_jobs(None),
+        Unlimited.limit_request("r", &GroupLimits::default()),
+        Unlimited.limit_leaf("req-r/j", &GroupLimits::default()),
+        Unlimited.prefer_for_oom("req-r/j", 300),
+    ] {
+        assert!(
+            matches!(&result, Err(HostError::InvalidRequest(text))
+                if text == "this host cannot set limits"),
+            "{result:?}"
+        );
+    }
 }
