@@ -750,6 +750,16 @@ fn status_preserves_running_argv_and_other_dashboard_fields() {
         panic!("expected status response");
     };
     assert_eq!(noted.facts.notes, ["Starts wait for a restart."]);
+    assert!(noted.facts.cpu.is_none());
+
+    let mut measured = status.clone();
+    measured["facts"] = json!({
+        "cpu":{"total":32.0,"usable":24.0,"limit":8.0,"reserved":2.0,"used":0.4,"used_elsewhere":4.0,"free_to_start":7.0},
+        "memory":{"total":32,"usable":24,"limit":8,"reserved":2,"used":1,"used_elsewhere":4,"free_to_start":7},
+        "running_cpu":{"j-1":0.4},
+        "gate_progress":{"g-1":{"running":8,"remaining_ms":22_000}}
+    });
+    round_trip(&measured);
 
     for index in [0, 1] {
         let mut invalid = status.clone();
@@ -785,6 +795,16 @@ fn history_preserves_summary_and_series() {
     counted["memory"]["shadow_paused_starts"] = json!(2);
     counted["memory"]["shadow_waited_starts"] = json!(0);
     counted["memory"]["shadow_stops"] = json!(3);
+    counted["hourly"][0]["missed_starts"] = json!({"cpu":1000,"memory":2000,"start_burst":500});
+    counted["refused_calls"] = json!([{
+        "op":"limit","target":"g-1","client":"aspc","result":"limit is in force","count":5819,
+        "first":"2026-12-10T12:00:00Z","last":"2026-12-10T13:00:00Z"
+    }]);
+    counted["suggested_values"] = json!([{
+        "repo":"/repo","step":"test","runs":10,
+        "lines":["request.cpu = 0.4","request.memory = \"1GiB\"","limit.memory = \"2GiB\""]
+    }]);
+    counted["memory_rule"] = json!("hold");
     assert_extensions(&counted, &["", "/hourly/0", "/memory"]);
     for (document, hour, shadow) in [
         (&history, [None, None], [None, None, None]),

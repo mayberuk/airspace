@@ -58,6 +58,52 @@ pub struct BootTime {
     pub ms: u64,
 }
 
+/// A profile and the CPU limit it sets.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Pace {
+    pub profile: String,
+    pub cpu: f64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProfileTime {
+    pub profile: String,
+    pub ms: u64,
+}
+
+/// What a job has used of its time limit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JobTime {
+    pub counted_ms: u64,
+    /// In force when the job started, which the limit now is compared with.
+    pub start: Pace,
+    pub now: Pace,
+    /// How long the job ran under each profile other than the one it started under.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<ProfileTime>,
+}
+
+/// How long at least one job or setup hook of a gate ran, and how long none did.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GateTime {
+    pub ran_ms: u64,
+    pub waited_ms: u64,
+}
+
+/// The clocks of a job and its gate at one moment, for a later daemon to go on from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TimeSpent {
+    pub at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<BootTime>,
+    /// Absent for a job that never ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobTime>,
+    /// Absent for a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<GateTime>,
+}
+
 /// The run of the job group's unit that a leaf was made under, since a leaf's name alone could mean
 /// a group in a later one.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -95,6 +141,7 @@ pub enum LedgerRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         boot: Option<BootTime>,
     },
+    /// Written again, with the same start, when what a second counts for changes while it runs.
     JobStarted {
         ts: Timestamp,
         job: JobId,
@@ -103,6 +150,8 @@ pub enum LedgerRecord {
         leaf: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group: Option<JobGroup>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spent: Option<TimeSpent>,
     },
     JobFinished {
         ts: Timestamp,
@@ -116,6 +165,8 @@ pub enum LedgerRecord {
         /// The reason of the `JobRequeued` that follows, for a daemon that ends between the two.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requeue: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spent: Option<TimeSpent>,
     },
     JobRequeued {
         ts: Timestamp,

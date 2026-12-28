@@ -355,7 +355,13 @@ fn summary(call: &Call) -> ReadResult {
         .running
         .iter()
         .take(SUMMARY_ROWS)
-        .map(running_row)
+        .map(|entry| {
+            let mut row = running_row(entry);
+            if let Some(used) = doc.facts.running_cpu.get(&entry.job) {
+                row["cpu_used"] = json!(used);
+            }
+            row
+        })
         .collect();
     let waiting: Vec<_> = doc
         .queued
@@ -374,6 +380,15 @@ fn summary(call: &Call) -> ReadResult {
         "counts":{"running":totals.running,"waiting":totals.queued,"gates":totals.gates},
         "wait_reasons":reasons,"running":running,"waiting":waiting,
     });
+    if let Some(cpu) = doc.facts.cpu {
+        add_capacity(&mut answer["cpu"], &cpu, &doc.profile.name);
+    }
+    if let Some(memory) = doc.facts.memory {
+        add_capacity(&mut answer["memory_bytes"], &memory, &doc.profile.name);
+    }
+    if let Some(rule) = &doc.facts.memory_rule {
+        answer["memory_rule"] = json!(rule);
+    }
     if counted < totals.queued as usize {
         answer["wait_reasons_counted"] = json!(counted);
     }
@@ -391,6 +406,20 @@ fn summary(call: &Call) -> ReadResult {
         list(answer, longer).and_then(Vec::pop).is_some()
     });
     Ok(answer)
+}
+
+fn add_capacity<T: serde::Serialize>(
+    summary: &mut Value,
+    use_now: &airspace_proto::ResourceUse<T>,
+    profile: &str,
+) {
+    summary["usable"] = json!(use_now.usable);
+    summary["limit"] = json!(use_now.limit);
+    summary["limit_profile"] = json!(profile);
+    summary["reserved"] = json!(use_now.reserved);
+    summary["used"] = json!(use_now.used);
+    summary["used_elsewhere"] = json!(use_now.used_elsewhere);
+    summary["free_to_start"] = json!(use_now.free_to_start);
 }
 
 /// The profile in use, with its limits when the daemon lists it.

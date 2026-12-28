@@ -119,6 +119,35 @@ fn status() -> Value {
     })
 }
 
+#[test]
+fn status_and_top_show_the_profile_capacity_and_measured_cpu() {
+    for args in [&["status"][..], &["top", "--once"][..]] {
+        let output = scripted(args, |mut peer| {
+            peer.request();
+            let mut doc = status_with_work();
+            doc["mode"] = json!("gaming");
+            doc["profile"]["name"] = json!("gaming");
+            let job = doc["running"][0]["job"].as_str().unwrap();
+            doc["facts"] = json!({
+                "cpu":{"total":32,"usable":24,"limit":8,"reserved":2,"used":0.4,"used_elsewhere":4,"free_to_start":7},
+                "running_cpu":{(job):0.4},
+                "memory_rule":"hold"
+            });
+            peer.send(doc);
+        });
+        assert_eq!(output.status.code(), Some(0));
+        let text = String::from_utf8(output.stdout).unwrap();
+        for line in [
+            "cpu  32 total · 24 usable · 8 limit (gaming)",
+            "2 reserved · 0.4 used · 4 used elsewhere · 7 free to start",
+            "0.4 of 1",
+            "memory rule hold",
+        ] {
+            assert!(text.contains(line), "{args:?}: {text}");
+        }
+    }
+}
+
 fn status_with_work() -> Value {
     let mut doc = status();
     doc["running"] = json!([{"id":"g-1","job":"j-1","kind":"shard","repo":"/repo","gate":"unit",
@@ -340,19 +369,25 @@ fn status_line_and_top_once_read_a_real_daemon() {
     let text = String::from_utf8(output.stdout).unwrap();
     let rows = text.lines().collect::<Vec<_>>();
     assert!(!text.contains('\x1b'), "{text}");
-    assert_eq!(rows.len(), 7, "{text}");
+    assert_eq!(rows.len(), 11, "{text}");
     assert!(
         rows[0].starts_with("airspace · ") && rows[0].ends_with(" · custom · advisory"),
         "{text}"
     );
     assert!(rows[1].starts_with("cpu  "), "{text}");
     assert!(
-        rows[2].starts_with("mem  ") && rows[2].contains(" used · "),
+        rows[3].starts_with("memory  ") && rows[4].contains(" used · "),
         "{text}"
     );
     assert_eq!(
-        &rows[3..],
-        ["", "running", "queued", "serial lane  0 units"]
+        &rows[6..],
+        [
+            "",
+            "Nothing runs or waits",
+            "running",
+            "queued",
+            "serial lane  0 units"
+        ]
     );
 }
 
@@ -600,6 +635,7 @@ fn history_fixture(fixture: &Fixture) -> (Timestamp, Timestamp, PathBuf) {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn report_uses_the_requested_window_and_all_history_sections_without_a_daemon() {
     let fixture = Fixture::new();
     let (ts, finish, repo) = history_fixture(&fixture);
@@ -614,11 +650,17 @@ fn report_uses_the_requested_window_and_all_history_sections_without_a_daemon() 
             "held windows  1\n  build  2 thr  {} → {}\n",
             "waiting per day (UTC)\n  {}  5s · hold 5s\n",
             "slowest units\n  project  test  alpha  1s median · 1 runs\n",
-            "memory model  enforce · 1 day recorded (7 needed) · 1 paused · 1 waited · 1 stopped\n",
+            "memory model\n  enforce · 1 day recorded (7 needed) · 1 paused · 1 waited · 1 stopped\n",
             "  {}  j-7  project  test  2.0G\n",
-            "  would have stopped 1 job (shadow)\n"
+            "  would have stopped 1 job (shadow)\n",
+            "suggested values\n  {}  test · 1 run\n    Needs 9 more runs\n"
         ),
-        hour, ts, finish, day, ts
+        hour,
+        ts,
+        finish,
+        day,
+        ts,
+        repo.display()
     );
     let state = format!("state  {}", fixture.path("state").display());
     let listener = fixture.listen();
@@ -680,6 +722,7 @@ fn report_uses_the_requested_window_and_all_history_sections_without_a_daemon() 
         "held_windows":[{"purpose":"build","threads":2,"from":ts,"to":finish}],
         "waiting_per_day":[{"day":day,"waited_ms":5000,"by_reason":{"hold":5000}}],
         "slowest_units":[{"repo":repo,"step":"test","unit":"alpha","median_ms":1000,"runs":1}],
+        "suggested_values":[{"repo":repo,"step":"test","runs":1,"missing":9}],
         "memory":{"mode":"enforce","days_recorded":1,"days_required":7,"paused_starts":1,"waited_starts":1,
             "shadow_paused_starts":0,"shadow_waited_starts":0,"shadow_stops":1,
             "stops":[{"ts":ts,"repo":repo,"step":"test","job":"j-7","bytes":2_147_483_648_u64}]}})
@@ -783,6 +826,81 @@ fn report_uses_its_own_rule_when_the_daemon_speaks_another_protocol() {
     );
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("too new"), "{stderr}");
+}
+
+#[test]
+fn suggested_memory_values_can_be_pasted_into_a_declaration() {
+    let fixture = Fixture::new();
+    let (_, _, repo) = history_fixture(&fixture);
+    let path = fixture.path("state/ledger.jsonl");
+    let first = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    let old: Value = serde_json::from_str(&first).unwrap();
+    let records = (1_u64..=10)
+        .map(|index| {
+            let mut record = old.clone();
+            record["rec"]["result"]["id"] = json!(format!("g-{index}"));
+            record["rec"]["result"]["steps"][0]["shards"][0]["peak_bytes"] = json!(index * 1024);
+            record
+        })
+        .collect::<Vec<_>>();
+    write_rows(&path, &records);
+
+    let output = fixture.output(&["report", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = printed_json(&output);
+    let lines = &report["suggested_values"][0]["lines"];
+    assert_eq!(
+        lines,
+        &json!(["request.memory = \"10KiB\"", "limit.memory = \"20KiB\""])
+    );
+    let lines = lines
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::create_dir(&repo).unwrap();
+    fs::write(
+        repo.join("airspace.toml"),
+        format!("version = 1\n[steps.test]\nrun = 'true'\n{lines}\n[gates]\ndefault = ['test']\n"),
+    )
+    .unwrap();
+    let checked = fixture
+        .command(&["check"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(checked.status.code(), Some(0), "{checked:?}");
+}
+
+#[test]
+fn report_prefers_the_daemons_memory_rule_and_falls_back_to_its_model() {
+    for (rule, shown) in [(Some("hold"), "hold"), (None, "enforce")] {
+        let fixture = Fixture::new();
+        let listener = fixture.listen();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                Peer::accept(&listener).hello(Some(json!({"status_pages":true})));
+                let mut peer = Peer::accept(&listener);
+                peer.request();
+                let mut doc = status();
+                doc["memory_model"] = json!("enforce");
+                if let Some(rule) = rule {
+                    doc["facts"] = json!({"memory_rule":rule});
+                }
+                peer.send(doc);
+            });
+            let output = fixture.output(&["report", "--json"]);
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert_eq!(printed_json(&output)["memory_rule"], shown);
+        });
+    }
 }
 
 #[test]

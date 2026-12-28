@@ -908,6 +908,15 @@ pub enum MemoryMode {
     Enforce,
 }
 
+impl MemoryMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shadow => "shadow",
+            Self::Enforce => "enforce",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PressureState {
@@ -1159,6 +1168,14 @@ pub struct StatusFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_rule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<ResourceUse<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<ResourceUse<u64>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub running_cpu: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gate_progress: BTreeMap<String, GateProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileDoc>,
     /// Plain sentences that `status` prints under its first line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1183,6 +1200,24 @@ pub struct QueuedJobStatus {
     pub argv: Vec<String>,
     /// Minimum requested hardware threads.
     pub threads: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GateProgress {
+    pub running: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResourceUse<T> {
+    pub total: T,
+    pub usable: T,
+    pub limit: T,
+    pub reserved: T,
+    pub used: T,
+    pub used_elsewhere: T,
+    pub free_to_start: T,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1476,6 +1511,52 @@ pub struct HistoryDoc {
     pub waiting_per_day: Vec<DailyWait>,
     pub slowest_units: Vec<SlowUnit>,
     pub memory: HistoryMemory,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_calls: Vec<RefusedCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_values: Vec<SuggestedValues>,
+}
+
+impl HistoryDoc {
+    pub fn memory_rule(&self) -> &str {
+        self.memory_rule
+            .as_deref()
+            .unwrap_or(self.memory.mode.as_str())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.gates.count == 0
+            && self.hourly.is_empty()
+            && self.held_windows.is_empty()
+            && self.waiting_per_day.is_empty()
+            && self.slowest_units.is_empty()
+            && self.memory.days_recorded == 0
+            && self.refused_calls.is_empty()
+            && self.suggested_values.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RefusedCall {
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub client: String,
+    pub result: String,
+    pub count: u64,
+    pub first: String,
+    pub last: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SuggestedValues {
+    pub repo: String,
+    pub step: String,
+    pub runs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1498,6 +1579,27 @@ pub struct HourlyUse {
     /// The same time summed over each idle thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_waiting_thread_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed_starts: Option<BTreeMap<String, u64>>,
+}
+
+impl HourlyUse {
+    pub fn missed_start_totals(&self) -> Option<(u64, Option<&str>)> {
+        let reasons = self.missed_starts.as_ref()?;
+        let total = reasons.values().copied().fold(0, u64::saturating_add);
+        let top = reasons
+            .iter()
+            .filter(|&(_, &ms)| ms > 0)
+            .max_by_key(|&(reason, ms)| (ms, std::cmp::Reverse(reason)))
+            .map(|(reason, _)| match reason.as_str() {
+                "cpu" => "cpu",
+                "memory" => "memory",
+                "start_burst" => "pace",
+                "pressure" => "memory pressure",
+                other => other,
+            });
+        Some((total, top))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

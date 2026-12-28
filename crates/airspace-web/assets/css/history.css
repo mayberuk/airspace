@@ -54,3 +54,6 @@ table.slow code { overflow-wrap: anywhere; line-height: 20px; }
 .mlist { list-style: none; margin: 10px 0 0; padding: 0; }
 .mlist li { padding: 9px 0; border-top: 1px solid var(--line); color: var(--ink-2); display: flex; gap: 10px; }
 .mlist li b { color: var(--ink); font-weight: 500; min-width: 18px; }
+
+.history-records { margin-top: 16px; overflow-wrap: anywhere; }
+.history-records th { color: var(--ink-2); font-weight: 500; text-align: left; padding: 8px 10px 8px 0; }

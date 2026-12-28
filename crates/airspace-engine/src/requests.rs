@@ -27,12 +27,12 @@ use airspace_proto::{
 use airspace_sched::{
     Grant, Holder, ResourceBook, ResourceKey, ResourceKind, ResourceUse, thread_ceiling,
 };
-use airspace_store::ledger::BootTime;
+use airspace_store::ledger::{BootTime, GateTime};
 use airspace_store::{Ledger, LedgerRecord, RequestResult, RunManifest};
 use jiff::Timestamp;
 use rustix::fs::{Mode, OFlags};
 
-use crate::engine::{Time, add_ms, elapsed, millis};
+use crate::engine::{Time, add_ms, elapsed, millis, spell};
 use crate::exec::relay::{Client, Follow, Output, OutputFiles, RunOf};
 use crate::exec::{Job, StopReason, atomic_write, limit_name, read_use, request_use_path, smaller};
 use crate::{CallerKind, Engine, EngineError, FollowFiles, Stdio};
@@ -74,6 +74,9 @@ pub(crate) struct Timing {
     pub(crate) key: String,
     pub(crate) reports: BTreeMap<String, String>,
     pub(crate) planned_ms: BTreeMap<String, BTreeMap<String, u64>>,
+    /// False for a gate accepted by a version whose deadlines counted from the submission.
+    #[serde(default)]
+    deadline_counts_running: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -171,6 +174,13 @@ fn setter(job: Option<&JobId>) -> String {
     )
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Deadline {
+    At(Timestamp),
+    /// Milliseconds that the gate's jobs and setup hooks may run.
+    Running(u64),
+}
+
 pub(crate) struct RequestState {
     pub(crate) timing: Timing,
     pub(crate) limits: RequestLimits,
@@ -196,7 +206,10 @@ pub(crate) struct RequestState {
     pub(crate) started: Option<Timestamp>,
     pub(crate) finished: Option<Timestamp>,
     pub(crate) detached: Option<Timestamp>,
-    pub(crate) deadline: Option<Timestamp>,
+    pub(crate) deadline: Option<Deadline>,
+    /// Stops when the gate is cancelled, for its deadline or otherwise.
+    pub(crate) time: GateTime,
+    /// The waits of all its jobs together.
     pub(crate) wait_ms: u64,
     pub(crate) fail_fast: bool,
     pub(crate) fail_fast_pending: bool,
@@ -1086,13 +1099,22 @@ impl Engine {
                 ..
             } => {
                 let deadline = deadline_ms
-                    .map(|ms| add_ms(from, ms).ok_or_else(|| bad("deadline is out of range")))
+                    .map(|ms| {
+                        let at = add_ms(from, ms).ok_or_else(|| bad("deadline is out of range"))?;
+                        Ok::<_, EngineError>(if timing.deadline_counts_running {
+                            Deadline::Running(ms)
+                        } else {
+                            Deadline::At(at)
+                        })
+                    })
                     .transpose()?;
                 (*fail_fast, deadline)
             }
             _ => (false, None),
         };
         let limits = self.stored_limits(&id)?;
+        // The time before the submission is not a wait of this request.
+        self.settle_clocks();
         self.append(LedgerRecord::RequestSubmitted {
             ts: submitted,
             id: id.clone(),
@@ -1137,6 +1159,7 @@ impl Engine {
                 finished: None,
                 detached: None,
                 deadline,
+                time: GateTime::default(),
                 wait_ms: 0,
                 fail_fast,
                 fail_fast_pending: fail_fast,
@@ -1386,6 +1409,7 @@ impl Engine {
     fn gate_timing(&self, key: String, source: &GateSource<'_>, plan: &GatePlan) -> Timing {
         let mut timing = Timing {
             key,
+            deadline_counts_running: true,
             ..Timing::default()
         };
         for step in &plan.steps {
@@ -2200,7 +2224,10 @@ impl Engine {
                         request.expired = true;
                     }
                 }
-            } else if request.deadline.is_some_and(|deadline| deadline <= now) {
+            } else if request.deadline.is_some_and(|deadline| match deadline {
+                Deadline::At(at) => at <= now,
+                Deadline::Running(most) => request.time.ran_ms >= most,
+            }) {
                 cancel.push((id.clone(), StopReason::Deadline));
             } else if (request.started.is_none() || request.caller == Caller::Unseen)
                 && request.detached.is_some_and(|since| {
@@ -2424,12 +2451,51 @@ impl Engine {
             request.deferred_verdict = Some((outcome, code));
             return Ok(());
         }
-        let result = self.gate_result(id, outcome, code);
+        let mut result = self.gate_result(id, outcome, code);
+        self.add_time_notes(id, &mut result);
         self.record_gate_use(id);
         if !self.requests[id].writes_serial() {
             self.store_proposals(id, &result)?;
         }
         self.finish_request(id, RequestResult::Gate(result))
+    }
+
+    fn add_time_notes(&self, id: &RequestId, result: &mut GateResult) {
+        let request = &self.requests[id];
+        for job in request.gate.iter().flat_map(|gate| gate.attempts.values()) {
+            let Some(job) = self.jobs.get(job) else {
+                continue;
+            };
+            let note = job
+                .finished
+                .as_ref()
+                .and_then(|end| end.profile_note.clone());
+            if let (Some(shard), Some(detail)) = (&job.shard, note) {
+                result.resource_interruptions.push(ResourceInterruption {
+                    step: shard.step.clone(),
+                    shard: shard.shard,
+                    kind: "profile".into(),
+                    detail,
+                });
+            }
+        }
+        if let (Outcome::Deadline, Some(Deadline::Running(most))) =
+            (result.outcome, request.deadline)
+        {
+            // A daemon that ended after the cancel leaves a record from before the deadline.
+            let ran = request.time.ran_ms.max(most);
+            result.resource_interruptions.push(ResourceInterruption {
+                step: String::new(),
+                shard: 0,
+                kind: "deadline".into(),
+                detail: format!(
+                    "ran {} of the {} allowed; waited {}",
+                    spell(ran),
+                    spell(most),
+                    spell(request.time.waited_ms)
+                ),
+            });
+        }
     }
 
     pub(crate) fn finish_request(

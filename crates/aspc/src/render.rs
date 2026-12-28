@@ -15,6 +15,9 @@ use airspace_proto::{
     read_line, write_line,
 };
 use airspace_sched::{Controls, thread_ceiling};
+use airspace_term::board::{
+    cpu_capacity, gate_progress_rows, memory_capacity, memory_rule, running_cpu,
+};
 use airspace_term::{Level, LineInput, Role, paint, render_line};
 use rustix::fs::{Mode, OFlags};
 use serde::Serialize;
@@ -322,25 +325,7 @@ pub fn render_status(
         text.push_str(note);
         text.push('\n');
     }
-    let _ = writeln!(
-        text,
-        "{}  {:.1}/{} busy · {} idle · {} kept",
-        label("cpu "),
-        doc.host.busy_threads,
-        doc.host.threads,
-        doc.free_threads,
-        doc.kept_threads
-    );
-    let _ = writeln!(
-        text,
-        "{}  {} used · {} available · {} margin · memory model {} · pressure {}",
-        label("mem "),
-        gib(doc.host.mem_used),
-        gib(doc.host.mem_available),
-        gib(doc.margin_bytes),
-        format!("{:?}", doc.memory_model).to_lowercase(),
-        format!("{:?}", doc.pressure).to_lowercase(),
-    );
+    render_capacity(&mut text, doc, level);
     let held = |purpose: Option<&str>| {
         doc.facts
             .held
@@ -368,7 +353,13 @@ pub fn render_status(
             held(Some(&hold.purpose))
         );
     }
+    if doc.facts.cpu.is_some() && doc.running.is_empty() && doc.queued.is_empty() {
+        let _ = writeln!(text, "Nothing runs or waits");
+    }
     render_running(&mut text, doc, level);
+    for row in gate_progress_rows(doc, 80, level) {
+        let _ = writeln!(text, "{row}");
+    }
     let _ = writeln!(text, "{} {}", label("queued"), doc.queued.len());
     for entry in &doc.queued {
         text.push_str(&queue_line(entry, level));
@@ -393,6 +384,45 @@ pub fn render_status(
         ),
     };
     text
+}
+
+fn render_capacity(text: &mut String, doc: &StatusDoc, level: Level) {
+    if let Some(lines) = cpu_capacity(doc, 80, level) {
+        let _ = writeln!(text, "{}", lines.join("\n"));
+    } else {
+        let _ = writeln!(
+            text,
+            "{}  {:.1}/{} busy · {} idle · {} kept",
+            paint("cpu ", Role::Label, level),
+            doc.host.busy_threads,
+            doc.host.threads,
+            doc.free_threads,
+            doc.kept_threads
+        );
+    }
+    if let Some(lines) = memory_capacity(doc, 80, level) {
+        let _ = writeln!(text, "{}", lines.join("\n"));
+    } else {
+        let _ = write!(
+            text,
+            "{}  {} used · {} available · {} margin · ",
+            paint("mem ", Role::Label, level),
+            gib(doc.host.mem_used),
+            gib(doc.host.mem_available),
+            gib(doc.margin_bytes)
+        );
+    }
+    let rule = if doc.facts.memory_rule.is_some() {
+        "rule"
+    } else {
+        "model"
+    };
+    let _ = writeln!(
+        text,
+        "memory {rule} {} · pressure {}",
+        memory_rule(doc),
+        format!("{:?}", doc.pressure).to_lowercase()
+    );
 }
 
 fn render_running(text: &mut String, doc: &StatusDoc, level: Level) {
@@ -420,12 +450,12 @@ fn render_running(text: &mut String, doc: &StatusDoc, level: Level) {
                 shard
             }
         };
+        let cpu = running_cpu(doc, entry).unwrap_or_else(|| format!("{} threads", entry.threads));
         let _ = writeln!(
             text,
-            "  {} {} {what} · {} threads · {}",
+            "  {} {} {what} · {cpu} · {}",
             paint(Role::Running.glyph(), Role::Running, level),
             entry.id,
-            entry.threads,
             gib(entry.mem_current)
         );
     }

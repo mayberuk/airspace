@@ -428,6 +428,19 @@ fn the_key_gives_each_share_of_the_week() {
 }
 
 #[test]
+fn an_unrecorded_week_has_an_explicit_empty_state() {
+    let page = render(edited(|doc| {
+        doc.gates.count = 0;
+        doc.hourly.clear();
+        doc.held_windows.clear();
+        doc.waiting_per_day.clear();
+        doc.slowest_units.clear();
+        doc.memory.days_recorded = 0;
+    }));
+    assert_eq!(text(&region(&page, "lede")), "Nothing was recorded yet");
+}
+
+#[test]
 fn no_gates_renders_the_message_with_empty_charts_and_their_axes() {
     let page = render(edited(|doc| {
         doc.gates.count = 0;
@@ -617,7 +630,7 @@ fn memory_below_the_required_days_keeps_enforce_disabled_with_the_reason() {
             "memory",
         );
         assert!(text(&html).starts_with(&format!(
-            "Memory limits watching · {recorded}/7 days Needs 7 days of records; {recorded} so far Enforce"
+            "Memory limits shadow · {recorded}/7 days Needs 7 days of records; {recorded} so far Enforce"
         )));
         let button = &html[html.find("<button").unwrap()..];
         let button = &button[..button.find('>').unwrap()];
@@ -673,7 +686,7 @@ fn an_enforcing_reading_renders_no_enforce_control() {
         })),
         "memory",
     );
-    assert!(text(&html).starts_with("Memory limits enforcing · 7/7 days"));
+    assert!(text(&html).starts_with("Memory limits enforce · 7/7 days"));
     assert!(!html.contains("<button"));
     assert!(!html.contains("data-op"));
     assert!(!text(&html).contains("would have"));
@@ -777,6 +790,43 @@ fn every_repository_unit_and_step_is_escaped() {
     assert!(region(&page, "slowest").contains("&lt;script&gt;two&lt;/script&gt;"));
     assert!(region(&page, "slowest").contains("&lt;script&gt;one"));
     assert!(region(&page, "memory").contains("stopped &lt;script&gt;four "));
+}
+
+#[test]
+fn history_displays_the_same_missed_starts_refusals_and_suggestions_as_the_report() {
+    let mut value = serde_json::to_value(doc()).unwrap();
+    value["memory_rule"] = json!("hold");
+    value["hourly"][0]["missed_starts"] = json!({"cpu":1000,"memory":22_000});
+    value["refused_calls"] = json!([{
+        "op":"limit","target":"g-1","client":"aspc","result":"limit is in force","count":5819,
+        "first":"2026-12-10T12:00:00Z","last":"2026-12-10T13:00:00Z"
+    }]);
+    value["suggested_values"] = json!([
+        {"repo":"/repo","step":"unit","runs":10,
+            "lines":["request.memory = \"1GiB\"","limit.memory = \"2GiB\""]},
+        {"repo":"/repo","step":"lint","runs":8,"missing":2}
+    ]);
+    let page = render(serde_json::from_value(value).unwrap());
+    let page_text = page
+        .regions
+        .iter()
+        .map(|r| text(r.html.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for expected in [
+        "23s",
+        "memory",
+        "5819",
+        "limit is in force",
+        "g-1",
+        "aspc",
+        "request.memory = \"1GiB\"",
+        "limit.memory = \"2GiB\"",
+        "Needs 2 more runs",
+        "hold",
+    ] {
+        assert!(page_text.contains(expected), "{expected:?} in {page_text}");
+    }
 }
 
 #[test]

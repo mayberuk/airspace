@@ -80,6 +80,12 @@ fn idle_time_counts_only_while_a_request_waits_for_a_thread() {
 
         assert_eq!(wait_of(&engine, &id), reason);
         assert_eq!(engine.status().free_threads, idle, "{reason}");
+        let missed = if matches!(reason, "cpu" | "memory") && idle > 0 {
+            serde_json::json!({(reason):1000})
+        } else {
+            serde_json::json!({})
+        };
+        assert_eq!(sim.rows("utilisation.jsonl")[1]["missed_starts"], missed);
         let ms = if reason == "cpu" && idle > 0 {
             3_000
         } else {
@@ -94,7 +100,30 @@ fn idle_time_counts_only_while_a_request_waits_for_a_thread() {
 }
 
 #[test]
-fn a_request_held_by_a_memory_pressure_pause_adds_nothing() {
+fn a_request_waiting_for_the_start_pace_is_counted_once() {
+    let (sim, mut engine) = open(
+        &format!("{EVERY_SAMPLE}[queue]\nstarts_per_sample = 1\n"),
+        0,
+        16 * GIB,
+    );
+    let (_first, _events) = sim.submit_run(&mut engine, 1, 1);
+    let (second, _more_events) = sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1_000);
+    assert_eq!(wait_of(&engine, &second), "start_burst");
+    assert_eq!(
+        sim.rows("utilisation.jsonl")[1]["missed_starts"],
+        serde_json::json!({"start_burst":1000})
+    );
+    assert_eq!(total(&idle_waiting(&sim, 0)), (0, 0));
+    sim.tick(&mut engine, 1_000);
+    assert_eq!(
+        sim.rows("utilisation.jsonl")[2]["missed_starts"],
+        serde_json::json!({})
+    );
+}
+
+#[test]
+fn a_request_waiting_on_memory_pressure_is_a_missed_start() {
     let (sim, mut engine) = open(
         &format!("{EVERY_SAMPLE}[memory]\nmode = 'enforce'\n"),
         4,
@@ -124,6 +153,10 @@ fn a_request_held_by_a_memory_pressure_pause_adds_nothing() {
     assert_eq!(wait_of(&engine, &id), "pressure");
     assert_eq!(engine.status().free_threads, 3);
     assert_eq!(total(&idle_waiting(&sim, 0)), (0, 0));
+    assert_eq!(
+        sim.rows("utilisation.jsonl").last().unwrap()["missed_starts"],
+        serde_json::json!({"pressure":2000})
+    );
 }
 
 #[test]

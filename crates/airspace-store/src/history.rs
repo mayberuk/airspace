@@ -6,15 +6,16 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::Instant;
 
+use airspace_model::{JobId, JobSpec, format_size, parse_size};
 use airspace_proto::{
     DailyWait, GateResult, HeldWindow, HistoryDoc, HistoryGates, HistoryMemory, HourlyUse,
-    MemoryMode, MemoryStop, SlowUnit, WaitEvent,
+    MemoryMode, MemoryStop, RefusedCall, SlowUnit, SuggestedValues, UseSummary, WaitEvent,
 };
 use jiff::{SignedDuration, Timestamp};
 use rustix::fs::{Mode, OFlags, open};
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::ledger::{LEDGER, visit_history_records};
+use crate::ledger::{APPLIED, LEDGER, visit_history_records};
 use crate::{LedgerRecord, RequestResult, StoreError};
 
 const HOUR_NS: i128 = 3_600_000_000_000;
@@ -41,6 +42,7 @@ pub fn summarise_before(
     visit_ledger(scan, state_dir, |file, record| {
         summary.observe(file, record, &period);
     })?;
+    let suggested_values = summary.suggestions(scan, state_dir)?;
     let holds = gather_holds(summary.hold_events, &period);
 
     let mut hours = BTreeMap::<i128, Hour>::new();
@@ -86,6 +88,8 @@ pub fn summarise_before(
         held_windows: holds.into_iter().map(Hold::into_doc).collect(),
         waiting_per_day: waits.into_values().collect(),
         slowest_units: slowest_units(summary.unit_samples),
+        refused_calls: refusals(summary.refused),
+        suggested_values,
         memory,
     })
 }
@@ -258,6 +262,35 @@ fn visit_ledger(
 
 type Period = std::ops::Range<Timestamp>;
 type UnitSamples = BTreeMap<(String, String, String), Vec<u64>>;
+type StepRuns = BTreeMap<(String, String), Vec<StepRun>>;
+
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct RefusalKey {
+    op: String,
+    target: Option<String>,
+    client: String,
+    result: String,
+}
+
+struct StepRun {
+    ended: Timestamp,
+    id: String,
+    peak_bytes: u64,
+}
+
+#[derive(Default)]
+struct JobUse {
+    started: bool,
+    oom_caps: u64,
+    latest_oom: bool,
+    finished: Option<Timestamp>,
+}
+
+#[derive(Deserialize)]
+struct LaunchCap {
+    cap: Option<u64>,
+    ceiling: Option<u64>,
+}
 
 struct LedgerSummary {
     gates: HistoryGates,
@@ -267,6 +300,11 @@ struct LedgerSummary {
     hold_events: Vec<HoldEvent>,
     seen_holds: HashMap<HoldEvent, Seen>,
     unit_samples: UnitSamples,
+    steps: StepRuns,
+    jobs: HashMap<JobId, Box<JobSpec>>,
+    usage: HashMap<JobId, JobUse>,
+    refused: BTreeMap<RefusalKey, (u64, Timestamp, Timestamp)>,
+    seen_refused: HashMap<(RefusalKey, Timestamp), Seen>,
 }
 
 impl Default for LedgerSummary {
@@ -281,6 +319,11 @@ impl Default for LedgerSummary {
             hold_events: Vec::new(),
             seen_holds: HashMap::new(),
             unit_samples: BTreeMap::new(),
+            steps: BTreeMap::new(),
+            jobs: HashMap::new(),
+            usage: HashMap::new(),
+            refused: BTreeMap::new(),
+            seen_refused: HashMap::new(),
         }
     }
 }
@@ -314,6 +357,57 @@ impl LedgerSummary {
                 result: RequestResult::Gate(gate),
             } if period.contains(&ts) => {
                 self.add_gate(ts, gate);
+                return;
+            }
+            LedgerRecord::Control {
+                ts,
+                op,
+                caller,
+                target,
+                client,
+                result: Some(result),
+                ..
+            } if period.contains(&ts) && result != APPLIED => {
+                let key = RefusalKey {
+                    op,
+                    target,
+                    client: client.unwrap_or(caller),
+                    result,
+                };
+                let seen = self.seen_refused.entry((key.clone(), ts)).or_default();
+                if !seen.is_repeat(file) {
+                    let (count, first, last) = self.refused.entry(key).or_insert((0, ts, ts));
+                    *count += 1;
+                    *first = (*first).min(ts);
+                    *last = (*last).max(ts);
+                }
+                return;
+            }
+            LedgerRecord::JobQueued { job, .. } if job.step.is_some() => {
+                self.jobs.insert(job.id.clone(), job);
+                return;
+            }
+            LedgerRecord::JobStarted { job, ts, .. } if ts < period.end => {
+                if self.jobs.contains_key(&job) {
+                    self.usage.entry(job).or_default().started = true;
+                }
+                return;
+            }
+            LedgerRecord::JobFinished {
+                job, ts, reason, ..
+            } if period.contains(&ts) => {
+                if let Some(usage) = self.usage.get_mut(&job) {
+                    let reason = reason
+                        .as_deref()
+                        .and_then(|reason| reason.strip_prefix("memory_cap:"));
+                    if let Some(cap) = reason.and_then(memory_cap_in_reason) {
+                        usage.oom_caps = usage.oom_caps.max(cap);
+                    }
+                    if usage.finished.is_none_or(|previous| ts >= previous) {
+                        usage.finished = Some(ts);
+                        usage.latest_oom = reason.is_some();
+                    }
+                }
                 return;
             }
             LedgerRecord::HoldSet {
@@ -354,6 +448,22 @@ impl LedgerSummary {
             }
         }
         for step in gate.steps {
+            if let Some(peak_bytes) = step
+                .shards
+                .iter()
+                .filter(|shard| shard.attempts > 0)
+                .map(|shard| shard.peak_bytes)
+                .max()
+            {
+                self.steps
+                    .entry((gate.repo.clone(), step.step.clone()))
+                    .or_default()
+                    .push(StepRun {
+                        ended,
+                        id: gate.id.clone(),
+                        peak_bytes,
+                    });
+            }
             for shard in step.shards {
                 self.gates.one_at_a_time_ms = self
                     .gates
@@ -373,17 +483,174 @@ impl LedgerSummary {
     }
 }
 
+type MeasuredJobs<'a> = HashMap<(&'a str, &'a str), Vec<(&'a JobSpec, &'a JobUse)>>;
+
+impl LedgerSummary {
+    fn suggestions(
+        &mut self,
+        scan: Scan<'_>,
+        state: &Path,
+    ) -> Result<Vec<SuggestedValues>, StoreError> {
+        let mut jobs = MeasuredJobs::new();
+        for (id, usage) in &self.usage {
+            if !usage.started || usage.finished.is_none() {
+                continue;
+            }
+            let job = &self.jobs[id];
+            if let Some(step) = job.step.as_deref() {
+                jobs.entry((job.request.as_str(), step))
+                    .or_default()
+                    .push((job, usage));
+            }
+        }
+        self.steps
+            .iter_mut()
+            .map(|((repo, step), runs)| {
+                const MIN_RUNS: usize = 10;
+                const SAMPLE_RUNS: usize = 100;
+                let mut suggestion = SuggestedValues {
+                    repo: repo.clone(),
+                    step: step.clone(),
+                    runs: runs.len() as u64,
+                    missing: None,
+                    lines: Vec::new(),
+                };
+                if runs.len() < MIN_RUNS {
+                    suggestion.missing = Some((MIN_RUNS - runs.len()) as u64);
+                    return Ok(suggestion);
+                }
+
+                runs.sort_by_key(|run| run.ended);
+                let samples = &runs[runs.len().saturating_sub(SAMPLE_RUNS)..];
+                let mut memory = Vec::with_capacity(samples.len());
+                let mut cpu = Vec::new();
+                for run in samples {
+                    scan.check()?;
+                    let mut peak = run.peak_bytes;
+                    let mut cpu_peak: Option<f64> = None;
+                    for &(job, usage) in jobs.get(&(run.id.as_str(), step)).into_iter().flatten() {
+                        let Some(dir) = run_folder(state, job) else {
+                            continue;
+                        };
+                        if let Some(used) = read_sample::<UseSummary>(
+                            scan,
+                            &dir.join(format!("{}.used.json", job.id)),
+                        )? && used.cpu_peak.is_finite()
+                            && used.cpu_peak > 0.0
+                        {
+                            cpu_peak =
+                                Some(cpu_peak.map_or(used.cpu_peak, |old| old.max(used.cpu_peak)));
+                        }
+                        let mut cap = usage.oom_caps;
+                        if usage.latest_oom
+                            && let Some(launch) = read_sample::<LaunchCap>(
+                                scan,
+                                &dir.join(format!("{}.launch.json", job.id)),
+                            )?
+                        {
+                            cap = cap.max(launch.cap.or(launch.ceiling).unwrap_or_default());
+                        }
+                        peak = peak.max(cap.saturating_add(cap.div_ceil(4)));
+                    }
+                    memory.push(peak);
+                    cpu.extend(cpu_peak);
+                }
+                memory.sort_unstable();
+                cpu.sort_unstable_by(f64::total_cmp);
+                if !cpu.is_empty() {
+                    let request = median(&cpu, f64::midpoint);
+                    let cpu_literal = serde_json::to_string(&request).expect("finite CPU request");
+                    suggestion
+                        .lines
+                        .push(format!("request.cpu = {cpu_literal}"));
+                }
+                let request = memory[(95 * memory.len()).div_ceil(100) - 1];
+                let limit = memory
+                    .last()
+                    .copied()
+                    .unwrap_or_default()
+                    .saturating_mul(2)
+                    .max(1);
+                suggestion.lines.extend([
+                    format!(r#"request.memory = "{}""#, format_size(request)),
+                    format!(r#"limit.memory = "{}""#, format_size(limit)),
+                ]);
+                Ok(suggestion)
+            })
+            .collect()
+    }
+}
+
+fn memory_cap_in_reason(reason: &str) -> Option<u64> {
+    [
+        "reached its limit of ",
+        "its limit was ",
+        "its ceiling was ",
+    ]
+    .iter()
+    .find_map(|prefix| {
+        let (_, size) = reason.split_once(prefix)?;
+        let end = size
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '.'))
+            .unwrap_or(size.len());
+        size.split_once(' ')
+            .and_then(|(number, unit)| {
+                let unit = unit.split(|ch: char| !ch.is_ascii_alphabetic()).next()?;
+                (!unit.is_empty()).then_some(unit)?;
+                parse_size(&format!("{number}{unit}")).ok()
+            })
+            .or_else(|| parse_size(&size[..end]).ok())
+    })
+}
+
+fn run_folder(state: &Path, job: &JobSpec) -> Option<std::path::PathBuf> {
+    let request = job.request.as_str();
+    let id = job.id.as_str();
+    let safe = |text| Path::new(text).file_name().is_some_and(|part| part == text);
+    (safe(request) && safe(id)).then(|| state.join("runs").join(request))
+}
+
+fn read_sample<T: DeserializeOwned>(scan: Scan<'_>, path: &Path) -> Result<Option<T>, StoreError> {
+    let Some(file) = scan.open(path)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(4096).read_to_end(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes).ok())
+}
+
+fn refusals(records: BTreeMap<RefusalKey, (u64, Timestamp, Timestamp)>) -> Vec<RefusedCall> {
+    let mut rows = records
+        .into_iter()
+        .map(|(key, (count, first, last))| RefusedCall {
+            op: key.op,
+            target: key.target,
+            client: key.client,
+            result: key.result,
+            count,
+            first: first.to_string(),
+            last: last.to_string(),
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.count));
+    rows
+}
+
+fn median<T: Copy>(sorted: &[T], midpoint: impl FnOnce(T, T) -> T) -> T {
+    let mid = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        midpoint(sorted[mid - 1], sorted[mid])
+    } else {
+        sorted[mid]
+    }
+}
+
 fn slowest_units(samples: UnitSamples) -> Vec<SlowUnit> {
     let mut units: Vec<_> = samples
         .into_iter()
         .map(|((repo, step, unit), mut times)| {
             times.sort_unstable();
-            let mid = times.len() / 2;
-            let median_ms = if times.len().is_multiple_of(2) {
-                u64::midpoint(times[mid - 1], times[mid])
-            } else {
-                times[mid]
-            };
+            let median_ms = median(&times, u64::midpoint);
             SlowUnit {
                 repo,
                 step,
@@ -467,6 +734,7 @@ struct Utilisation {
     busy_avg: f64,
     idle_waiting_ms: Option<u64>,
     idle_waiting_thread_ms: Option<u64>,
+    missed_starts: Option<BTreeMap<String, u64>>,
 }
 
 #[derive(Default)]
@@ -476,6 +744,8 @@ struct Hour {
     samples: f64,
     /// Milliseconds and thread-milliseconds.
     idle_waiting: Option<(u64, u64)>,
+    missed_starts: BTreeMap<String, u64>,
+    has_missed_starts: bool,
 }
 
 impl Hour {
@@ -489,6 +759,16 @@ impl Hour {
             let total = self.idle_waiting.get_or_insert_default();
             total.0 = total.0.saturating_add(ms);
             total.1 = total.1.saturating_add(thread_ms);
+        }
+        if let Some(reasons) = &row.missed_starts {
+            self.has_missed_starts = true;
+            for (reason, &ms) in reasons {
+                let total = self.missed_starts.entry(reason.clone()).or_default();
+                *total = total.saturating_add(ms);
+            }
+        } else if let Some(ms) = row.idle_waiting_ms.filter(|&ms| ms > 0) {
+            let total = self.missed_starts.entry("cpu".into()).or_default();
+            *total = total.saturating_add(ms);
         }
     }
 
@@ -511,6 +791,7 @@ impl Hour {
             held_avg: held_seconds / seconds(to - from),
             idle_waiting_ms: self.idle_waiting.map(|(ms, _)| ms),
             idle_waiting_thread_ms: self.idle_waiting.map(|(_, thread_ms)| thread_ms),
+            missed_starts: self.has_missed_starts.then_some(self.missed_starts),
         }
     }
 }
