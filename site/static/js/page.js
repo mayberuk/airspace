@@ -411,7 +411,7 @@ for (const [name, value] of Object.entries({ role: 'slider', tabindex: 0, 'aria-
 const growName = () => { field.style.width = ''; if (field.scrollWidth > field.clientWidth) field.style.width = `${field.scrollWidth / parseFloat(getComputedStyle(field).fontSize) + .1}em`; };
 const dial = p => {
   chosen = p;
-  const [name, n, cpu, memory, says, tail, command] = p === 'own' ? [slug(own.name || field.placeholder), own.cores, own.cores, '"50%"', `<b>${own.cores} of 8 cores for your agents,</b> ${8 - own.cores ? `${8 - own.cores} for you` : 'none held back'}. Drag the bars or type a name.`, '', `aspc profile use ${slug(own.name || field.placeholder)}`] : DIAL[p];
+  const [name, n, cpu, memory, says, tail, command] = p === 'own' ? [slug(own.name), own.cores, own.cores, '"50%"', `<b>${own.cores} of 8 cores for your agents,</b> ${8 - own.cores ? `${8 - own.cores} for you` : 'none held back'}. Drag the bars or type a name.`, '', `aspc profile use ${slug(own.name)}`] : DIAL[p];
   [...cores.children].forEach((c, i) => c.classList.toggle('on', i < n));
   cores.setAttribute('aria-valuenow', n); cores.setAttribute('aria-valuetext', `${n} of 8 cores`);
   $('#dialsay').innerHTML = says; $('#dialcmd').textContent = command + tail;
@@ -424,8 +424,26 @@ field.addEventListener('focus', () => { if (demo) { own.name = ''; field.value =
 field.addEventListener('input', () => { own.name = field.value; dial('own'); });
 const setCores = n => { demo = false; own.cores = Math.min(8, Math.max(1, n)); dial('own'); };
 const drag = e => { const r = cores.getBoundingClientRect(); setCores(Math.ceil((e.clientX - r.left) / r.width * 8)); };
-cores.addEventListener('pointerdown', e => { cores.setPointerCapture(e.pointerId); drag(e); });
-cores.addEventListener('pointermove', e => { if (cores.hasPointerCapture(e.pointerId)) drag(e); });
+// A finger coming down may be the start of a scroll, so it changes nothing until it has
+// lifted as a tap or moved sideways. A mouse cannot scroll this way, and acts at once.
+let touch = null;
+cores.addEventListener('pointerdown', e => {
+  if (e.pointerType === 'mouse') { cores.setPointerCapture(e.pointerId); drag(e); }
+  else touch = { id: e.pointerId, x: e.clientX, y: e.clientY, sideways: false };
+});
+cores.addEventListener('pointermove', e => {
+  if (e.pointerType === 'mouse') { if (cores.hasPointerCapture(e.pointerId)) drag(e); return; }
+  if (touch?.id !== e.pointerId) return;
+  const across = Math.abs(e.clientX - touch.x);
+  touch.sideways ||= across > 8 && across > Math.abs(e.clientY - touch.y);
+  if (touch.sideways) drag(e);
+});
+cores.addEventListener('pointerup', e => {
+  if (touch?.id !== e.pointerId) return;
+  if (Math.hypot(e.clientX - touch.x, e.clientY - touch.y) <= 8) drag(e);
+  touch = null;
+});
+cores.addEventListener('pointercancel', () => { touch = null; });
 cores.addEventListener('keydown', e => {
   const by = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1, Home: -8, End: 8 }[e.key]; if (!by) return;
   e.preventDefault(); setCores((chosen === 'own' ? own.cores : DIAL[chosen][1]) + by);
