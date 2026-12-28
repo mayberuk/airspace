@@ -3020,7 +3020,6 @@ mod step_limits {
                     check(&refusal(run));
                 }
                 assert_eq!(engine.status().queued.len(), 0);
-                // What a step requests is no limit, so it needs no control group.
                 declare(&sim, &[("unit", "request = { cpu = 1, memory = '1GiB' }")]);
                 engine.submit_gate(sim.gate(Guard::Off)).unwrap();
             }
@@ -3159,7 +3158,6 @@ mod step_limits {
         for (text, asked, fails, why, first) in [
             (step, own, (0, 2), its, "unit"),
             (plain, limits(Some(2.0), None), (2, 0), shared, "unit"),
-            // The setup of a resource runs under the request's limits too.
             (HOOKED, limits(Some(2.0), None), (2, 0), shared, "make"),
         ] {
             let sim = sim(FREE);
@@ -3167,7 +3165,6 @@ mod step_limits {
             let mut engine = open_refusing(&sim, fails.0, fails.1);
             submit(&sim, &mut engine, &asked);
             sim.tick(&mut engine, 1);
-            // The pause doubles from 100 ms after each try.
             for wait in [100, 200] {
                 assert_eq!(sim.spawner.spawns(), [], "{why}");
                 assert!(groups(&sim).leaves().is_empty(), "nothing is left behind");
@@ -3394,6 +3391,10 @@ mod step_limits {
                     process(&sim, index.unwrap())
                 };
                 let (pid, leaf) = started("unit");
+                if events == OUTSIDE_KILL {
+                    groups(&sim).script_usage(&started("other").1, [holding(GIB - peak)]);
+                    sim.tick(&mut engine, 1);
+                }
                 kill(&sim, pid, &leaf, events, peak);
                 for _ in 0..3 {
                     sim.tick(&mut engine, 100);
@@ -3551,8 +3552,6 @@ mod step_limits {
 
     #[test]
     fn a_new_shard_is_charged_what_its_step_requests_and_not_its_grant() {
-        // Eight threads are free and every step needs four of them to start, so another one starts
-        // while eight less the charges is at least four.
         for (request, started) in [
             ("", 2),
             ("request = { cpu = 4 }", 2),
@@ -3576,7 +3575,6 @@ mod step_limits {
             }
             assert_eq!(engine.status().running.len(), started, "{request}");
             assert!(engine.status().running.iter().all(|job| job.threads == 4));
-            // The charge is gone after one and a half times the start charge, and nothing is used.
             sim.tick(&mut engine, 6_000);
             for _ in 0..20 {
                 sim.tick(&mut engine, 1);
@@ -3619,7 +3617,6 @@ mod step_limits {
          [steps.b]\nrun = 'b'\nthreads = 6\n[gates]\ndefault = ['a', 'b']\n",
         );
         let mut engine = sim.open();
-        // Long enough after the engine's start for the charge to be told as an age.
         sim.tick(&mut engine, 60_000);
         submit(&sim, &mut engine, &RequestOptions::default());
         for _ in 0..5 {
@@ -3694,7 +3691,6 @@ mod step_limits {
             sim.tick(&mut engine, 1_000);
         }
         sim.finish(pid, 0);
-        // The last reading, taken after the end, still counts what came since.
         groups(&sim).script_usage(&leaf, [reading(4_750, 50 * MIB)]);
         sim.tick(&mut engine, 1_000);
         let waited = sim.rows("waits.jsonl");
@@ -3777,7 +3773,6 @@ mod step_limits {
             sim.tick(&mut engine, 1);
             sim.tick(&mut engine, 1);
             let [a, b] = [process(&sim, 0), process(&sim, 1)];
-            // Each uses two CPUs at its busiest, in different seconds, and three together.
             let of_a = [reading(2_000, 100 * MIB), reading(3_000, 200 * MIB)];
             let of_b = [reading(500, 300 * MIB), reading(2_500, 400 * MIB)];
             groups(&sim).script_usage(&a.1, of_a);
@@ -3803,8 +3798,6 @@ mod step_limits {
                 .iter()
                 .map(|shard| (shard.used.unwrap(), shard.waits.clone()))
                 .collect();
-            // A daemon that took over after the busiest second knows only the average: 2.5 seconds of
-            // processor time in the 3 seconds that the command took.
             let peak_of_b = if restart { 2.5 / 3.0 } else { 2.0 };
             for ((used, waits), (cpu_seconds, cpu_peak, cpu_limit, memory_peak)) in used
                 .iter()
