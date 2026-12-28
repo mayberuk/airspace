@@ -113,7 +113,10 @@ pub(crate) fn plan(
     let mut request_use: BTreeMap<&RequestId, RequestUse> = BTreeMap::new();
     for job in inputs.running {
         let usage = request_use.entry(&job.request).or_default();
-        usage.charged += job.used.unwrap_or(0.0) + unseen(job, start_charge);
+        usage.charged += job.used.map_or_else(
+            || f64::from(job.threads),
+            |used| used + unseen(job, start_charge),
+        );
         usage.granted = usage.granted.saturating_add(job.threads);
     }
     let mut priorities = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
@@ -203,12 +206,20 @@ impl Pass<'_> {
         self.inputs.now_ms.saturating_sub(entry.enqueued_ms) > self.age_limit
     }
 
+    fn below_share(&self, entry: &Entry) -> bool {
+        self.request_use[&entry.spec.request].charged < self.share
+    }
+
     fn next_request(&self, queues: &[VecDeque<&Entry>]) -> usize {
         if let Some((index, _)) = queues
             .iter()
             .enumerate()
             .map(|(index, queue)| (index, queue[0]))
-            .filter(|(_, entry)| self.aged(entry))
+            .filter(|(_, entry)| {
+                self.aged(entry)
+                    && self.below_share(entry)
+                    && (entry.spec.threads.min > 1 || !entry.uses.is_empty())
+            })
             .min_by_key(|(_, entry)| (entry.enqueued_ms, entry.seq))
         {
             return index;
@@ -309,7 +320,8 @@ impl Pass<'_> {
 
         let never_fits = blocked.iter().any(|blocked| blocked.never_fits);
         if self.aged(entry) && !never_fits && blocked.iter().all(|blocked| blocked.claims) {
-            if cpu_blocked && self.thread_claim.is_none() {
+            // Only wider jobs need idle threads to accumulate across samples.
+            if cpu_blocked && min > 1 && self.below_share(entry) && self.thread_claim.is_none() {
                 self.thread_claim = Some(spec.request.clone());
             }
             if let Some(LeaseRefusal { key, kind, refusal }) = trial.refused {

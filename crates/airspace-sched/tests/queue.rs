@@ -596,6 +596,117 @@ proptest! {
     }
 }
 
+mod fair_share_regression {
+    use super::*;
+
+    #[test]
+    fn an_aged_gate_yields_to_the_new_gate() {
+        for width in [1, 2] {
+            for (busy, enforced) in [(30, true), (30 - width, false)] {
+                let (mut sched, mut controls) = scheduler("");
+                controls.set_enforced(enforced);
+                for index in 1..=200 {
+                    sched.enqueue(
+                        shard(&format!("old-{index}"), "old", index, width, width),
+                        vec![],
+                        0,
+                    );
+                }
+                let initial = plan(&mut sched, 0, 0, &controls);
+                assert_eq!(initial.candidates.len(), (30 / width) as usize);
+                let mut running_jobs = Vec::new();
+                for candidate in initial.candidates {
+                    sched.on_started(&candidate.job, candidate.threads, 0);
+                    running_jobs.push(RunningJob {
+                        job: candidate.job,
+                        ..running("old", width, f64::from(width), AGE_LIMIT_MS + 1)
+                    });
+                }
+                if busy < 30 {
+                    sched.on_finished(&running_jobs.pop().unwrap().job);
+                }
+                for index in 1..=20 {
+                    sched.enqueue(
+                        shard(&format!("new-{index}"), "new", index, width, width),
+                        vec![],
+                        AGE_LIMIT_MS,
+                    );
+                }
+
+                let pass = sched.plan(
+                    &snapshot(busy),
+                    AGE_LIMIT_MS + 1,
+                    &controls,
+                    &running_jobs,
+                    &all_free,
+                );
+
+                assert_eq!(started(&pass), ["new-1"], "width {width}, busy {busy}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unreadable_job_counts_its_grant_for_order_and_credit() {
+        for busy in [22, 30] {
+            let (mut sched, mut controls) = scheduler("");
+            controls.set_enforced(true);
+            sched.enqueue(shard("unreadable-next", "unreadable", 1, 1, 1), vec![], 0);
+            sched.enqueue(shard("measured-next", "measured", 1, 1, 1), vec![], 1);
+            let running = [
+                RunningJob {
+                    used: None,
+                    ..running("unreadable", 20, 0.0, 3_000)
+                },
+                running("measured", 2, 2.0, 3_000),
+            ];
+
+            let pass = sched.plan(&snapshot(busy), 3_000, &controls, &running, &all_free);
+
+            assert_eq!(started(&pass), ["measured-next"], "busy {busy}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn an_aged_wide_job_accumulates_threads_as_narrow_jobs_finish(width in 2_u32..=8) {
+            let (mut sched, controls) = scheduler("");
+            for index in 1..=60 {
+                sched.enqueue(shard(&format!("narrow-{index}"), "narrow", index, 1, 1), vec![], 0);
+            }
+            let first = plan(&mut sched, 0, 0, &controls);
+            prop_assert_eq!(first.candidates.len(), 30);
+            let mut running: Vec<_> = first.candidates.into_iter().map(|candidate| {
+                sched.on_started(&candidate.job, candidate.threads, 0);
+                RunningJob {
+                    job: candidate.job,
+                    ..running("narrow", 1, 1.0, AGE_LIMIT_MS + 1_000)
+                }
+            }).collect();
+            sched.enqueue(shard("wide", "wide", 1, width, width), vec![], 1_000);
+            let full = sched.plan(&snapshot(30), AGE_LIMIT_MS + 1_000, &controls, &running, &all_free);
+            prop_assert!(full.candidates.is_empty());
+
+            for released in 1..=width {
+                let finished = running.pop().unwrap();
+                sched.on_finished(&finished.job);
+                let pass = sched.plan(
+                    &snapshot(30 - released),
+                    AGE_LIMIT_MS + 1_000 + u64::from(released),
+                    &controls,
+                    &running,
+                    &all_free,
+                );
+                if released < width {
+                    prop_assert!(pass.candidates.is_empty(), "started {:?} with only {} threads free", started(&pass), released);
+                } else {
+                    prop_assert_eq!(started(&pass), ["wide"]);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn enqueueing_a_queued_job_again_keeps_its_original_place() {
     let (mut sched, controls) = scheduler("");

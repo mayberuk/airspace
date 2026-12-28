@@ -35,7 +35,7 @@ Module: `crates/airspace-sched/src/queue.rs`, `crates/airspace-sched/src/resourc
 | Test | File |
 |---|---|
 | `two_gates_with_disjoint_resources_both_start` | `crates/airspace-sched/tests/resources.rs` |
-| `round_robin_interleaves_two_gates_by_shard` | `crates/airspace-sched/tests/queue.rs` |
+| `request_use_includes_unseen_and_changes_with_each_grant` | `crates/airspace-sched/tests/queue.rs` |
 | `a_capacity_one_resource_serializes_its_holders_and_names_the_holder` | `crates/airspace-sched/tests/resources.rs` |
 
 Status: **met**. The only lock in the code is `engine.lock` in `crates/airspace-store/src/ledger.rs`,
