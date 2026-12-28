@@ -571,6 +571,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// `None` for a `.tmp` file that the running daemon renamed away after it was listed.
+#[allow(dead_code)]
 pub fn read_listed(path: &std::path::Path) -> Option<Vec<u8>> {
     match std::fs::read(path) {
         Ok(bytes) => Some(bytes),
