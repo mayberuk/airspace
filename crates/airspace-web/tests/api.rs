@@ -570,6 +570,35 @@ fn custom_profile_limits_reject_bad_amounts_and_other_operations() {
     assert!(backend.0.lock().unwrap().is_empty());
 }
 
+#[test]
+fn review_invalid_limits_explain_the_accepted_amounts() {
+    let backend = LimitBackend::default();
+    let addr = serve(config(), backend.clone()).unwrap().bound[0];
+    for (cpu, memory, expected) in [
+        (
+            json!(2.5),
+            json!("16GB"),
+            "memory must be a positive size, a percentage above 0% through 100% or auto",
+        ),
+        (
+            json!(2.5),
+            json!(0),
+            "memory must be a positive size, a percentage above 0% through 100% or auto",
+        ),
+        (
+            json!(0),
+            json!("16GiB"),
+            "cpu must be a positive number, a percentage above 0% through 100% or auto",
+        ),
+    ] {
+        let payload = json!({"name":"desk","limits":{"cpu":cpu,"memory":memory}});
+        let response = write(addr, "profile_use", &payload.to_string());
+        assert_refused(&response, 400, "bad_request");
+        assert_eq!(body(&response)["message"], expected);
+    }
+    assert!(backend.0.lock().unwrap().is_empty());
+}
+
 #[derive(Clone, Default)]
 struct LimitBackend(Arc<Mutex<Vec<Token>>>);
 

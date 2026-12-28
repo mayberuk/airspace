@@ -818,6 +818,35 @@ fn the_header_and_menu_show_active_limits_and_memory_excess() {
 }
 
 #[test]
+fn review_the_header_warns_when_running_jobs_exceed_the_cpu_limit() {
+    use airspace_web::pages::shell;
+
+    let mut status = support::limits_status_fixture();
+    let active = status.facts.profile.as_mut().unwrap();
+    active.cpu = 8.0;
+    active.memory_bytes = 64 << 30;
+    status.facts.notes = vec!["limits starts only".into()];
+    for job in &mut status.running {
+        job.threads = 6;
+    }
+    let mut snapshot = Snapshot {
+        status,
+        profiles: support::limits_profiles_fixture(),
+    };
+    for measured in [None, Some(24.0)] {
+        snapshot.status.facts.cpu_used = measured;
+        let header = shell::header(&snapshot, &ctx()).html.to_string();
+        assert!(header.contains("24 of 8 CPUs"), "{header}");
+        assert!(header.contains("over the CPU limit; new work waits"));
+    }
+
+    snapshot.status.facts.cpu_used = Some(8.0);
+    let header = shell::header(&snapshot, &ctx()).html.to_string();
+    assert!(header.contains("8 of 8 CPUs"));
+    assert!(!header.contains("over the CPU limit"));
+}
+
+#[test]
 fn the_header_and_profile_menu_round_measured_cpu_use() {
     use airspace_web::pages::shell;
 

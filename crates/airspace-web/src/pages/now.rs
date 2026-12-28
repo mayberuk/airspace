@@ -36,23 +36,15 @@ pub(super) fn limits_reading(status: &airspace_proto::StatusDoc) -> Option<(Stri
     let profile = status.facts.profile.as_ref().filter(|profile| {
         super::profiles::has_limits(profile) && profile.name == status.profile.name
     })?;
-    let cpu = status.facts.cpu_used.map_or_else(
-        || {
-            status
-                .running
-                .iter()
-                .map(|job| u64::from(job.threads))
-                .fold(0, u64::saturating_add)
-                .to_string()
-        },
-        |used| {
-            let mut rounded = format!("{used:.1}");
-            if rounded.ends_with(".0") {
-                rounded.truncate(rounded.len() - 2);
-            }
-            rounded
-        },
-    );
+    let cpu_used = status.facts.cpu_used.unwrap_or_else(|| {
+        status
+            .running
+            .iter()
+            .map(|job| f64::from(job.threads))
+            .sum()
+    });
+    let cpu = format!("{cpu_used:.1}");
+    let cpu = cpu.strip_suffix(".0").unwrap_or(&cpu);
     let memory = status.facts.memory_used.unwrap_or_else(|| {
         status
             .running
@@ -71,6 +63,9 @@ pub(super) fn limits_reading(status: &airspace_proto::StatusDoc) -> Option<(Stri
         profile.cpu
     );
     let mut notes = Vec::new();
+    if cpu_used > profile.cpu {
+        notes.push("over the CPU limit; new work waits".into());
+    }
     if memory > profile.memory_bytes {
         notes.push(format!(
             "over the limit by {}; new work waits",
