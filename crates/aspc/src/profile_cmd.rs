@@ -77,7 +77,7 @@ pub fn profile(ctx: &Ctx, command: Option<ProfileCommand>) -> Done {
                 let limits =
                     serde_json::from_value(serde_json::json!({ "cpu": cpu, "memory": memory }))
                         .map_err(|error| Failure::usage(error.to_string()))?;
-                use_limits(ctx, request, limits, reason)?
+                use_limits(ctx, &request, limits, reason)?
             } else {
                 control_cmd::request_control(ctx, request, reason)?
             };
@@ -93,7 +93,7 @@ pub fn profile(ctx: &Ctx, command: Option<ProfileCommand>) -> Done {
 
 fn use_limits(
     ctx: &Ctx,
-    request: Request,
+    request: &Request,
     limits: AskedLimits,
     reason: Option<String>,
 ) -> Result<Response, Failure> {
@@ -118,7 +118,7 @@ fn use_limits(
         reason,
         ..RequestOptions::default()
     };
-    conn.send_request(&request, &options)
+    conn.send_request(request, &options)
         .map_err(|error| client::lost(&error))?;
     match conn.recv() {
         Ok(Some(Message::Response(response))) => client::check(response),
