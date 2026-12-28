@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use airspace_model::{Guard, ThreadRange, parse_duration, parse_size};
+use airspace_model::{Amounts, Guard, ThreadRange, format_size, parse_duration, parse_size};
 use globset::GlobBuilder;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
@@ -59,7 +59,11 @@ pub struct StepDecl {
     pub units: Vec<UnitPattern>,
     pub uses: Vec<String>,
     pub threads: Option<ThreadRange>,
+    /// What a shard normally uses.
+    pub request: Amounts,
     pub mem: Option<u64>,
+    /// The most a shard may use.
+    pub limit: Amounts,
     pub env: BTreeMap<String, String>,
     /// Relative to the repo root.
     pub dir: PathBuf,
@@ -228,7 +232,12 @@ struct RawStep {
     #[serde(default)]
     uses: Vec<Spanned<String>>,
     threads: Option<Threads>,
-    mem: Option<Size>,
+    /// Another name for `request.memory`.
+    mem: Option<Spanned<Size>>,
+    #[serde(default)]
+    request: RawAmounts,
+    #[serde(default)]
+    limit: RawAmounts,
     #[serde(default)]
     env: BTreeMap<String, Spanned<String>>,
     dir: Option<Spanned<String>>,
@@ -236,6 +245,22 @@ struct RawStep {
     shards: Option<Shards>,
     #[serde(default)]
     rerunnable: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAmounts {
+    cpu: Option<Spanned<Cpu>>,
+    memory: Option<Spanned<Size>>,
+}
+
+impl RawAmounts {
+    fn stated(&self) -> Amounts {
+        Amounts {
+            cpu: self.cpu.as_ref().map(|cpu| cpu.get_ref().0),
+            memory: self.memory.as_ref().map(|memory| memory.get_ref().0),
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -541,6 +566,8 @@ impl RawStep {
             }
         }
 
+        self.validate_amounts(source, key)?;
+
         let allowed = Allowed {
             units: !self.units.is_empty(),
             ports: &ports,
@@ -567,8 +594,60 @@ impl RawStep {
         Ok(())
     }
 
+    fn request(&self) -> Amounts {
+        let stated = self.request.stated();
+        let named_mem = self.mem.as_ref().map(|mem| mem.get_ref().0);
+        Amounts {
+            memory: stated.memory.or(named_mem),
+            ..stated
+        }
+    }
+
+    fn validate_amounts(&self, source: &Source<'_>, key: &str) -> Result<(), DeclError> {
+        if let (Some(mem), Some(_)) = (&self.mem, &self.request.memory) {
+            return Err(source.error(
+                Some(mem.span()),
+                format!("{key}.mem"),
+                "mem and request.memory are the same setting; state only one of them",
+            ));
+        }
+        let request = self.request();
+        if let (Some(limit), Some(request)) = (&self.limit.cpu, request.cpu)
+            && limit.get_ref().0 < request
+        {
+            return Err(source.error(
+                Some(limit.span()),
+                format!("{key}.limit.cpu"),
+                format!(
+                    "the limit of {} CPUs is below the request of {request} CPUs",
+                    limit.get_ref().0
+                ),
+            ));
+        }
+        let Some(limit) = &self.limit.memory else {
+            return Ok(());
+        };
+        let bytes = limit.get_ref().0;
+        let problem = if bytes == 0 {
+            "a memory limit must be above 0".into()
+        } else if let Some(request) = request.memory.filter(|request| bytes < *request) {
+            format!(
+                "the limit of {} is below the request of {}",
+                format_size(bytes),
+                format_size(request)
+            )
+        } else {
+            return Ok(());
+        };
+        Err(source.error(Some(limit.span()), format!("{key}.limit.memory"), problem))
+    }
+
     fn into_decl(self, id: &str, source: &Source<'_>) -> StepDecl {
+        let request = self.request();
         StepDecl {
+            request,
+            mem: request.memory,
+            limit: self.limit.stated(),
             id: id.to_owned(),
             run: self.run.into_inner(),
             report: self.report.map(Spanned::into_inner),
@@ -583,7 +662,6 @@ impl RawStep {
                 .collect(),
             uses: self.uses.into_iter().map(Spanned::into_inner).collect(),
             threads: self.threads.map(|threads| threads.0),
-            mem: self.mem.map(|mem| mem.0),
             env: self
                 .env
                 .into_iter()
@@ -732,7 +810,31 @@ impl<'de> Deserialize<'de> for Size {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         match scalar(deserializer, "a byte count or a size such as \"2GiB\"")? {
             Scalar::Int(bytes) => Ok(Self(bytes)),
-            Scalar::Text(text) => parse_size(&text).map(Self).map_err(de::Error::custom),
+            Scalar::Text(text) => {
+                let text = text.trim_end();
+                let size = if ["Ki", "Mi", "Gi", "Ti"]
+                    .iter()
+                    .any(|unit| text.ends_with(unit))
+                {
+                    parse_size(&format!("{text}B"))
+                } else {
+                    parse_size(text)
+                };
+                size.map(Self).map_err(de::Error::custom)
+            }
+        }
+    }
+}
+
+struct Cpu(f64);
+
+impl<'de> Deserialize<'de> for Cpu {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let cpu = f64::deserialize(deserializer)?;
+        if cpu.is_finite() && cpu > 0.0 {
+            Ok(Self(cpu))
+        } else {
+            Err(de::Error::custom("cpu must be a number of CPUs above 0"))
         }
     }
 }
@@ -768,6 +870,87 @@ impl<'de> Deserialize<'de> for Shards {
                 };
                 range(parse(min)?, parse(max)?)
             }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_sizes_accept_binary_prefixes() {
+        for (unit, bytes) in [
+            ("Ki", 1_u64 << 10),
+            ("Mi", 1 << 20),
+            ("Gi", 1 << 30),
+            ("Ti", 1 << 40),
+        ] {
+            let text =
+                format!("version = 1\n[steps.a]\nrun = 'true'\nrequest.memory = '1{unit}'\n");
+            let decl = parse_repo(&text, Path::new("airspace.toml")).unwrap();
+            assert_eq!(decl.steps["a"].request.memory, Some(bytes));
+        }
+    }
+
+    #[test]
+    fn a_step_that_contradicts_itself_is_refused_with_the_line_and_both_values() {
+        for (lines, line, key, message) in [
+            (
+                "request = { memory = \"1GiB\" }\nmem = \"1GiB\"",
+                "mem = \"1GiB\"",
+                "mem",
+                "mem and request.memory are the same setting; state only one of them",
+            ),
+            (
+                "request = { cpu = 4 }\nlimit = { cpu = 3.5 }",
+                "limit =",
+                "limit.cpu",
+                "the limit of 3.5 CPUs is below the request of 4 CPUs",
+            ),
+            (
+                "request = { memory = \"2GiB\" }\nlimit = { memory = \"512MiB\" }",
+                "limit =",
+                "limit.memory",
+                "the limit of 512MiB is below the request of 2GiB",
+            ),
+            (
+                "mem = \"2GiB\"\nlimit = { memory = \"1GiB\" }",
+                "limit =",
+                "limit.memory",
+                "the limit of 1GiB is below the request of 2GiB",
+            ),
+            (
+                "limit = { memory = 0 }",
+                "limit =",
+                "limit.memory",
+                "a memory limit must be above 0",
+            ),
+            (
+                "request = { memory = \"400m\" }",
+                "request =",
+                "request.memory",
+                "400m means 0.4 bytes in Kubernetes; write 400MiB",
+            ),
+            (
+                "limit = { cpu = 0 }",
+                "limit =",
+                "limit.cpu",
+                "cpu must be a number of CPUs above 0",
+            ),
+            (
+                "request = { cpu = nan }",
+                "request =",
+                "request.cpu",
+                "cpu must be a number of CPUs above 0",
+            ),
+        ] {
+            let text = format!("version = 1\n[steps.a]\nrun = \"x\"\n{lines}\n");
+            let found = text.lines().position(|row| row.starts_with(line)).unwrap() + 1;
+            let error = parse_repo(&text, Path::new("airspace.toml")).unwrap_err();
+            assert_eq!(
+                (error.line, error.key.as_str(), error.message.as_str()),
+                (Some(found), format!("steps.a.{key}").as_str(), message)
+            );
         }
     }
 }

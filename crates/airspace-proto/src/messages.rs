@@ -488,11 +488,14 @@ impl Request {
     pub fn fingerprint_with(&self, options: &RequestOptions) -> Option<String> {
         self.submission_token()?;
         let mut bytes = serde_json::to_vec(self).expect("submission fields serialize to JSON");
-        if !options.caller_env.is_empty() {
-            let what_runs = RequestOptions {
-                caller_env: options.caller_env.clone(),
-                ..RequestOptions::default()
-            };
+        let what_runs = RequestOptions {
+            caller_env: options.caller_env.clone(),
+            limits: options
+                .limits
+                .filter(|limits| *limits != AskedLimits::default()),
+            ..RequestOptions::default()
+        };
+        if what_runs != RequestOptions::default() {
             serde_json::to_writer(&mut bytes, &what_runs).expect("options serialize to JSON");
         }
         Some(blake3::hash(&bytes).to_hex().to_string())
@@ -700,6 +703,8 @@ pub enum Response {
         /// On the first page of a finished run or gate only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         finish: Option<Box<Finish>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        used: Option<UseSummary>,
         /// Pass as `after` for the records that follow; none on the last page.
         next: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -967,6 +972,20 @@ pub struct RunResult {
     pub waited_ms: u64,
     pub wall_ms: u64,
     pub peak_bytes: u64,
+}
+
+/// What a run, a shard or a whole gate used of the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UseSummary {
+    pub cpu_seconds: f64,
+    /// The most CPUs in use over one measuring window.
+    pub cpu_peak: f64,
+    /// The CPU limit it ran under, when its step or its request stated one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_limit: Option<f64>,
+    /// In bytes.
+    pub memory_peak: u64,
+    pub waited_ms: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1336,7 +1355,7 @@ pub struct SerialSummary {
     pub proposals: Vec<PendingProposal>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GateDetail {
     pub id: String,
     pub repo: String,
@@ -1371,7 +1390,7 @@ pub struct StepDetail {
     pub wall_ms: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ShardTimeline {
     pub step: String,
     pub shard: u32,
@@ -1389,6 +1408,8 @@ pub struct ShardTimeline {
     pub exit_code: Option<i32>,
     pub log: Option<String>,
     pub waits: Vec<ShardWait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<UseSummary>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

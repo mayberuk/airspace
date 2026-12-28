@@ -1088,7 +1088,7 @@ fn follow(
                 };
                 stream.drain_output(None);
                 *ctx.closing.borrow_mut() = Closing::of(&result);
-                return finish_run(&result, options.report.as_deref());
+                return finish_run(stream, &result, options.report.as_deref());
             }
             event => {
                 if ctx.json && json_events && is_gate_event(&event) {
@@ -1127,12 +1127,36 @@ fn announce_seeds(stream: &mut Stream<'_>, id: &str, runs: u32, seed: Option<u64
     }
 }
 
-fn finish_run(result: &RunResult, report: Option<&Path>) -> Done {
+#[derive(Serialize)]
+struct Report<'a, T> {
+    #[serde(flatten)]
+    result: &'a T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    used: Option<airspace_proto::UseSummary>,
+}
+
+fn with_usage<'a, T>(stream: &mut Stream<'_>, id: &str, result: &'a T) -> Report<'a, T> {
+    let used = if matches!(stream, Stream::Daemon { conn, .. } if !conn.server.why_pages) {
+        None
+    } else {
+        match stream.query(Request::WhyPage {
+            id: id.into(),
+            after: None,
+            limit: 1,
+        }) {
+            Ok(Response::WhyPage { used, .. }) => used,
+            _ => None,
+        }
+    };
+    Report { result, used }
+}
+
+fn finish_run(stream: &mut Stream<'_>, result: &RunResult, report: Option<&Path>) -> Done {
     if let Some(reason) = &result.reason {
         print_err(format_args!("aspc: {reason}"));
     }
     if let Some(path) = report {
-        write_report(path, result)?;
+        write_report(path, &with_usage(stream, &result.id, result))?;
     }
     if result.outcome == Outcome::Queued {
         print_following(&result.id);
@@ -1244,7 +1268,7 @@ fn finish_gate(
         print_following(&json_line(&result)?);
     }
     if let Some(path) = &options.report {
-        write_report(path, &result)?;
+        write_report(path, &with_usage(stream, &result.id, &result))?;
     }
     if code == ExitCode::Queued && !ctx.json {
         print_following(&result.id);
