@@ -351,14 +351,22 @@ if (!still) {
 }
 async function put(t) {
   try { await navigator.clipboard.writeText(t); return true; } catch {
-    const a = document.createElement('textarea'); a.value = t; a.style.cssText = 'position:fixed;opacity:0'; document.body.append(a); a.select(); const ok = document.execCommand('copy'); a.remove(); return ok;
+    const had = document.activeElement, a = document.createElement('textarea'); a.value = t; a.style.cssText = 'position:fixed;opacity:0'; document.body.append(a); a.select(); const ok = document.execCommand('copy'); a.remove(); had?.focus({ preventScroll: true }); return ok;
   }
 }
 $$('[data-copy]').forEach(b => { const label = $('[aria-live]', b), was = label.textContent; b.addEventListener('click', async () => {
   const kind = b.dataset.copy, cmd = kind === 'install';
   const source = cmd ? $('code', b) : kind === 'file' ? $('#file') : $(`#prompt-${kind} pre`);
   const ok = await put(kind === 'file' ? tomlOf() : source.textContent);
-  if (!ok) { source.closest('.prompt')?.classList.add('show'); getSelection().selectAllChildren(source); }
+  if (!ok) {
+    const shown = source.closest('.prompt') || source; shown.classList.add('show');
+    const range = new Range(); range.selectNodeContents(source);
+    // The file panel opens with the file's name, which is not part of the file.
+    if (kind === 'file') range.setStartAfter($('strong', source));
+    getSelection().removeAllRanges(); getSelection().addRange(range);
+    const { top, bottom, height } = shown.getBoundingClientRect();
+    if (top < 0 || bottom > innerHeight) shown.scrollIntoView({ block: height > innerHeight ? 'start' : 'center' });
+  }
   label.textContent = ok ? (cmd || b.dataset.copy === 'file' ? 'Copied' : 'Copied. Paste it to your agent.') : cmd ? 'Select it' : 'Select the text and copy it'; setTimeout(() => { label.textContent = was; }, 2200);
 }); });
 
@@ -396,6 +404,8 @@ const DIAL = Object.fromEntries($$('[data-p]').map(({ dataset: d }) => [d.p, [d.
 const own = { name: '', cores: 5 }, IDEAS = [['Movie night', 5], ['Video call', 4], ['Rendering', 1]];
 const cores = $('#cores'), field = $('#name'), slug = n => n.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'my-preset';
 let chosen = 'desk', demo = !still;
+// Set here, so that a reader without scripts is offered no slider that does nothing.
+for (const [name, value] of Object.entries({ role: 'slider', tabindex: 0, 'aria-label': cores.dataset.label, 'aria-valuemin': 1, 'aria-valuemax': 8 })) cores.setAttribute(name, value);
 const dial = p => {
   chosen = p;
   const [name, n, cpu, memory, says, tail, command] = p === 'own' ? [slug(own.name || field.placeholder), own.cores, own.cores, '"50%"', `<b>${own.cores} of 8 cores for your agents,</b> ${8 - own.cores ? `${8 - own.cores} for you` : 'none held back'}. Drag the bars or type a name.`, '', `aspc profile use ${slug(own.name || field.placeholder)}`] : DIAL[p];

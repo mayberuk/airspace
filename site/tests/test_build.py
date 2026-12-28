@@ -21,7 +21,7 @@ BUILD = REPO / "site" / "build.sh"
 ZOLA = REPO / "site" / "tools" / "zola.sh"
 BASE = "https://preview.test/airspace/"
 sys.path.insert(0, str(REPO / "site" / "tools"))
-from check_site import Page, normalise  # noqa: E402
+from check_site import Page, normalise
 
 # The approved page's title and headings.
 HEADINGS = (
@@ -208,22 +208,35 @@ class PinnedZola(unittest.TestCase):
         )
 
 
+def build_with_install(case, status):
+    """The built home page, with the installer's status in commands.toml set to `status`."""
+    repo, env = site_copy(case)
+    data = repo / "site/data/commands.toml"
+    entries = data.read_text(encoding="utf-8").split("[[command]]\n")
+    for number, entry in enumerate(entries):
+        if entry.startswith(('id = "install"\n', 'id = "install-')):
+            entries[number] = re.sub('status = "[a-z]+"', f'status = "{status}"', entry)
+    data.write_text("[[command]]\n".join(entries), encoding="utf-8")
+    out = repo.parent / "out"
+    result = run(repo / "site/build.sh", out, env=env)
+    case.assertEqual(result.returncode, 0, result.stderr)
+    return (out / "index.html").read_text(encoding="utf-8")
+
+
 class HomePage(unittest.TestCase):
     def test_a_released_installer_puts_its_command_in_both_places(self):
-        repo, env = site_copy(self)
-        data = repo / "site/data/commands.toml"
-        entries = data.read_text(encoding="utf-8").split("[[command]]\n")
-        for number, entry in enumerate(entries):
-            if entry.startswith(('id = "install"\n', 'id = "install-')):
-                entries[number] = entry.replace('status = "planned"', 'status = "available"')
-        data.write_text("[[command]]\n".join(entries), encoding="utf-8")
-        out = repo.parent / "out"
-        result = run(repo / "site/build.sh", out, env=env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        source = (out / "index.html").read_text(encoding="utf-8")
-        command = f'data-copy="install"><code>curl -fsSL {BASE}install.sh | sh</code>'
-        self.assertEqual(html.unescape(source).count(command), 2)
+        source = build_with_install(self, "available")
+        commands = tomllib.loads((REPO / "site/data/commands.toml").read_text(encoding="utf-8"))["command"]
+        install = next(c["run"] for c in commands if c["id"] == "install")
+        shown = f'data-copy="install"><code>{install.replace("{base_url}", BASE)}</code>'
+        self.assertEqual(html.unescape(source).count(shown), 2)
         self.assertNotIn('class="install"', source)
+
+    def test_a_planned_installer_is_a_link_to_the_install_page_in_both_places(self):
+        source = build_with_install(self, "planned")
+        links = re.findall(rf'<span class="install"><a [^>]*href="{BASE}get-started/"', source)
+        self.assertEqual(len(links), 2)
+        self.assertNotIn('data-copy="install"', source)
 
     def test_every_command_the_page_spells_is_listed_as_available(self):
         commands = tomllib.loads((REPO / "site/data/commands.toml").read_text(encoding="utf-8"))["command"]
@@ -403,7 +416,7 @@ class WholeSite(unittest.TestCase):
         for heading in HEADINGS:
             self.assertIn(heading, home.text)
         for section in data["section"]:
-            self.assertIn(normalise(re.sub(r"\*\*|<[^>]*>", "", section["body"])), home.text, section["id"])
+            self.assertIn(normalise(re.sub(r"\*\*|<[^>]*>|\\(?=\*)", "", section["body"])), home.text, section["id"])
         for name, prompt in data["words"]["prompts"].items():
             self.assertIn(normalise(prompt["text"].replace("{base_url}", BASE)), home.text, name)
         for example in data["words"]["project"]["example"]:
@@ -413,10 +426,22 @@ class WholeSite(unittest.TestCase):
         source = (self.out / "index.html").read_text(encoding="utf-8")
         self.assertEqual(len(re.findall(r'<svg class="still[ "]', source)), 3)
 
-    def test_home_links_to_the_install_page_while_the_installer_is_planned(self):
+    def test_the_count_beside_each_still_strip_is_its_pictures_hollow_squares(self):
         source = (self.out / "index.html").read_text(encoding="utf-8")
-        self.assertEqual(len(re.findall(rf'<span class="install"><a [^>]*href="{BASE}get-started/"', source)), 2)
-        self.assertNotIn('data-copy="install"', source)
+        said = re.findall(r'<span id="say-(?:two|all)">(\d+) squares left empty\.</span>', source)
+        strips = re.findall(r'<svg class="still" .*?</svg>', source, re.S)
+        self.assertEqual(len(strips), 2)
+        hollow = [re.search(r'fill="none".*? d="([^"]*)"', s, re.S) for s in strips]
+        self.assertEqual([int(n) for n in said], [path[1].count("M") for path in hollow])
+
+    def test_the_measured_figures_asterisk_has_its_note_in_the_page_and_the_copy(self):
+        for name in ("index.html", "index.md"):
+            built = (self.out / name).read_text(encoding="utf-8")
+            self.assertIn("* Measured over", built, name)
+
+    def test_without_scripts_no_slider_is_offered(self):
+        source = (self.out / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn('role="slider"', source)
 
     def test_home_loads_nothing_from_another_site_and_only_its_own_scripts(self):
         scripts = [url for url, loads in self.home().references if loads and url.endswith(".js")]

@@ -115,7 +115,7 @@
 <label class="mine" id="mine"><span class="sr">{{ w.presets.name_label }}</span><input id="name" type="text" maxlength="16" autocomplete="off" spellcheck="false" placeholder="{{ w.presets.placeholder }}"></label></div>
 <div class="dial">
 <div>
-<div class="cores moving" id="cores" role="slider" tabindex="0" aria-label="{{ w.presets.cores }}" aria-valuemin="1" aria-valuemax="8" aria-valuenow="{{ desk.cores }}">
+<div class="cores moving" id="cores" data-label="{{ w.presets.cores }}">
 {%- for i in range(end=8) %}<span{% if i < desk.cores %} class="on"{% endif %} style="--i:{{ i }}"></span>{% endfor -%}
 </div>
 <p class="coresay" id="dialsay">{{ desk.says | safe }}</p>
@@ -145,7 +145,6 @@ memory = <i>{{ desk.memory }}</i></pre><p class="use">{{ w.presets.use }} <code 
 </div>
 <p class="legend"><span><b>{{ w.bare.us }}</b>{{ w.bare.us_share }}</span><span>{{ w.bare.rest }}</span></p>
 <div class="rust">{{ bare.body | markdown | safe }}</div>
-<p class="note">{{ w.bare.note }}</p>
 </section>
 
 <section class="close" id="close">

@@ -307,7 +307,7 @@ Empty, lost contact, view only, a late change, a passing gate and the profile me
 
 The website's home page follows everything above, with a display face, a drawing and fills of its own. The documentation pages and the dashboard do not use them.
 
-**Display face.** B612 700, a face drawn for cockpit displays, for headings, the preset names and the line under the simulation (-0.035em on headings). B612 400 appears only on the "+" before "Name yours". Both cuts are served from the site under the SIL Open Font License 1.1. Body text stays Inter and commands stay JetBrains Mono.
+**Display face.** B612 700, a face drawn for cockpit displays, for headings, the preset names, the line above the simulation and the line over each strip (-0.035em on headings and preset names, -0.02em on the two kinds of line). B612 400 appears only on the "+" before "Name yours". Both cuts are served from the site under the SIL Open Font License 1.1. Body text stays Inter and commands stay JetBrains Mono.
 
 **The machine picture.** An 8-core machine: one lane per core, one block per test file, filled in its agent's colour and marked with the file's language icon. A running block is at full strength and a finished one fades to about an eighth, so running work is always what stands out. A failed block is coral. The core kept for you is dimmer, carries keystroke marks and says so. The two strips under it draw one square per core and moment, filled in a run's colour or hollow when the core is idle. Both say that they are a drawing or a simulation, never a benchmark.
 
@@ -324,7 +324,7 @@ The website's home page follows everything above, with a display face, a drawing
 
 **Surfaces and scenery.** `band` is the one filled section (with `band-ink`, `band-2` and `band-line`), `sheet` the panel on it, `scope` the machine's ground. `cloud`, `tower-a`, `tower-b`, `glass`, `dusk`, `hill`, `land`, `tarmac`, `paint` and `jet` belong to the sky, the control tower and the airfield. All are in `site/static/css/tokens.css`.
 
-**Both schemes.** The page follows the system, and its header switch can hold the other. Each colour is written once, as `light-dark(light, dark)`.
+**Both schemes.** The page follows the system, and its header switch can hold the other. `tokens.css` writes each colour once, as `light-dark(light, dark)`. The departures board stays dark in both, so `home.css` gives it the dark values.
 
 ## Do's and Don'ts
 

@@ -78,7 +78,7 @@ WORDS = {
     },
     "measured": {"scenes": list},
     "bare": {
-        **strings("us us_share rest note"),
+        **strings("us us_share rest"),
         "files": [{**strings("lang file"), "tone": int, "grow": int}],
     },
     "close": strings("airfield star"),

@@ -1,4 +1,4 @@
-# Every word of the home page. site/tools/stage.py names the keys of [words] and refuses any other.
+# The home page's words. Those only a script shows are in static/js. site/tools/stage.py names the keys of [words] and refuses any other.
 
 [hero]
 title = "The test scheduler for agentic devs."
@@ -39,7 +39,7 @@ body = "Tests often sit waiting on timers, disks and each other. airspace watche
 [[section]]
 id = "bare"
 title = "You won’t notice it running."
-body = "The scheduler uses **about 2% of one core**<sup>*</sup>. It’s written in Rust, and it’s two programs: **no containers, no root, no runtime** to install. It only ever touches work it started."
+body = "The scheduler uses **about 2% of one core**<sup>*</sup>. It’s written in Rust, and it’s two programs: **no containers, no root, no runtime** to install. It only ever touches work it started.\n\n\\* Measured over 31 hours on an AMD Ryzen 9 9950X3D with 16 cores, 32 threads and 64 GB of memory, running Fedora 45, on 26 and 27 December 2026."
 
 [[section]]
 id = "close"
@@ -85,8 +85,8 @@ two = "Two workers each."
 all = "With airspace."
 two_picture = "Three test runs with two workers each. Most of the eight cores stay empty the whole time."
 all_picture = "The same three test runs with airspace. All eight cores stay full until the work is done."
-two_still = "157 squares left empty."
-all_still = "13 squares left empty."
+two_still = "125 squares left empty."
+all_still = "5 squares left empty."
 key = "Each square is one core for a few seconds. Both strips hold the same three test runs. This is a drawing, not a benchmark."
 ask = "Got a machine just for this? Use every core you paid for:"
 command = "aspc profile use server"
@@ -265,7 +265,6 @@ scenes = [
 us = "airspace"
 us_share = ", about 2%"
 rest = "the rest is for your tests"
-note = "* Measured over 31 hours on an AMD Ryzen 9 9950X3D with 16 cores, 32 threads and 64 GB of memory, running Fedora 45, on 26 and 27 December 2026."
 files = [
   { lang = "go", file = "refunds_test.go", tone = 0, grow = 30 },
   { lang = "py", file = "test_invoices.py", tone = 2, grow = 24 },

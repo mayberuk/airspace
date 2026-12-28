@@ -61,7 +61,7 @@
 <link rel="preload" href="{{ config.base_url }}fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="{{ config.base_url }}css/tokens.css">
 {%- if meta.permalink and meta.extra.id == "home" %}
-{#- Before the stylesheets, so that a chosen scheme is on the page's first paint. #}
+{#- Inline and not deferred, so that a chosen scheme is on the page's first paint. #}
 <script>document.documentElement.classList.add("js"); try { const kept = localStorage.getItem("airspace-theme"); if (kept) document.documentElement.dataset.theme = kept; } catch {}</script>
 <link rel="preload" href="{{ config.base_url }}fonts/b612-700-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="{{ config.base_url }}css/home.css">

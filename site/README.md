@@ -60,7 +60,7 @@ template links yet.
 
 ## Styles
 
-Plain files with no build step: `static/css/tokens.css` holds every colour and the shared sizes,
+Plain files with no build step: `static/css/tokens.css` holds the shared colours and sizes,
 each colour written once as `light-dark(light, dark)`. `site.css` styles the documentation pages and
 `home.css` the home page, which does not load `site.css`. The browser's `theme-color` in
 `templates/head.html` repeats the two surface colours, because a meta tag cannot read a token.
