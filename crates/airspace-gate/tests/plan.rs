@@ -62,7 +62,7 @@ fn config() -> GateConfig {
     }
 }
 
-fn unknown(_: &str, _: &str) -> Option<Duration> {
+fn unknown(_: &str, _: &str) -> Option<airspace_gate::UnitTime> {
     None
 }
 
@@ -107,13 +107,75 @@ fn build(
 }
 
 #[test]
+fn marked_files_take_the_first_slots_slowest_first_and_leave_room_for_the_rest() {
+    let serial = serial(
+        "version = 1\n[[serial]]\nstep = 'unit'\nunit = './u04'\nreason = 'r'\nsince = 2026-12-10\n",
+    );
+    let times = |step: &str, unit: &str| {
+        assert_eq!(step, "unit");
+        let seconds = match unit {
+            "./u00" => 2,
+            "./u01" => 3,
+            "./u02" => 7,
+            "./u03" => 9,
+            "./u04" => 20,
+            _ => panic!("unexpected unit {unit}"),
+        };
+        Some(airspace_gate::UnitTime {
+            time: Duration::from_secs(seconds),
+            alone: unit != "./u03",
+        })
+    };
+    for (max_shards, expected) in [
+        (1, vec![vec!["./u00", "./u01", "./u02", "./u03"]]),
+        (
+            3,
+            vec![vec!["./u02"], vec!["./u01"], vec!["./u00", "./u03"]],
+        ),
+        (
+            4,
+            vec![vec!["./u02"], vec!["./u01"], vec!["./u00"], vec!["./u03"]],
+        ),
+    ] {
+        let plan = build(
+            &decl(UNIT_STEP),
+            &go(5),
+            &serial,
+            &GateOptions::default(),
+            &times,
+            &GateConfig {
+                max_shards,
+                ..config()
+            },
+        )
+        .unwrap();
+        let (last, parallel) = plan.steps[1].shards.split_last().unwrap();
+        assert_eq!(
+            (last.kind, &last.units),
+            (ShardKind::Serial, &units(&["./u04"]))
+        );
+        assert_eq!(
+            parallel
+                .iter()
+                .map(|s| s.units.as_slice())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(parallel.iter().all(|s| s.kind == ShardKind::Parallel));
+    }
+}
+
+#[test]
 fn measured_durations_of_ten_targets_plan_ten_shards() {
     let decl = decl(UNIT_STEP);
     let lister = go(20);
     let durations = |step: &str, unit: &str| {
         assert_eq!(step, "unit");
         let index: u64 = unit.trim_start_matches("./u").parse().unwrap();
-        Some(Duration::from_secs(if index < 10 { 50 } else { 10 }))
+        Some(airspace_gate::UnitTime {
+            time: Duration::from_secs(if index < 10 { 50 } else { 10 }),
+            alone: false,
+        })
     };
 
     let plan = build(
@@ -143,7 +205,12 @@ fn measured_durations_of_ten_targets_plan_ten_shards() {
 fn the_shard_count_is_bounded_by_max_shards() {
     let decl = decl(UNIT_STEP);
     let lister = go(20);
-    let durations = |_: &str, _: &str| Some(Duration::from_secs(30));
+    let durations = |_: &str, _: &str| {
+        Some(airspace_gate::UnitTime {
+            time: Duration::from_secs(30),
+            alone: false,
+        })
+    };
     let config = GateConfig {
         max_shards: 4,
         ..config()
@@ -221,7 +288,12 @@ fn the_repo_shard_target_overrides_the_machine_one() {
 fn a_step_shard_count_caps_the_plan() {
     let decl = decl(&UNIT_STEP.replace("units = [", "shards = 2\nunits = ["));
     let lister = go(20);
-    let durations = |_: &str, _: &str| Some(Duration::from_secs(30));
+    let durations = |_: &str, _: &str| {
+        Some(airspace_gate::UnitTime {
+            time: Duration::from_secs(30),
+            alone: false,
+        })
+    };
 
     let plan = build(
         &decl,
@@ -772,7 +844,10 @@ fn plan_files(
     let lister = go(seconds.len());
     let durations = |_: &str, unit: &str| {
         let index: usize = unit.trim_start_matches("./u").parse().unwrap();
-        Some(Duration::from_secs(seconds[index]))
+        Some(airspace_gate::UnitTime {
+            time: Duration::from_secs(seconds[index]),
+            alone: false,
+        })
     };
     let source = GateSource {
         repo_root: Path::new(REPO),

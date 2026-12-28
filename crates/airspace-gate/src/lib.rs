@@ -9,7 +9,7 @@ mod variants;
 pub use guard::{GuardResult, GuardRule, GuardSkip, RACE_NOTE, SERIAL_REASON, SerialProposal};
 pub use plan::{
     DurationLookup, GateOptions, GatePlan, GateSource, PlanError, PortLease, Program, Room,
-    ShardEnv, ShardId, ShardKind, ShardSpec, StepPlan,
+    ShardEnv, ShardId, ShardKind, ShardSpec, StepPlan, UnitTime,
 };
 pub use run::{
     CancelReason, Followups, GateResult, GateRun, InterruptKind, Outcome, ResourceInterruption,

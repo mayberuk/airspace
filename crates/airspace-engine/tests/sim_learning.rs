@@ -1,0 +1,451 @@
+mod sim_support;
+
+use std::fmt::Write as _;
+use std::fs;
+use std::os::unix::fs::{MetadataExt as _, symlink};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use airspace_decl::repo_key;
+use airspace_engine::Engine;
+use airspace_host::Clock;
+use airspace_model::{ClassKey, RequestId};
+use airspace_proto::{Guard, Outcome, Request, Response};
+use airspace_store::Estimates;
+use sim_support::{KeptInputs, Sim, control};
+
+const REPORT: &str = "report = '.junit/{shard}-{shards}-{threads}.xml'";
+const XML: &str = r#"<testsuite><testcase file="b.case" time="36"/><testcase file="a.case" time="4"/><testcase file="other.case" time="99"/></testsuite>"#;
+
+fn declare(sim: &Sim, settings: &str, names: &[&str]) {
+    sim.declaration(&format!(
+        "version = 1\n[steps.unit]\nrun = 'test {{units}}'\ndir = 'tests'\nunits = ['*.case']\n{settings}\n[gates]\ndefault = ['unit']\n"
+    ));
+    let dir = sim.repo.join("tests");
+    fs::create_dir_all(dir.join(".junit")).unwrap();
+    for name in names {
+        fs::write(dir.join(name), "").unwrap();
+    }
+}
+
+fn plan(engine: &mut Engine, id: &RequestId) -> Vec<(Vec<String>, u64)> {
+    let Response::GateDetail(detail) = control(engine, Request::GateDetail { id: id.to_string() })
+    else {
+        panic!("expected gate detail")
+    };
+    detail
+        .shards
+        .into_iter()
+        .map(|s| (s.units, s.estimate_ms.unwrap()))
+        .collect()
+}
+
+fn submit(sim: &Sim, engine: &mut Engine) -> RequestId {
+    let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.tick(engine, 1);
+    id
+}
+
+fn finish(sim: &Sim, engine: &mut Engine, id: &RequestId, ms: u64, code: i32) {
+    sim.clock.advance(Duration::from_millis(ms));
+    for pid in sim.spawner.running() {
+        sim.finish(pid, code);
+    }
+    let start = Instant::now();
+    loop {
+        sim.tick(engine, 0);
+        let Response::GateDetail(detail) =
+            control(engine, Request::GateDetail { id: id.to_string() })
+        else {
+            panic!("expected gate detail")
+        };
+        if let Some(result) = detail.result {
+            assert_eq!(result.exit_code, code);
+            assert_eq!(
+                result.outcome,
+                if code == 0 {
+                    Outcome::Passed
+                } else {
+                    Outcome::Failed
+                }
+            );
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "gate did not finish"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn write_report(sim: &Sim, path: &Path, xml: &str) {
+    fs::write(path, xml).unwrap();
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(sim.clock.wall() + Duration::from_millis(1))
+        .unwrap();
+}
+
+fn origin(sim: &Sim, user: &str) {
+    fs::create_dir(sim.repo.join(".git")).unwrap();
+    fs::write(
+        sim.repo.join(".git/config"),
+        format!("[remote \"origin\"]\nurl = https://{user}@example.com/team/project.git\n"),
+    )
+    .unwrap();
+}
+
+fn check_files(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            check_files(&path);
+        } else if path.is_file() {
+            let data = fs::read(&path).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&data).contains("secret-fixture"),
+                "{}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn report_survives_a_restart_and_guides_the_first_run_in_another_clone() {
+    let mut sim = Sim::new("", None);
+    origin(&sim, "runner:secret-fixture");
+    let key = repo_key(&sim.repo);
+    declare(&sim, REPORT, &["a.case", "b.case"]);
+    let inputs = Arc::<KeptInputs>::default();
+    let mut engine = sim.open_keeping(&inputs);
+    let id = submit(&sim, &mut engine);
+    assert_eq!(
+        plan(&mut engine, &id),
+        [(vec!["a.case".into(), "b.case".into()], 10_000)]
+    );
+    write_report(&sim, &sim.repo.join("tests/.junit/1-1-1.xml"), XML);
+    sim.declaration("version = 1");
+    fs::write(
+        sim.repo.join(".git/config"),
+        "[remote \"origin\"]\nurl = https://example.com/other\n",
+    )
+    .unwrap();
+    drop(engine);
+    let mut engine = sim.open_keeping(&inputs);
+    let _client = engine.attach(id.clone(), None).unwrap();
+    finish(&sim, &mut engine, &id, 40_000, 0);
+    sim.tick(&mut engine, 5000);
+    drop(engine);
+    let estimates = Estimates::load(&sim.state).unwrap();
+    assert_eq!(
+        estimates.unit_duration(&key, "unit", "b.case"),
+        Some(36_000)
+    );
+    assert_eq!(estimates.unit_duration(&key, "unit", "a.case"), Some(4_000));
+    assert_eq!(estimates.unit_duration(&key, "unit", "other.case"), None);
+    assert_eq!(
+        estimates.peaks(&ClassKey {
+            repo: key,
+            tool: "test".into()
+        }),
+        [131_072]
+    );
+    check_files(&sim.state);
+
+    sim.repo = sim.dir.path().join("clone");
+    fs::create_dir(&sim.repo).unwrap();
+    origin(&sim, "another");
+    declare(&sim, REPORT, &["a.case", "b.case"]);
+    let mut engine = sim.open();
+    let second = submit(&sim, &mut engine);
+    assert_eq!(
+        plan(&mut engine, &second),
+        [
+            (vec!["b.case".into()], 36_000),
+            (vec!["a.case".into()], 4_000)
+        ]
+    );
+}
+
+#[test]
+fn forty_seconds_of_a_hundred_and_fifty_are_planned_first_on_the_second_run() {
+    let sim = Sim::new("", None);
+    let names = [
+        "a.case", "b.case", "c.case", "d.case", "e.case", "f.case", "g.case", "h.case", "i.case",
+        "j.case", "k.case", "z.case",
+    ];
+    declare(&sim, &format!("{REPORT}\nshards = 1"), &names);
+    let mut engine = sim.open();
+    let id = submit(&sim, &mut engine);
+    let mut xml = String::from("<testsuite>");
+    for file in &names[..11] {
+        write!(xml, r#"<testcase file="{file}" time="10"/>"#).unwrap();
+    }
+    xml.push_str(r#"<testcase file="z.case" time="40"/></testsuite>"#);
+    write_report(&sim, &sim.repo.join("tests/.junit/1-1-1.xml"), &xml);
+    finish(&sim, &mut engine, &id, 150_000, 0);
+    declare(&sim, REPORT, &names);
+    let second = submit(&sim, &mut engine);
+    let batches = plan(&mut engine, &second);
+    assert_eq!(batches[0], (vec!["z.case".into()], 40_000));
+    assert_eq!(batches.iter().map(|(_, ms)| ms).sum::<u64>(), 150_000);
+}
+
+#[test]
+fn each_shard_reads_only_its_own_files_including_a_report_exactly_at_the_limit() {
+    let sim = Sim::new("", None);
+    declare(
+        &sim,
+        "report = '{repo}/tests/.junit/{shard}-{shards}-{threads}.xml'\nshards = 2",
+        &["a.case", "b.case"],
+    );
+    let mut engine = sim.open();
+    let id = submit(&sim, &mut engine);
+    let reports = sim.repo.join("tests/.junit");
+    let mut xml = XML.replace("36", "98").into_bytes();
+    xml.resize(32 * 1024 * 1024, b' ');
+    write_report(
+        &sim,
+        &reports.join("1-2-1.xml"),
+        std::str::from_utf8(&xml).unwrap(),
+    );
+    write_report(
+        &sim,
+        &reports.join("2-2-1.xml"),
+        &XML.replace("time=\"4\"", "time=\"97\""),
+    );
+    finish(&sim, &mut engine, &id, 15_000, 0);
+    let next = submit(&sim, &mut engine);
+    assert_eq!(
+        plan(&mut engine, &next),
+        [
+            (vec!["b.case".into()], 36_000),
+            (vec!["a.case".into()], 4_000),
+        ]
+    );
+}
+
+#[test]
+fn unusable_reports_explain_the_fallback_and_preserve_the_verdict() {
+    for (case, reason) in [
+        ("missing", "missing"),
+        ("unreadable", "could not be read"),
+        ("old", "older"),
+        ("equal", "older"),
+        ("large", "32 MiB"),
+        ("directory", "regular file"),
+        ("pipe", "regular file"),
+        ("outside", "outside"),
+        ("parent", "outside"),
+        ("xml", "invalid XML"),
+        ("unmatched", "no matching"),
+    ] {
+        let sim = Sim::new("", None);
+        declare(&sim, REPORT, &["a.case"]);
+        let mut engine = sim.open();
+        let id = submit(&sim, &mut engine);
+        let path = sim.repo.join("tests/.junit/1-1-1.xml");
+        match case {
+            "old" | "equal" => {
+                fs::write(&path, XML).unwrap();
+                let age = if case == "old" {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::ZERO
+                };
+                fs::File::open(path)
+                    .unwrap()
+                    .set_modified(sim.clock.wall() - age)
+                    .unwrap();
+            }
+            "large" => {
+                fs::write(&path, XML).unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_len(32 * 1024 * 1024 + 1)
+                    .unwrap();
+            }
+            "outside" | "parent" => {
+                let out = sim.dir.path().join("1-1-1.xml");
+                write_report(&sim, &out, XML);
+                if case == "parent" {
+                    fs::rename(path.parent().unwrap(), sim.repo.join("old")).unwrap();
+                    symlink(sim.dir.path(), path.parent().unwrap()).unwrap();
+                } else {
+                    symlink(out, path).unwrap();
+                }
+            }
+            "unreadable" => {
+                fs::rename(path.parent().unwrap(), sim.repo.join("old")).unwrap();
+                fs::write(path.parent().unwrap(), "").unwrap();
+            }
+            "directory" => fs::create_dir(path).unwrap(),
+            "pipe" => rustix::fs::mkfifoat(rustix::fs::CWD, path, rustix::fs::Mode::RUSR).unwrap(),
+            "xml" => write_report(&sim, &path, "<testsuite>"),
+            "unmatched" => write_report(&sim, &path, "<testsuite/>"),
+            "missing" => {}
+            _ => unreachable!(),
+        }
+        finish(&sim, &mut engine, &id, 13_000, i32::from(case == "xml"));
+        let Response::Why { waits, .. } = control(&mut engine, Request::Why { id: id.to_string() })
+        else {
+            panic!("expected why")
+        };
+        assert!(
+            waits.iter().any(|row| row.step.as_deref() == Some("unit")
+                && row.shard == Some(1)
+                && row.detail.contains(reason)),
+            "{case}: {waits:?}"
+        );
+        let next = submit(&sim, &mut engine);
+        assert_eq!(
+            plan(&mut engine, &next),
+            [(vec!["a.case".into()], 13_000)],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_burst_is_saved_together_and_a_restart_loses_only_the_unsaved_tail() {
+    let sim = Sim::new("[gate]\nmax_shards = 100\n", None);
+    declare(&sim, "", &["first.case"]);
+    let mut engine = sim.open();
+    let first = submit(&sim, &mut engine);
+    finish(&sim, &mut engine, &first, 100, 0);
+    let path = sim.state.join("estimates.json");
+    let wait_for = |name: &str, expected: u64| {
+        let start = Instant::now();
+        loop {
+            let estimates = Estimates::load(&sim.state).unwrap();
+            if estimates.unit_duration(&repo_key(&sim.repo), "unit", name) == Some(expected) {
+                return estimates;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "missing {name}");
+            std::thread::yield_now();
+        }
+    };
+    wait_for("first.case", 100);
+    let original = fs::File::open(&path).unwrap();
+    let start = sim.clock.now_ms();
+    let mut files: Vec<_> = (1..100).map(|i| format!("{i}.case")).collect();
+    files.push("first.case".into());
+    declare(
+        &sim,
+        "shards = 100",
+        &files.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let burst = submit(&sim, &mut engine);
+    assert_eq!(plan(&mut engine, &burst).len(), 100);
+    while !sim.spawner.running().is_empty() {
+        sim.clock.advance(Duration::from_millis(2));
+        for pid in sim.spawner.running() {
+            sim.finish(pid, 0);
+        }
+        sim.tick(&mut engine, 0);
+        assert!(sim.clock.now_ms() - start < 1000);
+    }
+    assert_eq!(sim.spawner.spawns().len(), 101);
+    sim.tick(&mut engine, 4999 - (sim.clock.now_ms() - start));
+    assert_eq!(
+        fs::metadata(&path).unwrap().ino(),
+        original.metadata().unwrap().ino()
+    );
+    sim.tick(&mut engine, 1);
+    let saved = wait_for("first.case", 2);
+    sim.tick(&mut engine, 1000);
+    assert_ne!(
+        fs::metadata(&path).unwrap().ino(),
+        original.metadata().unwrap().ino()
+    );
+    let key = repo_key(&sim.repo);
+    for name in files {
+        assert_eq!(saved.unit_duration(&key, "unit", &name), Some(2), "{name}");
+    }
+
+    sim.declaration("version = 1\n[steps.unit]\nrun = 'test {units}'\ndir = 'tests'\nunits = ['first.case']\n[gates]\ndefault = ['unit']\n");
+    let last = submit(&sim, &mut engine);
+    finish(&sim, &mut engine, &last, 99, 0);
+    drop(engine);
+    let mut engine = sim.open();
+    let after = submit(&sim, &mut engine);
+    assert_eq!(plan(&mut engine, &after), [(vec!["first.case".into()], 2)]);
+}
+
+#[test]
+fn a_zero_time_plan_shares_wall_time_equally_and_separates_the_files() {
+    let sim = Sim::new("", None);
+    declare(&sim, "", &["a.case", "b.case"]);
+    fs::create_dir(&sim.state).unwrap();
+    fs::write(sim.state.join("estimates.json"), serde_json::json!({
+        "peaks": {}, "unit_ms": { (sim.repo.display().to_string()): { "unit": {"a.case": 0, "b.case": 0} } }
+    }).to_string()).unwrap();
+    let mut engine = sim.open();
+    let first = submit(&sim, &mut engine);
+    assert_eq!(
+        plan(&mut engine, &first),
+        [(vec!["a.case".into(), "b.case".into()], 0)]
+    );
+    finish(&sim, &mut engine, &first, 100, 0);
+    let next = submit(&sim, &mut engine);
+    assert_eq!(
+        plan(&mut engine, &next),
+        [(vec!["a.case".into()], 50), (vec!["b.case".into()], 50)]
+    );
+}
+
+#[test]
+fn previous_path_times_weight_wall_time_until_exact_measurements_replace_them() {
+    for (wall, alone) in [(8_000, false), (8_001, true)] {
+        let sim = Sim::new("", None);
+        declare(&sim, "", &["a.case", "b.case"]);
+        fs::create_dir(&sim.state).unwrap();
+        let old = sim.repo.to_string_lossy().into_owned();
+        fs::write(
+            sim.state.join("estimates.json"),
+            serde_json::json!({
+                "peaks": {}, "unit_ms": { &old: { "unit": {"a.case": 1000, "b.case": 3000} } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut engine = sim.open();
+        let first = submit(&sim, &mut engine);
+        assert_eq!(
+            plan(&mut engine, &first),
+            [(vec!["a.case".into(), "b.case".into()], 4_000)]
+        );
+        finish(&sim, &mut engine, &first, wall, 0);
+        let second = submit(&sim, &mut engine);
+        if alone {
+            assert_eq!(
+                plan(&mut engine, &second),
+                [
+                    (vec!["b.case".into()], 6_000),
+                    (vec!["a.case".into()], 2_000)
+                ]
+            );
+            finish(&sim, &mut engine, &second, 800, 0);
+            let third = submit(&sim, &mut engine);
+            assert_eq!(
+                plan(&mut engine, &third),
+                [(vec!["a.case".into(), "b.case".into()], 1_600)]
+            );
+        } else {
+            assert_eq!(
+                plan(&mut engine, &second),
+                [(vec!["a.case".into(), "b.case".into()], 8_000)]
+            );
+        }
+        sim.tick(&mut engine, 5000);
+        drop(engine);
+        let estimates = Estimates::load(&sim.state).unwrap();
+        assert_eq!(estimates.unit_duration(&old, "unit", "a.case"), Some(1000));
+        assert_eq!(estimates.unit_duration(&old, "unit", "b.case"), Some(3000));
+    }
+}

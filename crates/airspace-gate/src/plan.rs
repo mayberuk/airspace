@@ -30,12 +30,18 @@ pub struct GateOptions {
     pub guard: Option<Guard>,
 }
 
-pub trait DurationLookup {
-    fn unit_duration(&self, step: &str, unit: &str) -> Option<Duration>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnitTime {
+    pub time: Duration,
+    pub alone: bool,
 }
 
-impl<F: Fn(&str, &str) -> Option<Duration>> DurationLookup for F {
-    fn unit_duration(&self, step: &str, unit: &str) -> Option<Duration> {
+pub trait DurationLookup {
+    fn unit_duration(&self, step: &str, unit: &str) -> Option<UnitTime>;
+}
+
+impl<F: Fn(&str, &str) -> Option<UnitTime>> DurationLookup for F {
+    fn unit_duration(&self, step: &str, unit: &str) -> Option<UnitTime> {
         self(step, unit)
     }
 }
@@ -446,11 +452,9 @@ impl<'a> Planner<'a> {
             if let Some(seed) = shuffle {
                 shuffle_units(&mut parallel, seed);
             }
-            let unknown = self.config.unknown_unit_duration;
+            let lookup = |unit: &str| self.durations.unit_duration(&step.id, unit);
             let duration = |unit: &str| {
-                self.durations
-                    .unit_duration(&step.id, unit)
-                    .unwrap_or(unknown)
+                lookup(unit).map_or(self.config.unknown_unit_duration, |value| value.time)
             };
             let (min, max) = match step.shards {
                 Shards::Auto => (1, u32::MAX),
@@ -461,20 +465,22 @@ impl<'a> Planner<'a> {
                 .defaults
                 .shard_target
                 .unwrap_or(self.config.shard_target);
-            let max = max.min(self.config.max_shards);
-            let batches = split_within(
-                &parallel,
-                &duration,
-                target,
-                self.room.usable_threads,
-                min,
-                max,
-                shuffle.is_none(),
-            );
+            let max = max.min(self.config.max_shards).max(1);
             let planned = |units: &[String]| -> u128 {
                 units.iter().map(|unit| duration(unit).as_nanos()).sum()
             };
             let total = planned(&parallel);
+            let mut batches = crate::split::take_alone(&mut parallel, &lookup, max);
+            let taken = u32::try_from(batches.len()).unwrap_or(max);
+            batches.extend(split_within(
+                &parallel,
+                &duration,
+                target,
+                self.room.usable_threads,
+                min.saturating_sub(taken),
+                max - taken,
+                shuffle.is_none(),
+            ));
             let shared = batches.len() > 1 && total > 0;
             for group in batches {
                 let threads = if shared {

@@ -80,7 +80,12 @@ fn plan_with(gate: &str, units: usize, guard: Guard, guard_max_units: u32) -> Ga
         guard_max_units,
         prove_runs: 3,
     };
-    let durations = |_: &str, _: &str| Some(Duration::from_secs(30));
+    let durations = |_: &str, _: &str| {
+        Some(airspace_gate::UnitTime {
+            time: Duration::from_secs(30),
+            alone: false,
+        })
+    };
     GatePlan::build(
         &source,
         &serial,

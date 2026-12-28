@@ -26,6 +26,61 @@ use crate::requests::{Forgotten, RequestState};
 use crate::sampler::Sampler;
 use crate::{EngineDeps, EngineError};
 
+#[derive(Default)]
+pub(crate) struct EstimateWriter {
+    pub(crate) dirty: bool,
+    next_ms: u64,
+    writing: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+impl EstimateWriter {
+    fn save_due(
+        &mut self,
+        estimates: &Estimates,
+        state: &Path,
+        now: u64,
+    ) -> Result<(), EngineError> {
+        if self
+            .writing
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            self.collect();
+        }
+        if !self.dirty || self.writing.is_some() || now < self.next_ms {
+            return Ok(());
+        }
+        let data = estimates.to_bytes()?;
+        let path = state.join("estimates.json");
+        self.writing = Some(
+            std::thread::Builder::new()
+                .name("estimates".into())
+                .spawn(move || crate::exec::atomic_write(&path, &data))?,
+        );
+        self.dirty = false;
+        self.next_ms = now.saturating_add(5_000);
+        Ok(())
+    }
+
+    fn collect(&mut self) {
+        if let Some(writer) = self.writing.take()
+            && let Err(error) = writer
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("writer panicked")))
+        {
+            eprintln!("airspace: could not save estimates: {error}");
+            self.dirty = true;
+        }
+    }
+}
+
+impl Drop for EstimateWriter {
+    fn drop(&mut self) {
+        // A replacement engine must not acquire the state lock before the last rename.
+        self.collect();
+    }
+}
+
 pub struct Engine {
     pub(crate) deps: EngineDeps,
     pub(crate) facts: HostFacts,
@@ -35,6 +90,8 @@ pub struct Engine {
     pub(crate) decisions_log: AppendLog,
     pub(crate) utilisation_log: AppendLog,
     pub(crate) estimates: Estimates,
+    pub(crate) estimate_writer: EstimateWriter,
+    pub(crate) reports: crate::exec::Reports,
     pub(crate) time: Time,
     pub(crate) sampler: Sampler,
     pub(crate) snapshot: HostSnapshot,
@@ -208,6 +265,8 @@ impl Engine {
                 &deps.state_dir,
                 deps.config.memory.history_runs,
             )?,
+            estimate_writer: EstimateWriter::default(),
+            reports: crate::exec::Reports::default(),
             scheduler: Scheduler::new(scheduler_config(&deps.config), facts.clone()),
             pools: Pools::new(deps.config.resources.idle_teardown),
             deps,
@@ -268,6 +327,9 @@ impl Engine {
         (self.snapshot, self.pressure) = self.sampler.sample(&self.deps, self.time)?;
         self.expire_controls()?;
         self.poll_jobs()?;
+        self.poll_reports()?;
+        self.estimate_writer
+            .save_due(&self.estimates, &self.deps.state_dir, self.time.ms)?;
         self.poll_relays()?;
         self.note_setups();
         let stopped = self.starts_stopped();

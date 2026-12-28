@@ -55,7 +55,12 @@ fn plan(text: &str, gate: &str, units: usize, serial: &str) -> GatePlan {
         go: &lister,
     };
     // Every unit takes one shard target, so each unit is its own shard.
-    let durations = |_: &str, _: &str| Some(Duration::from_secs(60));
+    let durations = |_: &str, _: &str| {
+        Some(airspace_gate::UnitTime {
+            time: Duration::from_secs(60),
+            alone: false,
+        })
+    };
     GatePlan::build(
         &source,
         &serial,

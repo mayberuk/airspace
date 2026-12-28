@@ -2113,6 +2113,27 @@ fn with_daemon(reply: impl Fn(&Value) -> Value + Send + 'static, test: impl FnOn
 }
 
 #[test]
+fn a_submitting_server_advertises_tasks_on_the_current_specification_only() {
+    let fixture = Fixture::new();
+    let mut server = fixture.server_with(&["mcp", "--allow-submit"]);
+    server.send(&modern(1, "server/discover", json!({})));
+    assert_eq!(
+        server.response()["result"]["capabilities"],
+        json!({"tools":{},"extensions":{"io.modelcontextprotocol/tasks":{}}})
+    );
+    server.send(&standard(
+        2,
+        "initialize",
+        json!({"protocolVersion":VERSIONS[1],"capabilities":{}}),
+    ));
+    assert_eq!(
+        server.response()["result"]["capabilities"],
+        json!({"tools":{}})
+    );
+    server.finish();
+}
+
+#[test]
 fn definitions_and_instructions_with_submitting_on_fit_their_budget() {
     let fixture = Fixture::new();
     let mut server = fixture.server_with(&["mcp", "--allow-submit"]);

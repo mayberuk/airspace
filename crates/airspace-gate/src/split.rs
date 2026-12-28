@@ -1,4 +1,33 @@
+use std::collections::BTreeSet;
 use std::time::Duration;
+
+use crate::UnitTime;
+
+pub(crate) fn take_alone(
+    units: &mut Vec<String>,
+    lookup: &dyn Fn(&str) -> Option<UnitTime>,
+    max: u32,
+) -> Vec<Vec<String>> {
+    let mut marked: Vec<_> = units
+        .iter()
+        .filter_map(|unit| {
+            let value = lookup(unit)?;
+            value.alone.then(|| (value.time, unit.clone()))
+        })
+        .collect();
+    if marked.is_empty() {
+        return Vec::new();
+    }
+    marked.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+    let max = usize::try_from(max).unwrap_or(usize::MAX);
+    // Keep a slot for every file that could not get its own.
+    if units.len() > max {
+        marked.truncate(max - 1);
+    }
+    let taken: BTreeSet<_> = marked.iter().map(|(_, unit)| unit.as_str()).collect();
+    units.retain(|unit| !taken.contains(unit.as_str()));
+    marked.into_iter().map(|(_, unit)| vec![unit]).collect()
+}
 
 /// A batch is planned shorter than this only when `shard_target` asks for it.
 pub const MIN_BATCH: Duration = Duration::from_secs(10);

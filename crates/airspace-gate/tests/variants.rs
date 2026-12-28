@@ -93,7 +93,7 @@ fn config() -> GateConfig {
     }
 }
 
-fn unknown(_: &str, _: &str) -> Option<Duration> {
+fn unknown(_: &str, _: &str) -> Option<airspace_gate::UnitTime> {
     None
 }
 
@@ -182,7 +182,10 @@ fn prove_in(
     };
     let measured = |_: &str, unit: &str| {
         let index: u64 = unit.strip_prefix("./u")?.parse().ok()?;
-        Some(Duration::from_secs(8 + index))
+        Some(airspace_gate::UnitTime {
+            time: Duration::from_secs(8 + index),
+            alone: false,
+        })
     };
     plan_prove(&source, &serial(), &prove, &measured, &config(), room)
 }

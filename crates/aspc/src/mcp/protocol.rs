@@ -8,12 +8,14 @@ use std::thread;
 use airspace_proto::ExitCode;
 use serde_json::{Value, json};
 
-use super::{Call, Session, Tool, ToolFailure, tools};
+use super::{Call, Session, Tool, ToolFailure, tasks, tools};
 use crate::{Done, Failure, client::CLIENT_VERSION, output::print_err};
 
 const VERSIONS: [&str; 4] = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
 const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const INVALID_PARAMS: i32 = -32602;
+pub(super) const INTERNAL_ERROR: i32 = -32603;
 const MAX_LINE: usize = 1 << 20;
 const MAX_CALLS: usize = 16;
 const READ_ONLY: &str = "this server only reads; start it with --allow-submit to let it run jobs";
@@ -109,10 +111,10 @@ impl Server {
         let reply = if !id.is_string() && !id.is_number() {
             error(&Value::Null, -32600, "Invalid Request")
         } else if !params.is_object() {
-            error(id, -32602, "Invalid params")
+            error(id, INVALID_PARAMS, "Invalid params")
         } else if let Some(version) = params["_meta"].get(VERSION) {
             if !params["_meta"][CAPABILITIES].is_object() || !version.is_string() {
-                error(id, -32602, "Invalid params")
+                error(id, INVALID_PARAMS, "Invalid params")
             } else if version != VERSIONS[0] {
                 json!({"jsonrpc":"2.0","id":id,"error":{
                     "code":-32022,"message":"Unsupported protocol version",
@@ -140,17 +142,28 @@ impl Server {
             self.dispatch(id, method, params, false);
             return;
         } else {
-            error(id, -32602, "Invalid params")
+            error(id, INVALID_PARAMS, "Invalid params")
         };
         self.reply(&reply);
     }
 
     fn dispatch(self: &Arc<Self>, id: &Value, method: &str, params: &Value, modern: bool) {
+        let offers_tasks = modern && self.session.allow_submit;
+        if offers_tasks && let Some(method) = tasks::method(method) {
+            self.task(id, method, params);
+            return;
+        }
         let mut value = match (method, modern) {
-            ("server/discover", true) => json!({
-                "supportedVersions":VERSIONS,"capabilities":{"tools":{}},
-                "instructions":self.instructions(),
-            }),
+            ("server/discover", true) => {
+                let mut capabilities = json!({"tools":{}});
+                if offers_tasks {
+                    capabilities["extensions"] = json!({(tasks::EXTENSION):{}});
+                }
+                json!({
+                    "supportedVersions":VERSIONS,"capabilities":capabilities,
+                    "instructions":self.instructions(),
+                })
+            }
             ("tools/list", _) => {
                 let tools: Vec<_> = tools::TOOLS
                     .iter()
@@ -179,7 +192,7 @@ impl Server {
     fn call(self: &Arc<Self>, id: &Value, params: &Value, modern: bool) {
         let tool = tools::TOOLS.iter().find(|tool| params["name"] == tool.name);
         if tool.is_some_and(|tool| !self.offers(tool)) {
-            self.reply(&error(id, -32602, READ_ONLY));
+            self.reply(&error(id, INVALID_PARAMS, READ_ONLY));
             return;
         }
         let arguments = params
@@ -187,10 +200,41 @@ impl Server {
             .cloned()
             .unwrap_or_else(|| json!({}));
         let Some(tool) = tool.filter(|tool| tools::valid_arguments(tool, &arguments)) else {
-            self.reply(&error(id, -32602, "Invalid params"));
+            self.reply(&error(id, INVALID_PARAMS, "Invalid params"));
             return;
         };
+        let as_task = tool.starts_job && modern && declares_tasks(params);
+        self.start(id, arguments, move |id, call| {
+            tool_reply(id, tool, call, modern, as_task)
+        });
+    }
 
+    fn task(self: &Arc<Self>, id: &Value, method: tasks::Method, params: &Value) {
+        if !declares_tasks(params) {
+            let mut refusal = error(id, -32021, "Missing required client capability");
+            refusal["error"]["data"] =
+                json!({"requiredCapabilities":{"extensions":{(tasks::EXTENSION):{}}}});
+            self.reply(&refusal);
+            return;
+        }
+        self.start(id, params.clone(), move |id, call| match method(call) {
+            Ok(value) => result(id, value, true),
+            Err(ToolFailure::BadRequest(message) | ToolFailure::Unknown(message)) => {
+                error(id, INVALID_PARAMS, &message)
+            }
+            Err(ToolFailure::Failed(message) | ToolFailure::Pending(message)) => {
+                error(id, INTERNAL_ERROR, &message)
+            }
+        });
+    }
+
+    /// Answers on a thread of its own, because the daemon may take its time.
+    fn start(
+        self: &Arc<Self>,
+        id: &Value,
+        arguments: Value,
+        answer: impl FnOnce(&Value, &Call) -> Value + Send + 'static,
+    ) {
         let cancelled = Arc::new(AtomicBool::new(false));
         let refuse = {
             let mut calls = self.calls.lock().unwrap();
@@ -216,44 +260,62 @@ impl Server {
         let server = Arc::clone(self);
         let request_id = id.clone();
         if thread::Builder::new()
-            .spawn(move || server.run_call(&request_id, tool, &call, modern))
+            .spawn(move || {
+                let reply = answer(&request_id, &call);
+                server.finish(&request_id, &call, &reply);
+            })
             .is_err()
         {
             self.calls.lock().unwrap().remove(id);
-            self.reply(&error(id, -32603, "Cannot start a tool call"));
+            self.reply(&error(id, INTERNAL_ERROR, "Cannot start a tool call"));
         }
     }
 
-    fn run_call(&self, id: &Value, tool: &Tool, call: &Call, modern: bool) {
-        let reply = match (tool.call)(call) {
-            Ok(value) => result(
-                id,
-                json!({
-                    "structuredContent":value,
-                    "content":[{"type":"text","text":value.to_string()}],
-                    "isError":false,
-                }),
-                modern,
-            ),
-            Err(ToolFailure::BadRequest(message)) => error(id, -32602, &message),
-            Err(ToolFailure::Failed(message) | ToolFailure::Pending(message)) => result(
-                id,
-                json!({
-                    "content":[{"type":"text","text":message}],"isError":true,
-                }),
-                modern,
-            ),
-        };
+    fn finish(&self, id: &Value, call: &Call, reply: &Value) {
         let mut output = self.output.lock().unwrap();
         self.calls.lock().unwrap().remove(id);
         if !call.cancelled.load(Ordering::Acquire) {
-            write_reply(&mut output, &reply);
+            write_reply(&mut output, reply);
         }
     }
 
     fn reply(&self, value: &Value) {
         write_reply(&mut self.output.lock().unwrap(), value);
     }
+}
+
+fn declares_tasks(params: &Value) -> bool {
+    params["_meta"][CAPABILITIES]["extensions"][tasks::EXTENSION].is_object()
+}
+
+fn tool_reply(id: &Value, tool: &Tool, call: &Call, modern: bool, as_task: bool) -> Value {
+    match (tool.call)(call) {
+        Ok(value) => {
+            let task = as_task.then(|| tasks::created(call, &value)).flatten();
+            result(id, task.unwrap_or_else(|| tool_result(&value)), modern)
+        }
+        Err(ToolFailure::BadRequest(message)) => error(id, INVALID_PARAMS, &message),
+        Err(
+            ToolFailure::Failed(message)
+            | ToolFailure::Pending(message)
+            | ToolFailure::Unknown(message),
+        ) => result(
+            id,
+            json!({
+                "content":[{"type":"text","text":message}],"isError":true,
+            }),
+            modern,
+        ),
+    }
+}
+
+/// What a tool call that succeeds gives.
+pub(super) fn tool_result(value: &Value) -> Value {
+    json!({
+        "structuredContent":value,
+        "content":[{"type":"text","text":value.to_string()}],
+        "isError":false,
+    })
 }
 
 fn write_reply(output: &mut File, value: &Value) {
@@ -274,7 +336,9 @@ fn info() -> Value {
 
 fn result(id: &Value, mut value: Value, modern: bool) -> Value {
     if modern {
-        value["resultType"] = json!("complete");
+        if value.get("resultType").is_none() {
+            value["resultType"] = json!("complete");
+        }
         value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":info()});
     }
     json!({"jsonrpc":"2.0","id":id,"result":value})

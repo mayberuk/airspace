@@ -454,6 +454,34 @@ fn invalid_globs_and_empty_go_patterns_are_rejected() {
 }
 
 #[test]
+fn report_is_a_step_template_inside_the_repository() {
+    let step = "version = 1\n[steps.a]\nrun = 'test {units}'\nunits = ['*.case']\n";
+    assert_eq!(parsed(step).steps["a"].report, None);
+    let template = ".junit/{shard}-{shards}-{threads}-{seed}.xml";
+    let decl = parsed(&format!("{step}report = '{template}'\n"));
+    assert_eq!(decl.steps["a"].report.as_deref(), Some(template));
+    for bad in [
+        "",
+        "../outside",
+        "/outside",
+        "a/../../escape",
+        "{unknown}",
+        "{port_base}",
+    ] {
+        expect_error(
+            &format!("{step}report = '{bad}'\n"),
+            "report =",
+            "steps.a.report",
+        );
+    }
+    expect_error(
+        "version = 1\n[steps.a]\nrun = 'test'\nreport = '{units}'\n",
+        "report =",
+        "steps.a.report",
+    );
+}
+
+#[test]
 fn dir_must_stay_inside_the_repo() {
     let text = "version = 1\n[steps.a]\nrun = \"x\"\ndir = \"../elsewhere\"\n";
     expect_error(text, "dir =", "steps.a.dir");

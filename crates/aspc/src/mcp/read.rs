@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 use airspace_proto::{
     AcceptedState, ExitCode, Finish, GateSummary, JobKind, MAX_STATUS_PAGE, Message, NeedKind,
     QueueEntry, Request, RequestOptions, Response, RunningEntry, SerialSummary, ServerFacts,
-    StatusDoc, StatusSection, StatusTotals,
+    StatusDoc, StatusSection, StatusTotals, WaitRecord,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::{Call, LOG_BUDGET, REPLY_BUDGET, Session, ToolFailure, submit};
 use crate::client::{self, Conn, Connect};
+use crate::millis;
 
 const WAIT_STEP: Duration = Duration::from_millis(200);
 /// Longer than the handshake allows, because the engine may be busy when it takes a request.
@@ -36,7 +37,7 @@ pub(super) type ReadResult<T = Value> = Result<T, ToolFailure>;
 pub(super) fn out_of_reach(session: &Session) -> ToolFailure {
     ToolFailure::Failed(format!(
         "airspace is not running; {}",
-        crate::how_to_start(&session.state_dir)
+        crate::how_to_start(&session.paths.state_dir)
     ))
 }
 
@@ -52,10 +53,23 @@ fn unexpected() -> ToolFailure {
     )
 }
 
-pub(super) fn unknown(id: &str) -> ToolFailure {
-    ToolFailure::Failed(format!(
-        "airspace has no request {id}; results are kept for 24 hours"
+fn unknown(session: &Session, id: &str) -> ToolFailure {
+    ToolFailure::Unknown(format!(
+        "airspace has no request {id}; {}",
+        kept_for(session.result_retention())
     ))
+}
+
+pub(super) fn kept_for(retention: Duration) -> String {
+    let seconds = retention.as_secs();
+    let (count, unit) = match seconds {
+        _ if retention.subsec_nanos() != 0 => (millis(retention), "millisecond"),
+        1.. if seconds.is_multiple_of(3_600) => (seconds / 3_600, "hour"),
+        1.. if seconds.is_multiple_of(60) => (seconds / 60, "minute"),
+        _ => (seconds, "second"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("results are kept for {count} {unit}{plural}")
 }
 
 fn too_old(what: &str) -> ToolFailure {
@@ -91,7 +105,7 @@ fn ask(
         (Some(Response::Error { code, .. }), Some(id)) if code == "unknown_id" => Err(if pending {
             ToolFailure::Pending(STILL_PENDING.into())
         } else {
-            unknown(id)
+            unknown(&call.session, id)
         }),
         (Some(Response::Error { message, .. }), _) => Err(refused(&message)),
         (reply, _) => Ok(reply),
@@ -108,7 +122,7 @@ fn refused(message: &str) -> ToolFailure {
 }
 
 /// Characters of the text that is sent for `value`.
-fn length(value: &Value) -> usize {
+pub(super) fn length(value: &Value) -> usize {
     value.to_string().chars().count()
 }
 
@@ -251,10 +265,14 @@ fn slim(section: StatusSection, row: Value) -> ReadResult {
 }
 
 fn short(text: &str) -> String {
-    if text.chars().count() <= NAME_CHARS {
+    shorten(text, NAME_CHARS)
+}
+
+pub(super) fn shorten(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
         return text.into();
     }
-    let mut short: String = text.chars().take(NAME_CHARS - 1).collect();
+    let mut short: String = text.chars().take(limit - 1).collect();
     short.push('…');
     short
 }
@@ -450,45 +468,53 @@ pub fn queue(call: &Call) -> ReadResult {
 pub fn why(call: &Call) -> ReadResult {
     let mut last = VecDeque::with_capacity(WAIT_RECORDS);
     let mut total = 0;
+    let (found, ended) = each_wait(call, id(call), |wait| {
+        total += 1;
+        if last.len() == WAIT_RECORDS {
+            last.pop_front();
+        }
+        last.push_back(wait);
+    })?;
+    let mut answer = json!({"finish":ended,"waits":last,"waits_total":total});
+    fit(&mut answer, &rest_of(&found), |answer| {
+        // The oldest waits go first, then the failed shards, and the last wait stays.
+        if let Some(waits) = list(answer, "/waits").filter(|waits| waits.len() > 1) {
+            waits.remove(0);
+            return true;
+        }
+        drop_shard(answer, "/finish/shards", "/finish", "more_shards")
+    });
+    Ok(answer)
+}
+
+/// Visits every wait of a request, oldest first, and gives its id and how it ended.
+pub(super) fn each_wait(
+    call: &Call,
+    asked: &str,
+    mut visit: impl FnMut(WaitRecord),
+) -> ReadResult<(String, Option<Box<Finish>>)> {
     let mut ended = None;
     let mut after = None;
     loop {
+        let page = Request::WhyPage {
+            id: asked.into(),
+            after: after.clone(),
+            limit: MAX_STATUS_PAGE,
+        };
         let Response::WhyPage {
-            id: found,
+            id,
             waits,
             finish,
             next,
             ..
-        } = request(
-            call,
-            &Request::WhyPage {
-                id: id(call).into(),
-                after: after.clone(),
-                limit: MAX_STATUS_PAGE,
-            },
-        )?
+        } = ask(call, Some(asked), &page, None)?.ok_or_else(|| out_of_reach(&call.session))?
         else {
             return Err(unexpected());
         };
         ended = ended.or(finish);
-        total += waits.len();
-        for wait in waits {
-            if last.len() == WAIT_RECORDS {
-                last.pop_front();
-            }
-            last.push_back(wait);
-        }
+        waits.into_iter().for_each(&mut visit);
         if next.is_none() {
-            let mut answer = json!({"finish":ended,"waits":last,"waits_total":total});
-            fit(&mut answer, &rest_of(&found), |answer| {
-                // The oldest waits go first, then the failed shards, and the last wait stays.
-                if let Some(waits) = list(answer, "/waits").filter(|waits| waits.len() > 1) {
-                    waits.remove(0);
-                    return true;
-                }
-                drop_shard(answer, "/finish/shards", "/finish", "more_shards")
-            });
-            return Ok(answer);
+            return Ok((id, ended));
         }
         if next == after {
             return Err(unexpected());
@@ -502,7 +528,7 @@ fn rest_of(id: &str) -> String {
 }
 
 /// Drops the last shard of the list at `shards` and adds it to the count of those left out.
-fn drop_shard(answer: &mut Value, shards: &str, holder: &str, count: &str) -> bool {
+pub(super) fn drop_shard(answer: &mut Value, shards: &str, holder: &str, count: &str) -> bool {
     if list(answer, shards).and_then(Vec::pop).is_none() {
         return false;
     }
@@ -518,10 +544,14 @@ pub(super) struct Progress {
     /// `None` from a daemon that does not report it.
     pub state: Option<AcceptedState>,
     pub finish: Option<Box<Finish>>,
-    gate: bool,
+    pub gate: bool,
 }
 
 impl Progress {
+    pub fn has_ended(&self) -> bool {
+        self.finish.is_some() || self.state == Some(AcceptedState::Finished)
+    }
+
     /// What `result` answers with.
     pub fn answer(&self) -> ReadResult {
         if let Some(finish) = &self.finish {
@@ -567,6 +597,16 @@ pub(super) fn progress(
         })),
         _ => Err(unexpected()),
     }
+}
+
+/// The request that was submitted with this handle.
+pub(super) fn submission(call: &Call, handle: &str) -> ReadResult<Progress> {
+    let found = progress(call, handle, None)?.ok_or_else(|| out_of_reach(&call.session))?;
+    // A person can give a run an id that reads as a handle, and it is not one.
+    if found.id == handle {
+        return Err(unknown(&call.session, handle));
+    }
+    Ok(found)
 }
 
 /// Sends one request on a connection of its own. Answers `None` once `until` has passed, and fails
@@ -777,7 +817,8 @@ pub fn log(call: &Call) -> ReadResult {
             Response::Error { code, message } => Err(match code.as_str() {
                 "unknown_id" if state.is_none() => too_old("read this log"),
                 "unknown_id" => ToolFailure::Failed(format!(
-                    "airspace does not keep the log of {id} any more; results are kept for 24 hours"
+                    "airspace does not keep the log of {id} any more; {}",
+                    kept_for(call.session.result_retention())
                 )),
                 "bad_request" if step.is_none() => {
                     ToolFailure::BadRequest("Give the gate step to read its log.".into())

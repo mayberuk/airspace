@@ -4,7 +4,7 @@ pub(crate) mod relay;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt as _, OpenOptionsExt, PermissionsExt as _};
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use airspace_decl::{render, shell_quote};
+use airspace_decl::{Substitution, render, shell_quote};
 use airspace_gate::{InterruptKind, Program, ShardEnv, ShardOutcome, ShardSpec};
 use airspace_host::{
     Capture, CgroupLeaf, CgroupUsage, Cgroups, ExitRecord, HeldRequest, HeldShim, HolderId,
@@ -269,6 +269,8 @@ pub(crate) fn recorded_stop(exit: &Path) -> Result<Option<StopReason>, EngineErr
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct LaunchRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report: Option<PathBuf>,
     pub(crate) threads: u32,
     pub(crate) ports: BTreeMap<String, u16>,
     pub(crate) estimate_ms: Option<u64>,
@@ -419,7 +421,7 @@ fn readable_size(bytes: u64) -> String {
 
 impl Engine {
     pub(crate) fn job_estimate(&self, job: &Job) -> Estimate {
-        let (class, _) = estimate_key(&job.spec, job.shard.as_ref());
+        let (class, _) = estimate_key(job, &self.requests[&job.spec.request].timing.key);
         estimate(
             self.estimates.peaks(&class),
             job.retry_prior.or(job.spec.mem_bytes),
@@ -797,13 +799,13 @@ impl Engine {
         let nonce = random_name(NONCE)?;
         let exit = format!("{id}.{nonce}.{EXIT}");
         let mut env = job.spec.env.clone();
-        let caller_env = &self.requests[&job.spec.request].caller_env;
-        let (command, ports) = job_command(
+        let request = &self.requests[&job.spec.request];
+        let (command, sub) = job_command(
             job,
             &tmpdir,
             gatedir.as_deref(),
             candidate,
-            caller_env,
+            &request.caller_env,
             &mut env,
         )?;
         let dur = job
@@ -841,8 +843,13 @@ impl Engine {
             Some((candidate.threads, memory))
         };
         let record = LaunchRecord {
+            report: job
+                .shard
+                .as_ref()
+                .and_then(|shard| request.timing.reports.get(&shard.step))
+                .and_then(|template| render(template, &sub).ok().map(PathBuf::from)),
             threads: candidate.threads,
-            ports,
+            ports: sub.port_bases,
             estimate_ms: dur,
             cap,
             ceiling,
@@ -1169,24 +1176,27 @@ impl Engine {
 
     pub(crate) fn duration_estimate(&self, job: &Job, shard: &ShardSpec) -> u64 {
         let prior = millis(self.deps.config.gate.unknown_unit_duration);
-        let repo = job
-            .spec
-            .repo
-            .as_deref()
-            .unwrap_or(&job.spec.cwd)
-            .to_string_lossy();
         if shard.units.is_empty() {
             return prior;
         }
         shard
             .units
             .iter()
-            .map(|unit| {
-                self.estimates
-                    .unit_duration(&repo, &shard.step, unit)
-                    .unwrap_or(prior)
-            })
+            .map(|unit| self.planned_ms(job, shard, unit))
             .fold(0, u64::saturating_add)
+    }
+
+    fn planned_ms(&self, job: &Job, shard: &ShardSpec, unit: &str) -> u64 {
+        let timing = &self.requests[&job.spec.request].timing;
+        timing
+            .planned_ms
+            .get(&shard.step)
+            .and_then(|times| times.get(unit))
+            .copied()
+            .unwrap_or_else(|| {
+                let root = job.spec.repo.as_deref().unwrap_or(&job.spec.cwd);
+                self.unit_ms(&timing.key, root, &shard.step, unit)
+            })
     }
 
     pub(crate) fn run_dir(&self, id: &airspace_model::RequestId) -> PathBuf {
@@ -1234,18 +1244,20 @@ impl Engine {
         }
     }
 
-    fn remove_job_tmpdir(&self, job: &Job) {
+    fn remove_job_tmpdir(&self, job: &Job) -> Option<LaunchRecord> {
         let id = &job.spec.id;
         let record = self
             .run_dir(&job.spec.request)
             .join(format!("{id}.launch.json"));
         let recorded = fs::read(record)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<LaunchRecord>(&bytes).ok())
-            .and_then(|record| record.tmpdir);
-        if let Some(tmp) = recorded {
-            remove_recorded_tmpdir(&tmp);
-            return;
+            .and_then(|bytes| serde_json::from_slice::<LaunchRecord>(&bytes).ok());
+        if let Some(tmp) = recorded
+            .as_ref()
+            .and_then(|record| record.tmpdir.as_deref())
+        {
+            remove_recorded_tmpdir(tmp);
+            return recorded;
         }
         let tmp_root = self.job_tmp_root();
         // A root that fails the check holds no job of ours, and another user's refuses the removal.
@@ -1254,6 +1266,7 @@ impl Engine {
             // Succeeds only once no other job of this daemon has a directory here.
             let _ = fs::remove_dir(tmp_root);
         }
+        recorded
     }
 
     /// Stragglers are reported, not signalled: nothing here owns them any more.
@@ -1307,6 +1320,135 @@ impl<E: Into<EngineError>> From<E> for LaunchError {
     }
 }
 
+type ReportTimes = BTreeMap<String, Duration>;
+type ReportResult = Result<ReportTimes, &'static str>;
+type ReportTask = (Report, std::sync::mpsc::Sender<ReportResult>);
+
+struct Report {
+    root: PathBuf,
+    dir: PathBuf,
+    path: PathBuf,
+    started: Timestamp,
+    units: Vec<String>,
+}
+
+impl Report {
+    fn read(&self) -> ReportResult {
+        use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        const LARGE: &str = "report exceeds 32 MiB";
+        const OUTSIDE: &str = "report is outside the repository or a symlink";
+        const UNREADABLE: &str = "report could not be read";
+
+        let root = rustix::fs::open(
+            &self.root,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| UNREADABLE)?;
+        let path = if self.path.is_absolute() {
+            self.path
+                .strip_prefix(&self.root)
+                .map_err(|_| OUTSIDE)?
+                .to_path_buf()
+        } else {
+            self.dir.join(&self.path)
+        };
+        let open = |flags| {
+            openat2(
+                &root,
+                &path,
+                flags,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+            )
+        };
+        let entry = open(OFlags::PATH | OFlags::CLOEXEC).map_err(|error| match error {
+            rustix::io::Errno::NOENT => "report is missing",
+            rustix::io::Errno::XDEV | rustix::io::Errno::LOOP => OUTSIDE,
+            _ => UNREADABLE,
+        })?;
+        let before = File::from(entry).metadata().map_err(|_| UNREADABLE)?;
+        let file =
+            crate::requests::open_regular(&before, open).map_err(|error| match error.kind() {
+                io::ErrorKind::InvalidInput => "report is not a regular file",
+                io::ErrorKind::CrossesDevices => OUTSIDE,
+                _ => UNREADABLE,
+            })?;
+        let meta = file.metadata().map_err(|_| UNREADABLE)?;
+        if meta.len() > LIMIT {
+            return Err(LARGE);
+        }
+        if crate::engine::timestamp(meta.modified().map_err(|_| UNREADABLE)?) <= self.started {
+            return Err("report is older than the shard or unchanged at its start");
+        }
+        let mut reader = io::BufReader::new(file.take(LIMIT + 1));
+        let times =
+            airspace_store::read_junit(&mut reader, &self.units, &self.root.join(&self.dir));
+        if reader.get_ref().limit() == 0 {
+            return Err(LARGE);
+        }
+        let times = times.map_err(|_| "report contains invalid XML or test times")?;
+        if times.is_empty() {
+            return Err("report has no matching file times");
+        }
+        Ok(times)
+    }
+}
+
+struct PendingReport {
+    job: JobId,
+    outcome: ShardOutcome,
+    reason: Option<String>,
+    result: std::sync::mpsc::Receiver<ReportResult>,
+}
+
+#[derive(Default)]
+pub(crate) struct Reports {
+    reader: Option<std::sync::mpsc::Sender<ReportTask>>,
+    pending: std::collections::VecDeque<PendingReport>,
+}
+
+impl Reports {
+    fn submit(
+        &mut self,
+        report: Report,
+        job: JobId,
+        outcome: ShardOutcome,
+        reason: Option<String>,
+    ) {
+        use std::sync::mpsc;
+
+        if self.reader.is_none() {
+            let (tx, rx) = mpsc::channel::<ReportTask>();
+            if std::thread::Builder::new()
+                .name("junit".into())
+                .spawn(move || {
+                    for (report, send) in rx {
+                        let _ = send.send(report.read());
+                    }
+                })
+                .is_ok()
+            {
+                self.reader = Some(tx);
+            }
+        }
+        let (send, result) = mpsc::channel();
+        if let Some(reader) = &self.reader
+            && reader.send((report, send)).is_err()
+        {
+            self.reader = None;
+        }
+        self.pending.push_back(PendingReport {
+            job,
+            outcome,
+            reason,
+            result,
+        });
+    }
+}
+
 struct Launch {
     record: LaunchRecord,
     spawn: SpawnRequest,
@@ -1331,14 +1473,14 @@ fn job_command(
     candidate: &Candidate,
     caller_env: &BTreeMap<String, String>,
     env: &mut BTreeMap<String, String>,
-) -> Result<(String, BTreeMap<String, u16>), EngineError> {
+) -> Result<(String, Substitution), EngineError> {
     if let (Some(shard), Some(gatedir)) = (&job.shard, gatedir) {
         return shard_command(job, shard, tmpdir, gatedir, candidate, caller_env, env);
     }
     env.insert("AIRSPACE_JOB_ID".into(), job.spec.id.to_string());
     env.entry("AIRSPACE_THREADS".into())
         .or_insert_with(|| candidate.threads.to_string());
-    Ok((argv_command(&job.spec.argv), BTreeMap::new()))
+    Ok((argv_command(&job.spec.argv), Substitution::default()))
 }
 
 fn shard_command(
@@ -1349,7 +1491,7 @@ fn shard_command(
     candidate: &Candidate,
     caller_env: &BTreeMap<String, String>,
     env: &mut BTreeMap<String, String>,
-) -> Result<(String, BTreeMap<String, u16>), EngineError> {
+) -> Result<(String, Substitution), EngineError> {
     let repo = job.spec.repo.as_deref().unwrap();
     let mut sub = shard.substitution(repo);
     sub.threads = Some(candidate.threads);
@@ -1428,7 +1570,7 @@ fn shard_command(
         Program::Shell(template) => render(template, &sub)?,
         Program::Argv(argv) => argv_command(argv),
     };
-    Ok((command, sub.port_bases))
+    Ok((command, sub))
 }
 
 pub(crate) fn over_caller_env(
@@ -1454,8 +1596,9 @@ fn job_name(id: &JobId) -> String {
         .collect()
 }
 
-fn estimate_key(spec: &JobSpec, shard: Option<&ShardSpec>) -> (airspace_model::ClassKey, u64) {
-    let repo = spec.repo.as_deref().unwrap_or(&spec.cwd).to_string_lossy();
+fn estimate_key(job: &Job, repo: &str) -> (airspace_model::ClassKey, u64) {
+    let spec = &job.spec;
+    let shard = job.shard.as_ref();
     if let Some(ShardSpec {
         program: Program::Shell(program),
         ..
@@ -1465,13 +1608,13 @@ fn estimate_key(spec: &JobSpec, shard: Option<&ShardSpec>) -> (airspace_model::C
             program.split_whitespace().next().unwrap_or_default(),
         )];
         (
-            class_key_for(&argv, &repo),
-            fingerprint(&repo, std::slice::from_ref(program)),
+            class_key_for(&argv, repo),
+            fingerprint(repo, std::slice::from_ref(program)),
         )
     } else {
         (
-            class_key_for(&spec.argv, &repo),
-            fingerprint(&repo, &spec.argv),
+            class_key_for(&spec.argv, repo),
+            fingerprint(repo, &spec.argv),
         )
     }
 }
@@ -2164,25 +2307,17 @@ impl Engine {
         exit: Option<&ExitRecord>,
         failure: Option<(Outcome, i32, String)>,
     ) -> Result<(), EngineError> {
-        let leaf = self.jobs[id]
-            .running
-            .as_ref()
-            .and_then(|running| running.leaf.clone());
-        let stop = self.jobs[id]
-            .running
-            .as_ref()
-            .and_then(|running| running.stop)
-            .map(|stop| stop.reason);
         self.report_left_processes(id);
         let finished_at = exit.map_or(self.time.wall, |exit| exit.ended_at);
         let job = &self.jobs[id];
-        let mut peak = job.running.as_ref().map_or(0, |running| running.peak);
+        let running = job.running.as_ref();
+        let leaf = running.and_then(|run| run.leaf.clone());
+        let stop = running.and_then(|run| run.stop).map(|stop| stop.reason);
+        let mut peak = running.map_or(0, |run| run.peak);
         let duration = job
             .started
             .map_or(0, |started| elapsed(started, finished_at));
-        if let Some(exit) = &exit
-            && leaf.is_none()
-        {
+        if let Some(exit) = exit.filter(|_| leaf.is_none()) {
             peak = peak.max(exit.max_rss_kib.saturating_mul(1024));
         }
         let (outcome, code, shard_outcome, reason) = self.classify_job(job, stop, exit, failure);
@@ -2251,19 +2386,24 @@ impl Engine {
             duration,
             peak,
         });
-        self.remove_job_tmpdir(&job);
+        let launch = self.remove_job_tmpdir(&job);
         if job.shard.is_some() {
             self.raise_prior(&mut job, &shard_outcome);
         }
+        self.jobs.insert(id.clone(), job);
+        self.remove_gate_folder(&request_id);
         if exit.is_some()
             && stop.is_none()
             && outcome != Outcome::Error
             && !matches!(shard_outcome, ShardOutcome::Interrupted { .. })
         {
-            self.learn_job(&job, duration, peak)?;
+            if let Some(report) = self.job_report(id, launch) {
+                self.reports
+                    .submit(report, id.clone(), shard_outcome, reason);
+                return Ok(());
+            }
+            self.learn_job(id, &ReportTimes::new());
         }
-        self.jobs.insert(id.clone(), job);
-        self.remove_gate_folder(&request_id);
         self.dispatch_finish(id, &request_id, shard_outcome, reason)
     }
 
@@ -2446,23 +2586,124 @@ impl Engine {
         }
     }
 
-    fn learn_job(&mut self, job: &Job, duration: u64, peak: u64) -> Result<(), EngineError> {
-        if peak > 0 {
-            let (class, fingerprint) = estimate_key(&job.spec, job.shard.as_ref());
-            self.estimates.record_peak(&class, fingerprint, peak);
+    fn job_report(&mut self, id: &JobId, launch: Option<LaunchRecord>) -> Option<Report> {
+        let job = &self.jobs[id];
+        let shard = job.shard.as_ref()?;
+        if shard.units.is_empty() {
+            return None;
         }
-        if let Some(shard) = &job.shard
-            && !shard.units.is_empty()
-        {
-            let repo = job.spec.repo.as_ref().unwrap().to_string_lossy();
-            let per_unit = duration / u64::try_from(shard.units.len()).unwrap_or(u64::MAX);
-            for unit in &shard.units {
+        let Some(path) = launch.and_then(|record| record.report) else {
+            if self.requests[&job.spec.request]
+                .timing
+                .reports
+                .contains_key(&shard.step)
+            {
+                self.report_warning(id, "report path unavailable");
+            }
+            return None;
+        };
+        Some(Report {
+            root: job.spec.repo.clone()?,
+            dir: shard.dir.clone(),
+            path,
+            started: job.started?,
+            units: shard.units.clone(),
+        })
+    }
+
+    pub(crate) fn poll_reports(&mut self) -> Result<(), EngineError> {
+        use std::sync::mpsc::TryRecvError;
+
+        while let Some(pending) = self.reports.pending.front() {
+            let result = match pending.result.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => Err("report worker unavailable"),
+            };
+            let pending = self.reports.pending.pop_front().unwrap();
+            let id = pending.job;
+            let request = self.jobs[&id].spec.request.clone();
+            let times = result.unwrap_or_else(|why| {
+                self.report_warning(&id, why);
+                ReportTimes::new()
+            });
+            self.learn_job(&id, &times);
+            self.dispatch_finish(&id, &request, pending.outcome, pending.reason)?;
+        }
+        Ok(())
+    }
+
+    fn report_warning(&mut self, id: &JobId, why: &str) {
+        let spec = &self.jobs[id].spec;
+        let row = airspace_proto::WaitRecord {
+            ts: self.time.wall.to_string(),
+            event: airspace_proto::WaitEvent::Leave,
+            id: spec.request.to_string(),
+            job: id.to_string(),
+            kind: airspace_proto::JobKind::Shard,
+            repo: spec.repo_name.clone(),
+            gate: spec.gate.clone(),
+            step: spec.step.clone(),
+            shard: spec.shard,
+            reason: "report".into(),
+            detail: format!("{why}, using the shard's wall time"),
+            position: 0,
+            queue_depth: 0,
+            busy_threads: self.snapshot.cpu_busy.values().sum(),
+            threads: self.facts.threads,
+            mem_available: self.snapshot.mem_available,
+            mode: self.controls.active.name.clone(),
+            waited_ms: None,
+        };
+        if let Err(error) = self.waits_log.append(&row) {
+            eprintln!("airspace: could not log report warning: {error}");
+        }
+        self.waits
+            .entry(spec.request.clone())
+            .or_default()
+            .push(row);
+    }
+
+    fn learn_job(&mut self, id: &JobId, times: &ReportTimes) {
+        let job = &self.jobs[id];
+        let repo = &self.requests[&job.spec.request].timing.key;
+        let finished = job.finished.as_ref().unwrap();
+        if finished.peak > 0 {
+            let (class, fingerprint) = estimate_key(job, repo);
+            self.estimates
+                .record_peak(&class, fingerprint, finished.peak);
+            self.estimate_writer.dirty = true;
+        }
+        let Some(shard) = &job.shard else { return };
+        if shard.units.is_empty() {
+            return;
+        }
+        let duration = finished.duration;
+        let planned = self.duration_estimate(job, shard);
+        for unit in &shard.units {
+            let exact = times
+                .get(unit)
+                .copied()
+                .map(millis)
+                .or_else(|| (shard.units.len() == 1).then_some(duration));
+            if let Some(ms) = exact {
+                self.estimates.record_exact(repo, &shard.step, unit, ms);
+            } else {
+                let share = if planned == 0 {
+                    duration / u64::try_from(shard.units.len()).unwrap_or(u64::MAX)
+                } else {
+                    let weight = u128::from(self.planned_ms(job, shard, unit));
+                    u64::try_from(u128::from(duration) * weight / u128::from(planned))
+                        .unwrap_or(u64::MAX)
+                };
                 self.estimates
-                    .record_unit_duration(&repo, &shard.step, unit, per_unit);
+                    .record_unit_duration(repo, &shard.step, unit, share);
+                if duration > planned.saturating_mul(2) {
+                    self.estimates.mark_alone(repo, &shard.step, unit);
+                }
             }
         }
-        self.estimates.save()?;
-        Ok(())
+        self.estimate_writer.dirty = true;
     }
 
     pub(crate) fn poll_relays(&mut self) -> Result<bool, EngineError> {

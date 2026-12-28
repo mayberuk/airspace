@@ -54,6 +54,7 @@ pub enum ResourceDecl {
 pub struct StepDecl {
     pub id: String,
     pub run: String,
+    pub report: Option<String>,
     pub needs: Vec<String>,
     pub units: Vec<UnitPattern>,
     pub uses: Vec<String>,
@@ -212,6 +213,7 @@ struct RawResource {
 #[serde(deny_unknown_fields)]
 struct RawStep {
     run: Spanned<String>,
+    report: Option<Spanned<String>>,
     #[serde(default)]
     needs: Vec<Spanned<String>>,
     #[serde(default)]
@@ -479,16 +481,16 @@ impl RawStep {
             }
         }
 
-        if let Some(dir) = &self.dir {
-            let path = Path::new(dir.get_ref());
-            let escapes = path
+        for (name, value) in [("dir", &self.dir), ("report", &self.report)] {
+            let Some(value) = value else { continue };
+            let escapes = Path::new(value.get_ref())
                 .components()
                 .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir));
-            if dir.get_ref().is_empty() || escapes {
+            if value.get_ref().is_empty() || escapes {
                 return Err(source.error(
-                    Some(dir.span()),
-                    format!("{key}.dir"),
-                    "dir must be a relative path inside the repo",
+                    Some(value.span()),
+                    format!("{key}.{name}"),
+                    format!("{name} must be a relative path inside the repo"),
                 ));
             }
         }
@@ -497,9 +499,13 @@ impl RawStep {
             units: !self.units.is_empty(),
             ports: &ports,
         };
-        check(self.run.get_ref(), &allowed).map_err(|message| {
-            source.error(Some(self.run.span()), format!("{key}.run"), message)
-        })?;
+        for (name, template) in [("run", Some(&self.run)), ("report", self.report.as_ref())] {
+            if let Some(template) = template {
+                check(template.get_ref(), &allowed).map_err(|message| {
+                    source.error(Some(template.span()), format!("{key}.{name}"), message)
+                })?;
+            }
+        }
         for (name, value) in &self.env {
             let env_key = format!("{key}.env.{name}");
             if !valid_env_name(name) {
@@ -519,6 +525,7 @@ impl RawStep {
         StepDecl {
             id: id.to_owned(),
             run: self.run.into_inner(),
+            report: self.report.map(Spanned::into_inner),
             needs: self.needs.into_iter().map(Spanned::into_inner).collect(),
             units: self
                 .units

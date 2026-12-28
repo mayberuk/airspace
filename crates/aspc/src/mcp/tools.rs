@@ -22,6 +22,7 @@ pub const TOOLS: [Tool; 8] = [
         },
         call: read::status,
         submits: false,
+        starts_job: false,
     },
     Tool {
         name: "queue",
@@ -35,6 +36,7 @@ pub const TOOLS: [Tool; 8] = [
         },
         call: read::queue,
         submits: false,
+        starts_job: false,
     },
     Tool {
         name: "why",
@@ -48,6 +50,7 @@ pub const TOOLS: [Tool; 8] = [
         },
         call: read::why,
         submits: false,
+        starts_job: false,
     },
     Tool {
         name: "result",
@@ -61,6 +64,7 @@ pub const TOOLS: [Tool; 8] = [
         },
         call: read::result,
         submits: false,
+        starts_job: false,
     },
     Tool {
         name: "log",
@@ -80,6 +84,7 @@ pub const TOOLS: [Tool; 8] = [
         },
         call: read::log,
         submits: false,
+        starts_job: false,
     },
     Tool {
         name: "run",
@@ -97,6 +102,7 @@ pub const TOOLS: [Tool; 8] = [
         },
         call: submit::run,
         submits: true,
+        starts_job: true,
     },
     Tool {
         name: "gate",
@@ -114,6 +120,7 @@ pub const TOOLS: [Tool; 8] = [
         },
         call: submit::gate,
         submits: true,
+        starts_job: true,
     },
     Tool {
         name: "cancel",
@@ -128,6 +135,7 @@ pub const TOOLS: [Tool; 8] = [
         },
         call: submit::cancel,
         submits: true,
+        starts_job: false,
     },
 ];
 

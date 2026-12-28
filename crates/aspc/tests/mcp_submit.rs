@@ -1399,6 +1399,44 @@ fn run_and_gate_submit_exactly_what_was_asked_for() {
     server.finish();
 }
 
+#[test]
+fn a_client_that_declares_tasks_gets_one_once_the_daemon_has_accepted_the_job() {
+    let fixture = Fixture::new();
+    let daemon = Scripted::new(&fixture);
+    let mut server = fixture.server();
+    server.write(
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"run","arguments":{"argv":["true"]},"_meta":{
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities":
+                {"extensions":{"io.modelcontextprotocol/tasks":{}}}}}}),
+    );
+    let (sent, client) = daemon.submission();
+    let handle = &sent["request"]["submission_token"];
+    wait_for("two attaches", || daemon.attached.lock().unwrap().len() > 1);
+    assert!(server.lines.try_recv().is_err(), "answered too early");
+
+    *daemon.attach.lock().unwrap() = vec![accepted("r-1", "queued")];
+    let page = json!({"type":"why_page","id":"r-1","state":"queued","waits":[],"finish":null,
+        "next":null});
+    for limit in [1, 200] {
+        let (request, stream) = daemon.submission();
+        assert_eq!(
+            request,
+            json!({"type":"why_page","id":handle,"limit":limit})
+        );
+        say(&stream, &page);
+    }
+    let result = server.response()["result"].take();
+    assert_eq!(
+        (&result["resultType"], &result["taskId"], &result["status"]),
+        (&json!("task"), handle, &json!("working"))
+    );
+    say(&client, &accepted("r-1", "running"));
+    say(&client, &run_finished());
+    server.finish();
+}
+
 fn arguments_after_program(pid: Pid) -> Vec<String> {
     arguments(pid).split_off(1)
 }
