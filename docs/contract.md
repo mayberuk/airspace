@@ -1285,8 +1285,8 @@ Each reason in `guard_skips` is one of these:
   is its older name. `memory` (a size, a percentage or `auto`) is the memory total.
 - Other dials, each optional (an unset dial takes the profile's built-in value, else desk's):
   `keep_cpus` (CPU list kept free of airspace work by affinity and left out of the idle count;
-  default `""`), `max_threads` (most threads airspace work may hold together; `auto` = host threads
-  minus `headroom_threads`, 30 on 32), `margin` (memory kept free for the desktop; `auto` =
+  default `""`), `cpu` (`auto` = host threads minus `headroom_threads`, 30 on 32), `margin` (memory
+  kept free for the desktop; `auto` =
   `memory.desktop_cushion`, about 4.2 GiB on 60 GiB),
   `new_work` (`start`; `hold-heavy` holds new jobs whose memory estimate is at least `large_cutoff`
   or whose maximum threads is at least a quarter of the host; `hold-all` holds every new start),

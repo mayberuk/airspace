@@ -205,7 +205,7 @@ prompt_button = "Copy a prompt that has your agent look into it"
 row = [
   { job = "checkout", repo = "orders-api", states = [["w", "needs 4 cores, 2 free", "needs 4 cores"], ["r", "running, 3 s", "running, 3 s"], ["p", "passed in 19 s", "passed, 19 s"]] },
   { job = "browser tests", repo = "storefront", states = [["w", "needs 1 browser, 0 free", "needs 1 browser"], ["w", "browser free, next in line", "next in line"], ["r", "running, 2 s", "running, 2 s"]] },
-  { job = "migrations", repo = "billing", states = [["w", "runs alone, after the other parts", "runs alone"], ["r", "running alone, 6 s", "running, 6 s"], ["p", "passed in 31 s", "passed, 31 s"]] },
+  { job = "migrations", repo = "billing", states = [["w", "runs alone, after other parts", "runs alone"], ["r", "running alone, 6 s", "running, 6 s"], ["p", "passed in 31 s", "passed, 31 s"]] },
   { job = "release build", repo = "mobile app", states = [["w", "needs 6 GiB, 3 free", "needs 6 GiB"], ["w", "needs 6 GiB, 5 free", "needs 6 GiB"], ["r", "running, 1 s", "running, 1 s"]] },
   { job = "unit, part 3", repo = "orders-api", states = [["r", "running, 11 s", "running, 11 s"], ["p", "passed in 24 s", "passed, 24 s"], ["w", "needs 1 core, 0 free", "needs 1 core"]] },
   { job = "type check", repo = "docs site", states = [["p", "passed in 8 s", "passed, 8 s"], ["w", "you are gaming, small jobs only", "you are gaming"], ["r", "running, 4 s", "running, 4 s"]] },

@@ -238,6 +238,13 @@ class HomePage(unittest.TestCase):
         self.assertEqual(len(links), 2)
         self.assertNotIn('data-copy="install"', source)
 
+    def test_every_board_text_fits_its_tiles(self):
+        # page.js pads each state to 31 tiles on a wide board and 15 on a narrow one.
+        for row in home_data()["words"]["board"]["row"]:
+            for _, wide, narrow in row["states"]:
+                self.assertLessEqual(len(wide), 31, wide)
+                self.assertLessEqual(len(narrow), 15, narrow)
+
     def test_every_command_the_page_spells_is_listed_as_available(self):
         commands = tomllib.loads((REPO / "site/data/commands.toml").read_text(encoding="utf-8"))["command"]
         verbs = {c["verb"] for c in commands if c["status"] == "available" and "verb" in c}
