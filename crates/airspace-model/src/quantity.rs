@@ -8,11 +8,15 @@ use jiff::{Timestamp, ZonedDateTime, civil::Time, fmt::friendly::SpanParser, tz:
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 // The first PRINTED_UNITS entries are the ones sizes are printed with, largest first.
-const SIZE_UNITS: [(&str, u64); 8] = [
+const SIZE_UNITS: [(&str, u64); 12] = [
     ("GiB", 1 << 30),
     ("MiB", 1 << 20),
     ("KiB", 1 << 10),
     ("TiB", 1 << 40),
+    ("Ti", 1 << 40),
+    ("Gi", 1 << 30),
+    ("Mi", 1 << 20),
+    ("Ki", 1 << 10),
     ("T", 1 << 40),
     ("G", 1 << 30),
     ("M", 1 << 20),

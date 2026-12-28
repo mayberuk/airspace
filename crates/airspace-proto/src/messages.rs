@@ -703,8 +703,6 @@ pub enum Response {
         /// On the first page of a finished run or gate only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         finish: Option<Box<Finish>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        used: Option<UseSummary>,
         /// Pass as `after` for the records that follow; none on the last page.
         next: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -972,6 +970,8 @@ pub struct RunResult {
     pub waited_ms: u64,
     pub wall_ms: u64,
     pub peak_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<UseSummary>,
 }
 
 /// What a run, a shard or a whole gate used of the machine.
@@ -987,6 +987,9 @@ pub struct UseSummary {
     pub memory_peak: u64,
     pub waited_ms: u64,
 }
+
+/// JSON has no NaN, and the daemon divides only by spans above zero.
+impl Eq for UseSummary {}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename = "gate_result")]
@@ -1042,6 +1045,8 @@ pub struct ShardResult {
     pub log: String,
     pub peak_bytes: u64,
     pub waits: Vec<ShardWait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<UseSummary>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1215,6 +1220,9 @@ pub struct Finish {
     pub run_dir_gone: bool,
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
+    /// None when nothing ran or nothing could be measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<UseSummary>,
     /// A gate's failed shards, at most 20.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shards: Vec<Finish>,
@@ -1279,6 +1287,15 @@ pub struct QueueEntry {
     pub reason: String,
     pub detail: String,
     pub need: Need,
+    /// Of a run only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The program and arguments of a run; empty for a shard.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// The fewest threads the job starts with, whatever it waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1361,7 +1378,7 @@ pub struct SerialSummary {
     pub proposals: Vec<PendingProposal>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GateDetail {
     pub id: String,
     pub repo: String,
@@ -1396,7 +1413,7 @@ pub struct StepDetail {
     pub wall_ms: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ShardTimeline {
     pub step: String,
     pub shard: u32,
