@@ -94,6 +94,7 @@ fn pace_limits_the_whole_sample_and_refills_on_the_next() {
         assert_eq!(engine.queue().len(), 5 - after_one);
         sim.tick(&mut engine, 250);
         assert_eq!(sim.spawner.running().len(), after_two);
+        assert_eq!(engine.queue().len(), 5 - after_two);
     }
 }
 
@@ -179,7 +180,7 @@ fn full_pressure_paces_unknown_starts_even_after_exit_and_never_overlaps_them() 
         sim.tick(&mut engine, 1000);
     }
     sim.tick(&mut engine, 999);
-    assert!(sim.spawner.running().is_empty());
+    assert_eq!(sim.spawner.running(), [] as [u32; 0]);
     sim.tick(&mut engine, 1);
     assert_eq!(sim.spawner.running(), [1001]);
     for _ in 0..10 {
@@ -250,7 +251,7 @@ fn custom_pressure_and_gap_apply_without_a_blocked_count() {
     host.read(None, Some(15.0));
     sim.submit_run(&mut engine, 1, 1);
     sim.tick(&mut engine, 499);
-    assert!(sim.spawner.running().is_empty());
+    assert_eq!(sim.spawner.running(), [] as [u32; 0]);
     assert_eq!(
         engine.queue()[0].detail,
         "the disk is stalled: 15% of the time full"

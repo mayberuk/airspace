@@ -38,7 +38,8 @@ fn default_holds_a_second_start_until_memory_returns() {
     let sim = Sim::new(
         "memory.desktop_cushion='2GiB'\nmemory.unknown_estimate='3GiB'",
         None,
-    );
+    )
+    .with_machine_defaults();
     let mut engine = sim.open();
     sim.host.set_snapshot(Sim::snapshot(0, GIB));
     sim.submit_run(&mut engine, 1, 1);
@@ -81,7 +82,7 @@ fn default_holds_a_second_start_until_memory_returns() {
 
 #[test]
 fn a_lower_profile_reports_the_excess_and_only_holds_starts() {
-    let sim = Sim::new("", None);
+    let sim = Sim::new("", None).with_machine_defaults();
     let mut engine = sim.open();
     let pid = sim.start_beside(&mut engine);
     sim.host.set_session_usage(
@@ -119,7 +120,8 @@ fn a_lower_profile_reports_the_excess_and_only_holds_starts() {
 
 #[test]
 fn default_pauses_starts_under_urgent_pressure_without_stopping_the_victim() {
-    let sim = Sim::new("pressure.window='100ms'\npressure.resume_windows=1", None);
+    let sim = Sim::new("pressure.window='100ms'\npressure.resume_windows=1", None)
+        .with_machine_defaults();
     let mut engine = sim.open();
     let pid = sim.start_beside(&mut engine);
     for _ in 0..23 {
