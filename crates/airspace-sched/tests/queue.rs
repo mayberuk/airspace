@@ -777,7 +777,7 @@ mod fair_share_regression {
             &all_free,
         );
 
-        assert!(one_free.candidates.is_empty());
+        assert_eq!(one_free.candidates, [] as [airspace_sched::Candidate; 0]);
         let waiting = one_free
             .waits
             .iter()
