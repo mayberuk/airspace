@@ -70,6 +70,7 @@ pub struct Sim {
     pub spawner: Arc<FakeSpawner>,
     pub ports: Arc<FakePorts>,
     ids: Arc<CounterIds>,
+    use_machine_defaults: bool,
 }
 
 impl Sim {
@@ -93,7 +94,14 @@ impl Sim {
             spawner: Arc::new(FakeSpawner::new()),
             ports: Arc::new(FakePorts::new()),
             ids: Arc::new(CounterIds::default()),
+            use_machine_defaults: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_machine_defaults(mut self) -> Self {
+        self.use_machine_defaults = true;
+        self
     }
 
     pub fn facts() -> HostFacts {
@@ -140,10 +148,19 @@ impl Sim {
     }
 
     pub fn deps(&self) -> EngineDeps {
-        let text = fs::read_to_string(&self.config).ok();
+        let text = fs::read_to_string(&self.config).unwrap_or_default();
         let facts = Self::facts();
         let mut config =
-            MachineConfig::resolve_with_state_dir(text.as_deref(), &facts, &self.state).unwrap();
+            MachineConfig::resolve_with_state_dir(Some(&text), &facts, &self.state).unwrap();
+        if !self.use_machine_defaults {
+            if !text.contains("starts_per_sample") {
+                config.queue.starts_per_sample = u32::MAX;
+            }
+            // Unknown jobs otherwise wait for two settled samples before they can overlap.
+            if !text.contains("memory") {
+                config.memory.mode = airspace_model::MemoryMode::Shadow;
+            }
+        }
         let default_config =
             MachineConfig::resolve_with_state_dir(None, &facts, &self.state).unwrap();
         // The built-in conflict points to a host socket, and config edit tests assert fixture bytes.
