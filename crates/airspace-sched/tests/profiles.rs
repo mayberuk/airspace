@@ -200,6 +200,29 @@ fn a_job_the_host_cannot_fit_even_without_the_profile_waits_with_cpu() {
 }
 
 #[test]
+fn gaming_starts_a_plain_one_thread_run_on_small_hosts() {
+    for threads in 1..=4 {
+        let host = HostFacts {
+            name: "test".into(),
+            threads,
+            mem_total: 60 << 30,
+            l3_cpu0: CpuList::default(),
+        };
+        let config = MachineConfig::resolve(Some("[profile]\ndefault='gaming'"), &host).unwrap();
+        let controls = Controls::new(&config);
+        let mut sched = Scheduler::new(config, host);
+        let mut run = job("plain", 1, 1);
+        run.kind = JobKind::Run;
+        sched.enqueue(run, vec![], 0);
+        let mut snapshot = snapshot(idle);
+        snapshot.cpu_busy.retain(|&cpu, _| cpu < threads);
+
+        let plan = sched.plan(&snapshot, 0, &controls, &[], &all_free);
+        assert_eq!(granted(&plan), [("plain", 1)], "{threads} host threads");
+    }
+}
+
+#[test]
 fn hold_heavy_holds_a_quarter_of_the_host_and_starts_less() {
     let (mut sched, controls) = scheduler(GAMING, "gaming");
     sched.enqueue(job("heavy", 8, 8), vec![], 0);

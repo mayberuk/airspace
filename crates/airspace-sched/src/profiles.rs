@@ -14,7 +14,7 @@ pub fn priority_of(profile: &Profile, job: &JobSpec) -> Priority {
 
 pub fn is_heavy(job: &JobSpec, heavy: u64, host_threads: u32) -> bool {
     job.mem_bytes.is_some_and(|bytes| bytes >= heavy)
-        || u64::from(job.threads.min) * 4 >= u64::from(host_threads)
+        || job.threads.min >= host_threads.div_ceil(4).max(2)
 }
 
 pub fn new_work_holds(profile: &Profile, job: &JobSpec, heavy: u64, host_threads: u32) -> bool {

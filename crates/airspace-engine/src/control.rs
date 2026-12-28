@@ -126,6 +126,11 @@ impl Engine {
             .map_or(Ok(()), |reason| check_reason(reason).map_err(bad))
             .and_then(|()| self.answer(request, caller, options.limits));
         self.ledger.requester = None;
+        let target = if options.limits.is_some() && reply.is_ok() {
+            Some(self.controls.active.name.clone())
+        } else {
+            target
+        };
         self.record_control(op, target, caller, info, reply.as_ref().err())?;
         reply
     }
@@ -576,7 +581,7 @@ impl Engine {
             return;
         }
         let enforced = self.enforcement.doc.state == airspace_proto::EnforcementState::Cgroup;
-        let limit = (enforced && profile.cpu_stated).then_some(profile.cpu);
+        let limit = (enforced && profile.cpu_stated && profile.cpu > 0.0).then_some(profile.cpu);
         self.enforcement.limit_error = self
             .deps
             .cgroups

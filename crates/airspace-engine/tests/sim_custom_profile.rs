@@ -55,6 +55,42 @@ fn file_edits_apply_to_custom_except_while_temporary_limits_are_active() {
 }
 
 #[test]
+fn custom_profile_wait_names_the_caller_and_reason() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    engine
+        .control_with(
+            Message::Request(Request::ProfileUse {
+                name: "desk".into(),
+                for_ms: None,
+                until: None,
+            }),
+            CallerKind::Local,
+            CallerInfo {
+                client: Some("aspc".into()),
+                pid: Some(4121),
+                reason: Some("recording".into()),
+                ..CallerInfo::default()
+            },
+            &serde_json::from_str(r#"{"limits":{"cpu":1}}"#).unwrap(),
+        )
+        .unwrap();
+    let (id, _events) = sim.submit_run(&mut engine, 2, 2);
+    sim.tick(&mut engine, 12 * 60 * 1000);
+
+    let entry = &engine.queue()[0];
+    assert_eq!(entry.reason, "profile");
+    assert!(
+        entry
+            .detail
+            .ends_with("held by aspc (pid 4121) 12 min ago: recording"),
+        "{}",
+        entry.detail
+    );
+    assert_eq!(engine.why(id).unwrap().last().unwrap().detail, entry.detail);
+}
+
+#[test]
 fn zero_max_threads_blocks_new_jobs_and_reports_no_free_threads() {
     let support = CgroupSupport {
         controllers: Controllers {
@@ -76,10 +112,7 @@ fn zero_max_threads_blocks_new_jobs_and_reports_no_free_threads() {
             until: None,
         },
     );
-    assert_eq!(
-        sim.groups.as_ref().unwrap().jobs_limits(),
-        [None, Some(0.0)]
-    );
+    assert_eq!(sim.groups.as_ref().unwrap().jobs_limits(), [None, None]);
     let (waiting, _waiting_events) = sim.submit_run(&mut engine, 1, 1);
     sim.tick(&mut engine, 1);
     assert_custom(&mut engine, 0);
