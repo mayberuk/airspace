@@ -1039,6 +1039,10 @@ fn a_step_killed_at_a_stated_memory_limit_fails_with_the_limit_and_runs_once() {
                 process(&sim, index.unwrap())
             };
             let (pid, leaf) = started("unit");
+            if events == OUTSIDE_KILL {
+                groups(&sim).script_usage(&started("other").1, [holding(GIB - peak)]);
+                sim.tick(&mut engine, 1);
+            }
             kill(&sim, pid, &leaf, events, peak);
             for _ in 0..3 {
                 sim.tick(&mut engine, 100);
@@ -1070,6 +1074,47 @@ fn a_step_killed_at_a_stated_memory_limit_fails_with_the_limit_and_runs_once() {
             );
         }
     }
+}
+
+#[test]
+fn requested_resources_do_not_make_a_machine_wide_kill_final() {
+    let sim = sim(&format!("{FREE}[memory]\nmode = 'enforce'\n"));
+    declare(&sim, &[("unit", "request = { memory = '256MiB' }")]);
+    let mut engine = sim.open();
+    let (_, events) = submit(&sim, &mut engine, &limits(None, Some(3 * GIB)));
+    sim.tick(&mut engine, 1);
+    for attempt in 0..2 {
+        let (pid, leaf) = process(&sim, attempt);
+        assert!(groups(&sim).leaves()[&leaf].memory.is_some());
+        kill(&sim, pid, &leaf, OUTSIDE_KILL, 8 * MIB);
+        for _ in 0..3 {
+            sim.tick(&mut engine, 100);
+        }
+        assert_eq!(sim.spawner.spawns().len(), 2, "exactly one retry");
+    }
+    assert_eq!(gate_result(&events).outcome, Outcome::ResourceInterrupted);
+}
+
+#[test]
+fn requested_resources_at_an_earlier_peak_do_not_explain_a_later_kill() {
+    let sim = sim(&format!("{FREE}[memory]\nmode = 'enforce'\n"));
+    declare(&sim, &[("unit", "request = { memory = '1GiB' }")]);
+    let mut engine = sim.open();
+    submit(&sim, &mut engine, &limits(None, Some(GIB)));
+    sim.tick(&mut engine, 1);
+    let (pid, leaf) = process(&sim, 0);
+    let low = CgroupUsage {
+        memory_peak: Some(GIB),
+        ..holding(8 * MIB)
+    };
+    groups(&sim).script_usage(&leaf, [holding(GIB), low]);
+    sim.tick(&mut engine, 100);
+    sim.tick(&mut engine, 100);
+    kill(&sim, pid, &leaf, OUTSIDE_KILL, GIB);
+    for _ in 0..3 {
+        sim.tick(&mut engine, 100);
+    }
+    assert_eq!(sim.spawner.spawns().len(), 2);
 }
 
 #[test]
@@ -1174,6 +1219,40 @@ fn gaming_holds_a_job_that_was_heavy_before_and_states_no_memory() {
         assert_eq!(started, usize::from(!held), "a peak of {peak}");
         let reasons: Vec<_> = engine.queue().into_iter().map(|wait| wait.reason).collect();
         assert_eq!(reasons, if held { vec!["profile"] } else { vec![] });
+    }
+}
+
+#[test]
+fn requested_resources_above_the_default_grant_charge_each_shard_until_the_charge_fades() {
+    let sim = sim(CHARGED);
+    let step = "request = { cpu = 4 }\nlimit = { cpu = 5, memory = '2GiB' }";
+    declare(&sim, &[("a", step), ("b", step), ("c", step)]);
+    let mut engine = sim.open();
+    let (id, _) = submit(&sim, &mut engine, &RequestOptions::default());
+    for _ in 0..5 {
+        sim.tick(&mut engine, 1);
+    }
+    assert_eq!(
+        engine.status().running.len(),
+        2,
+        "two charges fill eight CPUs"
+    );
+    control(
+        &mut engine,
+        Request::Limit {
+            id: id.to_string(),
+            threads: Some(3),
+        },
+    );
+    sim.tick(&mut engine, 6_000);
+    assert_eq!(engine.status().running.len(), 3);
+    for index in 0..3 {
+        let (_, leaf) = process(&sim, index);
+        assert_eq!(groups(&sim).leaves()[&leaf].threads, 1);
+        assert_eq!(
+            groups(&sim).leaf_limits()[&leaf],
+            group_limits(Some(5.0), Some(2 * GIB), Some(400))
+        );
     }
 }
 
