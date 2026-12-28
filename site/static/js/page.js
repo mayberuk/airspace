@@ -406,6 +406,8 @@ const cores = $('#cores'), field = $('#name'), slug = n => n.toLowerCase().trim(
 let chosen = 'desk', demo = !still;
 // Set here, so that a reader without scripts is offered no slider that does nothing.
 for (const [name, value] of Object.entries({ role: 'slider', tabindex: 0, 'aria-label': cores.dataset.label, 'aria-valuemin': 1, 'aria-valuemax': 8 })) cores.setAttribute(name, value);
+// A fixed width cuts off a wide name, so the field grows to the text it holds.
+const growName = () => { field.style.width = ''; if (field.scrollWidth > field.clientWidth) field.style.width = `calc(${field.scrollWidth}px + .1em)`; };
 const dial = p => {
   chosen = p;
   const [name, n, cpu, memory, says, tail, command] = p === 'own' ? [slug(own.name || field.placeholder), own.cores, own.cores, '"50%"', `<b>${own.cores} of 8 cores for your agents,</b> ${8 - own.cores ? `${8 - own.cores} for you` : 'none held back'}. Drag the bars or type a name.`, '', `aspc profile use ${slug(own.name || field.placeholder)}`] : DIAL[p];
@@ -413,11 +415,11 @@ const dial = p => {
   cores.setAttribute('aria-valuenow', n); cores.setAttribute('aria-valuetext', `${n} of 8 cores`);
   $('#dialsay').innerHTML = says; $('#dialcmd').textContent = command + tail;
   $('#toml').innerHTML = `<b>[profiles.${name}]</b>\ncpu = <i>${cpu}</i>\nmemory = <i>${memory}</i>`;
-  press($$('[data-p]'), $(`[data-p=${p}]`)); $('#mine').classList.toggle('on', p === 'own');
+  press($$('[data-p]'), $(`[data-p=${p}]`)); $('#mine').classList.toggle('on', p === 'own'); growName();
 };
 $$('[data-p]').forEach(b => b.addEventListener('click', () => { demo = false; dial(b.dataset.p); }));
 const mine = () => { demo = false; if (chosen !== 'own') dial('own'); };
-field.addEventListener('focus', () => { if (demo) { own.name = ''; field.value = ''; } mine(); });
+field.addEventListener('focus', () => { if (demo) { own.name = ''; field.value = ''; growName(); } mine(); });
 field.addEventListener('input', () => { own.name = field.value; dial('own'); });
 const setCores = n => { demo = false; own.cores = Math.min(8, Math.max(1, n)); dial('own'); };
 const drag = e => { const r = cores.getBoundingClientRect(); setCores(Math.ceil((e.clientX - r.left) / r.width * 8)); };
@@ -438,7 +440,7 @@ async function write() {
     for (let i = word.length - 1; i >= 0 && demo; i--) { while (paused) await wait(200); if (!demo) break; field.value = own.name = word.slice(0, i); if (i) dial('own'); await wait(32); }
     if (demo) await wait(260);
     else if (chosen === 'own' && document.activeElement !== field) { field.value = own.name = word; dial('own'); }
-    else if (chosen !== 'own') field.value = own.name = '';
+    else if (chosen !== 'own') { field.value = own.name = ''; growName(); }
   }
 }
 if (demo) { const io = new IntersectionObserver(async e => { if (!e[0].isIntersecting) return; io.disconnect(); await wait(1500); if (demo) write(); }, { threshold: .9 }); io.observe($('#words')); }

@@ -156,7 +156,7 @@ memory = <i>{{ desk.memory }}</i></pre><p class="use">{{ w.presets.use }} <code 
 <button type="button" class="hush icon" data-pause aria-label="{{ w.sim.pause }}">{% include "partials/icon-pause.html" %}</button>
 </section>
 </main>
-<footer><div class="wrap"><span>{{ w.footer.license }}</span>{% for link in w.footer.links %}<a href="{{ link.url }}">{{ link.label }}</a>{% endfor %}</div></footer>
+<footer><div class="wrap"><span>{{ w.footer.license }}</span>{% for link in w.nav.links %}{% if link.url != w.footer.links[0].url %}<a class="narrow" href="{{ link.url }}">{{ link.label }}</a>{% endif %}{% endfor %}{% for link in w.footer.links %}<a href="{{ link.url }}">{{ link.label }}</a>{% endfor %}</div></footer>
 </div>
 </body>
 </html>

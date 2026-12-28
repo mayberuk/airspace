@@ -426,6 +426,22 @@ class WholeSite(unittest.TestCase):
         source = (self.out / "index.html").read_text(encoding="utf-8")
         self.assertEqual(len(re.findall(r'<svg class="still[ "]', source)), 3)
 
+    def test_every_page_the_header_names_is_also_linked_from_the_footer(self):
+        source = (self.out / "index.html").read_text(encoding="utf-8")
+        header = re.search(r'<span class="links">(.*?)</span>', source, re.S)[1]
+        footer = re.search(r"<footer>(.*?)</footer>", source, re.S)[1]
+        named = set(re.findall(r'href="([^"]+)"', header))
+        self.assertTrue(named)
+        self.assertLessEqual(named, set(re.findall(r'href="([^"]+)"', footer)))
+
+    def test_the_home_scripts_parse_as_one_shared_scope(self):
+        # Classic scripts share top-level names, so one declared twice stops the later file.
+        joined = temporary(self) / "home.js"
+        joined.write_text("".join((self.out / "js" / f"{n}.js").read_text(encoding="utf-8")
+                                  for n in ("flight", "page", "scene")), encoding="utf-8")
+        result = subprocess.run(["node", "--check", str(joined)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_the_count_beside_each_still_strip_is_its_pictures_hollow_squares(self):
         source = (self.out / "index.html").read_text(encoding="utf-8")
         said = re.findall(r'<span id="say-(?:two|all)">(\d+) squares left empty\.</span>', source)

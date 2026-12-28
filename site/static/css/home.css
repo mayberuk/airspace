@@ -171,9 +171,9 @@ h2 { font-size:clamp(2rem, 1.2rem + 3.2vw, 3.75rem); line-height:1.05; }
 .words button { border:0; background:none; padding:0; line-height:inherit; color:var(--ink-3); transition:color .3s; text-align:left; }
 .words button:hover { color:var(--ink-2); }
 .words button[aria-pressed=true] { color:var(--ink); text-decoration:underline; text-decoration-thickness:.08em; text-underline-offset:.2em; text-decoration-color:var(--sage); }
-.mine { display:inline-flex; align-items:baseline; gap:.3em; color:var(--ink-3); font-family:var(--display); font-weight:700; letter-spacing:-.035em; border-bottom:.08em dashed var(--line-2); transition:color .3s, border-color .3s; }
+.mine { display:inline-flex; max-width:100%; align-items:baseline; gap:.3em; color:var(--ink-3); font-family:var(--display); font-weight:700; letter-spacing:-.035em; border-bottom:.08em dashed var(--line-2); transition:color .3s, border-color .3s; }
 .mine::before { content:"+"; color:var(--sage); font-weight:400; }
-.mine input { font:inherit; letter-spacing:inherit; color:inherit; background:none; border:0; padding:0; width:7.4em; outline:0; caret-color:var(--sage); }
+.mine input { font:inherit; letter-spacing:inherit; color:inherit; background:none; border:0; padding:0; width:7.4em; min-width:0; outline:0; caret-color:var(--sage); }
 .mine input::placeholder { color:var(--ink-3); opacity:1; }
 .mine.on { color:var(--ink); border-color:var(--sage); }
 .mine:focus-within { outline:2px solid var(--sage); outline-offset:6px; border-radius:4px; }
@@ -228,8 +228,11 @@ h2 { font-size:clamp(2rem, 1.2rem + 3.2vw, 3.75rem); line-height:1.05; }
 .hush { position:absolute; right:var(--gutter); bottom:.8rem; z-index:3; border:0; background:color-mix(in srgb, var(--land) 80%, transparent); color:var(--ink); border-radius:8px; padding:.6rem; }
 footer { position:absolute; inset:auto 0 0; z-index:2; }
 footer .wrap { padding-block:.5rem 1.35rem; color:var(--ink); font-size:.9375rem; display:flex; flex-wrap:wrap; justify-content:center; gap:.75rem 1.75rem; }
+/* The header's page links have no room on a phone, so the footer carries them there. */
+footer .narrow { display:none; }
 @media (max-width:47.99em) {
   br.wide { display:none; }
+  footer .narrow { display:inline; }
   nav .links { display:none; } nav .end { gap:.8rem; }
   .deck button { min-height:2.75rem; }
   .deck .sep, .echo { display:none; }
