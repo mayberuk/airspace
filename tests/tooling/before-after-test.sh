@@ -554,6 +554,11 @@ stub: version unavailable' "$errors"
 same 'output' '' "$output"
 same 'calls' 'aspc||status --no-local' "$(cat "$data/calls")"
 
+fresh 'the document cannot be written'
+printf '0.10\n1.50\nnot-a-number\n1.00\n' >"$data/loads"
+run 1 --clones 1 --rounds 1
+stopped 'the document could not be written' 'InvalidOperation'
+
 # name | crash line | reason | a line of the named log
 while IFS='|' read -r name crash reason logged; do
     fresh "$name"

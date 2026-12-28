@@ -88,9 +88,6 @@ jobs:
           [dashboard]
           enabled = false
 
-          [sampler]
-          history_interval = "1s"
-
           [enforcement]
           conflicts = []
           TOML
