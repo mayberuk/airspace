@@ -97,7 +97,24 @@ jobs:
           git add airspace.toml
           git -c user.name=trial -c user.email=trial@example.invalid commit --quiet -m trial
           # Without --no-local, aspc would run the gate itself when it cannot reach the daemon.
-          aspc gate --no-local --print-logs all
+          aspc gate --no-local --print-logs all >../gate.log 2>&1 &
+          gate=$!
+          for _ in $(seq 180); do
+            kill -0 "$gate" 2>/dev/null || break
+            sleep 1
+          done
+          if ! kill -0 "$gate" 2>/dev/null; then
+            status=0
+            wait "$gate" || status=$?
+            cat ../gate.log
+            exit "$status"
+          fi
+          echo '::error::the gate had not finished after 3 minutes'
+          cat ../gate.log
+          aspc status || true
+          aspc why "$(grep -om1 'g-[0-9T]*-[0-9]*' ../gate.log)" || true
+          kill "$gate"
+          exit 1
 
       # Runs after a failed gate too, because its checks help to explain the failure.
       - name: Run aspc doctor
