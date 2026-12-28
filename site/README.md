@@ -30,7 +30,9 @@ text is in `content/`, without front matter; a `repo:` source is rendered from t
 The three data files:
 
 - `data/commands.toml`: every command line the site shows.
-- `data/home.toml`: all the text of the home page.
+- `data/home.toml`: all the text of the home page. `[words]` holds the words outside the sections;
+  `tools/stage.py` names its keys and refuses any other. The words the simulation writes as it runs
+  stay in the scripts.
 - `data/captures.toml`: captured terminal output and screenshots.
 
 `{base_url}` in a data file stands for the public URL, which is set only in `zola.toml`.
@@ -58,14 +60,24 @@ template links yet.
 
 ## Styles
 
-Plain files with no build step: `static/css/tokens.css` holds every colour and size, `site.css` the
-styles all pages share, and `home.css` the home page. `static/js/copy.js` adds copy buttons to
-commands, and `static/js/scope.js` enables the home animation and its pause control. Pages are
-complete without either script. The browser's `theme-color` in
+Plain files with no build step: `static/css/tokens.css` holds every colour and the shared sizes,
+each colour written once as `light-dark(light, dark)`. `site.css` styles the documentation pages and
+`home.css` the home page, which does not load `site.css`. The browser's `theme-color` in
 `templates/head.html` repeats the two surface colours, because a meta tag cannot read a token.
 
-`templates/partials/scope.html` draws the home page's illustration and holds its geometry and timing.
-Without an animation it is a complete still frame, which readers who prefer reduced motion get.
+## Scripts
+
+`static/js/copy.js` adds copy buttons to commands on the documentation pages. The home page loads
+three scripts, in this order:
+
+| File | What it holds |
+| --- | --- |
+| `flight.js` | How a plane moves on and off the runway |
+| `page.js` | The simulation, the theme switch, the drawings in the sections and the controls |
+| `scene.js` | The clouds, the plane that follows the scroll and the airfield |
+
+Every page is complete without its scripts. On the home page the words are in the HTML, and
+`templates/partials/still-*.html` draws the pictures that stand in for the canvases.
 
 `social/card.html` is the source of `static/social.png`. After changing it, take it again from the
 repository root:
@@ -79,7 +91,8 @@ node site/captures/shot.mjs --url "file://$PWD/site/social/card.html" \
 
 `DESIGN.md` describes the dashboard. The site follows it, with these additions.
 
-**Light theme.** The site follows the reader's system setting and has no switch.
+**Light theme.** The site follows the reader's system setting. The home page has a switch, whose
+choice is kept in the browser and dropped again when it matches the system.
 
 | Token | Light | Token | Light |
 | --- | --- | --- | --- |
@@ -98,11 +111,11 @@ node site/captures/shot.mjs --url "file://$PWD/site/social/card.html" \
 `#86A98A` light, with a dot in both schemes. `mark-pass` is a passed mark: the pass colour in dark, and `#B7DDAE` with a pass
 outline in light, where the text greens for running and passed look the same as areas.
 
-**A reading scale.** The dashboard's sizes suit dense rows. The site uses the same two families.
+**A reading scale.** The dashboard's sizes suit dense rows. The documentation pages use the same two
+families.
 
 | Role | Size | Weight | Line height |
 | --- | --- | --- | --- |
-| Home headline | 34 to 56 px | 600, -0.032em | 1.06 |
 | Section heading | 26 to 34 px | 600, -0.022em | 1.15 |
 | Lead | 18 to 20 px | 400 | 1.5 |
 | Item heading | 19 px | 600, -0.01em | 1.35 |
@@ -113,5 +126,6 @@ outline in light, where the text greens for running and passed look the same as 
 
 Text columns stop at 35rem, about 70 characters. Only the free count uses tabular numerals.
 
-**Motion.** The home page's scope has no sweep. In its place a gate splits, and its shards land on idle
-segments, run and pass, in a 12 second cycle that ends in one ping and a rest. A button pauses and resumes it.
+**Home page.** It has its own display face, B612, its own drawings and its own reading scale; see
+"The home page" in `DESIGN.md`. With reduced motion nothing on it moves by itself, and one button
+pauses and resumes everything that does.

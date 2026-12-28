@@ -3,6 +3,7 @@
 `WholeSite` builds the real tree with the pinned Zola, so its first run downloads it.
 """
 
+import html
 import html.parser
 import json
 import os
@@ -10,6 +11,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -18,6 +20,20 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 BUILD = REPO / "site" / "build.sh"
 ZOLA = REPO / "site" / "tools" / "zola.sh"
 BASE = "https://preview.test/airspace/"
+sys.path.insert(0, str(REPO / "site" / "tools"))
+from check_site import Page, normalise  # noqa: E402
+
+# The approved page's title and headings.
+HEADINGS = (
+    "The test scheduler for agentic devs.",
+    "“Only use two workers.”",
+    "Tell it once what your tests need.",
+    "Is it stuck, or just waiting?",
+    "Get your machine back when you want it.",
+    "Your test run asked for eight cores. It’s using one.",
+    "You won’t notice it running.",
+    "Go ahead, start another agent.",
+)
 OVERRIDES = ("ZOLA", "AIRSPACE_SITE_URL", "AIRSPACE_SITE_CACHE", "AIRSPACE_SITE_ZOLA_URL")
 
 
@@ -29,6 +45,24 @@ def run(*command, env=None, path_first=None):
     return subprocess.run(
         ["sh", *map(str, command)], capture_output=True, text=True, env=environment, timeout=120
     )
+
+
+def home_data():
+    return tomllib.loads((REPO / "site/data/home.toml").read_text(encoding="utf-8"))
+
+
+def site_copy(case):
+    """A copy of everything the build reads, and the environment to build it with."""
+    repo = temporary(case) / "repo"
+    for part in ("site", "docs", "crates/airspace-web/assets/fonts", "packaging/icons"):
+        shutil.copytree(REPO / part, repo / part, ignore=shutil.ignore_patterns("node_modules"))
+    env = {
+        "AIRSPACE_SITE_URL": BASE.rstrip("/"),
+        "AIRSPACE_SITE_CACHE": os.environ.get("AIRSPACE_SITE_CACHE", str(REPO / "target/site-cache")),
+    }
+    if "ZOLA" in os.environ:
+        env["ZOLA"] = os.environ["ZOLA"]
+    return repo, env
 
 
 def temporary(case):
@@ -174,6 +208,34 @@ class PinnedZola(unittest.TestCase):
         )
 
 
+class HomePage(unittest.TestCase):
+    def test_a_released_installer_puts_its_command_in_both_places(self):
+        repo, env = site_copy(self)
+        data = repo / "site/data/commands.toml"
+        entries = data.read_text(encoding="utf-8").split("[[command]]\n")
+        for number, entry in enumerate(entries):
+            if entry.startswith(('id = "install"\n', 'id = "install-')):
+                entries[number] = entry.replace('status = "planned"', 'status = "available"')
+        data.write_text("[[command]]\n".join(entries), encoding="utf-8")
+        out = repo.parent / "out"
+        result = run(repo / "site/build.sh", out, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source = (out / "index.html").read_text(encoding="utf-8")
+        command = f'data-copy="install"><code>curl -fsSL {BASE}install.sh | sh</code>'
+        self.assertEqual(html.unescape(source).count(command), 2)
+        self.assertNotIn('class="install"', source)
+
+    def test_every_command_the_page_spells_is_listed_as_available(self):
+        commands = tomllib.loads((REPO / "site/data/commands.toml").read_text(encoding="utf-8"))["command"]
+        verbs = {c["verb"] for c in commands if c["status"] == "available" and "verb" in c}
+        shown = json.dumps(home_data(), ensure_ascii=False)
+        shown += (REPO / "site/static/js/page.js").read_text(encoding="utf-8")
+        spelled = [found.strip() for found in re.findall(r"\baspc ((?:[a-z]+ ?)+)", shown)]
+        self.assertGreater(len(spelled), 8)
+        for words in spelled:
+            self.assertTrue(any(words == verb or words.startswith(f"{verb} ") for verb in verbs), words)
+
+
 class Links(html.parser.HTMLParser):
     def __init__(self):
         super().__init__()
@@ -189,28 +251,24 @@ class Links(html.parser.HTMLParser):
 
 
 class Marks(html.parser.HTMLParser):
-    """The header's current links, and the classes of the shard pips and of the legend's pips."""
+    """The header's current links."""
 
     def __init__(self, text):
         super().__init__()
-        self.current, self.pips, self.keyed = [], set(), set()
+        self.current = []
         self.inside = []
         self.feed(text)
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
         classes = (values.get("class") or "").split()
-        if tag in ("nav", "ul"):
-            self.inside += [name for name in ("site-nav", "legend") if name in classes]
+        if tag in ("nav", "ul") and "site-nav" in classes:
+            self.inside.append("site-nav")
         if tag == "a" and self.inside == ["site-nav"] and values.get("aria-current"):
             self.current.append((values["href"], values["aria-current"]))
-        if tag == "use" and values.get("href") == "#pair":
-            self.pips.update(name for name in classes if name in ("queued", "live", "done"))
-        if tag == "rect" and "legend" in self.inside:
-            self.keyed.update(classes)
 
     def handle_endtag(self, tag):
-        if (tag == "nav" and self.inside == ["site-nav"]) or (tag == "ul" and self.inside == ["legend"]):
+        if tag == "nav":
             self.inside = []
 
 
@@ -329,11 +387,6 @@ class WholeSite(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.marks(name).current, current)
 
-    def test_every_kind_of_shard_pip_is_in_the_legend(self):
-        marks = self.marks("index.html")
-        self.assertEqual(marks.pips, {"queued", "live", "done"})
-        self.assertLessEqual(marks.pips, marks.keyed)
-
     def test_long_inline_paths_may_break_after_a_slash(self):
         parts = ("/", "var/", "lib/", "airspace-example/", "nested/", "settings.toml")
         self.assertIn(
@@ -341,15 +394,36 @@ class WholeSite(unittest.TestCase):
             (self.out / "reference/contract/index.html").read_text(),
         )
 
-    def test_home_links_to_the_wait_record_without_rendering_a_transcript(self):
-        home = (self.out / "index.html").read_text()
-        docs = (self.out / "troubleshooting/index.html").read_text()
-        excerpt = "database: need 1, 0 free"
-        self.assertEqual(home.count(excerpt), 1)
-        self.assertIn(excerpt, docs)
-        self.assertIn(f'href="{BASE}troubleshooting/#wait-record-example"', home)
-        self.assertNotIn("capture-terminal", home)
-        self.assertNotIn("1 wait records", (self.out / "index.md").read_text())
+    def home(self):
+        return Page((self.out / "index.html").read_text(encoding="utf-8"))
+
+    def test_home_shows_every_section_and_prompt_without_scripts(self):
+        home, data = self.home(), home_data()
+        self.assertEqual(home.headings, [1, 2, 2, 2, 2, 2, 2, 2])
+        for heading in HEADINGS:
+            self.assertIn(heading, home.text)
+        for section in data["section"]:
+            self.assertIn(normalise(re.sub(r"\*\*|<[^>]*>", "", section["body"])), home.text, section["id"])
+        for name, prompt in data["words"]["prompts"].items():
+            self.assertIn(normalise(prompt["text"].replace("{base_url}", BASE)), home.text, name)
+        for example in data["words"]["project"]["example"]:
+            self.assertIn(normalise(example["file"]), home.text, example["id"])
+        for row in data["words"]["board"]["row"]:
+            self.assertIn(row["states"][0][1], home.text)
+        source = (self.out / "index.html").read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r'<svg class="still[ "]', source)), 3)
+
+    def test_home_links_to_the_install_page_while_the_installer_is_planned(self):
+        source = (self.out / "index.html").read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(rf'<span class="install"><a [^>]*href="{BASE}get-started/"', source)), 2)
+        self.assertNotIn('data-copy="install"', source)
+
+    def test_home_loads_nothing_from_another_site_and_only_its_own_scripts(self):
+        scripts = [url for url, loads in self.home().references if loads and url.endswith(".js")]
+        self.assertEqual(scripts, [f"{BASE}js/{name}.js" for name in ("flight", "page", "scene")])
+        for url, loads in self.home().references:
+            if loads:
+                self.assertTrue(url.startswith(BASE), url)
 
     def test_preview_url_replaces_the_public_one(self):
         self.assertIn(f"<loc>{BASE}</loc>", (self.out / "sitemap.xml").read_text())
