@@ -21,8 +21,8 @@ use crate::output_log::{Channel, LogWriter};
 use crate::shim::EXIT_INTERNAL;
 use crate::traits::{
     Capture, CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Clock, CpuTimes, ExitRecord,
-    HeldRequest, HostError, HostProbe, JobStdio, LeafId, LeafSettings, MemInfo, PortProbe,
-    Pressure, PsiLine, PsiReading, SessionUsage, Signal, SpawnRequest, Spawned, Spawner,
+    GroupLimits, HeldRequest, HostError, HostProbe, JobStdio, LeafId, LeafSettings, MemInfo,
+    PortProbe, Pressure, PsiLine, PsiReading, SessionUsage, Signal, SpawnRequest, Spawned, Spawner,
     StartToken,
 };
 
@@ -185,6 +185,8 @@ impl HostProbe for FakeHost {
         Ok(Pressure {
             memory: psi_from(state.current.psi_memory),
             cpu: psi_from(state.current.psi_cpu),
+            io: PsiReading::default(),
+            blocked_tasks: None,
         })
     }
 
@@ -260,6 +262,10 @@ struct FakeCgroupState {
     limits: Vec<(String, String)>,
     refreshes: usize,
     starts: usize,
+    jobs_limits: Vec<Option<f64>>,
+    request_limits: BTreeMap<String, GroupLimits>,
+    leaf_limits: BTreeMap<String, GroupLimits>,
+    oom_preferences: Vec<(String, i32)>,
 }
 
 #[derive(Debug)]
@@ -334,6 +340,10 @@ impl FakeCgroups {
                 limits: Vec::new(),
                 refreshes: 0,
                 starts: 0,
+                jobs_limits: Vec::new(),
+                request_limits: BTreeMap::new(),
+                leaf_limits: BTreeMap::new(),
+                oom_preferences: Vec::new(),
             }),
         }
     }
@@ -409,6 +419,25 @@ impl FakeCgroups {
 
     pub fn starts(&self) -> usize {
         locked(&self.state).starts
+    }
+
+    /// Every limit set on the jobs group, in order.
+    pub fn jobs_limits(&self) -> Vec<Option<f64>> {
+        locked(&self.state).jobs_limits.clone()
+    }
+
+    /// The last limits set on each request, by its id; they stay known after its group is gone.
+    pub fn request_limits(&self) -> BTreeMap<String, GroupLimits> {
+        locked(&self.state).request_limits.clone()
+    }
+
+    /// The last limits set on each leaf, which stay known after it is removed.
+    pub fn leaf_limits(&self) -> BTreeMap<String, GroupLimits> {
+        locked(&self.state).leaf_limits.clone()
+    }
+
+    pub fn oom_preferences(&self) -> Vec<(String, i32)> {
+        locked(&self.state).oom_preferences.clone()
     }
 
     /// The leaf that handed out `procs`, which stays known after the leaf is removed.
@@ -579,6 +608,45 @@ impl Cgroups for FakeCgroups {
 
     fn unit_limits(&self) -> Vec<(String, String)> {
         locked(&self.state).limits.clone()
+    }
+
+    fn limit_jobs(&self, cpus: Option<f64>) -> Result<(), HostError> {
+        let mut state = locked(&self.state);
+        state.ready()?;
+        state.jobs_limits.push(cpus);
+        Ok(())
+    }
+
+    fn limit_request(&self, request: &str, limits: &GroupLimits) -> Result<(), HostError> {
+        let group = LeafName::request_group(request)?;
+        let mut state = locked(&self.state);
+        state.ready()?;
+        let prefix = format!("{group}/");
+        if !state.leaves.keys().any(|name| name.starts_with(&prefix)) {
+            return Err(missing_leaf(&group));
+        }
+        state.request_limits.insert(request.to_owned(), *limits);
+        Ok(())
+    }
+
+    fn limit_leaf(&self, name: &str, limits: &GroupLimits) -> Result<(), HostError> {
+        LeafName::parse(name)?;
+        let mut state = locked(&self.state);
+        if !state.reaches(name) {
+            return Err(missing_leaf(name));
+        }
+        state.leaf_limits.insert(name.to_owned(), *limits);
+        Ok(())
+    }
+
+    fn prefer_for_oom(&self, name: &str, adj: i32) -> Result<(), HostError> {
+        LeafName::parse(name)?;
+        let mut state = locked(&self.state);
+        if !state.reaches(name) {
+            return Err(missing_leaf(name));
+        }
+        state.oom_preferences.push((name.to_owned(), adj));
+        Ok(())
     }
 }
 

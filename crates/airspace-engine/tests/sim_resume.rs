@@ -40,6 +40,76 @@ const DELEGATED: CgroupSupport = CgroupSupport {
     },
     can_create_child: true,
 };
+#[test]
+fn two_hour_limits_survive_reload_and_restart() {
+    let sim = Sim::new(
+        "[profiles.work]\nkeep_free = {cpu=2, memory='3GiB'}\n",
+        Some(DELEGATED),
+    );
+    let mut engine = sim.open();
+    let options: RequestOptions =
+        serde_json::from_value(serde_json::json!({"limits":{"cpu":"50%","memory":"16GiB"}}))
+            .unwrap();
+    engine
+        .control_with(
+            Message::Request(Request::ProfileUse {
+                name: "work".into(),
+                for_ms: Some(7_200_000),
+                until: None,
+            }),
+            airspace_engine::CallerKind::Local,
+            airspace_engine::CallerInfo::default(),
+            &options,
+        )
+        .unwrap();
+    let groups = sim.groups.as_ref().unwrap();
+    assert_eq!(groups.jobs_limits(), [None, Some(4.0)]);
+    let rows = sim.rows("ledger.jsonl");
+    let names: Vec<_> = rows
+        .iter()
+        .filter(|r| r["rec"]["type"] == "profile_set")
+        .map(|r| r["rec"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["desk", "custom"]);
+    let check = |engine: &Engine| {
+        let status = engine.status();
+        assert_eq!(status.mode, "custom");
+        assert_eq!(
+            status.profile.until.as_deref(),
+            Some("2026-12-11T02:00:00Z")
+        );
+        let row = status.facts.profile.unwrap();
+        assert_eq!(
+            (
+                row.cpu,
+                row.memory_bytes,
+                row.keep_free_cpu,
+                row.margin_bytes,
+                row.enforced
+            ),
+            (4.0, 16 * GIB, 2, 3 * GIB, true)
+        );
+    };
+    check(&engine);
+    control(
+        &mut engine,
+        Request::ConfigSet {
+            key: "profiles.work.keep_free.cpu".into(),
+            value: "1".into(),
+        },
+    );
+    check(&engine);
+    sim.tick(&mut engine, 3_600_000);
+    drop(engine);
+    let mut engine = sim.open();
+    check(&engine);
+    sim.tick(&mut engine, 3_599_999);
+    check(&engine);
+    sim.tick(&mut engine, 1);
+    assert_eq!(engine.status().mode, "desk");
+    assert_eq!(groups.jobs_limits().last(), Some(&None));
+}
+
 const GRACE_MS: u64 = 30_000;
 const READY_HOLD_MS: u64 = 120_000;
 
@@ -238,7 +308,8 @@ fn files_hold(dir: &Path, needle: &str) -> bool {
         if path.is_dir() {
             files_hold(&path, needle)
         } else {
-            String::from_utf8_lossy(&fs::read(path).unwrap()).contains(needle)
+            sim_support::read_listed(&path)
+                .is_some_and(|bytes| String::from_utf8_lossy(&bytes).contains(needle))
         }
     })
 }

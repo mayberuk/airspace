@@ -1,0 +1,26 @@
+<svg class="tower" viewBox="0 0 300 620" aria-hidden="true">
+  <defs>
+    <linearGradient id="shaft" x1="0" x2="1"><stop offset="0" stop-color="var(--tower-b)"/><stop offset=".55" stop-color="var(--tower-a)"/><stop offset="1" stop-color="var(--ground)"/></linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--glass-2)" stop-opacity=".35"/><stop offset="1" stop-color="var(--glass)" stop-opacity=".95"/></linearGradient>
+    <linearGradient id="ray" x1="0" x2="1"><stop offset="0" stop-color="var(--beam)" stop-opacity=".34"/><stop offset=".25" stop-color="var(--beam)" stop-opacity=".12"/><stop offset="1" stop-color="var(--beam)" stop-opacity="0"/></linearGradient>
+  </defs>
+  <g class="beam"><path d="M150 78 L1050 6 L1050 170 Z" fill="url(#ray)"/></g>
+  <path d="M108 620 C118 480 129 350 131 238 L169 238 C171 350 182 480 192 620 Z" fill="url(#shaft)" stroke="var(--line-2)" stroke-width="1.5"/>
+  <path class="ln" d="M139 620 C143 480 144 350 144 240 M161 620 C157 480 156 350 156 240"/>
+  <g class="slit"><rect x="147" y="286" width="6" height="16" rx="3"/><rect x="147" y="346" width="6" height="16" rx="3"/><rect x="147" y="406" width="6" height="16" rx="3"/><rect x="147" y="466" width="6" height="16" rx="3"/><rect x="147" y="526" width="6" height="16" rx="3"/></g>
+  <path class="solid" d="M131 238 C130 216 108 209 94 194 L206 194 C192 209 170 216 169 238 Z"/>
+  <rect class="solid" x="84" y="172" width="132" height="22" rx="6"/>
+  <path class="ln" d="M100 183 H200" stroke-dasharray="8 7"/>
+  <path class="ln" d="M66 150 H234 M66 150 V164 M94 150 V164 M122 150 V164 M150 150 V164 M178 150 V164 M206 150 V164 M234 150 V164"/>
+  <rect class="solid" x="62" y="163" width="176" height="8" rx="4"/>
+  <path d="M93 163 L79 102 L221 102 L207 163 Z" fill="var(--tower-a)"/>
+  <path class="glass" d="M93 163 L79 102 L221 102 L207 163 Z"/>
+  <g class="who pace"><circle cx="112" cy="133" r="6.2"/><path d="M101 163 C101 147 106 142 112 142 C118 142 123 147 123 163 Z"/></g>
+  <g class="who"><circle cx="186" cy="138" r="5.8"/><path d="M175 163 C175 151 180 147 186 147 C192 147 197 151 197 163 Z"/></g>
+  <path class="ln" d="M93 163 L79 102 M116 163 L107.500 102 M139 163 L136 102 M161 163 L164 102 M184 163 L192.500 102 M207 163 L221 102"/>
+  <path class="solid" d="M73 102 Q70 102 72 98 L80 88 Q82 86 85 86 L215 86 Q218 86 220 88 L228 98 Q230 102 227 102 Z"/>
+  <rect class="solid" x="122" y="70" width="56" height="16" rx="4"/>
+  <path class="ln" d="M150 70 V54 M206 86 V34 M206 48 H214 M206 60 H217"/>
+  <g class="dish"><path class="solid" d="M112 42 Q150 58 188 42 L188 48 Q150 66 112 48 Z"/></g>
+  <circle class="lamp" cx="206" cy="32" r="3.4"/>
+</svg>

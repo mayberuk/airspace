@@ -80,19 +80,12 @@ pub fn cancel(call: &Call) -> ReadResult {
         .unwrap_or("cancelled by an agent");
     check_reason(reason).map_err(bad)?;
     let until = Instant::now() + CANCEL_LIMIT;
-    let find = || {
-        let found = match read::progress(call, handle, None) {
-            Err(ToolFailure::Pending(_)) => return Err(ToolFailure::Failed(NOT_CANCELLED.into())),
-            found => found?.ok_or_else(|| read::out_of_reach(&call.session))?,
-        };
-        // A person can give a run an id that reads as a handle, and it is not one.
-        if found.id == handle {
-            return Err(read::unknown(handle));
-        }
-        Ok(found)
+    let find = || match read::submission(call, handle) {
+        Err(ToolFailure::Pending(_)) => Err(ToolFailure::Failed(NOT_CANCELLED.into())),
+        found => found,
     };
     let found = find()?;
-    if found.finish.is_some() || found.state == Some(AcceptedState::Finished) {
+    if found.has_ended() {
         return found.answer();
     }
     match read::cancel(call, found.id, reason.into(), until)? {
@@ -250,6 +243,15 @@ fn submit(call: &Call, verb: &str, folder: PathBuf, flags: Vec<OsString>) -> Rea
             }
         }
     }
+}
+
+/// Whether the text can be a handle that [`submit`] made.
+pub(super) fn is_handle(text: &str) -> bool {
+    let made = HANDLE_PREFIX.len() + "00000000-0000-0000-0000-000000000000".len();
+    text.len() == made
+        && text
+            .strip_prefix(HANDLE_PREFIX)
+            .is_some_and(|uuid| uuid.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()))
 }
 
 /// Whether a client with this handle still runs. During an upgrade it submits again until a daemon

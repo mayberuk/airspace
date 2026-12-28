@@ -1274,15 +1274,19 @@ Each reason in `guard_skips` is one of these:
   gate submitted with `--base`.
 
 ## Profiles
-- A profile is a named bundle of dials under `[profiles.<name>]` in machine.toml. `desk` is built in
-  and is the default (`[profile] default`); `[profiles.desk]` keys override its built-in values; any
-  other name is defined by writing its table (or `aspc config set profiles.<name>.<dial> …`). There
-  is no built-in gaming profile and no automatic switching. After a manual edit, run
-  `systemctl --user restart airspace.service`.
-- Dials, each optional (an unset dial takes desk's built-in value):
+- A profile is a named bundle of dials under `[profiles.<name>]` in machine.toml. `desk`, `server`
+  and `gaming` are built in, and `desk` is the default (`[profile] default`). A table with one of
+  those names overrides its built-in values; any other name is defined by writing its table (or
+  `aspc config set profiles.<name>.<dial> …`). There is no automatic switching. After a manual edit,
+  run `systemctl --user restart airspace.service`.
+- `server` gives airspace every thread, keeps half of desk's memory margin and starts everything.
+  `gaming` gives it a quarter of the threads and of the memory and uses `hold-heavy`.
+- `cpu` (a number of processors, a percentage or `auto`) is the total the jobs may use; `max_threads`
+  is its older name. `memory` (a size, a percentage or `auto`) is the memory total.
+- Other dials, each optional (an unset dial takes the profile's built-in value, else desk's):
   `keep_cpus` (CPU list kept free of airspace work by affinity and left out of the idle count;
-  default `""`), `max_threads` (most threads airspace work may hold together; `auto` = host threads
-  minus `headroom_threads`, 30 on 32), `margin` (memory kept free for the desktop; `auto` =
+  default `""`), `cpu` (`auto` = host threads minus `headroom_threads`, 30 on 32), `margin` (memory
+  kept free for the desktop; `auto` =
   `memory.desktop_cushion`, about 4.2 GiB on 60 GiB),
   `new_work` (`start`; `hold-heavy` holds new jobs whose memory estimate is at least `large_cutoff`
   or whose maximum threads is at least a quarter of the host; `hold-all` holds every new start),

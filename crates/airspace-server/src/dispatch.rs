@@ -68,7 +68,7 @@ enum Command {
         caller: CallerKind,
         info: Box<CallerInfo>,
         request: Box<Request>,
-        options: RequestOptions,
+        options: Box<RequestOptions>,
         lint: Option<Result<GateLint, EngineError>>,
         stdio: Option<Stdio>,
         reply: Sender<Dispatched>,
@@ -225,7 +225,8 @@ fn serve(
             Request::SubmitRepro { .. } => (engine.submit_repro_with(request, options)?, None),
             Request::Attach { id } => (RequestId(id), stdio),
             request => {
-                let reply = engine.control_as(Message::Request(request), caller, info)?;
+                let reply =
+                    engine.control_with(Message::Request(request), caller, info, options)?;
                 return Ok(Dispatched::unattached(single(reply)));
             }
         }
@@ -291,7 +292,30 @@ impl EngineHandle {
         request: Message,
         deadline: Instant,
     ) -> Result<Receiver<Message>, ServeError> {
-        let options = RequestOptions::default();
+        self.dispatch_options_before(caller, request, RequestOptions::default(), deadline)
+    }
+
+    pub fn dispatch_options(
+        &self,
+        caller: Caller,
+        request: Message,
+        options: RequestOptions,
+    ) -> Result<Receiver<Message>, ServeError> {
+        self.dispatch_options_before(
+            caller,
+            request,
+            options,
+            Instant::now() + Duration::from_secs(5),
+        )
+    }
+
+    fn dispatch_options_before(
+        &self,
+        caller: Caller,
+        request: Message,
+        options: RequestOptions,
+        deadline: Instant,
+    ) -> Result<Receiver<Message>, ServeError> {
         // Only the dashboard reaches the engine as a remote caller.
         let info = CallerInfo {
             client: matches!(caller, Caller::Remote { .. }).then(|| "dashboard".into()),
@@ -340,6 +364,9 @@ impl EngineHandle {
         let Message::Request(request) = request else {
             return refused("bad_request", "expected a request");
         };
+        if options.limits.is_some() && !matches!(request, Request::ProfileUse { .. }) {
+            return refused("bad_request", "limits are not supported here");
+        }
         if let Err(message) = request.validate() {
             return refused("bad_request", message);
         }
@@ -393,7 +420,7 @@ impl EngineHandle {
             caller,
             info: Box::new(info),
             request: Box::new(request),
-            options,
+            options: Box::new(options),
             lint,
             stdio,
             reply,

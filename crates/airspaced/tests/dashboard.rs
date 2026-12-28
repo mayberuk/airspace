@@ -124,7 +124,11 @@ struct Daemon {
 
 impl Daemon {
     fn line(&mut self, prefix: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        self.line_within(prefix, Duration::from_secs(10))
+    }
+
+    fn line_within(&mut self, prefix: &str, wait: Duration) -> String {
+        let deadline = Instant::now() + wait;
         loop {
             if let Some(line) = self.seen.iter().find(|line| line.starts_with(prefix)) {
                 return line.clone();
@@ -389,4 +393,47 @@ fn a_busy_dashboard_address_prints_the_off_line_and_the_socket_keeps_answering()
     assert_eq!(daemon.listening_tcp_ports(), BTreeSet::new());
     assert!(daemon.dashboard_lines().is_empty(), "{:?}", daemon.seen);
     drop(busy);
+}
+
+#[test]
+fn a_missing_lan_address_is_reported_and_the_local_one_keeps_serving() {
+    let fixture = Fixture::new("listen = '127.0.0.1:0'\nlan = '192.0.2.1:7433'\n");
+    let mut daemon = fixture.daemon();
+    let off = daemon.line("airspaced: dashboard LAN off");
+    let cause = off
+        .split_once("bind dashboard on 192.0.2.1:7433: ")
+        .unwrap_or_else(|| panic!("{off}"))
+        .1;
+    assert!(!cause.is_empty(), "{off}");
+    let addrs = daemon.dashboard_addrs(1);
+    assert_eq!(addrs.len(), 1, "{:?}", daemon.seen);
+    assert_eq!(http(addrs[0], "GET / HTTP/1.1", "").status, 401);
+    assert_eq!(
+        daemon.listening_tcp_ports(),
+        BTreeSet::from([addrs[0].port()])
+    );
+
+    let pid = rustix::process::Pid::from_child(&daemon.child);
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while daemon.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the daemon did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_lan_address_freed_after_the_start_is_served_within_thirty_seconds() {
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let lan = busy.local_addr().unwrap();
+    let fixture = Fixture::new(&format!("listen = '127.0.0.1:0'\nlan = '{lan}'\n"));
+    let mut daemon = fixture.daemon();
+    daemon.line("airspaced: dashboard LAN off");
+    let local = daemon.dashboard_addrs(1)[0];
+    assert_ne!(local, lan);
+
+    drop(busy);
+    // The daemon's interval, and room for a slow machine.
+    daemon.line_within(&format!("{DASHBOARD_LINE}{lan}"), Duration::from_secs(35));
+    assert_eq!(http(lan, "GET / HTTP/1.1", "").status, 401);
 }

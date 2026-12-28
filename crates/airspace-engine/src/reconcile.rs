@@ -1,14 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use airspace_gate::{GuardRule, InterruptKind, ShardOutcome, ShardSpec};
 use airspace_host::{NOT_LAUNCHED, StartToken};
 use airspace_model::{JobId, JobSpec, RequestId, StartsHold, ThreadsHold};
-use airspace_proto::{Outcome, WaitRecord};
+use airspace_proto::{Outcome, ShardWait, WaitEvent, WaitRecord};
 use airspace_provision::{HookOutput, InstanceRecord};
 use airspace_sched::{Candidate, Holder, ResourceKey, ResourceKind};
+use airspace_store::history::{Scan, visit_logs};
 use airspace_store::ledger::{BootTime, JobGroup};
 use airspace_store::{LedgerRecord, RequestResult, RunManifest};
 use jiff::Timestamp;
@@ -81,6 +83,8 @@ struct Replay {
     instances: BTreeMap<String, SavedInstance>,
     instances_created: usize,
     inputs: HashMap<RequestId, Result<LaunchInputs, String>>,
+    /// The waits of the jobs of ended requests whose jobs are still shown.
+    ended_waits: HashMap<JobId, Vec<ShardWait>>,
 }
 
 struct SavedInstance {
@@ -100,9 +104,11 @@ struct Provisioned {
     reused: Vec<String>,
 }
 
+/// Counts the rows that cannot be read. It loads none, because only the replay of the ledger tells
+/// which requests still need theirs.
 pub(crate) fn load_waits(
     state_dir: &Path,
-    waits: &mut BTreeMap<RequestId, Vec<WaitRecord>>,
+    _waits: &mut BTreeMap<RequestId, Vec<WaitRecord>>,
 ) -> Result<u64, EngineError> {
     let mut corrupt_lines = 0;
     for name in ["waits.jsonl.1", WAIT_LOG] {
@@ -115,12 +121,7 @@ pub(crate) fn load_waits(
         let mut line = Vec::new();
         while reader.read_until(b'\n', &mut line)? > 0 {
             match serde_json::from_slice::<WaitRecord>(&line) {
-                Ok(row) if name != WAIT_LOG || line.ends_with(b"\n") => {
-                    waits
-                        .entry(RequestId(row.id.clone()))
-                        .or_default()
-                        .push(row);
-                }
+                Ok(_) if name != WAIT_LOG || line.ends_with(b"\n") => {}
                 _ => corrupt_lines += 1,
             }
             line.clear();
@@ -132,16 +133,24 @@ pub(crate) fn load_waits(
 impl Engine {
     pub(crate) fn reconcile(
         &mut self,
-        records: Vec<LedgerRecord>,
+        mut records: Vec<LedgerRecord>,
         unreadable_runs: &BTreeSet<RequestId>,
     ) -> Result<(), EngineError> {
         self.use_boot_clock();
         let mut replay = Replay::default();
         let mut unrequeued = BTreeMap::new();
-        for record in &records {
+        for record in &mut records {
             match record {
                 LedgerRecord::RequestFinished { ts, result } => {
-                    replay.completed.insert(result_id(result), *ts);
+                    let id = result_id(result);
+                    // Unclaimed proposals must survive until expire_requests stores them.
+                    if let RequestResult::Gate(gate) = result
+                        && !self.is_retained(*ts)
+                        && self.ledger.holds_finish(&id)
+                    {
+                        gate.steps = Vec::new();
+                    }
+                    replay.completed.insert(id, *ts);
                 }
                 LedgerRecord::JobRequeued { job, reason, .. } if reason != NOT_LAUNCHED => {
                     replay.finishes.insert(job.clone(), reason.clone());
@@ -162,6 +171,7 @@ impl Engine {
             replay.finishes.insert(job.clone(), reason.clone());
         }
         replay.inputs = self.stored_inputs(&records, &replay.completed);
+        self.restore_waits(&records, &mut replay)?;
         self.replaying = true;
         for record in records {
             self.replay_record(record, &mut replay, unreadable_runs)?;
@@ -189,7 +199,67 @@ impl Engine {
         for id in ids {
             self.remove_gate_folder(&id);
         }
-        self.expire_requests()
+        self.expire_requests()?;
+        self.release_history();
+        Ok(())
+    }
+
+    /// Loads the waits of the requests that have not ended, and of the others only what a restored
+    /// job or a forgotten request shows.
+    fn restore_waits(
+        &mut self,
+        records: &[LedgerRecord],
+        replay: &mut Replay,
+    ) -> Result<(), EngineError> {
+        let submitted: HashMap<_, _> = records
+            .iter()
+            .filter_map(|record| match record {
+                LedgerRecord::RequestSubmitted { id, ts, .. } => Some((id.as_str(), (id, *ts))),
+                _ => None,
+            })
+            .collect();
+        let mut profiles = BTreeMap::new();
+        let mut waits = BTreeMap::<RequestId, Vec<WaitRecord>>::new();
+        visit_logs(
+            Scan::new(&|| false),
+            &self.deps.state_dir,
+            WAIT_LOG,
+            |_| true,
+            |row: WaitRecord| {
+                let Some(&(id, start)) = submitted.get(row.id.as_str()) else {
+                    return ControlFlow::Continue(());
+                };
+                if !self.is_own_wait(start, &row) {
+                    return ControlFlow::Continue(());
+                }
+                if let Some(ended) = replay.completed.get(id) {
+                    if let (WaitEvent::Admit | WaitEvent::Leave, Some(ms)) =
+                        (row.event, row.waited_ms)
+                        && self.is_retained(*ended)
+                    {
+                        replay
+                            .ended_waits
+                            .entry(JobId(row.job))
+                            .or_default()
+                            .push(ShardWait {
+                                reason: row.reason,
+                                ms,
+                            });
+                    }
+                    profiles.insert(id.clone(), row.mode);
+                } else {
+                    waits.entry(id.clone()).or_default().push(row);
+                }
+                ControlFlow::Continue(())
+            },
+        )?;
+        self.waits = waits;
+        self.pruning.last_profiles = profiles;
+        Ok(())
+    }
+
+    fn is_retained(&self, finished: Timestamp) -> bool {
+        elapsed(finished, self.time.wall) < millis(self.deps.config.queue.result_retention)
     }
 
     #[expect(
@@ -222,7 +292,7 @@ impl Engine {
                 self.restore_request(&id, *request, submission, replay, unreadable_runs)?;
             }
             LedgerRecord::JobQueued { ts, job, boot } => {
-                self.restore_queue(*job, ts, boot.as_ref(), &mut replay.ready)?;
+                self.restore_queue(*job, ts, boot.as_ref(), replay)?;
             }
             LedgerRecord::JobStarted {
                 ts,
@@ -294,9 +364,10 @@ impl Engine {
                 name,
                 source,
                 until,
+                custom,
             } => {
-                if self.deps.config.profile(&name).is_some() {
-                    self.set_profile(name, source, until, ts)?;
+                if custom.is_some() || self.deps.config.profile(&name).is_some() {
+                    self.set_profile(name, source, until, ts, custom)?;
                 }
             }
             LedgerRecord::HoldSet {
@@ -396,9 +467,10 @@ impl Engine {
         unreadable_runs: &BTreeSet<RequestId>,
     ) -> Result<(), EngineError> {
         let ts = submission.submitted;
-        let retained = replay.completed.get(id).is_none_or(|finished| {
-            elapsed(*finished, self.time.wall) < millis(self.deps.config.queue.result_retention)
-        });
+        let retained = replay
+            .completed
+            .get(id)
+            .is_none_or(|finished| self.is_retained(*finished));
         let finished = replay.completed.contains_key(id);
         let mut gate = if matches!(request, airspace_proto::Request::SubmitRun { .. })
             || !retained
@@ -821,7 +893,7 @@ impl Engine {
         mut spec: JobSpec,
         ts: Timestamp,
         boot: Option<&BootTime>,
-        ready: &mut HashMap<RequestId, Vec<ShardSpec>>,
+        replay: &mut Replay,
     ) -> Result<(), EngineError> {
         if self.jobs.contains_key(&spec.id) || self.requests[&spec.request].expired {
             return Ok(());
@@ -834,7 +906,7 @@ impl Engine {
             spec.env = self.job_env(&request_id);
         }
         if let Some(gate) = self.requests.get_mut(&request_id).unwrap().gate.as_mut() {
-            let pending = ready.entry(request_id.clone()).or_default();
+            let pending = replay.ready.entry(request_id.clone()).or_default();
             if pending.is_empty() {
                 pending.extend(gate.run.ready_shards());
             }
@@ -863,16 +935,18 @@ impl Engine {
             .unwrap_or_else(|| self.time.ms.saturating_sub(elapsed(ts, self.time.wall)));
         let mut job = Job::new(spec, shard, uses, ts, enqueued);
         job.retry_prior = retry_prior;
-        if let Some(rows) = self.waits.get(&request_id) {
-            let id = job.spec.id.clone();
-            for row in rows.iter().filter(|row| row.job == id.as_str()) {
+        if let Some(waits) = replay.ended_waits.remove(&job.spec.id) {
+            job.waits = waits;
+        }
+        for row in self.waits.get(&request_id).into_iter().flatten() {
+            if row.job == job.spec.id.as_str() {
                 Self::restore_wait(&mut job, row);
             }
-            if let Some(request) = self.requests.get_mut(&request_id) {
-                request.wait_ms = request
-                    .wait_ms
-                    .saturating_add(job.waits.iter().map(|wait| wait.ms).sum::<u64>());
-            }
+        }
+        if let Some(request) = self.requests.get_mut(&request_id) {
+            request.wait_ms = request
+                .wait_ms
+                .saturating_add(job.waits.iter().map(|wait| wait.ms).sum::<u64>());
         }
         self.enqueue(job)
     }

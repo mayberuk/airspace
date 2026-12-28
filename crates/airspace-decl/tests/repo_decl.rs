@@ -454,6 +454,52 @@ fn invalid_globs_and_empty_go_patterns_are_rejected() {
 }
 
 #[test]
+fn report_is_a_step_template_inside_the_repository() {
+    let step = "version = 1\n[steps.a]\nrun = 'test {units}'\nunits = ['*.case']\n";
+    assert_eq!(parsed(step).steps["a"].report, None);
+    let template = ".junit/{shard}-{shards}-{threads}-{seed}.xml";
+    let decl = parsed(&format!("{step}report = '{template}'\n"));
+    assert_eq!(decl.steps["a"].report.as_deref(), Some(template));
+    for bad in [
+        "",
+        "../outside",
+        "/outside",
+        "a/../../escape",
+        "{unknown}",
+        "{port_base}",
+    ] {
+        expect_error(
+            &format!("{step}report = '{bad}'\n"),
+            "report =",
+            "steps.a.report",
+        );
+    }
+    expect_error(
+        "version = 1\n[steps.a]\nrun = 'test'\nreport = '{units}'\n",
+        "report =",
+        "steps.a.report",
+    );
+}
+
+#[test]
+fn report_symlink_outside_the_repository_is_rejected_at_load() {
+    let outside = tempfile::tempdir().unwrap();
+    let report = outside.path().join("report.xml");
+    std::fs::write(&report, "<testsuite/>").unwrap();
+    for path in ["report.xml", "{repo}/tests/report.xml"] {
+        let text =
+            format!("version = 1\n[steps.a]\nrun = 'test'\ndir = 'tests'\nreport = '{path}'\n");
+        let dir = write_repo(&text);
+        let tests = dir.path().join("tests");
+        std::fs::create_dir(&tests).unwrap();
+        std::os::unix::fs::symlink(&report, tests.join("report.xml")).unwrap();
+        let error = load_repo(dir.path()).expect_err("report points outside the repository");
+        assert_eq!(error.key, "steps.a.report");
+        assert_eq!(error.line, Some(line_of(&text, "report =")));
+    }
+}
+
+#[test]
 fn dir_must_stay_inside_the_repo() {
     let text = "version = 1\n[steps.a]\nrun = \"x\"\ndir = \"../elsewhere\"\n";
     expect_error(text, "dir =", "steps.a.dir");

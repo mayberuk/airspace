@@ -157,7 +157,9 @@ impl World {
         kept.push(self.scope.path("daemon.log"));
         assert!(kept.len() > 3, "{kept:?}");
         for path in kept {
-            let bytes = fs::read(&path).unwrap();
+            let Some(bytes) = support::read_listed(&path) else {
+                continue;
+            };
             let found = bytes
                 .windows(MARKER.len())
                 .any(|window| window == MARKER.as_bytes());

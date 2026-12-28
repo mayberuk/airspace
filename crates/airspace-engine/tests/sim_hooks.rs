@@ -223,7 +223,9 @@ impl World {
     /// What has to hold however the daemon was treated.
     fn check(&self) {
         for path in files(&self.sim.state) {
-            let bytes = fs::read(&path).unwrap();
+            let Some(bytes) = sim_support::read_listed(&path) else {
+                continue;
+            };
             for secret in [MARKER, "request-value-377", "/homes/caller"] {
                 let found = bytes
                     .windows(secret.len())

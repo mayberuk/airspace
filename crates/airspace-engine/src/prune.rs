@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, OsStr};
 use std::io;
 use std::os::fd::OwnedFd;
@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use airspace_model::{JobId, RequestId};
-use airspace_proto::Request;
+use airspace_proto::{GateResult, Request};
 use airspace_store::ledger::{APPLIED, RequestResult};
 use airspace_store::{LedgerRecord, StoreError};
 use jiff::SignedDuration;
@@ -45,6 +45,8 @@ pub(crate) struct Pruning {
     may_compact: bool,
     /// Set until a compaction works again, so that a full disk is reported once.
     compaction_failed: bool,
+    /// The profile that each ended request last waited under. Its waits are only on disk.
+    pub(crate) last_profiles: BTreeMap<RequestId, String>,
 }
 
 struct Pass {
@@ -288,12 +290,39 @@ impl Engine {
     /// Once an hour removes old run folders, forgets the requests that lost theirs and compacts the
     /// ledger.
     pub(crate) fn clean_up(&mut self) {
+        self.release_history();
         if !self.prune_runs() {
             return;
         }
         self.forget_requests();
         if std::mem::replace(&mut self.pruning.may_compact, true) {
             self.compact_ledger();
+        }
+    }
+
+    pub(crate) fn drop_ended_waits(&mut self) {
+        let (requests, profiles) = (&self.requests, &mut self.pruning.last_profiles);
+        self.waits.retain(|id, rows| {
+            let ended = requests
+                .get(id)
+                .is_some_and(|request| request.result.is_some());
+            if ended && let Some(last) = rows.pop() {
+                profiles.insert(id.clone(), last.mode);
+            }
+            !ended
+        });
+    }
+
+    pub(crate) fn release_history(&mut self) {
+        self.drop_ended_waits();
+        for (id, request) in &mut self.requests {
+            if request.expired
+                && let Some(RequestResult::Gate(gate)) = &mut request.result
+                && (!gate.steps.is_empty() || !gate.serial_proposals.is_empty())
+                && self.ledger.holds_finish(id)
+            {
+                shorten(gate);
+            }
         }
     }
 
@@ -387,7 +416,8 @@ impl Engine {
             .collect();
         for id in ids {
             let rows = self.waits.remove(&id).unwrap_or_default();
-            let profile = rows.into_iter().next_back().map(|row| row.mode);
+            let kept = self.pruning.last_profiles.remove(&id);
+            let profile = rows.into_iter().next_back().map(|row| row.mode).or(kept);
             let request = self.requests.remove(&id).unwrap();
             if let Some(forgotten) = request.forget(profile) {
                 self.forgotten.insert(id.clone(), forgotten);
@@ -420,6 +450,25 @@ impl Engine {
             ("submissions", self.submissions.len()),
             ("forgotten", self.forgotten.len()),
         ]
+    }
+
+    /// For tests: the wait rows, and the steps of ended gates, that are held in memory.
+    #[doc(hidden)]
+    pub fn held_history(&self) -> (usize, usize) {
+        let results = self.requests.values().flat_map(|request| &request.result);
+        let steps = results.map(|result| match result {
+            RequestResult::Gate(gate) => gate.steps.len(),
+            RequestResult::Run(_) => 0,
+        });
+        (self.waits.values().map(Vec::len).sum(), steps.sum())
+    }
+
+    #[doc(hidden)]
+    pub fn held_gate_result(&self, id: &RequestId) -> Option<&GateResult> {
+        match self.requests.get(id)?.result.as_ref()? {
+            RequestResult::Gate(gate) => Some(gate),
+            RequestResult::Run(_) => None,
+        }
     }
 
     /// A failure leaves the ledger as it was, so it is only reported.
@@ -843,10 +892,14 @@ fn slim(mut record: LedgerRecord) -> LedgerRecord {
         ..
     } = &mut record
     {
-        gate.steps.clear();
-        gate.serial_proposals.clear();
+        shorten(gate);
     }
     record
+}
+
+fn shorten(gate: &mut GateResult) {
+    gate.steps = Vec::new();
+    gate.serial_proposals = Vec::new();
 }
 
 #[cfg(test)]

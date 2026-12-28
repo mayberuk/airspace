@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::io::{BufReader, Cursor, ErrorKind};
 
 use airspace_proto::{
-    AcceptedState, EnforcementState, ExitCode, GateState, Guard, JobKind, MAX_LINE_BYTES,
-    MemoryMode, Message, NeedKind, NewWork, Outcome, PressureState, Priority, ProfileSource,
-    Request, RequestOptions, Response, RunResult, ServerFacts, Severity, ShardState, StepState,
-    WaitEvent, check_reason, is_write, read_frame, read_line, remote_allowed, server_hello,
-    server_hello_with, write_line, write_request,
+    AcceptedState, Amount, AskedLimits, EnforcementState, ExitCode, GateState, Guard, JobKind,
+    MAX_LINE_BYTES, MemoryMode, Message, NeedKind, NewWork, Outcome, PressureState, Priority,
+    ProfileSource, Request, RequestOptions, Response, RunResult, ServerFacts, Severity, ShardState,
+    StepState, WaitEvent, check_reason, is_write, read_frame, read_line, remote_allowed,
+    server_hello, server_hello_with, write_line, write_request,
 };
 use serde_json::{Value, json};
 
@@ -434,6 +434,8 @@ fn responses_and_events_round_trip_and_ignore_extensions() {
         json!({"type":"why_page","id":"g-1","waits":[wait],"next":"1"}),
         json!({"type":"why_page","id":"g-1","waits":[],"next":null}),
         json!({"type":"why_page","id":"g-1","state":"ready","waits":[],"next":null}),
+        json!({"type":"why","id":"g-1","waits":[wait],"waits_cut":true}),
+        json!({"type":"why_page","id":"g-1","waits":[],"next":null,"waits_cut":true}),
         json!({"type":"doctor","checks":[{"name":"psi","ok":false,"detail":"missing"}]}),
         json!({"type":"serial","repo":"/abs","entries":[serial_entry],"proposals":[proposal]}),
         json!({"type":"token","token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}),
@@ -528,7 +530,7 @@ fn profiles_preserve_work_policies_priorities_and_expiry() {
                 "max_threads":12,"margin_bytes":8_589_934_592_u64,"new_work":wire_new_work,
                 "priority":{"api":"low","aspc":"normal","dp":"high"}}]
         });
-        let Message::Response(Response::Profiles(profiles)) = round_trip(&document) else {
+        let Message::Response(Response::Profiles(profiles)) = decode(&document).unwrap() else {
             panic!("expected profiles response");
         };
         assert_eq!(profiles.active.until.as_deref(), until);
@@ -537,7 +539,28 @@ fn profiles_preserve_work_policies_priorities_and_expiry() {
         assert_eq!(gaming.priority["api"], Priority::Low);
         assert_eq!(gaming.priority["aspc"], Priority::Normal);
         assert_eq!(gaming.priority["dp"], Priority::High);
-        assert_extensions(&document, &["", "/active", "/profiles/0"]);
+        let mut extended = document.clone();
+        let row = &mut extended["profiles"][0];
+        row["cpu"] = json!(12.5);
+        row["memory_bytes"] = json!(16_000);
+        row["keep_free_cpu"] = json!(2);
+        row["built_in"] = json!(true);
+        row["enforced"] = json!(true);
+        let Message::Response(Response::Profiles(new)) = round_trip(&extended) else {
+            panic!()
+        };
+        let p = &new.profiles[0];
+        assert_eq!(
+            (
+                p.cpu,
+                p.memory_bytes,
+                p.keep_free_cpu,
+                p.built_in,
+                p.enforced
+            ),
+            (12.5, 16_000, 2, true, true)
+        );
+        assert_extensions(&extended, &["", "/active", "/profiles/0"]);
     }
 }
 
@@ -1139,6 +1162,7 @@ fn every_option() -> RequestOptions {
         follow: true,
         rejoin_ms: Some(250),
         parent_job: Some("s-1".into()),
+        limits: None,
     }
 }
 
@@ -1168,6 +1192,56 @@ fn a_request_without_options_is_the_plain_line() {
         assert_eq!(frame.options, RequestOptions::default(), "{}", case.wire);
     }
     assert_eq!(read_frame(&mut &b""[..]).unwrap(), None);
+}
+
+#[test]
+fn custom_totals_travel_outside_the_frozen_request() {
+    let line = br#"{"type":"with_options","options":{"limits":{"cpu":"50%","memory":"16GiB"}},"request":{"type":"profile_use","name":"gaming","for_ms":7200000,"until":null}}
+"#;
+    let frame = read_frame(&mut line.as_slice()).unwrap().unwrap();
+    let request = Request::ProfileUse {
+        name: "gaming".into(),
+        for_ms: Some(7_200_000),
+        until: None,
+    };
+    assert_eq!(frame.message, Message::Request(request.clone()));
+    assert_eq!(frame.options.set_names(), ["limits"]);
+    assert_eq!(
+        frame.options.limits,
+        Some(AskedLimits {
+            cpu: Some(Amount::Percent(0.5)),
+            memory: Some(Amount::Exact(17_179_869_184.0))
+        })
+    );
+    let bytes = written(&request, &frame.options);
+    assert_eq!(read_frame(&mut bytes.as_slice()).unwrap(), Some(frame));
+    for value in [
+        json!(0.5),
+        json!("0GiB"),
+        json!("1GB"),
+        json!("2.GiB"),
+        json!("18446744073709551616"),
+    ] {
+        let error = serde_json::from_value::<RequestOptions>(json!({"limits":{"memory":value}}))
+            .unwrap_err();
+        assert!(error.to_string().contains("positive size"), "{error}");
+    }
+    for (key, form) in [("cpu", "number"), ("memory", "size")] {
+        for value in [
+            json!(0),
+            json!(-1),
+            json!("0%"),
+            json!("101%"),
+            json!("NaN"),
+            json!("wrong"),
+        ] {
+            let err = serde_json::from_value::<RequestOptions>(json!({"limits":{(key):value}}))
+                .unwrap_err();
+            for word in [form, "auto", "100%"] {
+                assert!(err.to_string().contains(word), "{err}");
+            }
+        }
+    }
 }
 
 #[test]

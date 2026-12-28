@@ -5,10 +5,15 @@ use std::time::Duration;
 
 use airspace_decl::{GoLister, RepoDecl, SerialFile, parse_repo};
 use airspace_gate::{
-    GateOptions, GatePlan, GateSource, PlanError, PortLease, Program, Prove, ShardEnv, ShardKind,
-    SplitMix64, plan_prove, plan_repro, shuffle_units,
+    GateOptions, GatePlan, GateSource, PlanError, PortLease, Program, Prove, Room, ShardEnv,
+    ShardKind, SplitMix64, plan_prove, plan_repro, shuffle_units,
 };
 use airspace_model::{GateConfig, Guard, ManifestShard, ThreadRange};
+
+const ROOM: Room = Room {
+    host_threads: 8,
+    usable_threads: 1,
+};
 
 struct FakeGo(usize);
 
@@ -88,7 +93,7 @@ fn config() -> GateConfig {
     }
 }
 
-fn unknown(_: &str, _: &str) -> Option<Duration> {
+fn unknown(_: &str, _: &str) -> Option<airspace_gate::UnitTime> {
     None
 }
 
@@ -152,6 +157,16 @@ fn prove(
     run: u32,
     base_seed: u64,
 ) -> Result<GatePlan, PlanError> {
+    prove_in(ROOM, decl, unit, run, base_seed)
+}
+
+fn prove_in(
+    room: Room,
+    decl: Option<&RepoDecl>,
+    unit: &str,
+    run: u32,
+    base_seed: u64,
+) -> Result<GatePlan, PlanError> {
     let lister = FakeGo(8);
     let source = GateSource {
         repo_root: Path::new("/repo"),
@@ -167,9 +182,12 @@ fn prove(
     };
     let measured = |_: &str, unit: &str| {
         let index: u64 = unit.strip_prefix("./u")?.parse().ok()?;
-        Some(Duration::from_secs(8 + index))
+        Some(airspace_gate::UnitTime {
+            time: Duration::from_secs(8 + index),
+            alone: false,
+        })
     };
-    plan_prove(&source, &serial(), &prove, &measured, &config(), 8)
+    plan_prove(&source, &serial(), &prove, &measured, &config(), room)
 }
 
 fn parallel_order(plan: &GatePlan) -> Vec<String> {
@@ -270,13 +288,40 @@ fn an_ordinary_gate_keeps_the_sorted_unit_order() {
         ..GateOptions::default()
     };
 
-    let plan =
-        GatePlan::build(&source, &serial(), "unit", &options, &unknown, &config(), 8).unwrap();
+    let plan = GatePlan::build(
+        &source,
+        &serial(),
+        "unit",
+        &options,
+        &unknown,
+        &config(),
+        ROOM,
+    )
+    .unwrap();
 
     assert_eq!(
         parallel_order(&plan),
         strings(&["./u0", "./u1", "./u2", "./u4", "./u6", "./u7"])
     );
+}
+
+#[test]
+fn a_prove_run_sizes_its_batches_to_the_usable_threads() {
+    let decl = decl();
+    let room = Room {
+        host_threads: 8,
+        usable_threads: 8,
+    };
+
+    let plan = prove_in(room, Some(&decl), "./u3", 0, 42).unwrap();
+
+    // 79 s over 8 threads is under the 10 s floor, so eight batches fit and seven units fill seven.
+    let step = plan.steps.iter().find(|step| step.id == "unit").unwrap();
+    let parallel = step
+        .shards
+        .iter()
+        .filter(|shard| shard.kind == ShardKind::Parallel);
+    assert_eq!(parallel.count(), 7);
 }
 
 #[test]
@@ -342,7 +387,7 @@ fn a_repro_plan_reproduces_the_stored_shard_field_for_field() {
     };
     let stored = stored_shard();
 
-    let plan = plan_repro(&source, "unit", &stored, &config()).unwrap();
+    let plan = plan_repro(&source, "unit", &stored, &config(), ROOM).unwrap();
 
     assert_eq!(plan.gate, "unit");
     assert_eq!(plan.seed, 77);
@@ -392,7 +437,7 @@ fn a_repro_of_a_fallback_gate_runs_the_fallback_command() {
         seed: 5,
     };
 
-    let plan = plan_repro(&source, "check", &stored, &config()).unwrap();
+    let plan = plan_repro(&source, "check", &stored, &config(), ROOM).unwrap();
     let shard = &plan.steps[0].shards[0];
     assert_eq!(shard.program, Program::Argv(argv.clone()));
     assert_eq!(shard.timeout, Duration::from_secs(1800));
@@ -403,7 +448,7 @@ fn a_repro_of_a_fallback_gate_runs_the_fallback_command() {
         ..stored
     };
     assert_eq!(
-        plan_repro(&source, "check", &other, &config()),
+        plan_repro(&source, "check", &other, &config(), ROOM),
         Err(PlanError::UnknownStep {
             gate: "check".into(),
             step: "unit".into()
@@ -427,7 +472,7 @@ fn a_repro_of_a_step_no_longer_declared_is_refused() {
     };
 
     assert_eq!(
-        plan_repro(&source, "unit", &stored, &config()),
+        plan_repro(&source, "unit", &stored, &config(), ROOM),
         Err(PlanError::UnknownStep {
             gate: "unit".into(),
             step: "e2e".into()

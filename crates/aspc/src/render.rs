@@ -7,13 +7,14 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use airspace_decl::{SerialFile, load_repo};
-use airspace_gate::{GateOptions, GatePlan, GateSource, ShardKind};
+use airspace_gate::{GateOptions, GatePlan, GateSource, Room, ShardKind, UnitTime};
 use airspace_model::{CpuList, HostFacts, MachineConfig};
 use airspace_proto::{
     DoctorCheck, DoctorDoc, EnforcementState, ExitCode, Finish, JobKind, MAX_STATUS_PAGE, Message,
     PROTOCOL, ProfileSource, QueueEntry, Request, Response, StatusDoc, StatusSection, WaitRecord,
     read_line, write_line,
 };
+use airspace_sched::{Controls, thread_ceiling};
 use airspace_term::{Level, LineInput, Role, paint, render_line};
 use rustix::fs::{Mode, OFlags};
 use serde::Serialize;
@@ -515,6 +516,7 @@ pub fn why(ctx: &Ctx, id: &str) -> Done {
         mut waits,
         finish,
         mut next,
+        mut waits_cut,
         ..
     } = response
     {
@@ -522,6 +524,7 @@ pub fn why(ctx: &Ctx, id: &str) -> Done {
             let Response::WhyPage {
                 waits: more,
                 next: following,
+                waits_cut: cut,
                 ..
             } = ctx.request(page(Some(after)))?
             else {
@@ -529,24 +532,37 @@ pub fn why(ctx: &Ctx, id: &str) -> Done {
             };
             waits.extend(more);
             next = following;
+            waits_cut |= cut;
         }
-        response = Response::Why { id, waits, finish };
+        response = Response::Why {
+            id,
+            waits,
+            finish,
+            waits_cut,
+        };
     }
-    let Response::Why { waits, finish, .. } = &response else {
+    let Response::Why {
+        waits,
+        finish,
+        waits_cut,
+        ..
+    } = &response
+    else {
         return Err(unexpected("why"));
     };
     if ctx.json {
         ctx.print_json(&response)?;
     } else {
-        print_block(&render_why(waits, finish.as_deref(), ctx.out_level))?;
+        let waits = render_waits(waits, *waits_cut, ctx.out_level);
+        print_block(&render_why(&waits, finish.as_deref()))?;
     }
     Ok(ExitCode::Success)
 }
 
 /// The cause comes first and the log path last, each where a reader of a long history finds it.
-fn render_why(waits: &[WaitRecord], finish: Option<&Finish>, level: Level) -> String {
+fn render_why(waits: &str, finish: Option<&Finish>) -> String {
     let Some(finish) = finish else {
-        return render_waits(waits, level);
+        return waits.into();
     };
     let gone = if finish.run_dir_gone { " (gone)" } else { "" };
     let mut text = format!("{}\n{}\n", finish.cause, finish_facts(finish));
@@ -563,7 +579,7 @@ fn render_why(waits: &[WaitRecord], finish: Option<&Finish>, level: Level) -> St
     if finish.more_shards > 0 {
         let _ = writeln!(text, "{} more failed shards", finish.more_shards);
     }
-    text.push_str(&render_waits(waits, level));
+    text.push_str(waits);
     if let Some(log) = &finish.log {
         let _ = writeln!(text, "log {log}");
     }
@@ -580,7 +596,7 @@ fn finish_facts(finish: &Finish) -> String {
     facts.join(" · ")
 }
 
-fn render_waits(waits: &[WaitRecord], level: Level) -> String {
+fn render_waits(waits: &[WaitRecord], cut: bool, level: Level) -> String {
     let mut text = format!("{} wait records\n", waits.len());
     for wait in waits {
         let event = format!("{:?}", wait.event).to_lowercase();
@@ -602,6 +618,9 @@ fn render_waits(waits: &[WaitRecord], level: Level) -> String {
         }
         text.push_str(&line);
         text.push('\n');
+    }
+    if cut {
+        text.push_str("some older waits were not read in time\n");
     }
     text
 }
@@ -637,6 +656,26 @@ struct CheckShard {
     units: Vec<String>,
 }
 
+#[cfg(test)]
+#[path = "check_tests.rs"]
+mod check_tests;
+
+fn check_durations(repo: &Path, state: &Path) -> impl Fn(&str, &str) -> Option<UnitTime> {
+    let estimates = airspace_store::Estimates::load(state).ok();
+    let key = airspace_decl::repo_key(repo);
+    let path = repo.to_string_lossy().into_owned();
+    move |step, unit| {
+        let estimates = estimates.as_ref()?;
+        let value = estimates
+            .stored_unit(&key, step, unit)
+            .or_else(|| estimates.stored_unit(&path, step, unit))?;
+        Some(UnitTime {
+            time: value.time,
+            alone: value.alone,
+        })
+    }
+}
+
 pub fn check(ctx: &Ctx, repo: Option<&Path>) -> Done {
     let repo = ctx.repo(repo)?;
     let decl = load_repo(&repo)
@@ -651,14 +690,16 @@ pub fn check(ctx: &Ctx, repo: Option<&Path>) -> Done {
     let serial = SerialFile::load(&repo).map_err(|error| decl_failure(&error))?;
     let facts = local::host_facts()?;
     let config = local::load_config(&ctx.paths, &facts)?;
-    let estimates = airspace_store::Estimates::load(&ctx.paths.state_dir).ok();
-    let repo_key = repo.to_string_lossy().into_owned();
-    let durations = |step: &str, unit: &str| {
-        estimates
-            .as_ref()
-            .and_then(|estimates| estimates.unit_duration(&repo_key, step, unit))
-            .map(std::time::Duration::from_millis)
+    let durations = check_durations(&repo, &ctx.paths.state_dir);
+    let room = Room {
+        host_threads: facts.threads,
+        usable_threads: thread_ceiling(
+            &Controls::new(&config).profile,
+            facts.threads,
+            config.cpu.headroom_threads,
+        ),
     };
+
     let source = GateSource {
         repo_root: &repo,
         decl: Some(&decl),
@@ -674,7 +715,7 @@ pub fn check(ctx: &Ctx, repo: Option<&Path>) -> Done {
             &GateOptions::default(),
             &durations,
             &config.gate,
-            facts.threads,
+            room,
         )
         .map_err(|error| Failure::new(ExitCode::DeclInvalid, error.to_string()))?;
         gates.push(CheckGate {
@@ -706,7 +747,7 @@ pub fn check(ctx: &Ctx, repo: Option<&Path>) -> Done {
     }
     let doc = CheckDoc {
         kind: "check",
-        repo: repo_key,
+        repo: repo.to_string_lossy().into_owned(),
         serial_entries: serial.entries().len(),
         gates,
     };
@@ -1087,6 +1128,15 @@ mod tests {
         assert_eq!(running.len(), 2);
         assert_eq!(running[0]["argv"], serde_json::json!(["cargo", "test"]));
         assert_eq!(running[1]["argv"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn waits_say_so_only_when_some_were_not_read() {
+        assert_eq!(render_waits(&[], false, Level::None), "0 wait records\n");
+        assert_eq!(
+            render_waits(&[], true, Level::None),
+            "0 wait records\nsome older waits were not read in time\n"
+        );
     }
 
     #[test]

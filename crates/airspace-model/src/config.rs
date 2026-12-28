@@ -64,25 +64,10 @@ impl MachineConfig {
                 error.to_string()
             },
         })?;
+        let headroom_stated = table.cpu.headroom_threads.is_some();
         let cpu = table.cpu.resolve(host.threads);
         let memory = table.memory.resolve(host.mem_total);
-        let builtin = Profile {
-            keep_cpus: CpuList::default(),
-            max_threads: host.threads.saturating_sub(cpu.headroom_threads),
-            margin: memory.desktop_cushion,
-            new_work: NewWork::Start,
-            priority: BTreeMap::new(),
-        };
-        let mut profile_tables = table.profiles;
-        let desk = profile_tables
-            .remove("desk")
-            .unwrap_or_default()
-            .resolve(&builtin, &builtin);
-        let mut profiles: BTreeMap<_, _> = profile_tables
-            .into_iter()
-            .map(|(name, dials)| (name, dials.resolve(&desk, &builtin)))
-            .collect();
-        profiles.insert("desk".into(), desk);
+        let profiles = resolve_profiles(raw, host, table.profiles, &cpu, &memory, headroom_stated)?;
         let default = if let Some(default) = table.profile.default {
             if !profiles.contains_key(default.get_ref()) {
                 return Err(ConfigError {
@@ -182,12 +167,12 @@ struct MachineTable {
 macro_rules! config_table {
     (
         $config:ident, $table:ident $(, $context:ident: $context_ty:ty)? {
-            $($(#[serde(serialize_with = $serializer:literal)])? $key:ident: $ty:ty $(as $input:ty)? => $resolve:expr,)*
+            $($(#[$attr:meta])* $key:ident: $ty:ty $(as $input:ty)? => $resolve:expr,)*
         }
     ) => {
         #[derive(Clone, Debug, PartialEq, Serialize)]
         pub struct $config {
-            $($(#[serde(serialize_with = $serializer)])? pub $key: $ty,)*
+            $($(#[$attr])* pub $key: $ty,)*
         }
 
         #[derive(Default, Deserialize)]
@@ -209,11 +194,15 @@ macro_rules! config_table {
 
 config_table! {
     CpuConfig, CpuTable, threads: u32 {
+        #[serde(skip)]
         headroom_threads: u32 as Auto<u32> => auto(headroom_threads, (threads / 16).max(1).min(threads.saturating_sub(1))),
         #[serde(serialize_with = "serialize_time")]
-        window: Duration as Time => value(window, Duration::from_secs(10)),
+        window: Duration as Time => value(window, Duration::from_secs(2)),
         #[serde(serialize_with = "serialize_time")]
-        start_charge: Duration as Time => value(start_charge, Duration::from_secs(10)),
+        start_charge: Duration as Time => value(start_charge, Duration::from_secs(4)),
+        max_jobs: u32 as Auto<MaxJobs> => auto(max_jobs, threads.saturating_add(threads / 2).max(4)),
+        #[serde(serialize_with = "serialize_percent")]
+        crowded: f64 as Percent => value(crowded, 0.25),
     }
 }
 
@@ -232,6 +221,8 @@ config_table! {
         startup_settle: Duration as Time => value(startup_settle, Duration::from_secs(2)),
         #[serde(serialize_with = "serialize_size")]
         large_cutoff: u64 as Auto<Size> => auto(large_cutoff, share_or_floor(total, 13, 4 * GIB, 4)),
+        #[serde(serialize_with = "serialize_size")]
+        heavy: u64 as Auto<Size> => auto(heavy,total.div_ceil(64)),
         #[serde(serialize_with = "serialize_size")]
         unknown_estimate: u64 as Auto<Size> => auto(unknown_estimate, share_or_floor(total, 7, GIB, 8)),
         estimate_percentile: u32 as Percentile => value(estimate_percentile, 95),
@@ -427,39 +418,233 @@ struct ProfileSelection {
     default: Option<Spanned<String>>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     pub keep_cpus: CpuList,
-    pub max_threads: u32,
+    #[serde(default)]
+    pub cpu: f64,
+    #[serde(default)]
+    pub cpu_stated: bool,
+    #[serde(default)]
+    pub memory: u64,
+    #[serde(default)]
+    pub keep_free_cpu: u32,
     pub margin: u64,
     pub new_work: NewWork,
     pub priority: BTreeMap<String, Priority>,
+}
+
+impl Profile {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn whole_cpus(&self) -> u32 {
+        self.cpu as u32
+    }
+}
+
+pub fn cpu_share(threads: u32, fraction: f64) -> f64 {
+    (f64::from(threads) * fraction).max(1.0)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+pub fn memory_share(total: u64, fraction: f64) -> u64 {
+    ((total as f64 * fraction) as u64).max(GIB)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct KeepFree {
+    cpu: Option<Auto<u32>>,
+    memory: Option<Spanned<Auto<Size>>>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ProfileTable {
     keep_cpus: Option<CpuList>,
-    max_threads: Option<Auto<u32>>,
-    margin: Option<Auto<Size>>,
+    cpu: Option<Spanned<toml::Value>>,
+    memory: Option<Spanned<toml::Value>>,
+    max_threads: Option<Spanned<toml::Value>>,
+    margin: Option<Spanned<Auto<Size>>>,
+    keep_free: KeepFree,
     new_work: Option<NewWork>,
     priority: Option<BTreeMap<String, Priority>>,
 }
 
-impl ProfileTable {
-    fn resolve(self, desk: &Profile, builtin: &Profile) -> Profile {
-        Profile {
-            keep_cpus: self.keep_cpus.unwrap_or_else(|| desk.keep_cpus.clone()),
-            max_threads: self.max_threads.map_or(desk.max_threads, |threads| {
-                auto(Some(threads), builtin.max_threads)
-            }),
-            margin: self
-                .margin
-                .map_or(desk.margin, |margin| auto(Some(margin), builtin.margin)),
-            new_work: self.new_work.unwrap_or(desk.new_work),
-            priority: self.priority.unwrap_or_else(|| desk.priority.clone()),
-        }
+fn aliases<T>(
+    raw: &str,
+    old: Option<Spanned<T>>,
+    new: Option<Spanned<T>>,
+    names: &str,
+) -> Result<Option<Spanned<T>>, ConfigError> {
+    match (old, new) {
+        (Some(a), Some(b)) => Err(ConfigError {
+            line: line_at(raw, a.span().start.max(b.span().start)),
+            detail: format!("cannot set both {names}"),
+        }),
+        (a, b) => Ok(a.or(b)),
     }
+}
+
+#[derive(Clone)]
+struct ProfileDefaults {
+    cpu: Option<f64>,
+    memory: Option<u64>,
+    keep_free_cpu: u32,
+    margin: u64,
+    new_work: NewWork,
+    keep_cpus: CpuList,
+    priority: BTreeMap<String, Priority>,
+}
+
+fn resolve_profiles(
+    raw: &str,
+    host: &HostFacts,
+    mut tables: BTreeMap<String, ProfileTable>,
+    cpu: &CpuConfig,
+    memory: &MemoryConfig,
+    headroom_stated: bool,
+) -> Result<BTreeMap<String, Profile>, ConfigError> {
+    let base = ProfileDefaults {
+        cpu: None,
+        memory: None,
+        keep_free_cpu: cpu.headroom_threads,
+        margin: memory.desktop_cushion,
+        new_work: NewWork::Start,
+        keep_cpus: CpuList::default(),
+        priority: BTreeMap::new(),
+    };
+    let desk_table = tables.remove("desk").unwrap_or_default();
+    let desk_memory = desk_table
+        .memory
+        .as_ref()
+        .is_some_and(|m| m.get_ref().as_str() != Some("auto"));
+    let desk = desk_table.resolve(raw, host, &base, &base)?;
+    let headroom = headroom_stated.then_some(cpu.headroom_threads);
+    let gaming = ProfileDefaults {
+        cpu: Some(cpu_share(host.threads, 0.25)),
+        memory: Some(memory_share(host.mem_total, 0.25)),
+        keep_free_cpu: headroom.unwrap_or(desk.keep_free_cpu),
+        margin: desk.margin,
+        new_work: NewWork::HoldHeavy,
+        ..base.clone()
+    };
+    let server = ProfileDefaults {
+        cpu: Some(f64::from(host.threads)),
+        keep_free_cpu: headroom.unwrap_or(0),
+        margin: desk.margin / 2,
+        ..base.clone()
+    };
+    let mut profiles = BTreeMap::new();
+    for (name, defaults) in [("gaming", gaming), ("server", server)] {
+        let profile = tables
+            .remove(name)
+            .unwrap_or_default()
+            .resolve(raw, host, &defaults, &base)?;
+        profiles.insert(name.into(), profile);
+    }
+    let inherited = ProfileDefaults {
+        cpu: desk.cpu_stated.then_some(desk.cpu),
+        memory: desk_memory.then_some(desk.memory),
+        keep_free_cpu: headroom.unwrap_or(desk.keep_free_cpu),
+        margin: desk.margin,
+        new_work: desk.new_work,
+        keep_cpus: desk.keep_cpus.clone(),
+        priority: desk.priority.clone(),
+    };
+    for (name, dials) in tables {
+        profiles.insert(name, dials.resolve(raw, host, &inherited, &base)?);
+    }
+    profiles.insert("desk".into(), desk);
+    Ok(profiles)
+}
+
+impl ProfileTable {
+    fn resolve(
+        self,
+        raw: &str,
+        host: &HostFacts,
+        defaults: &ProfileDefaults,
+        base: &ProfileDefaults,
+    ) -> Result<Profile, ConfigError> {
+        let legacy_threads = self.max_threads.is_some();
+        let cpu = aliases(raw, self.max_threads, self.cpu, "max_threads and cpu")?;
+        let margin = aliases(
+            raw,
+            self.margin,
+            self.keep_free.memory,
+            "margin and keep_free.memory",
+        )?;
+        let keep_free_cpu = self.keep_free.cpu.map_or(defaults.keep_free_cpu, |v| {
+            auto(Some(v), base.keep_free_cpu)
+        });
+        let margin = margin.map_or(defaults.margin, |v| auto(Some(v.into_inner()), base.margin));
+        let free = f64::from(host.threads.saturating_sub(keep_free_cpu));
+        let (cpu, cpu_stated) = if let Some(value) = cpu {
+            let invalid = || ConfigError {
+                line: line_at(raw, value.span().start),
+                detail: "cpu must be a positive number, a percentage above 0% through 100% or auto"
+                    .into(),
+            };
+            match value.get_ref() {
+                toml::Value::Integer(0) if legacy_threads => (0.0, true),
+                toml::Value::String(s) if s == "auto" => (free, false),
+                toml::Value::String(s) => (
+                    cpu_share(host.threads, positive_percent(s).ok_or_else(invalid)?),
+                    true,
+                ),
+                #[allow(clippy::cast_precision_loss)]
+                toml::Value::Integer(n) if *n > 0 => (*n as f64, true),
+                toml::Value::Float(n) if n.is_finite() && *n > 0.0 => (*n, true),
+                _ => return Err(invalid()),
+            }
+        } else if let Some(cpu) = defaults.cpu {
+            (cpu, true)
+        } else {
+            (free, false)
+        };
+        let memory = match self.memory {
+            None => defaults
+                .memory
+                .unwrap_or_else(|| host.mem_total.saturating_sub(margin)),
+            Some(value) => {
+                let invalid = || ConfigError {
+                    line: line_at(raw, value.span().start),
+                    detail:
+                        "memory must be a positive size, a percentage above 0% through 100% or auto"
+                            .into(),
+                };
+                match value.get_ref() {
+                    toml::Value::String(s) if s == "auto" => host.mem_total.saturating_sub(margin),
+                    toml::Value::String(s) if s.ends_with('%') => {
+                        memory_share(host.mem_total, positive_percent(s).ok_or_else(invalid)?)
+                    }
+                    toml::Value::String(s) => {
+                        parse_size(s).ok().filter(|&n| n > 0).ok_or_else(invalid)?
+                    }
+                    toml::Value::Integer(n) if *n > 0 => n.unsigned_abs(),
+                    _ => return Err(invalid()),
+                }
+            }
+        };
+        Ok(Profile {
+            keep_cpus: self.keep_cpus.unwrap_or_else(|| defaults.keep_cpus.clone()),
+            cpu,
+            cpu_stated,
+            memory,
+            keep_free_cpu,
+            margin,
+            new_work: self.new_work.unwrap_or(defaults.new_work),
+            priority: self.priority.unwrap_or_else(|| defaults.priority.clone()),
+        })
+    }
+}
+
+fn positive_percent(s: &str) -> Option<f64> {
+    parse_percent(s).ok().filter(|&n| n > 0.0)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -547,11 +732,22 @@ fn serialize_profiles<S: Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
+    struct Reserves {
+        cpu: u32,
+        #[serde(serialize_with = "serialize_size")]
+        memory: u64,
+    }
+
+    #[derive(Serialize)]
     struct ConfigProfile<'a> {
         keep_cpus: &'a CpuList,
-        max_threads: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cpu: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_threads: Option<u32>,
         #[serde(serialize_with = "serialize_size")]
-        margin: u64,
+        memory: u64,
+        keep_free: Reserves,
         new_work: NewWork,
         priority: &'a BTreeMap<String, Priority>,
     }
@@ -561,8 +757,13 @@ fn serialize_profiles<S: Serializer>(
             name,
             ConfigProfile {
                 keep_cpus: &profile.keep_cpus,
-                max_threads: profile.max_threads,
-                margin: profile.margin,
+                cpu: (profile.cpu > 0.0).then_some(profile.cpu),
+                max_threads: (profile.cpu == 0.0).then_some(0),
+                memory: profile.memory,
+                keep_free: Reserves {
+                    cpu: profile.keep_free_cpu,
+                    memory: profile.margin,
+                },
                 new_work: profile.new_work,
                 priority: &profile.priority,
             },
@@ -677,6 +878,12 @@ config_value!(Ceiling(Option<u64>), SizeInput, |input| match input {
     SizeInput::Text(text) => parse_size(&text)
         .map_err(|error| error.to_string())
         .and_then(ceiling),
+});
+
+config_value!(MaxJobs(u32), u32, |jobs| if jobs == 0 {
+    Err("max_jobs of 0 would start nothing")
+} else {
+    Ok(jobs)
 });
 
 config_value!(LogCap(Option<u64>), SizeInput, |input| {

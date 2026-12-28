@@ -117,6 +117,8 @@ fn running(job: &str, request: &str, threads: u32) -> RunningJob {
         job: JobId(job.into()),
         request: RequestId(request.into()),
         threads,
+        used: Some(f64::from(threads)),
+        age_ms: 60_000,
     }
 }
 
@@ -404,7 +406,7 @@ fn expire_ends_a_timed_starts_hold_and_keeps_an_open_one() {
 #[test]
 fn expire_returns_a_timed_profile_to_the_configured_default() {
     let config = config(
-        "[profile]\ndefault = \"quiet\"\n[profiles.quiet]\nmax_threads = 20\n[profiles.gaming]\nmax_threads = 12\n",
+        "[profile]\ndefault = \"quiet\"\n[profiles.quiet]\nmax_threads = 20\n[profiles.gaming]\ncpu = 12.5\n",
     );
     let mut controls = Controls::new(&config);
     assert_eq!(controls.active.name, "quiet");
@@ -414,7 +416,7 @@ fn expire_returns_a_timed_profile_to_the_configured_default() {
         until: Some(TIMED.parse().unwrap()),
     };
     controls.use_profile(&config, gaming.clone()).unwrap();
-    assert_eq!(controls.profile.max_threads, 12);
+    assert!((controls.profile.cpu - 12.5).abs() < f64::EPSILON);
     let at = gaming.until.unwrap().as_millisecond();
 
     assert!(controls.expire(at - 1).is_empty());
@@ -429,7 +431,7 @@ fn expire_returns_a_timed_profile_to_the_configured_default() {
             until: None,
         }
     );
-    assert_eq!(controls.profile.max_threads, 20);
+    assert!((controls.profile.cpu - 20.0).abs() < f64::EPSILON);
 }
 
 #[test]
@@ -473,24 +475,24 @@ fn using_an_unknown_profile_is_refused_and_changes_nothing() {
 #[test]
 fn reconfigure_refreshes_dials_and_falls_back_when_the_active_profile_is_gone() {
     let mut controls = Controls::new(&config(""));
-    let with_gaming = config("[profiles.gaming]\nmax_threads = 12\n");
-    let gaming = ActiveProfile {
-        name: "gaming".into(),
+    let with_quiet = config("[profiles.quiet]\nmax_threads = 12\n");
+    let quiet = ActiveProfile {
+        name: "quiet".into(),
         source: ProfileSource::Set,
         until: None,
     };
-    controls.use_profile(&with_gaming, gaming.clone()).unwrap();
+    controls.use_profile(&with_quiet, quiet.clone()).unwrap();
 
     assert_eq!(
-        controls.reconfigure(&config("[profiles.gaming]\nmax_threads = 6\n")),
+        controls.reconfigure(&config("[profiles.quiet]\nmax_threads = 6\n")),
         None
     );
-    assert_eq!(controls.profile.max_threads, 6);
+    assert!((controls.profile.cpu - 6.0).abs() < f64::EPSILON);
 
-    assert_eq!(controls.reconfigure(&config("")), Some(gaming));
+    assert_eq!(controls.reconfigure(&config("")), Some(quiet));
     assert_eq!(controls.active.name, "desk");
     assert_eq!(controls.active.source, ProfileSource::Default);
-    assert_eq!(controls.profile.max_threads, 30);
+    assert!((controls.profile.cpu - 30.0).abs() < f64::EPSILON);
 }
 
 #[test]

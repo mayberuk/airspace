@@ -1,16 +1,30 @@
 mod protocol;
 mod read;
 mod submit;
+mod tasks;
 mod tools;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::cli::McpArgs;
+use crate::local::{Paths, host_facts, load_config};
 use crate::{Ctx, Done, Failure};
+
+// Budgets in characters of the text sent, which an agent keeps in its context. Without them one
+// `status` reply measured 105,833 characters.
+/// The tool definitions and the instructions together.
+#[expect(
+    dead_code,
+    reason = "tests/mcp.rs holds this budget and cannot import from a binary"
+)]
+pub const DEFINITIONS_BUDGET: usize = 4_000;
+pub const REPLY_BUDGET: usize = 2_000;
+pub const LOG_BUDGET: usize = 4_000;
 
 pub struct Tool {
     pub name: &'static str,
@@ -18,6 +32,8 @@ pub struct Tool {
     pub call: fn(&Call) -> Result<Value, ToolFailure>,
     /// Offered only with `--allow-submit`.
     pub submits: bool,
+    /// Answers with the handle of a job, which a client can also take as a task.
+    pub starts_job: bool,
 }
 
 pub struct Call {
@@ -29,10 +45,21 @@ pub struct Call {
 pub struct Session {
     /// Absolute, because a submitting child runs in the job's folder.
     pub socket: PathBuf,
-    state_dir: PathBuf,
+    paths: Paths,
     allow_submit: bool,
     /// Canonical.
     root: PathBuf,
+}
+
+impl Session {
+    /// How long airspace keeps the result of a request after its end. The daemon does not send it.
+    fn result_retention(&self) -> Duration {
+        host_facts()
+            .and_then(|facts| load_config(&self.paths, &facts))
+            .map_or(Duration::from_secs(24 * 60 * 60), |config| {
+                config.queue.result_retention
+            })
+    }
 }
 
 #[derive(Debug)]
@@ -41,6 +68,8 @@ pub enum ToolFailure {
     Failed(String),
     /// The daemon does not know the handle, and the client that submits with it still runs.
     Pending(String),
+    /// No request has this id, or its result has expired.
+    Unknown(String),
     /// The arguments fit the schema and still make no request.
     BadRequest(String),
 }
@@ -59,7 +88,10 @@ pub fn serve(ctx: &Ctx, args: &McpArgs) -> Done {
     }
     protocol::serve(Arc::new(Session {
         socket: ctx.cwd.join(&ctx.socket),
-        state_dir: ctx.paths.state_dir.clone(),
+        paths: Paths {
+            state_dir: ctx.paths.state_dir.clone(),
+            config: ctx.paths.config.clone(),
+        },
         allow_submit: args.allow_submit,
         root,
     }))
@@ -110,7 +142,10 @@ mod tests {
                 arguments,
                 session: Arc::new(Session {
                     socket: path.join("sock"),
-                    state_dir: path.into(),
+                    paths: Paths {
+                        state_dir: path.into(),
+                        config: path.join("machine.toml"),
+                    },
                     allow_submit: true,
                     root: path.into(),
                 }),
@@ -120,7 +155,11 @@ mod tests {
 
         fn failure(&self, tool: &str, arguments: Value) -> String {
             match self.call(tool, arguments) {
-                Err(ToolFailure::Failed(message) | ToolFailure::Pending(message)) => message,
+                Err(
+                    ToolFailure::Failed(message)
+                    | ToolFailure::Pending(message)
+                    | ToolFailure::Unknown(message),
+                ) => message,
                 other => panic!("{other:?}"),
             }
         }

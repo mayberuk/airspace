@@ -44,6 +44,20 @@ pub fn set_machine_key(
         failure
     })?;
 
+    let alias = match path.as_slice() {
+        ["profiles", name, "cpu"] => Some(vec!["profiles", *name, "max_threads"]),
+        ["profiles", name, "max_threads"] => Some(vec!["profiles", *name, "cpu"]),
+        ["profiles", name, "margin"] => Some(vec!["profiles", *name, "keep_free", "memory"]),
+        ["profiles", name, "keep_free", "memory"] => Some(vec!["profiles", *name, "margin"]),
+        _ => None,
+    };
+    let path = alias
+        .filter(|keys| {
+            keys.iter()
+                .try_fold(document.as_item(), |item, key| item.get(*key))
+                .is_some()
+        })
+        .unwrap_or(path);
     let (last, parents) = path.split_last().expect("split yields at least one part");
     let mut item = document.as_item_mut();
     for (depth, part) in parents.iter().enumerate() {

@@ -1,7 +1,8 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use airspace_gate::{Program, ShardKind};
@@ -15,7 +16,8 @@ use airspace_proto::{
     ShardTimeline, ShardWait, StartsHold, StatusDoc, StatusFacts, StatusSection, StatusTotals,
     StepDetail, StepResult, StepState, StepSummary, ThreadsHold, WaitEvent, WaitRecord,
 };
-use airspace_store::{LedgerRecord, RequestResult};
+use airspace_store::history::{Scan, visit_logs};
+use airspace_store::{LedgerRecord, RequestResult, StoreError};
 use jiff::Timestamp;
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
@@ -24,8 +26,13 @@ use crate::control::{STARTS_TARGET, profile_source};
 use crate::engine::{count, elapsed};
 use crate::exec::{HookAction, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, TIMEOUT};
 use crate::maintenance::UPGRADING;
+use crate::reconcile::WAIT_LOG;
 use crate::requests::{Forgotten, Gate, RequestState, bad, proto_outcome};
 use crate::{Engine, EngineError};
+
+/// How long one `why` may read stored waits, since nothing else is served meanwhile.
+const WAIT_SCAN_MS: u64 = 2_000;
+const PAGE_BYTES: usize = 768 * 1024;
 
 impl Engine {
     pub fn status(&self) -> StatusDoc {
@@ -70,9 +77,10 @@ impl Engine {
             proto: airspace_proto::PROTOCOL,
             mode: active.name.clone(),
             enforcement: self.enforcement.doc.clone(),
-            memory_model: match self.deps.config.memory.mode {
-                airspace_model::MemoryMode::Shadow => MemoryMode::Shadow,
-                airspace_model::MemoryMode::Enforce => MemoryMode::Enforce,
+            memory_model: if self.deps.config.memory.mode == airspace_model::MemoryMode::Enforce {
+                MemoryMode::Enforce
+            } else {
+                MemoryMode::Shadow
             },
             pressure: match self.memory.pressure().state() {
                 airspace_memory::PressureState::Open => PressureState::Open,
@@ -120,6 +128,8 @@ impl Engine {
             gates,
             serial,
             facts: StatusFacts {
+                memory_rule: Some(crate::control::memory_rule(self.deps.config.memory.mode)),
+                profile: Some(self.profile_doc(&active.name, &self.controls.profile)),
                 notes: self.notes(),
                 totals: None,
                 held: self.holders(),
@@ -136,7 +146,12 @@ impl Engine {
         }
         let (trails, recorded) = self.trails_of(id)?;
         let result = match (held, self.forgotten.get(id)) {
-            (Some(request), _) => request.result.as_ref(),
+            // Memory holds an expired result without its steps.
+            (Some(request), _) => recorded
+                .as_ref()
+                .filter(|_| request.expired)
+                .map(|(_, result)| result)
+                .or(request.result.as_ref()),
             (None, Some(request)) if trails.is_empty() => {
                 return Ok(Some(Box::new(self.finish_without_jobs(id, request))));
             }
@@ -503,9 +518,17 @@ impl Engine {
                 None
             }
         });
+        let limit = match &self.enforcement.limit_error {
+            Some(error) => Some(format!("limits starts only: {error}")),
+            None if self.controls.profile.cpu_stated && !self.controls.enforced() => {
+                Some("limits starts only".to_owned())
+            }
+            None => None,
+        };
         self.maintenance_note()
             .into_iter()
             .chain(self.holder_note())
+            .chain(limit)
             .chain(lost)
             .collect()
     }
@@ -527,12 +550,80 @@ impl Engine {
         entries
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callers pass the id by value"
+    )]
     pub fn why(&self, id: RequestId) -> Result<Vec<WaitRecord>, EngineError> {
-        if !self.requests.contains_key(&id) && !self.forgotten.contains_key(&id) {
-            return Err(EngineError::UnknownId(id));
+        Ok(self.all_waits(&id)?.0)
+    }
+
+    /// Every wait of the request, and whether the time to read them ran out first.
+    pub(crate) fn all_waits(&self, id: &RequestId) -> Result<(Vec<WaitRecord>, bool), EngineError> {
+        if self.waits_are_stored(id)? {
+            let mut waits = Vec::new();
+            let cut = self.visit_stored_waits(id, 0, |row| {
+                waits.push(row);
+                ControlFlow::Continue(())
+            })?;
+            Ok((waits, cut))
+        } else {
+            Ok((self.held_waits(id), false))
         }
-        let mut waits = self.waits.get(&id).cloned().unwrap_or_default();
-        for job in self.jobs.values().filter(|job| job.spec.request == id) {
+    }
+
+    fn waits_are_stored(&self, id: &RequestId) -> Result<bool, EngineError> {
+        match self.requests.get(id) {
+            Some(request) => Ok(request.result.is_some()),
+            None if self.forgotten.contains_key(id) => Ok(false),
+            None => Err(EngineError::UnknownId(id.clone())),
+        }
+    }
+
+    fn visit_stored_waits(
+        &self,
+        id: &RequestId,
+        mut skip: usize,
+        mut visit: impl FnMut(WaitRecord) -> ControlFlow<()>,
+    ) -> Result<bool, EngineError> {
+        let clock = &self.deps.clock;
+        let deadline = clock.now_ms().saturating_add(WAIT_SCAN_MS);
+        let out_of_time = || clock.now_ms() >= deadline;
+        let quoted = serde_json::to_string(id.as_str())?;
+        let submitted = self.requests[id].submitted;
+        let scanned = visit_logs(
+            Scan::new(&out_of_time),
+            &self.deps.state_dir,
+            WAIT_LOG,
+            |line| std::str::from_utf8(line).is_ok_and(|line| line.contains(&quoted)),
+            |row: WaitRecord| {
+                if row.id != id.as_str() || !self.is_own_wait(submitted, &row) {
+                    return ControlFlow::Continue(());
+                }
+                if skip > 0 {
+                    skip -= 1;
+                    return ControlFlow::Continue(());
+                }
+                visit(row)
+            },
+        );
+        match scanned {
+            Ok(()) => Ok(false),
+            Err(StoreError::Io(error)) if error.kind() == ErrorKind::TimedOut => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// False for a wait of an earlier request with the same id. A chosen id can be taken again once
+    /// the ledger names none of its jobs, but the log still holds their waits.
+    pub(crate) fn is_own_wait(&self, submitted: Timestamp, row: &WaitRecord) -> bool {
+        self.ledger.names_job(&JobId(row.job.clone()))
+            || row.ts.parse::<Timestamp>().is_ok_and(|ts| ts >= submitted)
+    }
+
+    fn held_waits(&self, id: &RequestId) -> Vec<WaitRecord> {
+        let mut waits = self.waits.get(id).cloned().unwrap_or_default();
+        for job in self.jobs.values().filter(|job| job.spec.request == *id) {
             let Some(entry) = &job.wait else {
                 continue;
             };
@@ -542,7 +633,7 @@ impl Engine {
                 last.detail = format!("{}; {by}", last.detail);
             }
         }
-        Ok(waits)
+        waits
     }
 
     /// The finish rides on the first page, so that joined pages carry it once.
@@ -552,7 +643,7 @@ impl Engine {
         after: Option<&str>,
         limit: u32,
     ) -> Result<Response, EngineError> {
-        let mut waits = self.why(request.clone())?;
+        let stored = self.waits_are_stored(request)?;
         // Records are only ever appended, so a record's position is a stable cursor.
         let from = match after {
             None => 0,
@@ -570,21 +661,43 @@ impl Engine {
             None => self.finish_of(request)?,
             Some(_) => None,
         };
-        let carried = match &finish {
+        let mut bytes = match &finish {
             Some(finish) => serde_json::to_vec(finish)?.len(),
             None => 0,
         };
-        let mut rest = waits.split_off(from.min(waits.len()));
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        let fits = fitting(&rest, limit, carried)?.len();
-        let next = (fits < rest.len()).then(|| (from + fits).to_string());
-        rest.truncate(fits);
+        let mut waits = Vec::new();
+        let mut next = None;
+        let collect = |row: WaitRecord| {
+            if waits.len() < limit {
+                bytes += serde_json::to_vec(&row)
+                    .expect("serializable wait record")
+                    .len();
+            }
+            if waits.len() == limit || (bytes > PAGE_BYTES && !waits.is_empty()) {
+                next = Some((from + waits.len()).to_string());
+                return ControlFlow::Break(());
+            }
+            waits.push(row);
+            ControlFlow::Continue(())
+        };
+        let waits_cut = if stored {
+            self.visit_stored_waits(request, from, collect)?
+        } else {
+            let _ = self
+                .held_waits(request)
+                .into_iter()
+                .skip(from)
+                .try_for_each(collect);
+            false
+        };
         Ok(Response::WhyPage {
             id: request.to_string(),
             state: Some(state),
-            waits: rest,
+            waits,
             finish,
             next,
+            waits_cut,
         })
     }
 
@@ -1513,14 +1626,12 @@ fn cut_argv(argv: &mut Vec<String>) {
 
 type Page = (Vec<serde_json::Value>, Option<String>);
 
-/// The first rows of `all` for a reply that already carries `bytes`; it ends early rather than
-/// let the reply outgrow a frame.
-fn fitting<T: serde::Serialize>(
+fn page<T: serde::Serialize>(
     all: &[T],
     limit: usize,
-    mut bytes: usize,
-) -> Result<Vec<serde_json::Value>, EngineError> {
-    const PAGE_BYTES: usize = 768 * 1024;
+    cursor: impl Fn(&T) -> &String,
+) -> Result<Page, EngineError> {
+    let mut bytes = 0;
     let mut rows = Vec::new();
     for row in all.iter().take(limit) {
         let value = serde_json::to_value(row)?;
@@ -1530,15 +1641,6 @@ fn fitting<T: serde::Serialize>(
         }
         rows.push(value);
     }
-    Ok(rows)
-}
-
-fn page<T: serde::Serialize>(
-    all: &[T],
-    limit: usize,
-    cursor: impl Fn(&T) -> &String,
-) -> Result<Page, EngineError> {
-    let rows = fitting(all, limit, 0)?;
     let next = (rows.len() < all.len()).then(|| cursor(&all[rows.len() - 1]).clone());
     Ok((rows, next))
 }

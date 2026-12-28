@@ -192,6 +192,11 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 ### `[profile]`
 - `default`: the profile used at start and after a timed switch ends.
 
+### `[profiles.<name>]`
+`desk`, `server` and `gaming` are built in; a table with one of those names overrides it.
+- `cpu`: processors the jobs may use together: a number, a percentage or `auto`.
+- `memory`: memory the jobs may use together: a size, a percentage or `auto`.
+
 ### `[profiles.desk]`
 - `keep_cpus`: CPU list kept free of airspace work by affinity; empty keeps none.
 - `max_threads`: most threads airspace work may hold together; `auto` is threads minus headroom.

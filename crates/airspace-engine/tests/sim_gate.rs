@@ -191,9 +191,11 @@ fn exit_learns_short_job_memory_and_gate_unit_duration() {
         detail.result.unwrap().steps[0].shards[0].peak_bytes,
         262_144
     );
+    sim.tick(&mut engine, 5_000);
+    drop(engine);
     let estimates = airspace_store::Estimates::load(&sim.state).unwrap();
     assert_eq!(
-        estimates.unit_duration(&sim.repo.display().to_string(), "unit", "one.case"),
+        estimates.unit_duration(&airspace_decl::repo_key(&sim.repo), "unit", "one.case"),
         Some(4)
     );
 }

@@ -1089,6 +1089,11 @@ fn why_pages_follow_one_another_and_carry_the_finish_once() {
 
     let whole = why_page(&mut engine, &id.to_string(), None, 200).expect("a page");
     assert_eq!(whole, (all.clone(), Some(finish), None));
+    assert_eq!(engine.held_history().0, 0, "the rows come from the file");
+    drop(engine);
+    let mut engine = sim.open();
+    let restarted = why_page(&mut engine, &id.to_string(), None, 200).expect("a page");
+    assert_eq!(restarted, whole);
     let past = why_page(&mut engine, &id.to_string(), Some("999"), 1).expect("a page");
     assert_eq!(past, (Vec::new(), None, None));
     assert!(why_page(&mut engine, &id.to_string(), Some("x"), 1).is_none());

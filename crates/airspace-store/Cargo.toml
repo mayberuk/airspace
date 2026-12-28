@@ -10,6 +10,7 @@ license.workspace = true
 airspace-model = { path = "../airspace-model" }
 airspace-proto = { path = "../airspace-proto" }
 jiff.workspace = true
+quick-xml.workspace = true
 rustix = { workspace = true, features = ["fs", "rand"] }
 serde.workspace = true
 serde_json.workspace = true

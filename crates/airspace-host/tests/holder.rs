@@ -12,8 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use airspace_host::{
-    Cgroups, HolderGroups, HolderHost, HolderId, HolderState, HostError, LeafId, LeafSettings,
-    ManagerError, Systemctl, UnitFacts, UnitManager, own_service, user_id,
+    Cgroups, GroupLimits, HolderGroups, HolderHost, HolderId, HolderState, HostError, LeafId,
+    LeafSettings, ManagerError, Systemctl, UnitFacts, UnitManager, own_service, user_id,
 };
 
 const OWN: &str = "airspace.service";
@@ -243,6 +243,13 @@ const ONE_THREAD: LeafSettings = LeafSettings {
     memory: None,
 };
 
+fn cpus(cpus: f64) -> GroupLimits {
+    GroupLimits {
+        cpus: Some(cpus),
+        ..GroupLimits::default()
+    }
+}
+
 /// The files the kernel keeps in every group with a memory controller.
 fn write_usage(leaf: &Path, events: &str) {
     for (file, text) in [
@@ -260,6 +267,14 @@ fn refusal(groups: &HolderGroups) -> String {
     assert!(groups.shim_procs().is_none());
     assert!(matches!(groups.support(), Err(HostError::NoHolder(_))));
     assert!(matches!(groups.prepare(), Err(HostError::NoHolder(_))));
+    assert!(matches!(
+        groups.limit_jobs(Some(1.0)),
+        Err(HostError::NoHolder(_))
+    ));
+    assert!(matches!(
+        groups.limit_request("r", &cpus(1.0)),
+        Err(HostError::NoHolder(_))
+    ));
     assert!(matches!(
         groups.sweep(&BTreeSet::new()),
         Err(HostError::NoHolder(_))
@@ -288,6 +303,14 @@ fn assert_refused(setup: &Setup, host: HolderHost, reason: &str) {
     ));
     assert!(matches!(
         groups.remove("req-r/j"),
+        Err(HostError::NoHolder(_))
+    ));
+    assert!(matches!(
+        groups.limit_leaf("req-r/j", &cpus(1.0)),
+        Err(HostError::NoHolder(_))
+    ));
+    assert!(matches!(
+        groups.prefer_for_oom("req-r/j", 500),
         Err(HostError::NoHolder(_))
     ));
     assert_eq!(fs::read_to_string(leaf.join("cgroup.kill")).unwrap(), "");
@@ -324,6 +347,43 @@ fn a_verified_holder_is_ready_and_is_prepared_and_probed_once() {
     setup.ask_again(&groups);
     assert_eq!(groups.holder(), HolderState::Ready(setup.id()));
     assert_eq!(setup.moves(), 1);
+}
+
+#[test]
+fn limits_and_the_oom_preference_reach_the_verified_holders_groups() {
+    let setup = Setup::new();
+    let groups = setup.open();
+    groups.create_leaf(&leaf("r", "j"), &ONE_THREAD).unwrap();
+    groups.limit_jobs(Some(7.5)).unwrap();
+    groups.limit_request("r", &cpus(2.0)).unwrap();
+    groups.limit_leaf("req-r/j", &cpus(0.5)).unwrap();
+    for (group, expected) in [
+        ("jobs", "750000 100000"),
+        ("jobs/req-r", "200000 100000"),
+        ("jobs/req-r/j", "50000 100000"),
+    ] {
+        let file = setup.top().join(group).join("cpu.max");
+        assert_eq!(fs::read_to_string(file).unwrap(), expected, "{group}");
+    }
+
+    let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+    let procs = setup.top().join("jobs/req-r/j/cgroup.procs");
+    fs::write(procs, format!("{}\n", child.id())).unwrap();
+    let score = format!("/proc/{}/oom_score_adj", child.id());
+    let read = || {
+        fs::read_to_string(&score)
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap()
+    };
+    let target = read() + 100;
+    let preferred = groups.prefer_for_oom("req-r/j", target);
+    let after = read();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    preferred.unwrap();
+    assert_eq!(after, target);
 }
 
 #[test]
@@ -984,6 +1044,9 @@ fn a_leaf_of_an_earlier_daemon_is_used_through_its_recorded_group_while_the_hold
     assert_eq!(groups.usage(&made.name).unwrap().events_oom_kill, 3);
     groups.kill(&made.name).unwrap();
     assert_eq!(fs::read_to_string(path.join("cgroup.kill")).unwrap(), "1");
+    groups.limit_leaf(&made.name, &cpus(1.0)).unwrap();
+    let max = fs::read_to_string(path.join("cpu.max")).unwrap();
+    assert_eq!(max, "100000 100000");
 }
 
 #[test]

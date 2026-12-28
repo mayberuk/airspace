@@ -1,17 +1,335 @@
+# The home page's words. site/tools/stage.py names the keys of [words] and refuses any other.
+
 [hero]
-title = "Run parallel coding agents without every test suite starting at once"
-lede = "airspace is a Linux scheduler that puts builds and tests on idle cores and says why jobs wait."
-action = "[Get started](page:get-started)"
+title = "The test scheduler for agentic devs."
+lede = "Four sessions open, all of them waiting on tests, and half your cores doing nothing. airspace is air traffic control for your Linux machine: the next build or test starts as soon as airspace measures room for it, and some room stays free for you."
+action = """
+@if-available(install)
+@cmd(install)
+@else
+[Install airspace](page:get-started)
+@endif"""
+
+# The template reads the sections in this order.
+[[section]]
+id = "busy"
+title = "“Only use two workers.”"
+body = "You tell your agents that so the machine doesn’t choke. Then most of it sits idle. airspace splits a test gate into batches and puts them on the cores it measures as free. When a second agent starts, they share. When one finishes, the other can take over its cores."
 
 [[section]]
-id = "gates"
-title = "Split a slow test suite"
-body = "A test gate is a named set of checks. airspace can split its test files across idle threads. [Set up a test gate](page:gates#the-smallest-useful-file)."
+id = "project"
+title = "Tell it once what your tests need."
+body = "When two agents share a test database, good tests fail. List what yours need in one file, and airspace splits them into batches, hands out the databases and runs them side by side."
 
 [[section]]
-id = "reasons"
-title = "See why a job waits"
-body = """
-`database: need 1, 0 free`
+id = "departures"
+title = "Is it stuck, or just waiting?"
+body = "You shouldn’t have to dig through processes to find out. airspace says what each job is waiting for, and your agent can ask too."
 
-[Read the full wait record](page:troubleshooting#wait-record-example)."""
+[[section]]
+id = "presets"
+title = "Get your machine back when you want it."
+body = "Starting a game or a call? Switch preset. Running tests finish, and new ones keep to the cores you allow. Going home? Give them everything. Three presets come ready, and you can change them or add your own."
+
+[[section]]
+id = "measured"
+title = "Your test run asked for eight cores. It’s using one."
+body = "Tests often sit waiting on timers, disks and each other. airspace watches what a run really uses and can give the spare cores to whoever is next."
+
+[[section]]
+id = "bare"
+title = "You won’t notice it running."
+body = "The scheduler uses **about 2% of one core**<sup>*</sup>. It’s written in Rust, and it’s two programs: **no containers, no root, no runtime** to install. It only ever touches work it started.\n\n\\* Measured over 31 hours on an AMD Ryzen 9 9950X3D with 16 cores, 32 threads and 64 GB of memory, running Fedora 45, on 26 and 27 December 2026."
+
+[[section]]
+id = "close"
+title = "Go ahead, start another agent."
+body = ""
+
+[words.nav]
+skip = "Skip to content"
+label = "Main"
+github = "GitHub"
+star = "Star"
+star_rest = " airspace on GitHub"
+links = [
+  { label = "Install", url = "{base_url}get-started/" },
+  { label = "How it works", url = "{base_url}how-it-works/" },
+  { label = "Agents", url = "{base_url}agents/" },
+  { label = "Compare", url = "{base_url}compare/" },
+]
+
+[words.hero]
+agent_lead = "Or let your agent do it."
+agent_button = "Copy the setup prompt"
+key = "Each row is a core. Each block is a test file, coloured by the agent that started it. This is a simulation, not a benchmark."
+
+[words.sim]
+figure = "Simulation of an 8-core machine"
+picture = "Simulation of an 8-core machine. Each row is a core and each block is a test file in Go, TypeScript, Python, Kotlin or Rust. Tests from several agents share the idle cores, and one core stays free for you."
+controls = "Simulation controls"
+pause = "Pause the animation"
+deciders = "Who decides what runs"
+with = "With airspace"
+without = "Without"
+add = "Add an agent"
+desk = "What you are doing"
+working = "Working"
+gaming = "Gaming"
+away = "Gone home"
+command = "aspc gate check"
+yours = "kept for you, typing away"
+
+[words.strips]
+two = "Two workers each."
+all = "With airspace."
+two_picture = "Three test runs with two workers each. Most of the eight cores stay empty the whole time."
+all_picture = "The same three test runs with airspace, sharing the eight cores."
+two_still = "125 squares left empty."
+all_still = "21 squares left empty."
+key = "Each square is one core for a few seconds. Both strips hold the same three test runs. This is a drawing, not a benchmark."
+ask = "Got a machine just for this? Use every core you paid for:"
+command = "aspc profile use server"
+
+[words.project]
+examples = "Example project"
+parts = "airspace.toml, part by part"
+file_name = "airspace.toml"
+copy = "Copy this file"
+command = "aspc gate check"
+passed = "passed in 19 s"
+prompt_button = "Copy a prompt that writes yours"
+more = "Everything the file can say"
+more_url = "{base_url}gates/"
+
+[[words.project.example]]
+id = "ts"
+name = "storefront"
+units = "214 test files"
+apis = "37 test files"
+file = """
+version = 1
+
+[resources.orders-db]
+setup = "scripts/db-create.sh {name}"
+teardown = "scripts/db-drop.sh {name}"
+pool = 3
+
+[steps.types]
+run = "npx tsc --noEmit"
+
+[steps.unit]
+run = "npx vitest run {units}"
+units = ["src/**/*.test.ts"]
+
+[steps.api]
+run = "npx vitest run {units}"
+units = ["tests/api/**/*.test.ts"]
+uses = ["orders-db"]
+
+[gates]
+check = ["types", "unit", "api"]
+"""
+
+[[words.project.example]]
+id = "go"
+name = "orders-api"
+units = "62 packages"
+apis = "14 packages"
+file = """
+version = 1
+
+[resources.orders-db]
+setup = "scripts/db-create.sh {name}"
+teardown = "scripts/db-drop.sh {name}"
+pool = 3
+
+[steps.vet]
+run = "go vet ./..."
+
+[steps.unit]
+run = "go test {units}"
+units = ["go:./internal/..."]
+
+[steps.api]
+run = "go test {units}"
+units = ["go:./api/..."]
+uses = ["orders-db"]
+
+[gates]
+check = ["vet", "unit", "api"]
+"""
+
+[[words.project.example]]
+id = "py"
+name = "billing"
+units = "168 test files"
+apis = "29 test files"
+file = """
+version = 1
+
+[resources.orders-db]
+setup = "scripts/db-create.sh {name}"
+teardown = "scripts/db-drop.sh {name}"
+pool = 3
+
+[steps.lint]
+run = "ruff check ."
+
+[steps.unit]
+run = "pytest {units}"
+units = ["tests/unit/**/test_*.py"]
+
+[steps.api]
+run = "pytest {units}"
+units = ["tests/api/**/test_*.py"]
+uses = ["orders-db"]
+
+[gates]
+check = ["lint", "unit", "api"]
+"""
+
+[words.project.why]
+db = "<b>Things your tests share.</b> Your script makes a database, airspace hands it to one batch at a time, and there are never more than three."
+quick = "<b>A step is any command.</b> <code>types</code> has nothing to split, so it runs once."
+unit = "<b>These are the files to split.</b> airspace remembers how long each one took last time, and packs them into batches that finish together."
+api = "<b>Same idea, with a database.</b> Each batch waits until it has one to itself, then starts."
+gate = "<b>A gate is the name you run.</b> One command runs all three steps, and your agent can run it too."
+
+[words.board]
+label = "A departures board of jobs. Each one says whether it is running, has passed, or what it is waiting for."
+command = "aspc why ID"
+command_rest = "gives the full story for any job."
+prompt_button = "Copy a prompt that has your agent look into it"
+# Each state is its colour (w waiting, r running, p passed), then the words for a wide and a narrow board.
+row = [
+  { job = "checkout", repo = "orders-api", states = [["w", "needs 4 cores, 2 free", "needs 4 cores"], ["r", "running, 3 s", "running, 3 s"], ["p", "passed in 19 s", "passed, 19 s"]] },
+  { job = "browser tests", repo = "storefront", states = [["w", "needs 1 browser, 0 free", "needs 1 browser"], ["w", "browser free, next in line", "next in line"], ["r", "running, 2 s", "running, 2 s"]] },
+  { job = "migrations", repo = "billing", states = [["w", "runs alone, after other parts", "runs alone"], ["r", "running alone, 6 s", "running, 6 s"], ["p", "passed in 31 s", "passed, 31 s"]] },
+  { job = "release build", repo = "mobile app", states = [["w", "needs 6 GiB, 3 free", "needs 6 GiB"], ["w", "needs 6 GiB, 5 free", "needs 6 GiB"], ["r", "running, 1 s", "running, 1 s"]] },
+  { job = "unit, part 3", repo = "orders-api", states = [["r", "running, 11 s", "running, 11 s"], ["p", "passed in 24 s", "passed, 24 s"], ["w", "needs 1 core, 0 free", "needs 1 core"]] },
+  { job = "type check", repo = "docs site", states = [["p", "passed in 8 s", "passed, 8 s"], ["w", "you are gaming, small jobs only", "you are gaming"], ["r", "running, 4 s", "running, 4 s"]] },
+]
+
+[words.presets]
+group = "Preset"
+name_label = "Name your own preset"
+placeholder = "Name yours"
+cores = "Cores your agents may use"
+path = "~/.config/airspace/machine.toml"
+use = "Switch to it with"
+ask = "Not sure what fits?"
+prompt_button = "Copy a prompt that has your agent suggest limits"
+
+[[words.presets.preset]]
+id = "desk"
+label = "Working"
+name = "desk"
+cores = 7
+cpu = '"auto"'
+memory = '"auto"'
+says = "<b>7 of 8 cores for your agents.</b> One stays free, so your editor keeps up with you."
+command = "aspc profile use desk"
+flags = ""
+
+[[words.presets.preset]]
+id = "gaming"
+label = "Gaming"
+name = "gaming"
+cores = 2
+cpu = '"25%"'
+memory = '"25%"'
+says = "<b>2 of 8 cores for your agents.</b> Running tests slow down to make room. None of them are stopped."
+command = "aspc profile use gaming"
+flags = " --for 2h"
+
+[[words.presets.preset]]
+id = "server"
+label = "Gone home"
+name = "server"
+cores = 8
+cpu = '"100%"'
+memory = '"auto"'
+says = "<b>All 8 cores for your agents.</b> Nobody’s here, so nothing is held back."
+command = "aspc profile use server"
+flags = ""
+
+[words.measured]
+scenes = [
+  "<b>One test run asks for 8 cores.</b> For a few seconds airspace takes its word for it.",
+  "<b>It’s using 1.</b> Reserved the old way, the other 7 would sit locked until it ends.",
+  "<b>airspace can give the 7 away.</b> If the first job wakes up, the kernel shares the cores fairly.",
+]
+
+[words.bare]
+us = "airspace"
+us_share = ", about 2%"
+rest = "the rest is for your tests"
+files = [
+  { lang = "go", file = "refunds_test.go", tone = 0, grow = 30 },
+  { lang = "py", file = "test_invoices.py", tone = 2, grow = 24 },
+  { lang = "ts", file = "empty-cart.test.ts", tone = 1, grow = 27 },
+  { lang = "kt", file = "UploadsTest.kt", tone = 3, grow = 19 },
+]
+
+[words.close]
+airfield = "An airfield. Planes named after test files land and take off one after another, and the next one is always waiting for the runway."
+star = "Star it on GitHub"
+
+[words.footer]
+license = "Free software, AGPL-3.0"
+links = [
+  { label = "Install", url = "{base_url}get-started/" },
+  { label = "Reference", url = "{base_url}reference/" },
+  { label = "Troubleshooting", url = "{base_url}troubleshooting/" },
+  { label = "llms.txt", url = "{base_url}llms.txt" },
+]
+
+[words.prompts.machine]
+title = "Set up this machine"
+text = """
+Set up airspace on this machine for me.
+
+1. Read {base_url}llms.txt, then the install page it links to.
+2. Check that this machine meets the requirements. If something is missing, stop and tell me.
+3. Show me what you will install and change, and wait for my yes.
+4. Install it, run aspc doctor, then run one small job to prove it works.
+5. Connect yourself to airspace, using the agents page, so your builds and tests go through it.
+
+Finish with what changed and how to undo it."""
+
+[words.prompts.project]
+title = "Get this project ready"
+text = """
+Get this project ready for airspace.
+
+1. Read {base_url}gates/index.md.
+2. Find out how this project runs its tests and which ones are slow.
+3. Write an airspace.toml with one gate that splits the slow suite. Leave the tests as they are.
+4. Run aspc check, then run the gate twice.
+5. If a test fails only when others run beside it, name it and suggest a fix. Do not hide it.
+
+Show me the file before you commit anything."""
+
+[words.prompts.limits]
+title = "Choose my limits"
+text = """
+Help me choose how much of this machine airspace may use.
+
+1. Read {base_url}reference/machine-config/index.md.
+2. Look at my cores, my memory and what usually runs here.
+3. Ask me at most three questions about how I use this machine.
+4. Suggest one setting for when I am working, one for when I need the machine for something else, and one for when nobody is here.
+
+Show me the exact commands and wait for my yes."""
+
+[words.prompts.slow]
+title = "Find out why it’s slow"
+text = """
+Something on this machine is slow or stuck waiting. Use airspace to find out why.
+
+1. Run aspc status and aspc doctor.
+2. For each job that is waiting, run aspc why with its id.
+3. Run aspc report to see what caused the most waiting this week.
+
+Tell me the cause in plain words and the one change you would make first. Do not change or cancel anything."""

@@ -279,9 +279,125 @@ pub enum StatusSection {
 
 pub const MAX_LOG_BYTES: u32 = 524_288;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Amount {
+    Auto,
+    /// A fraction of the machine, so 0.5 is 50%.
+    Percent(f64),
+    Exact(f64),
+}
+
+impl Serialize for Amount {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Percent(n) => serializer.serialize_str(&format!("{}%", n * 100.0)),
+            Self::Exact(n) => serializer.serialize_f64(*n),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskedLimits {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "cpu_amount"
+    )]
+    pub cpu: Option<Amount>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "memory_amount"
+    )]
+    pub memory: Option<Amount>,
+}
+
+const CPU_FORMS: &str = "cpu must be a positive number, a percentage above 0% through 100% or auto";
+const MEMORY_FORMS: &str =
+    "memory must be a positive size, a percentage above 0% through 100% or auto";
+
+impl AskedLimits {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        for (amount, forms) in [(self.cpu, CPU_FORMS), (self.memory, MEMORY_FORMS)] {
+            match amount {
+                Some(Amount::Exact(n)) if !n.is_finite() || n <= 0.0 => return Err(forms),
+                Some(Amount::Percent(n)) if !(n > 0.0 && n <= 1.0) => return Err(forms),
+                _ => {}
+            }
+        }
+        if let Some(Amount::Exact(bytes)) = self.memory
+            && (bytes.fract() != 0.0 || bytes >= 18_446_744_073_709_551_616.0)
+        {
+            return Err(MEMORY_FORMS);
+        }
+        Ok(())
+    }
+}
+
+fn cpu_amount<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Amount>, D::Error> {
+    let cpu = amount(d, None, CPU_FORMS)?;
+    AskedLimits { cpu, memory: None }
+        .validate()
+        .map_err(de::Error::custom)?;
+    Ok(cpu)
+}
+
+fn memory_amount<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Amount>, D::Error> {
+    let memory = amount(d, Some(wire_size), MEMORY_FORMS)?;
+    AskedLimits { cpu: None, memory }
+        .validate()
+        .map_err(de::Error::custom)?;
+    Ok(memory)
+}
+
+fn amount<'de, D: Deserializer<'de>>(
+    d: D,
+    size: Option<fn(&str) -> Option<f64>>,
+    forms: &str,
+) -> Result<Option<Amount>, D::Error> {
+    let Some(value) = Option::<serde_json::Value>::deserialize(d)? else {
+        return Ok(None);
+    };
+    let parsed = match value.as_str() {
+        Some("auto") => Some(Amount::Auto),
+        Some(s) if s.ends_with('%') => s
+            .strip_suffix('%')
+            .unwrap_or(s)
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(|n| Amount::Percent(n / 100.0)),
+        Some(s) => size.and_then(|parse| parse(s)).map(Amount::Exact),
+        None => value.as_f64().map(Amount::Exact),
+    };
+    parsed.map(Some).ok_or_else(|| de::Error::custom(forms))
+}
+
+fn wire_size(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let boundary = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let (number, suffix) = s.split_at(boundary);
+    if number.starts_with('.') || number.ends_with('.') {
+        return None;
+    }
+    let power = match suffix.trim() {
+        "" if !number.contains('.') => 0,
+        "K" | "KiB" => 1,
+        "M" | "MiB" => 2,
+        "G" | "GiB" => 3,
+        "T" | "TiB" => 4,
+        _ => return None,
+    };
+    Some((number.parse::<f64>().ok()? * 1024_f64.powi(power)).floor())
+}
+
 /// What travels beside a [`Request`]. `Request` itself is frozen: the ledger stores it whole,
 /// and an installed daemon cannot replay a row with a field it does not know.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestOptions {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -295,6 +411,8 @@ pub struct RequestOptions {
     /// The job that the submitting client runs inside.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_job: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<AskedLimits>,
 }
 
 impl RequestOptions {
@@ -563,6 +681,9 @@ pub enum Response {
         /// Set once the run or gate has finished.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         finish: Option<Box<Finish>>,
+        /// Set when the time to read the stored waits ran out, so that some are missing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        waits_cut: bool,
     },
     StatusPage {
         section: StatusSection,
@@ -581,6 +702,8 @@ pub enum Response {
         finish: Option<Box<Finish>>,
         /// Pass as `after` for the records that follow; none on the last page.
         next: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        waits_cut: bool,
     },
     Doctor(DoctorDoc),
     Profiles(ProfilesDoc),
@@ -1001,8 +1124,12 @@ pub struct StatusDoc {
     pub facts: StatusFacts,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatusFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProfileDoc>,
     /// Plain sentences that `status` prints under its first line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
@@ -1281,6 +1408,8 @@ pub struct LogChunk {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryDoc {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_rule: Option<String>,
     pub from: String,
     pub to: String,
     pub days: u32,
@@ -1367,7 +1496,7 @@ pub struct MemoryStop {
     pub bytes: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProfilesDoc {
     pub active: ActiveProfileDoc,
     pub default: String,
@@ -1382,8 +1511,18 @@ pub struct ActiveProfileDoc {
     pub set_at: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProfileDoc {
+    #[serde(default)]
+    pub cpu: f64,
+    #[serde(default)]
+    pub memory_bytes: u64,
+    #[serde(default)]
+    pub keep_free_cpu: u32,
+    #[serde(default)]
+    pub built_in: bool,
+    #[serde(default)]
+    pub enforced: bool,
     pub name: String,
     pub builtin: bool,
     pub keep_cpus: String,

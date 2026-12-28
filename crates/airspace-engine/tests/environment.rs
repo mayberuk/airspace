@@ -14,7 +14,7 @@ use airspace_host::ProtectedFile;
 use airspace_host::fake::FakeSpawn;
 use airspace_model::{IdSource, JobId, JobKind, RequestId, RequestKind};
 use airspace_proto::{Guard, Message, Outcome, Request, RequestOptions, Response};
-use sim_support::{Sim, outcome};
+use sim_support::{Sim, outcome, read_listed};
 
 const VARIABLES: [(&str, &str); 2] = [
     ("SERVICE_API_TOKEN", "private-credential-729"),
@@ -27,7 +27,9 @@ fn check_files(dir: &Path) {
         if path.is_dir() {
             check_files(&path);
         } else {
-            let bytes = fs::read(&path).unwrap();
+            let Some(bytes) = read_listed(&path) else {
+                continue;
+            };
             let text = String::from_utf8_lossy(&bytes);
             for needle in VARIABLES
                 .into_iter()
@@ -995,7 +997,10 @@ fn assert_not_stored(dir: &Path) {
         if path.is_dir() {
             assert_not_stored(&path);
         } else {
-            let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+            let Some(bytes) = read_listed(&path) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
             for needle in [
                 CALLER_HOME,
                 CALLER_PATH,

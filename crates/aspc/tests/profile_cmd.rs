@@ -68,7 +68,7 @@ fn list_shows_desk_and_the_defined_profile() {
     let output = env.aspc(&["profile", "list"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let lines: Vec<String> = stdout(&output).lines().map(str::to_owned).collect();
-    assert_eq!(lines, ["▶ desk · default · active", "· gaming"]);
+    assert_eq!(lines, ["▶ desk · default · active", "· gaming", "· server"]);
 
     let doc = env.json(&["--json", "profile"]);
     assert_eq!(doc["type"], "profiles");
@@ -81,9 +81,9 @@ fn list_shows_desk_and_the_defined_profile() {
         .iter()
         .map(|profile| profile["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["desk", "gaming"]);
+    assert_eq!(names, ["desk", "gaming", "server"]);
     let gaming = &doc["profiles"][1];
-    assert_eq!(gaming["builtin"], false);
+    assert_eq!(gaming["builtin"], true);
     assert_eq!(gaming["keep_cpus"], "0-1");
     assert_eq!(gaming["max_threads"], 2);
     assert_eq!(gaming["new_work"], "hold-heavy");

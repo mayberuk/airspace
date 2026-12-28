@@ -8,12 +8,12 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
 
 use airspace_decl::{CallerGo, LintGate, ResourceDecl, SerialFile, load_repo};
 use airspace_gate::{
-    CancelReason, GateOptions, GatePlan, GateRun, GateSource, PortLease, Program, Prove,
-    RunContext, ShardId, ShardKind, ShardOutcome, ShardSpec, SplitMix64, plan_prove, plan_repro,
+    CancelReason, GateOptions, GatePlan, GateRun, GateSource, PortLease, Program, Prove, Room,
+    RunContext, ShardId, ShardKind, ShardOutcome, ShardSpec, SplitMix64, UnitTime, plan_prove,
+    plan_repro,
 };
 use airspace_model::{
     JobId, JobKind, JobSpec, MachineConfig, RequestId, RequestKind, ThreadRange, fingerprint,
@@ -67,7 +67,17 @@ pub(crate) enum Caller {
     Unseen,
 }
 
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Timing {
+    pub(crate) key: String,
+    pub(crate) reports: BTreeMap<String, String>,
+    pub(crate) planned_ms: BTreeMap<String, BTreeMap<String, u64>>,
+}
+
 pub(crate) struct RequestState {
+    pub(crate) timing: Timing,
+    pub(crate) pending_reports: usize,
+    pub(crate) deferred_verdict: Option<(Outcome, i32)>,
     pub(crate) inputs: Inputs,
     pub(crate) caller: Caller,
     /// The gate environment that a resumed repro took from its original.
@@ -236,9 +246,10 @@ impl RequestState {
     }
 
     pub(crate) fn outcome(&self) -> Option<Outcome> {
-        match self.result.as_ref()? {
-            RequestResult::Run(run) => Some(run.outcome),
-            RequestResult::Gate(gate) => Some(gate.outcome),
+        match self.result.as_ref() {
+            Some(RequestResult::Run(run)) => Some(run.outcome),
+            Some(RequestResult::Gate(gate)) => Some(gate.outcome),
+            None => self.deferred_verdict.map(|(outcome, _)| outcome),
         }
     }
 
@@ -684,7 +695,8 @@ impl Engine {
             _ => None,
         };
         let caller_env = original.unwrap_or(&options.caller_env).clone();
-        let gate = self.build_gate(&id, &request, seed, self.time.wall, lint, &caller_env)?;
+        let (gate, timing) =
+            self.prepare_gate(&id, &request, seed, self.time.wall, lint, &caller_env)?;
         let parent = options.parent_job.as_ref().map(|job| JobId(job.clone()));
         let parent = parent.filter(|job| self.unfinished_job(job).is_some());
         if let Some(parent) = &parent {
@@ -707,7 +719,13 @@ impl Engine {
             .write(&self.deps.state_dir)
             .map_err(EngineError::from)
             .and_then(|()| self.save_gate_plan(&id, &gate))
-            .and_then(|()| self.insert_request(id.clone(), request, Some(gate), submission))
+            .and_then(|()| {
+                atomic_write(
+                    &self.run_dir(&id).join("timing.json"),
+                    &airspace_store::record_bytes(&timing)?,
+                )?;
+                self.insert_timed_request(id.clone(), request, Some(gate), submission, timing)
+            })
             .inspect_err(|_| self.discard_inputs(inputs.as_deref()))?;
         if let Some(state) = self.requests.get_mut(&id) {
             state.caller_env = caller_env;
@@ -871,6 +889,33 @@ impl Engine {
         gate: Option<Gate>,
         submission: Submission,
     ) -> Result<(), EngineError> {
+        let timing = if let Some(gate) = &gate {
+            fs::read(self.run_dir(&id).join("timing.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_else(|| Timing {
+                    key: airspace_decl::repo_key(&gate.repo),
+                    ..Timing::default()
+                })
+        } else if let Request::SubmitRun { cwd, .. } = &request {
+            Timing {
+                key: airspace_decl::repo_key(Path::new(cwd)),
+                ..Timing::default()
+            }
+        } else {
+            Timing::default()
+        };
+        self.insert_timed_request(id, request, gate, submission, timing)
+    }
+
+    fn insert_timed_request(
+        &mut self,
+        id: RequestId,
+        request: Request,
+        gate: Option<Gate>,
+        submission: Submission,
+        timing: Timing,
+    ) -> Result<(), EngineError> {
         let Submission {
             fingerprint,
             rejoin_ms,
@@ -919,6 +964,9 @@ impl Engine {
         self.requests.insert(
             id,
             RequestState {
+                timing,
+                pending_reports: 0,
+                deferred_verdict: None,
                 fingerprints: Fingerprints {
                     recorded: fingerprint,
                     joined_as: BTreeSet::new(),
@@ -1000,6 +1048,19 @@ impl Engine {
         lint: Option<GateLint>,
         caller_env: &BTreeMap<String, String>,
     ) -> Result<Gate, EngineError> {
+        self.prepare_gate(id, request, seed, submitted, lint, caller_env)
+            .map(|(gate, _)| gate)
+    }
+
+    fn prepare_gate(
+        &self,
+        id: &RequestId,
+        request: &Request,
+        seed: u64,
+        submitted: Timestamp,
+        lint: Option<GateLint>,
+        caller_env: &BTreeMap<String, String>,
+    ) -> Result<(Gate, Timing), EngineError> {
         let GateLocation {
             repo,
             original_manifest,
@@ -1019,8 +1080,16 @@ impl Engine {
                 env: caller_env,
             },
         };
-        let (plan, prove) =
-            self.plan_gate(request, seed, &source, &serial, original_manifest.as_ref())?;
+        let key = airspace_decl::repo_key(&repo);
+        let (plan, prove) = self.plan_gate(
+            request,
+            seed,
+            &source,
+            &serial,
+            original_manifest.as_ref(),
+            &key,
+        )?;
+        let timing = self.gate_timing(key, &source, &plan);
         let lint = match request {
             Request::SubmitGate {
                 base: Some(base), ..
@@ -1051,21 +1120,24 @@ impl Engine {
             seed: plan.seed,
             shards: plan.manifest(),
         };
-        Ok(Gate {
-            repo,
-            resources: declaration.map(|decl| decl.resources).unwrap_or_default(),
-            run,
-            plan,
-            manifest,
-            attempts: BTreeMap::new(),
-            lint,
-            lint_failed,
-            lint_complete: !self.replaying,
-            max_requeues,
-            prove,
-            closed_to_older: false,
-            ran_beside: BTreeSet::new(),
-        })
+        Ok((
+            Gate {
+                repo,
+                resources: declaration.map(|decl| decl.resources).unwrap_or_default(),
+                run,
+                plan,
+                manifest,
+                attempts: BTreeMap::new(),
+                lint,
+                lint_failed,
+                lint_complete: !self.replaying,
+                max_requeues,
+                prove,
+                closed_to_older: false,
+                ran_beside: BTreeSet::new(),
+            },
+            timing,
+        ))
     }
 
     fn gate_location<'a>(&'a self, request: &'a Request) -> Result<GateLocation<'a>, EngineError> {
@@ -1126,6 +1198,59 @@ impl Engine {
         }
     }
 
+    fn room(&self) -> Room {
+        let host_threads = self.facts.threads;
+        let headroom = self.deps.config.cpu.headroom_threads;
+        Room {
+            host_threads,
+            usable_threads: thread_ceiling(&self.controls.profile, host_threads, headroom),
+        }
+    }
+
+    fn gate_timing(&self, key: String, source: &GateSource<'_>, plan: &GatePlan) -> Timing {
+        let mut timing = Timing {
+            key,
+            ..Timing::default()
+        };
+        for step in &plan.steps {
+            if let Some(report) = source
+                .decl
+                .and_then(|decl| decl.steps.get(&step.id))
+                .and_then(|step| step.report.as_ref())
+            {
+                timing.reports.insert(step.id.clone(), report.clone());
+            }
+            let times = timing.planned_ms.entry(step.id.clone()).or_default();
+            for unit in step.shards.iter().flat_map(|shard| &shard.units) {
+                let ms = self.unit_ms(&timing.key, source.repo_root, &step.id, unit);
+                times.insert(unit.clone(), ms);
+            }
+        }
+        timing
+    }
+
+    pub(crate) fn unit_ms(&self, key: &str, root: &Path, step: &str, unit: &str) -> u64 {
+        let time = self
+            .unit_time(key, root, step, unit)
+            .map_or(self.deps.config.gate.unknown_unit_duration, |value| {
+                value.time
+            });
+        millis(time)
+    }
+
+    fn unit_time(&self, key: &str, root: &Path, step: &str, unit: &str) -> Option<UnitTime> {
+        self.estimates
+            .stored_unit(key, step, unit)
+            .or_else(|| {
+                self.estimates
+                    .stored_unit(&root.to_string_lossy(), step, unit)
+            })
+            .map(|value| UnitTime {
+                time: value.time,
+                alone: value.alone,
+            })
+    }
+
     fn plan_gate(
         &self,
         request: &Request,
@@ -1133,14 +1258,11 @@ impl Engine {
         source: &GateSource<'_>,
         serial: &SerialFile,
         original_manifest: Option<&RunManifest>,
+        key: &str,
     ) -> Result<(GatePlan, Option<ProveRun>), EngineError> {
-        let durations = |step: &str, unit: &str| {
-            self.estimates
-                .unit_duration(&source.repo_root.to_string_lossy(), step, unit)
-                .map(Duration::from_millis)
-        };
+        let durations = |step: &str, unit: &str| self.unit_time(key, source.repo_root, step, unit);
         let config = &self.deps.config.gate;
-        let threads = self.facts.threads;
+        let room = self.room();
         let mut prove = None;
         let plan = match request {
             Request::SubmitGate {
@@ -1162,7 +1284,7 @@ impl Engine {
                     },
                     &durations,
                     config,
-                    threads,
+                    room,
                 )
                 .map_err(plan_error)?
             }
@@ -1193,7 +1315,7 @@ impl Engine {
                             },
                             &durations,
                             config,
-                            threads,
+                            room,
                         )
                         .map_err(plan_error)
                     })
@@ -1229,7 +1351,7 @@ impl Engine {
                         "original shard environment unavailable, resubmit the gate",
                     ));
                 }
-                plan_repro(source, &manifest.gate, shard, config).map_err(plan_error)?
+                plan_repro(source, &manifest.gate, shard, config, room).map_err(plan_error)?
             }
             _ => unreachable!(),
         };
@@ -1257,11 +1379,12 @@ impl Engine {
     }
 
     pub(crate) fn dispatch_shards(&mut self, id: &RequestId) -> Result<(), EngineError> {
-        let gate = self
-            .requests
-            .get_mut(id)
-            .and_then(|r| r.gate.as_mut())
-            .expect("gate request");
+        let request = self.requests.get_mut(id).unwrap();
+        // A follow-up shard can reuse the report path before the reader opens it.
+        if request.pending_reports > 0 {
+            return Ok(());
+        }
+        let gate = request.gate.as_mut().expect("gate request");
         if gate.lint_failed {
             return self.finish_gate(id, Outcome::Failed, 1);
         }
@@ -1836,7 +1959,7 @@ impl Engine {
         reason: StopReason,
     ) -> Result<(), EngineError> {
         let request = self.requests.get_mut(id).unwrap();
-        if request.cancellation.is_some() {
+        if request.cancellation.is_some() || request.deferred_verdict.is_some() {
             return Ok(());
         }
         atomic_write(
@@ -2107,6 +2230,12 @@ impl Engine {
         outcome: Outcome,
         code: i32,
     ) -> Result<(), EngineError> {
+        let request = self.requests.get_mut(id).unwrap();
+        if request.pending_reports > 0 {
+            // The verdict is final, but the next submission needs the times before the client returns.
+            request.deferred_verdict = Some((outcome, code));
+            return Ok(());
+        }
         let result = self.gate_result(id, outcome, code);
         if !self.requests[id].writes_serial() {
             self.store_proposals(id, &result)?;
@@ -2344,20 +2473,29 @@ fn lint_changed(repo: &Path, base: &str, in_daemon: bool) -> Result<Vec<LintFind
 }
 
 fn read_lint_input(path: &Path) -> std::io::Result<String> {
-    let before = fs::symlink_metadata(path)?;
+    let mut file = open_regular(&fs::symlink_metadata(path)?, |flags| {
+        rustix::fs::open(path, flags, Mode::empty())
+    })?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+pub(crate) fn open_regular(
+    before: &fs::Metadata,
+    open: impl FnOnce(OFlags) -> rustix::io::Result<std::os::fd::OwnedFd>,
+) -> std::io::Result<fs::File> {
     if !before.is_file() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     // The path can be replaced by a symlink or FIFO between lstat and open.
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    let mut file = fs::File::from(rustix::fs::open(path, flags, Mode::empty())?);
+    let file = fs::File::from(open(flags)?);
     let opened = file.metadata()?;
     if !opened.is_file() || (before.dev(), before.ino()) != (opened.dev(), opened.ino()) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    Ok(text)
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -2517,7 +2655,8 @@ mod tests {
             &format!(
                 "{CPU}[profiles.desk]\nmax_threads = 4\n\
                  [profiles.night]\nmax_threads = 8\nkeep_cpus = '6-7'\n\
-                 [profiles.gaming]\nmax_threads = 2\n"
+                 [profiles.gaming]\nmax_threads = 2\n\
+                 [profiles.server]\nmax_threads = 4\n"
             ),
             None,
         );

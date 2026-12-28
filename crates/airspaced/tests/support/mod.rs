@@ -569,3 +569,18 @@ pub fn fdstore_table(rows: &[[String; 7]]) -> String {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// `None` for a `.tmp` file that the running daemon renamed away after it was listed.
+#[allow(dead_code)]
+pub fn read_listed(path: &std::path::Path) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && path.extension().is_some_and(|extension| extension == "tmp") =>
+        {
+            None
+        }
+        Err(error) => panic!("read {}: {error}", path.display()),
+    }
+}

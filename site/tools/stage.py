@@ -49,6 +49,64 @@ REQUIRED = (
 )
 
 
+def strings(names: str) -> dict:
+    return dict.fromkeys(names.split(), str)
+
+
+# The shape of `[words]` in data/home.toml. The home page's template reads these keys by name, so a
+# key it does not know would show nothing: it is refused, as is one that is missing.
+LINKS = [strings("label url")]
+WORDS = {
+    "nav": {**strings("skip label github star star_rest"), "links": LINKS},
+    "hero": strings("agent_lead agent_button key"),
+    "sim": strings(
+        "figure picture controls pause deciders with without add desk working gaming away command yours"
+    ),
+    "strips": strings("two all two_picture all_picture two_still all_still key ask command"),
+    "project": {
+        **strings("examples parts file_name copy command passed prompt_button more more_url"),
+        "example": [strings("id name units apis file")],
+        "why": strings("db quick unit api gate"),
+    },
+    "board": {
+        **strings("label command command_rest prompt_button"),
+        "row": [{**strings("job repo"), "states": list}],
+    },
+    "presets": {
+        **strings("group name_label placeholder cores path use ask prompt_button"),
+        "preset": [{**strings("id label name cpu memory says command flags"), "cores": int}],
+    },
+    "measured": {"scenes": list},
+    "bare": {
+        **strings("us us_share rest"),
+        "files": [{**strings("lang file"), "tone": int, "grow": int}],
+    },
+    "close": strings("airfield star"),
+    "footer": {"license": str, "links": LINKS},
+    "prompts": dict.fromkeys(("machine", "project", "limits", "slow"), strings("title text")),
+}
+
+
+def word_problems(value, shape, name: str):
+    """(key to find in the file, problem) for each place `value` does not have `shape`."""
+    last = name.rsplit(".", 1)[-1]
+    if isinstance(shape, dict) and isinstance(value, dict):
+        for key in value:
+            if key not in shape:
+                yield key, f"unknown key '{name}.{key}'"
+        for key, inner in shape.items():
+            if key in value:
+                yield from word_problems(value[key], inner, f"{name}.{key}")
+            else:
+                yield last, f"missing key '{name}.{key}'"
+    elif isinstance(shape, list) and isinstance(value, list):
+        for item in value:
+            yield from word_problems(item, shape[0], name)
+    elif not isinstance(value, shape if isinstance(shape, type) else type(shape)):
+        kind = shape if isinstance(shape, type) else type(shape)
+        yield last, f"'{name}' must be a {kind.__name__}"
+
+
 def blocks(text: str):
     """Splits Markdown into (first line, kind, text); joining the texts with newlines restores it."""
     pending: list[str] = []
@@ -551,6 +609,11 @@ class Stage:
         copy: list[str] = []
         if not data:
             return page, ""
+        # The page's words outside the sections. They stay out of the Markdown copy.
+        if "words" in data:
+            for needle, problem in word_problems(data["words"], WORDS, "words"):
+                report(needle, problem)
+            page["words"] = data["words"]
         hero = data.get("hero", {})
         for key in ("title", "lede", "action"):
             page["hero"][key], in_copy = text(hero.get(key, ""))

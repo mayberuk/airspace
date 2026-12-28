@@ -12,13 +12,17 @@ pub const TOOLS: [Tool; 8] = [
         definition: || {
             definition(
                 "status",
-                "Read the scheduler's current status.",
-                &json!({}),
+                "Summarize the scheduler, or list one section by page.",
+                &json!({
+                    "section":{"type":"string","enum":["running","waiting","gates","serial"]},
+                    "after":{"type":"string"},
+                }),
                 &[],
             )
         },
         call: read::status,
         submits: false,
+        starts_job: false,
     },
     Tool {
         name: "queue",
@@ -32,39 +36,42 @@ pub const TOOLS: [Tool; 8] = [
         },
         call: read::queue,
         submits: false,
+        starts_job: false,
     },
     Tool {
         name: "why",
         definition: || {
             definition(
                 "why",
-                "Read the most recent waits and how the request ended.",
+                "Read recent waits and how the request ended.",
                 &json!({"id":id()}),
                 &["id"],
             )
         },
         call: read::why,
         submits: false,
+        starts_job: false,
     },
     Tool {
         name: "result",
         definition: || {
             definition(
                 "result",
-                "Read the request's state and optionally wait for it to finish.",
+                "Read a request's state; optionally wait for its end.",
                 &json!({"id":id(),"wait_seconds":integer(0, 50, 0)}),
                 &["id"],
             )
         },
         call: read::result,
         submits: false,
+        starts_job: false,
     },
     Tool {
         name: "log",
         definition: || {
             definition(
                 "log",
-                "Read output bytes. For a gate, give the step, and the shard if it is not the first; shards count from 1. A running run's log holds its output so far.",
+                "Read output. For a gate give step, and shard (from 1) if not the first.",
                 &json!({
                     "id":id(),
                     "step":{"type":"string","minLength":1},
@@ -77,13 +84,14 @@ pub const TOOLS: [Tool; 8] = [
         },
         call: read::log,
         submits: false,
+        starts_job: false,
     },
     Tool {
         name: "run",
         definition: || {
             submitting(
                 "run",
-                "Submit a program as a job and return its handle at once. argv is the program and its arguments; no shell reads them. The job runs as the user, outside the agent's sandbox. cwd is a folder in the server's root. threads is N or A..B, such as 4 or 2..8. mem is a size such as 8GiB; a job that goes above it can be stopped.",
+                "Submit a program as a job; returns its handle at once. No shell reads argv. Runs as the user, outside the agent's sandbox. cwd is inside the server's root. threads is N or A..B; mem is like 8GiB, and a job above it can be stopped.",
                 &json!({
                     "argv":{"type":"array","items":string(),"minItems":1},
                     "cwd":string(),"threads":string(),"mem":string(),"label":string(),
@@ -94,13 +102,14 @@ pub const TOOLS: [Tool; 8] = [
         },
         call: submit::run,
         submits: true,
+        starts_job: true,
     },
     Tool {
         name: "gate",
         definition: || {
             submitting(
                 "gate",
-                "Submit a gate that the airspace.toml of repo declares and return its handle at once. Its steps run as the user, outside the agent's sandbox. repo is a folder in the server's root. steps limits the gate to those steps and what they need. base also checks the test files changed since that revision.",
+                "Submit a gate from repo's airspace.toml; returns its handle at once. Steps run as the user, outside the agent's sandbox. repo is inside the server's root. steps limits the gate to those and their needs. base also checks test files changed since it.",
                 &json!({
                     "repo":string(),"name":string(),"steps":{"type":"array","items":string()},
                     "base":string(),"label":string(),
@@ -111,13 +120,14 @@ pub const TOOLS: [Tool; 8] = [
         },
         call: submit::gate,
         submits: true,
+        starts_job: true,
     },
     Tool {
         name: "cancel",
         definition: || {
             submitting(
                 "cancel",
-                "Cancel the request that a handle from run or gate names, and return its result. A running job is stopped.",
+                "Cancel what a run or gate handle names and return its result. A running job is stopped.",
                 &json!({"handle":string(),"reason":string()}),
                 &["handle"],
                 false,
@@ -125,6 +135,7 @@ pub const TOOLS: [Tool; 8] = [
         },
         call: submit::cancel,
         submits: true,
+        starts_job: false,
     },
 ];
 

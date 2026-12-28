@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 airspace-model = { path = "../airspace-model" }
+blake3.workspace = true
 globset.workspace = true
 serde.workspace = true
 toml.workspace = true

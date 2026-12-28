@@ -17,6 +17,8 @@ pub(crate) struct Enforcement {
     pub(crate) doc: EnforcementDoc,
     pub(crate) conflicts: Vec<ConflictStatus>,
     pub(crate) delegated: bool,
+    pub(crate) limit_error: Option<String>,
+    pub(crate) memory_rule: Arc<std::sync::RwLock<airspace_model::MemoryMode>>,
     pub(crate) next_check: u64,
     /// What the last check saw; another answer brings the next check forward.
     holder: Option<HolderState>,
@@ -35,6 +37,8 @@ impl Default for Enforcement {
             },
             conflicts: Vec::new(),
             delegated: false,
+            limit_error: None,
+            memory_rule: Arc::new(std::sync::RwLock::new(airspace_model::MemoryMode::Shadow)),
             next_check: 0,
             holder: None,
             from_holder: false,
@@ -79,7 +83,17 @@ impl Engine {
             }
         }
         self.resolve_enforcement(groups.as_ref(), holder.as_ref());
-        self.enforcement.holder = holder;
+        self.enforcement.holder = if self.enforcement.doc.state == EnforcementState::Cgroup {
+            groups.as_ref().map(|group| group.holder())
+        } else {
+            holder
+        };
+        *self
+            .enforcement
+            .memory_rule
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.deps.config.memory.mode;
+        self.apply_profile();
         if let Some(groups) = groups {
             self.sweep_leaves(groups.as_ref());
         }

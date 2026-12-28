@@ -65,10 +65,16 @@ impl ProcFs {
         parse_meminfo(&read(&path)?).map_err(|detail| HostError::parse(&path, detail))
     }
 
+    /// The disk readings are only advice, so one that cannot be read is absent and never costs
+    /// the others.
     pub fn pressure(&self) -> Result<Pressure, HostError> {
         Ok(Pressure {
             memory: self.psi("memory")?,
             cpu: self.psi("cpu")?,
+            io: self.psi("io").unwrap_or_default(),
+            blocked_tasks: fs::read_to_string(self.proc_root.join("stat"))
+                .ok()
+                .and_then(|text| parse_blocked_tasks(&text)),
         })
     }
 
@@ -163,6 +169,29 @@ impl ProcFs {
         }
         Ok(CpuList::default())
     }
+}
+
+/// Raises the `oom_score_adj` of `process`, a pid or `self`, to `adj`, and never lowers it. A
+/// process that has ended is not an error.
+pub(crate) fn raise_oom_score(process: &str, adj: i32) -> Result<(), HostError> {
+    let path = Path::new("/proc").join(process).join("oom_score_adj");
+    let raised = fs::read_to_string(&path).and_then(|text| {
+        if text.trim().parse::<i32>().is_ok_and(|score| score >= adj) {
+            return Ok(());
+        }
+        fs::write(&path, adj.to_string())
+    });
+    match raised {
+        Err(err) if !process_gone(&err) => Err(HostError::io(path, err)),
+        _ => Ok(()),
+    }
+}
+
+fn parse_blocked_tasks(stat: &str) -> Option<u32> {
+    let line = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("procs_blocked "))?;
+    line.trim().parse().ok()
 }
 
 fn read(path: &Path) -> Result<String, HostError> {

@@ -20,7 +20,7 @@ Module: `crates/airspace-sched/src/cpu.rs`, with admission in `crates/airspace-e
 |---|---|
 | `waits_with_cpu_when_idle_is_half_a_thread_short_of_the_minimum` | `crates/airspace-sched/tests/cpu.rs` |
 | `a_cpu_reported_over_fully_busy_counts_as_no_idle_rather_than_negative` | `crates/airspace-sched/tests/cpu.rs` |
-| `a_started_job_is_charged_against_idle_until_start_charge_passes` | `crates/airspace-sched/tests/cpu.rs` |
+| `a_job_is_charged_for_the_use_it_has_not_shown_until_its_charge_fades` | `crates/airspace-sched/tests/cpu.rs` |
 | `measured_idle_starts_exact_fit_and_refuses_one_past` | `crates/airspace-engine/tests/sim_admission.rs` |
 | `seeded_idle_invariant_after_profile_holds_and_limits` | `crates/airspace-engine/tests/sim_admission.rs` |
 

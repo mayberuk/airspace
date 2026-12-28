@@ -22,6 +22,8 @@ jobs:
         with:
           persist-credentials: false
 
+      - run: cargo build --locked -p aspc
+
       - run: sh site/build.sh "$RUNNER_TEMP/site"
 
       - run: sh site/check.sh "$RUNNER_TEMP/site"

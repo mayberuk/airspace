@@ -1,15 +1,15 @@
 mod support;
 
-use std::io::Write;
-use std::net::TcpListener;
+use std::io::{ErrorKind, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use airspace_proto::{GateDetail, GateState, LogChunk, Message, Request, Response};
 use airspace_web::{WebError, serve};
 use support::{
-    HttpResponse, Reply, ScriptedBackend, connect, get, history_reading, log_backend, log_read,
-    log_reply, post, profiles_fixture, read_response, run, status_fixture,
+    HttpResponse, Reply, ScriptedBackend, connect, exchange, get, history_reading, log_backend,
+    log_read, log_reply, post, profiles_fixture, read_response, run, status_fixture,
 };
 
 const READS: [Request; 2] = [Request::Status {}, Request::ProfileList {}];
@@ -502,28 +502,229 @@ fn the_connection_limit_is_shared_by_both_listeners_and_recovers() {
 }
 
 #[test]
-fn bind_error_reports_the_first_occupied_address() {
+fn a_local_address_that_cannot_be_bound_is_still_an_error() {
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
     let occupied = busy.local_addr().unwrap();
-    for primary_fails in [true, false] {
-        let backend = ScriptedBackend::default();
+    for lan in [None, Some("127.0.0.1:0"), Some(MISSING_LAN)] {
         let mut config = support::config();
-        if primary_fails {
-            let other = TcpListener::bind("127.0.0.1:0").unwrap();
-            config.listen = occupied;
-            config.lan = Some(other.local_addr().unwrap());
-        } else {
-            config.lan = Some(occupied);
-        }
-        match serve(config, backend.clone()) {
+        config.listen = occupied;
+        config.lan = lan.map(|lan| lan.parse().unwrap());
+        let (report, reports) = mpsc::channel();
+        let result = config.serve_reporting(ScriptedBackend::default(), RETRY, move |lan| {
+            let _ = report.send(lan);
+        });
+        match result {
             Err(WebError::Bind { addr, source }) => {
                 assert_eq!(addr, occupied);
-                assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse);
+                assert_eq!(source.kind(), ErrorKind::AddrInUse);
             }
             other => panic!("expected a bind error, got {other:?}"),
         }
-        backend.assert_calls(&[]);
+        assert!(reports.recv().is_err(), "{lan:?}");
     }
+}
+
+/// From the block reserved for documentation, so no interface has it.
+const MISSING_LAN: &str = "192.0.2.1:7433";
+const RETRY: Duration = Duration::from_millis(5);
+/// Long enough for many retries, so a repeated report would show up in it.
+const QUIET: Duration = Duration::from_millis(150);
+
+type Reports = mpsc::Receiver<Result<SocketAddr, WebError>>;
+
+fn serve_with_lan(lan: SocketAddr, backend: &ScriptedBackend) -> (SocketAddr, Reports) {
+    let mut config = support::config();
+    config.lan = Some(lan);
+    let (report, reports) = mpsc::channel();
+    let running = config
+        .serve_reporting(backend.clone(), RETRY, move |lan| {
+            let _ = report.send(lan);
+        })
+        .unwrap();
+    assert_eq!(running.bound.len(), 1, "{:?}", running.bound);
+    assert!(running.bound[0].ip().is_loopback());
+    (running.bound[0], reports)
+}
+
+fn next_failure(reports: &Reports) -> (SocketAddr, ErrorKind, String) {
+    let report = reports.recv_timeout(Duration::from_secs(3)).unwrap();
+    let error = report.expect_err("the address cannot be bound yet");
+    let text = error.to_string();
+    match error {
+        WebError::Bind { addr, source } => (addr, source.kind(), text),
+        other => panic!("expected a bind error, got {other:?}"),
+    }
+}
+
+fn assert_quiet(reports: &Reports) {
+    let next = reports.recv_timeout(QUIET);
+    assert!(
+        matches!(next, Err(mpsc::RecvTimeoutError::Timeout)),
+        "{next:?}"
+    );
+}
+
+/// The status of a request with no session, naming `host`.
+fn anonymous(addr: SocketAddr, host: &str) -> u16 {
+    exchange(
+        addr,
+        format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes(),
+    )
+    .status
+}
+
+fn reach_chips(addr: SocketAddr) -> String {
+    let page = get(addr, "/profiles");
+    assert_eq!(page.status, 200);
+    let html = page.text();
+    let reach = &html[html.find(r#"class="v reach""#).unwrap()..];
+    reach[..reach.find("</span></li>").unwrap()].to_owned()
+}
+
+#[test]
+fn a_missing_lan_address_is_reported_once_and_the_local_one_is_served() {
+    let lan: SocketAddr = MISSING_LAN.parse().unwrap();
+    let backend = ScriptedBackend::reading();
+    let (local, reports) = serve_with_lan(lan, &backend);
+
+    let (addr, kind, text) = next_failure(&reports);
+    assert_eq!((addr, kind), (lan, ErrorKind::AddrNotAvailable));
+    assert!(
+        text.starts_with("bind dashboard on 192.0.2.1:7433: "),
+        "{text}"
+    );
+    assert_quiet(&reports);
+
+    assert_eq!(anonymous(local, &local.to_string()), 401);
+    assert_eq!(anonymous(local, MISSING_LAN), 421);
+    let chips = reach_chips(local);
+    assert!(chips.contains(&local.to_string()), "{chips}");
+    assert!(!chips.contains("192.0.2.1"), "{chips}");
+    assert!(chips.contains(r#"aria-label="LAN off""#), "{chips}");
+    backend.assert_calls(&READS);
+}
+
+#[test]
+fn serve_alone_keeps_the_local_address_when_the_lan_one_is_missing() {
+    let mut config = support::config();
+    config.lan = Some(MISSING_LAN.parse().unwrap());
+    let running = serve(config, ScriptedBackend::default()).unwrap();
+    assert_eq!(running.bound.len(), 1);
+    assert_eq!(get(running.bound[0], "/favicon.svg").status, 200);
+}
+
+#[test]
+fn a_lan_address_bound_late_is_served_under_the_same_access_rules() {
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let lan = busy.local_addr().unwrap();
+    let host = lan.to_string();
+    let backend = ScriptedBackend::script(
+        std::iter::repeat_with(|| {
+            [
+                (
+                    Request::Status {},
+                    Response::Status(Box::new(status_fixture())).into(),
+                ),
+                (
+                    Request::ProfileList {},
+                    Response::Profiles(profiles_fixture()).into(),
+                ),
+            ]
+        })
+        .take(4)
+        .flatten(),
+    );
+    let (local, reports) = serve_with_lan(lan, &backend);
+    let (addr, kind, _) = next_failure(&reports);
+    assert_eq!((addr, kind), (lan, ErrorKind::AddrInUse));
+    assert_eq!(anonymous(local, &host), 421);
+    let chips = reach_chips(local);
+    assert!(!chips.contains(&host), "{chips}");
+    assert!(chips.contains(r#"aria-label="LAN off""#), "{chips}");
+
+    drop(busy);
+    let bound = reports.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(bound.unwrap(), lan);
+    assert_quiet(&reports);
+
+    assert_eq!(anonymous(lan, &host), 401);
+    assert_eq!(anonymous(local, &host), 401);
+    assert_eq!(anonymous(lan, "unknown.example"), 421);
+    assert_eq!(get(lan, "/").status, 200);
+    let chips = reach_chips(lan);
+    for addr in [local, lan] {
+        assert!(chips.contains(&addr.to_string()), "{chips}");
+    }
+    assert!(chips.contains(r#"aria-label="LAN active""#), "{chips}");
+
+    let sign_in = |origin: &str| {
+        post(
+            lan,
+            "/login",
+            &[
+                ("Origin", origin),
+                ("Content-Type", "application/x-www-form-urlencoded"),
+            ],
+            format!("token={}", support::LOGIN_TOKEN).as_bytes(),
+        )
+    };
+    assert_eq!(sign_in("http://unknown.example").status, 403);
+    let signed_in = sign_in(&format!("http://{lan}"));
+    assert_eq!(signed_in.status, 303);
+    let cookie = signed_in.header("set-cookie").split(';').next().unwrap();
+    assert_eq!(support::session_get(lan, "/", cookie).status, 200);
+}
+
+#[test]
+fn a_repeated_lan_failure_is_reported_again_only_when_its_cause_changes() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    use std::process::Command;
+
+    const CHILD: &str = "AIRSPACE_TEST_LAN_CAUSE";
+    if std::env::var_os(CHILD).is_none() {
+        // The descriptor limit is process-wide, so it is lowered in a process of its own.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_repeated_lan_failure_is_reported_again_only_when_its_cause_changes",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let lan = busy.local_addr().unwrap();
+    let (_, reports) = serve_with_lan(lan, &ScriptedBackend::default());
+    let (_, in_use, first) = next_failure(&reports);
+    assert_eq!(in_use, ErrorKind::AddrInUse);
+    assert_quiet(&reports);
+
+    let usual = getrlimit(Resource::Nofile);
+    let mut none = usual;
+    none.current = Some(0);
+    setrlimit(Resource::Nofile, none).unwrap();
+    let (addr, _, second) = next_failure(&reports);
+    assert_eq!(addr, lan);
+    let too_many = std::io::Error::from(rustix::io::Errno::MFILE).to_string();
+    assert!(second.ends_with(&too_many), "{second}");
+    assert_quiet(&reports);
+
+    setrlimit(Resource::Nofile, usual).unwrap();
+    assert_eq!(next_failure(&reports).2, first);
+    assert_quiet(&reports);
+
+    drop(busy);
+    let bound = reports.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(bound.unwrap(), lan);
 }
 
 #[test]

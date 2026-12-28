@@ -239,6 +239,43 @@ class Availability(StageCase):
         ])
 
 
+class Words(StageCase):
+    """`[words]` is checked against the shape the templates read, using the real page's words."""
+
+    def home(self, old="", new=""):
+        real = (STAGE.parents[1] / "data" / "home.toml").read_text(encoding="utf-8")
+        words = real[real.index("[words.nav]"):]
+        self.assertIn(old, words)
+        self.put("site/data/home.toml", FILES["site/data/home.toml"] + words.replace(old, new, 1))
+
+    def test_words_reach_the_template_and_stay_out_of_the_copy(self):
+        self.home()
+        self.staged()
+        words = json.loads(self.read("data/home.json"))["words"]
+        self.assertEqual(words["nav"]["links"][0], {"label": "Install", "url": f"{BASE}get-started/"})
+        self.assertIn(f"Read {BASE}llms.txt,", words["prompts"]["machine"]["text"])
+        self.assertNotIn("Or let your agent do it.", self.read("copies/index.md"))
+
+    def test_an_unknown_misspelled_missing_or_mistyped_key_fails(self):
+        cases = [
+            ('github = "GitHub"', 'github = "GitHub"\nextra = "x"', ["unknown key 'words.nav.extra'"]),
+            ('agent_lead =', 'agent_led =',
+             ["unknown key 'words.hero.agent_led'", "missing key 'words.hero.agent_lead'"]),
+            ("[words.sim]", "[words.simm]",
+             ["unknown key 'words.simm'", "missing key 'words.sim'"]),
+            ('{ job = "checkout",', '{ jbo = "checkout",',
+             ["unknown key 'words.board.row.jbo'", "missing key 'words.board.row.job'"]),
+            ("cores = 7", 'cores = "7"', ["'words.presets.preset.cores' must be a int"]),
+        ]
+        for old, new, problems in cases:
+            with self.subTest(new):
+                self.home(old, new)
+                result = self.stage()
+                self.assertEqual(result.returncode, 1)
+                found = [line.split(": ", 2)[2] for line in result.stderr.splitlines()]
+                self.assertEqual(found, problems)
+
+
 class RepositoryDocuments(StageCase):
     def setUp(self):
         super().setUp()

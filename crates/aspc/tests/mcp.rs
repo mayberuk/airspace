@@ -43,6 +43,7 @@ impl Fixture {
             ("PREFIX", "prefix"),
             ("SYSTEMD_USER_DIR", "units"),
             ("XDG_RUNTIME_DIR", "runtime"),
+            ("TMPDIR", "runtime"),
             ("XDG_CONFIG_HOME", "config"),
             ("PATH", "stubs"),
         ] {
@@ -52,8 +53,12 @@ impl Fixture {
     }
 
     fn server(&self) -> Server {
+        self.server_with(&["mcp"])
+    }
+
+    fn server_with(&self, args: &[&str]) -> Server {
         let mut child = self
-            .command(&["mcp"])
+            .command(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -171,7 +176,11 @@ fn expect_error(response: &Value, id: &Value, code: i64) {
 fn expected_tools() -> Vec<(&'static str, Value, Value)> {
     let id = json!({"type":"string","minLength":1,"maxLength":1024});
     vec![
-        ("status", json!({}), json!([])),
+        (
+            "status",
+            json!({"section":{"type":"string","enum":["running","waiting","gates","serial"]},"after":{"type":"string"}}),
+            json!([]),
+        ),
         (
             "queue",
             json!({"after":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50}}),
@@ -601,11 +610,14 @@ fn large_concurrent_replies_stay_on_separate_lines() {
     let mut responses: Vec<_> = (1..=4).map(|_| server.response()).collect();
     responses.sort_by_key(|value| value["id"].as_u64());
     for (id, response) in (1..=4).zip(responses) {
-        let expected = json!({"text":data(id).repeat(BYTES),"offset":0,"next_offset":BYTES,
-            "total_bytes":BYTES,"complete":true,"state":"finished"});
-        assert!(
-            response == ok(id, complete(content(expected))),
-            "wrong reply for request {id}"
+        assert_eq!(response["id"], id);
+        let answer = budgeted(&response, 4_000);
+        let text = answer["text"].as_str().unwrap();
+        assert!((3_700..4_000).contains(&text.len()), "{}", text.len());
+        assert_eq!(text, data(id).repeat(text.len()), "request {id}");
+        assert_eq!(
+            (&answer["next_offset"], &answer["total_bytes"]),
+            (&json!(text.len()), &json!(BYTES))
         );
     }
     server.finish();
@@ -630,8 +642,7 @@ fn status_reply() -> Value {
 fn modern_discover_lists_schema_and_calls_status() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
-    let daemon =
-        thread::spawn(move || Peer::expect(&listener, &status_request()).reply(&status_reply()));
+    let daemon = thread::spawn(move || answer_status(&listener));
     let mut server = fixture.server();
 
     server.send(&modern(1, "server/discover", json!({})));
@@ -669,7 +680,10 @@ fn modern_discover_lists_schema_and_calls_status() {
     );
 
     server.send(&modern(3, "tools/call", json!({"name":"status"})));
-    assert_eq!(server.response(), ok(3, complete(content(status_reply()))));
+    assert_eq!(
+        server.response(),
+        ok(3, complete(content(status_summary())))
+    );
     server.finish();
     daemon.join().unwrap();
 }
@@ -680,7 +694,7 @@ fn legacy_initializes_and_uses_old_result_shapes() {
     let listener = fixture.daemon();
     let daemon = thread::spawn(move || {
         for _ in 0..5 {
-            Peer::expect(&listener, &status_request()).reply(&status_reply());
+            answer_status(&listener);
         }
     });
     for (asked, expected) in [
@@ -719,7 +733,7 @@ fn legacy_initializes_and_uses_old_result_shapes() {
             "tools/call",
             json!({"name":"status","arguments":{}}),
         ));
-        assert_eq!(server.response(), ok(4, content(status_reply())));
+        assert_eq!(server.response(), ok(4, content(status_summary())));
         server.finish();
     }
     daemon.join().unwrap();
@@ -847,6 +861,7 @@ fn reads_fail_without_a_daemon_and_do_not_open_the_local_engine() {
     let mut server = fixture.server();
     for (name, args) in [
         ("status", json!({})),
+        ("status", json!({"section":"serial"})),
         ("queue", json!({})),
         ("why", json!({"id":"r-1"})),
         ("result", json!({"id":"r-1"})),
@@ -1103,15 +1118,15 @@ fn why_takes_a_handle_and_keeps_finish_and_last_twenty_across_pages() {
     });
     let mut server = fixture.server();
     server.call(1, "why", json!({"id":"mcp-example"}));
-    assert_eq!(
-        server.response(),
-        ok(
-            1,
-            complete(content(
-                json!({"finish":finish,"waits":waits(9,29),"waits_total":29})
-            ))
-        )
-    );
+    let answer = budgeted(&server.response(), 2_000);
+    let kept = u32::try_from(answer["waits"].as_array().unwrap().len()).unwrap();
+    assert!(kept > 0);
+    let with = |from| {
+        json!({"finish":finish,"waits":waits(from,29),"waits_total":29,"cut":true,
+            "rest":"run `aspc why r-1 --json` in a terminal for the rest"})
+    };
+    assert_eq!(answer, with(29 - kept));
+    assert!(with(28 - kept).to_string().chars().count() > 2_000);
     server.finish();
     daemon.join().unwrap();
 }
@@ -1161,7 +1176,7 @@ fn result_wait_and_status_are_concurrent_and_finished_results_include_details() 
     let daemon = thread::spawn(move || {
         let mut pending = Peer::expect(&listener, &first_page("r-1"));
         started.send(()).unwrap();
-        Peer::expect(&listener, &status_request()).reply(&status_reply());
+        answer_status(&listener);
         Peer::expect(&listener, &first_page("r-2")).reply(&why_reply("r-2", vec![], run_finish()));
         pending.reply(&state_reply("r-1", "queued"));
         Peer::expect(&listener, &first_page("r-1")).reply(&why_reply("r-1", vec![], run_finish()));
@@ -1170,7 +1185,10 @@ fn result_wait_and_status_are_concurrent_and_finished_results_include_details() 
     server.call(1, "result", json!({"id":"r-1","wait_seconds":50}));
     waiting.recv_timeout(TIMEOUT).unwrap();
     server.call(2, "status", json!({}));
-    assert_eq!(server.response(), ok(2, complete(content(status_reply()))));
+    assert_eq!(
+        server.response(),
+        ok(2, complete(content(status_summary())))
+    );
     server.call(3, "result", json!({"id":"r-2"}));
     let mut results = [server.response(), server.response()];
     results.sort_by_key(|value| value["id"].as_u64());
@@ -1237,7 +1255,7 @@ fn result_cancellation_drops_the_wait_and_suppresses_its_reply() {
         let mut peer = Peer::expect(&listener, &first_page("r-1"));
         started.send(()).unwrap();
         peer.disconnected();
-        Peer::expect(&listener, &status_request()).reply(&status_reply());
+        answer_status(&listener);
     });
     let mut server = fixture.server();
     server.call(1, "result", json!({"id":"r-1","wait_seconds":50}));
@@ -1246,7 +1264,10 @@ fn result_cancellation_drops_the_wait_and_suppresses_its_reply() {
         &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}),
     );
     server.call(2, "status", json!({}));
-    assert_eq!(server.response(), ok(2, complete(content(status_reply()))));
+    assert_eq!(
+        server.response(),
+        ok(2, complete(content(status_summary())))
+    );
     server.finish();
     daemon.join().unwrap();
 }
@@ -1270,6 +1291,43 @@ fn eof_ends_a_pending_wait_without_sending_cancellation() {
     let listener = daemon.join().unwrap();
     listener.set_nonblocking(true).unwrap();
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn task_poll_recovers_after_losing_the_daemon_while_fetching_waits() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let handle = "mcp-00000000-0000-4000-8000-000000000001";
+    let daemon = thread::spawn(move || {
+        let queued = state_reply("r-1", "queued");
+        Peer::expect(&listener, &first_page(handle)).reply(&queued);
+        drop(Peer::expect(&listener, &why_request(handle)));
+        Peer::expect(&listener, &first_page(handle)).reply(&queued);
+        Peer::expect(&listener, &why_request(handle)).reply(&why_reply(
+            "r-1",
+            waits(0, 1),
+            Value::Null,
+        ));
+    });
+    let mut server = fixture.server_with(&["mcp", "--allow-submit"]);
+    let poll = |id| {
+        let mut request = modern(id, "tasks/get", json!({"taskId":handle}));
+        request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
+            json!({"extensions":{"io.modelcontextprotocol/tasks":{}}});
+        request
+    };
+    server.send(&poll(1));
+    let error = server.response();
+    expect_error(&error, &json!(1), -32603);
+    assert_eq!(error["error"]["message"], RETRY);
+    server.send(&poll(2));
+    let response = server.response();
+    let task = &response["result"];
+    assert_eq!(task["taskId"], handle);
+    assert_eq!(task["status"], "working");
+    assert_eq!(task["statusMessage"], "waiting (threads): wait 0");
+    server.finish();
+    daemon.join().unwrap();
 }
 
 #[test]
@@ -1369,15 +1427,20 @@ fn log_defaults_to_16384_bytes_and_asks_for_65536_at_most() {
         }
     });
     let mut server = fixture.server();
-    for (limit, arguments) in [
+    for (_, arguments) in [
         (16_384, json!({"id":"r-1","offset":0})),
         (65_536, json!({"id":"r-1","offset":0,"max_bytes":65_536})),
     ] {
         server.call(1, "log", arguments);
-        let answer = &server.response()["result"]["structuredContent"];
-        assert_eq!(answer["next_offset"], limit);
-        assert_eq!(answer["text"].as_str().unwrap().len(), limit);
-        assert_eq!(answer["complete"], false);
+        let answer = budgeted(&server.response(), 4_000);
+        let text = answer["text"].as_str().unwrap();
+        assert!((3_700..4_000).contains(&text.len()), "{}", text.len());
+        assert_eq!(text, "x".repeat(text.len()));
+        assert_eq!(answer["next_offset"], text.len());
+        assert_eq!(
+            (&answer["cut"], &answer["complete"]),
+            (&json!(true), &json!(false))
+        );
     }
     server.finish();
     daemon.join().unwrap();
@@ -1988,4 +2051,522 @@ fn an_id_over_1024_characters_is_refused_before_the_daemon_is_asked() {
     }
     server.finish();
     assert_no_connection(&daemon.join().unwrap());
+}
+
+/// The answer of a tool call, whose text is at most `budget` characters.
+fn budgeted(response: &Value, budget: usize) -> Value {
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.chars().count() <= budget, "{}", text.chars().count());
+    let answer: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(answer, response["result"]["structuredContent"]);
+    answer
+}
+
+fn profiles_reply() -> Value {
+    json!({"type":"profiles","default":"desk",
+        "active":{"name":"desk","source":"default","until":null,"set_at":null},
+        "profiles":[{"name":"desk","builtin":true,"keep_cpus":"1","max_threads":7,
+            "cpu":7.0,"memory_bytes":90,"keep_free_cpu":1,"built_in":true,"enforced":true,
+            "margin_bytes":10,"new_work":"start","priority":{}}]})
+}
+
+fn answer_status(listener: &UnixListener) {
+    Peer::expect(listener, &status_request()).reply(&status_reply());
+    Peer::expect(listener, &json!({"type":"profile_list"})).reply(&profiles_reply());
+}
+
+fn status_summary() -> Value {
+    json!({
+        "profile":{"name":"desk","source":"default","until":null,
+            "limits":{"keep_cpus":"1","max_threads":7,"margin_bytes":10,"new_work":"start",
+                "cpu":7.0,"memory_bytes":90,"keep_free_cpu":1,"built_in":true,"enforced":true}},
+        "cpu":{"total":8,"free":6,"in_use":1.0},
+        "memory_bytes":{"total":100,"free":80,"in_use":20},
+        "counts":{"running":0,"waiting":0,"gates":0},
+        "wait_reasons":[],"running":[],"waiting":[],
+    })
+}
+
+fn running_row(n: u32, label: &Value, argv: &str) -> Value {
+    json!({"id":format!("r-{n:04}"),"job":format!("j-{n:04}"),"kind":"run","repo":null,
+        "gate":null,"step":null,"shard":null,"of":null,"threads":2,
+        "started_at":"2000-01-01T00:00:00Z","mem_current":1,"label":label,"argv":[argv]})
+}
+
+fn queued_row(n: u32, reason: &str) -> Value {
+    json!({"position":n,"id":format!("r-{n:04}"),"job":format!("j-{n:04}"),"kind":"run",
+        "repo":null,"gate":null,"step":null,"shard":null,"since":"2000-01-01T00:00:00Z",
+        "reason":reason,"detail":format!("waits for {reason}"),
+        "need":{"kind":"threads","name":null,"need":4,"free":0,"total":8,"holder":null,
+            "eta_ms":null}})
+}
+
+fn gate_row(n: u32) -> Value {
+    json!({"id":format!("g-{n:04}"),"repo":"/repos/a","gate":"default","label":null,
+        "client":null,"state":"running","submitted_at":"2000-01-01T00:00:00Z","started_at":null,
+        "threads":4,"limit":null,"mem_current":0,"steps":[{"step":"test","state":"running",
+            "threads_max":4,"shards":[{"shard":1,"state":"running","progress":null}]}]})
+}
+
+fn serial_row(n: u32, proposals: usize) -> Value {
+    let proposal = json!({"step":"test","unit":"a.case","gate":"g-1",
+        "observed_at":"2000-01-01T00:00:00Z","failed_in_parallel":true,"passed_alone":true});
+    json!({"repo":format!("/repos/{n:03}"),"entries":3,"proposals":vec![proposal; proposals]})
+}
+
+/// Gives each connection's request to `reply` until told to stop.
+fn serve_until(listener: &UnixListener, stop: &Receiver<()>, reply: impl Fn(&Value) -> Value) {
+    let start = Instant::now();
+    while stop.try_recv() == Err(mpsc::TryRecvError::Empty) {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        let mut poll_fds = [PollFd::new(listener, PollFlags::IN)];
+        let pause = Timespec {
+            tv_sec: 0,
+            tv_nsec: 20_000_000,
+        };
+        if poll(&mut poll_fds, Some(&pause)).unwrap() == 0 {
+            continue;
+        }
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut peer = Peer(BufReader::new(stream));
+        peer.request(&hello_request());
+        peer.reply(&hello_reply());
+        let mut line = String::new();
+        peer.0.read_line(&mut line).unwrap();
+        peer.reply(&reply(&serde_json::from_str(&line).unwrap()));
+    }
+}
+
+/// Runs `test` against a daemon that answers every request with `reply`.
+fn with_daemon(reply: impl Fn(&Value) -> Value + Send + 'static, test: impl FnOnce(&mut Server)) {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let (stop, stopped) = mpsc::channel();
+    let daemon = thread::spawn(move || serve_until(&listener, &stopped, reply));
+    let mut server = fixture.server();
+    test(&mut server);
+    server.finish();
+    stop.send(()).unwrap();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn a_submitting_server_advertises_tasks_on_the_current_specification_only() {
+    let fixture = Fixture::new();
+    let mut server = fixture.server_with(&["mcp", "--allow-submit"]);
+    server.send(&modern(1, "server/discover", json!({})));
+    assert_eq!(
+        server.response()["result"]["capabilities"],
+        json!({"tools":{},"extensions":{"io.modelcontextprotocol/tasks":{}}})
+    );
+    server.send(&standard(
+        2,
+        "initialize",
+        json!({"protocolVersion":VERSIONS[1],"capabilities":{}}),
+    ));
+    assert_eq!(
+        server.response()["result"]["capabilities"],
+        json!({"tools":{}})
+    );
+    server.finish();
+}
+
+#[test]
+fn definitions_and_instructions_with_submitting_on_fit_their_budget() {
+    let fixture = Fixture::new();
+    let mut server = fixture.server_with(&["mcp", "--allow-submit"]);
+    server.send(&modern(1, "server/discover", json!({})));
+    let discovered = server.response();
+    let instructions = discovered["result"]["instructions"].as_str().unwrap();
+    server.send(&modern(2, "tools/list", json!({})));
+    let tools = server.response()["result"]["tools"].take();
+    assert_eq!(tools.as_array().unwrap().len(), 8);
+    let length = instructions.chars().count() + tools.to_string().chars().count();
+    assert!(length <= 4_000, "{length}");
+    server.finish();
+}
+
+#[test]
+fn status_of_a_huge_scheduler_is_a_summary_within_the_budget() {
+    let queued: Vec<_> = (1..=1_000)
+        .map(|n| {
+            let reason = match n {
+                ..=600 => "threads",
+                601..=900 => "memory",
+                901..=990 => "hold",
+                _ => "profile",
+            };
+            queued_row(n, reason)
+        })
+        .collect();
+    let mut status = status_reply();
+    status["running"] = (1..=20)
+        .map(|n| running_row(n, &Value::Null, &"é".repeat(300)))
+        .collect();
+    status["queued"] = json!(queued[..20]);
+    status["gates"] = (1..=20).map(gate_row).collect();
+    status["serial"] = (1..=20).map(|n| serial_row(n, 200)).collect();
+    status["facts"]["totals"] = json!({"running":30,"queued":1000,"gates":40,"serial":100});
+    let reply = move |request: &Value| {
+        if *request == status_request() {
+            return status.clone();
+        }
+        if *request == json!({"type":"profile_list"}) {
+            return profiles_reply();
+        }
+        let from = request["after"].as_str().map_or(0, |after| {
+            after.strip_prefix("j-").unwrap().parse::<usize>().unwrap()
+        });
+        let mut asked = json!({"type":"status_page","section":"queued","limit":200});
+        if from > 0 {
+            asked["after"] = json!(format!("j-{from:04}"));
+        }
+        assert_eq!(*request, asked);
+        let to = (from + 200).min(queued.len());
+        let next = (to < queued.len()).then(|| format!("j-{to:04}"));
+        json!({"type":"status_page","section":"queued","rows":queued[from..to],"next":next})
+    };
+    with_daemon(reply, |server| {
+        server.call(1, "status", json!({}));
+        let mut expected = status_summary();
+        expected["counts"] = json!({"running":30,"waiting":1000,"gates":40});
+        expected["wait_reasons"] = json!([{"reason":"threads","count":600},
+            {"reason":"memory","count":300},{"reason":"hold","count":90}]);
+        expected["running"] = (1..=5)
+            .map(|n| {
+                json!({"id":format!("r-{n:04}"),"job":format!("j-{n:04}"),
+                    "label":format!("{}…", "é".repeat(59)),"threads":2})
+            })
+            .collect();
+        expected["waiting"] = (1..=5)
+            .map(|n| {
+                json!({"id":format!("r-{n:04}"),"job":format!("j-{n:04}"),"threads":4,
+                    "reason":"threads"})
+            })
+            .collect();
+        expected["cut"] = json!(true);
+        expected["rest"] = json!("call status with section running, waiting, gates or serial");
+        assert_eq!(budgeted(&server.response(), 2_000), expected);
+    });
+}
+
+/// Follows `next` from the first page to the last against a daemon that pages `rows`.
+fn walk_section(
+    section: &'static str,
+    wire: &'static str,
+    cursor: &'static str,
+    rows: Vec<Value>,
+    first: &[Value],
+) {
+    let all: Vec<_> = rows.iter().map(|row| row[cursor].clone()).collect();
+    let reply = move |request: &Value| {
+        let from = request["after"].as_str().map_or(0, |after| {
+            1 + rows.iter().position(|row| row[cursor] == after).unwrap()
+        });
+        let mut asked = json!({"type":"status_page","section":wire,"limit":50});
+        if from > 0 {
+            asked["after"] = rows[from - 1][cursor].clone();
+        }
+        assert_eq!(*request, asked);
+        let to = (from + 50).min(rows.len());
+        let next = (to < rows.len()).then(|| rows[to - 1][cursor].clone());
+        json!({"type":"status_page","section":wire,"rows":rows[from..to],"next":next})
+    };
+    with_daemon(reply, |server| {
+        let mut arguments = json!({"section":section});
+        let mut seen = Vec::new();
+        let mut cuts = 0;
+        loop {
+            server.call(1, "status", arguments.clone());
+            let answer = budgeted(&server.response(), 2_000);
+            let page = answer["rows"].as_array().unwrap();
+            if seen.is_empty() {
+                assert_eq!(page[..first.len()], first[..], "{section}");
+            }
+            seen.extend(page.iter().map(|row| row[cursor].clone()));
+            if answer["cut"] == true {
+                cuts += 1;
+                assert_eq!(
+                    answer["rest"], "call status again with this section and after set to next",
+                    "{section}"
+                );
+                assert_eq!(answer["next"], page.last().unwrap()[cursor]);
+            }
+            assert!(seen.len() <= all.len(), "{section}: a row came twice");
+            let Some(next) = answer.get("next") else {
+                break;
+            };
+            arguments["after"] = next.clone();
+        }
+        assert_eq!(seen, all, "{section}");
+        assert!(cuts > 0, "{section}");
+    });
+}
+
+#[test]
+fn every_status_section_lists_each_row_once_across_its_pages() {
+    let mut running: Vec<_> = (1..=60)
+        .map(|n| running_row(n, &Value::Null, "sleep 1"))
+        .collect();
+    running[1] = running_row(2, &json!("nightly"), "sleep 1");
+    let mut waiting: Vec<_> = (1..=120).map(|n| queued_row(n, "threads")).collect();
+    for (name, value) in [("gate", "default"), ("step", "test")] {
+        waiting[1][name] = json!(value);
+    }
+    waiting[1]["shard"] = json!(2);
+    let gates: Vec<_> = (1..=40).map(gate_row).collect();
+    let serial: Vec<_> = (1..=100).map(|n| serial_row(n, 20)).collect();
+    let row = |n: u32| json!({"id":format!("r-{n:04}"),"job":format!("j-{n:04}")});
+    let merged = |n: u32, more: Value| {
+        let mut row = row(n);
+        row.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        row
+    };
+    for (section, wire, cursor, rows, first) in [
+        (
+            "running",
+            "running",
+            "job",
+            running,
+            vec![
+                merged(1, json!({"label":"sleep 1","threads":2})),
+                merged(2, json!({"label":"nightly","threads":2})),
+            ],
+        ),
+        (
+            "waiting",
+            "queued",
+            "job",
+            waiting,
+            vec![
+                merged(1, json!({"threads":4,"reason":"threads"})),
+                merged(
+                    2,
+                    json!({"label":"default test 2","threads":4,"reason":"threads"}),
+                ),
+            ],
+        ),
+        (
+            "gates",
+            "gates",
+            "id",
+            gates,
+            vec![
+                json!({"id":"g-0001","repo":"/repos/a","gate":"default","state":"running",
+                "threads":4,"submitted_at":"2000-01-01T00:00:00Z"}),
+            ],
+        ),
+        (
+            "serial",
+            "serial",
+            "repo",
+            serial,
+            vec![json!({"repo":"/repos/001","entries":3,"proposals":20})],
+        ),
+    ] {
+        walk_section(section, wire, cursor, rows, &first);
+    }
+}
+
+#[test]
+fn a_section_that_does_not_exist_is_refused_with_the_four_that_do() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let mut server = fixture.server();
+    for (arguments, message) in [
+        (
+            json!({"section":"queued"}),
+            "there is no such section; the sections are running, waiting, gates and serial",
+        ),
+        (
+            json!({"section":"x".repeat(5_000)}),
+            "there is no such section; the sections are running, waiting, gates and serial",
+        ),
+        (
+            json!({"after":"j-1"}),
+            "after needs a section: running, waiting, gates or serial",
+        ),
+    ] {
+        server.call(1, "status", arguments);
+        assert_eq!(
+            server.response(),
+            json!({"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":message}})
+        );
+    }
+    server.finish();
+    assert_no_connection(&listener);
+}
+
+#[test]
+fn a_queue_page_is_cut_at_a_whole_row_and_an_oversize_value_is_left_out_whole() {
+    let rows: Vec<_> = (1..=50).map(|n| queued_row(n, "threads")).collect();
+    let mut long = queued_row(1, "threads");
+    long["detail"] = json!("é".repeat(3_000));
+    let (all, one) = (rows.clone(), long.clone());
+    let reply = move |request: &Value| {
+        let rows = if request["limit"] == 1 {
+            vec![one.clone()]
+        } else {
+            all.clone()
+        };
+        json!({"type":"status_page","section":"queued","rows":rows,"next":null})
+    };
+    let rest = "call queue again with after set to next";
+    with_daemon(reply, |server| {
+        server.call(1, "queue", json!({}));
+        let answer = budgeted(&server.response(), 2_000);
+        let kept = answer["rows"].as_array().unwrap().len();
+        assert!(kept > 1);
+        let page = |kept: usize| {
+            json!({"type":"status_page","section":"queued","rows":rows[..kept],
+                "next":rows[kept - 1]["job"],"cut":true,"rest":rest})
+        };
+        assert_eq!(answer, page(kept));
+        assert!(page(kept + 1).to_string().chars().count() > 2_000);
+
+        server.call(1, "queue", json!({"limit":1}));
+        long["detail"] = json!("(left out: too long)");
+        assert_eq!(
+            budgeted(&server.response(), 2_000),
+            json!({"type":"status_page","section":"queued","rows":[long],"next":null,
+                "cut":true,"rest":rest})
+        );
+    });
+}
+
+#[test]
+fn a_result_with_more_failed_shards_than_fit_counts_the_ones_left_out() {
+    let step = "s".repeat(120);
+    let shard = |n: u32| {
+        json!({"step":step,"shard":n,"outcome":"failed","cause":"exit 1","exit_code":1,
+            "signal":null,"log":null,"run_dir":"/run/g-1","started_at":null,"ended_at":null})
+    };
+    let mut finish = run_finish();
+    finish["shards"] = (1..=20).map(shard).collect();
+    finish["more_shards"] = json!(2);
+    let reply = why_reply("g-1", vec![], finish);
+    with_daemon(
+        move |_| reply.clone(),
+        |server| {
+            server.call(1, "result", json!({"id":"g-1"}));
+            let answer = budgeted(&server.response(), 2_000);
+            let kept = answer["failed_shards"].as_array().unwrap().len();
+            assert!(kept > 1);
+            let mut expected = run_result("g-1");
+            expected["failed_shards"] = (1..=kept)
+                .map(|n| json!({"step":step,"shard":n,"exit_code":1}))
+                .collect();
+            expected["more_failed_shards"] = json!(22 - kept);
+            expected["cut"] = json!(true);
+            expected["rest"] = json!("run `aspc why g-1 --json` in a terminal for the rest");
+            assert_eq!(answer, expected);
+        },
+    );
+}
+
+#[test]
+fn a_refusal_longer_than_a_reply_is_cut_at_a_character() {
+    let message = "é".repeat(5_000);
+    let reply = json!({"type":"error","code":"bad_request","message":message});
+    with_daemon(
+        move |_| reply.clone(),
+        |server| {
+            server.call(1, "queue", json!({}));
+            assert_eq!(
+                server.response(),
+                ok(1, complete(failure(&"é".repeat(2_000))))
+            );
+        },
+    );
+}
+
+/// Serves `bytes` as the log of the finished run r-1, as the daemon reads it.
+fn log_daemon(bytes: Vec<u8>) -> impl Fn(&Value) -> Value + Send + 'static {
+    move |request: &Value| {
+        if *request == first_page("r-1") {
+            return finished_reply("r-1");
+        }
+        let offset = usize::try_from(request["offset"].as_u64().unwrap()).unwrap();
+        let max = usize::try_from(request["max_bytes"].as_u64().unwrap()).unwrap();
+        let to = (offset + max).min(bytes.len());
+        assert_eq!(
+            *request,
+            log_request("r-1", "", 0, offset as u64, u32::try_from(max).unwrap())
+        );
+        json!({"type":"log","id":"r-1","step":"","shard":0,"path":"/log","offset":offset,
+            "data":String::from_utf8_lossy(&bytes[offset..to]),"eof":to == bytes.len(),
+            "size_bytes":bytes.len()})
+    }
+}
+
+#[test]
+fn a_cut_log_ends_at_whole_lines_and_gives_offsets_in_bytes_of_the_file() {
+    // Multi-byte characters and an escape that JSON writes as six, then bytes that are not UTF-8.
+    let readable = format!("\u{1b}{}\n", "é".repeat(40)).into_bytes();
+    let mut binary = vec![0xff; 40];
+    binary.push(b'\n');
+    for line in [readable, binary] {
+        let bytes = line.repeat(300);
+        let shown = String::from_utf8_lossy(&line).into_owned();
+        let total = bytes.len();
+        let window = bytes[total.saturating_sub(16_384)..]
+            .split(|byte| *byte == b'\n')
+            .count()
+            - 1;
+        let line_bytes = line.len();
+        with_daemon(log_daemon(bytes), |server| {
+            server.call(1, "log", json!({"id":"r-1"}));
+            let answer = budgeted(&server.response(), 4_000);
+            let text = answer["text"].as_str().unwrap();
+            let lines = text.matches('\n').count();
+            assert_eq!(text, shown.repeat(lines));
+            // One more line would not fit.
+            let spare = 4_000 - answer.to_string().chars().count();
+            assert!(
+                spare < json!(shown).to_string().chars().count() + 30,
+                "{spare}"
+            );
+            assert_eq!(
+                answer,
+                json!({"text":text,"offset":total - lines * line_bytes,"next_offset":total,
+                    "total_bytes":total,"complete":true,"state":"finished","cut":true,
+                    "earlier_lines_left_out":window - lines,
+                    "rest":"for earlier lines call log with offset 0, then follow next_offset"})
+            );
+
+            server.call(2, "log", json!({"id":"r-1","offset":0}));
+            let answer = budgeted(&server.response(), 4_000);
+            let text = answer["text"].as_str().unwrap();
+            let lines = text.matches('\n').count();
+            assert!(lines > 1);
+            assert_eq!(
+                answer,
+                json!({"text":shown.repeat(lines),"offset":0,"next_offset":lines * line_bytes,
+                    "total_bytes":total,"complete":false,"state":"finished","cut":true,
+                    "rest":"call log again with offset set to next_offset"})
+            );
+        });
+    }
+}
+
+#[test]
+fn a_tail_that_is_one_long_line_is_cut_between_characters() {
+    let bytes = "é".repeat(10_000).into_bytes();
+    with_daemon(log_daemon(bytes), |server| {
+        server.call(1, "log", json!({"id":"r-1"}));
+        let answer = budgeted(&server.response(), 4_000);
+        let text = answer["text"].as_str().unwrap();
+        let kept = text.chars().count();
+        assert!((3_700..4_000).contains(&kept), "{kept}");
+        assert_eq!(text, "é".repeat(kept));
+        assert_eq!(
+            (&answer["offset"], &answer["next_offset"]),
+            (&json!(20_000 - 2 * kept), &json!(20_000))
+        );
+        assert_eq!(answer["earlier_lines_left_out"], 0);
+    });
 }

@@ -16,8 +16,8 @@ use rustix::io::FdFlags;
 use crate::LinuxHost;
 use crate::capture::Sink;
 use crate::held::{HELD_ARG, HELD_RUN_ARG, held_main};
-use crate::procfs::ProcFs;
-use crate::traits::{ExitRecord, Signal, Spawner as _};
+use crate::procfs::{ProcFs, raise_oom_score};
+use crate::traits::{ExitRecord, JOB_OOM_SCORE, Signal, Spawner as _};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const EXIT_SPAWN_FAILED: i32 = 125;
@@ -107,6 +107,8 @@ pub(crate) fn run(
         let what = "cannot connect the command's input and output";
         return not_started(exit_file, sink, what, &err, program.is_some());
     }
+    // The command inherits it. It is only a preference, so a failure does not stop the job.
+    let _ = raise_oom_score("self", JOB_OOM_SCORE);
     let spawned = command.spawn();
     // Holds the shim's last copy of the group's descriptor and of the command's ends of the pipes.
     drop(command);

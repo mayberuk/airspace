@@ -5,7 +5,7 @@ use std::time::Duration;
 use airspace_decl::{GoLister, SerialFile, parse_repo};
 use airspace_gate::{
     Followups, GateOptions, GatePlan, GateRun, GateSource, GuardResult, GuardRule, GuardSkip,
-    InterruptKind, Outcome, RunContext, SerialProposal, ShardKind, ShardOutcome, ShardSpec,
+    InterruptKind, Outcome, Room, RunContext, SerialProposal, ShardKind, ShardOutcome, ShardSpec,
     StepEnded, StepResult,
 };
 use airspace_model::{GateConfig, Guard};
@@ -13,6 +13,11 @@ use airspace_model::{GateConfig, Guard};
 const REASON: &str = "fails when run beside other shards; passes alone";
 const NOTE: &str =
     "A parallel-only failure may be a real race in product code, not only test interference.";
+
+const ROOM: Room = Room {
+    host_threads: 8,
+    usable_threads: 1,
+};
 
 struct FakeGo(usize);
 
@@ -75,7 +80,12 @@ fn plan_with(gate: &str, units: usize, guard: Guard, guard_max_units: u32) -> Ga
         guard_max_units,
         prove_runs: 3,
     };
-    let durations = |_: &str, _: &str| Some(Duration::from_secs(30));
+    let durations = |_: &str, _: &str| {
+        Some(airspace_gate::UnitTime {
+            time: Duration::from_secs(30),
+            alone: false,
+        })
+    };
     GatePlan::build(
         &source,
         &serial,
@@ -83,7 +93,7 @@ fn plan_with(gate: &str, units: usize, guard: Guard, guard_max_units: u32) -> Ga
         &GateOptions::default(),
         &durations,
         &config,
-        8,
+        ROOM,
     )
     .unwrap()
 }

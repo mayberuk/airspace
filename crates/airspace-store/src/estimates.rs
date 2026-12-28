@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use airspace_model::ClassKey;
 use jiff::Timestamp;
@@ -9,7 +10,7 @@ use rustix::fs::{CWD, RenameFlags, renameat_with};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
-use crate::{StoreError, private_dir, sync_parent, write_json};
+use crate::{StoreError, private_dir, record_bytes, sync_parent, write_json};
 
 const DEFAULT_HISTORY_RUNS: u32 = 100;
 
@@ -20,11 +21,22 @@ struct ClassPeaks {
 }
 
 type UnitDurations = BTreeMap<String, BTreeMap<String, BTreeMap<String, u64>>>;
+type UnitMarks = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StoredTime {
+    pub time: Duration,
+    /// The unit is to run in a batch of its own.
+    pub alone: bool,
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Data {
     peaks: BTreeMap<String, BTreeMap<String, ClassPeaks>>,
     unit_ms: UnitDurations,
+    // A field of its own, because the previous release reads each time as a bare number.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    alone: UnitMarks,
 }
 
 #[derive(Debug)]
@@ -119,6 +131,50 @@ impl Estimates {
 
     pub fn unit_duration(&self, repo: &str, step: &str, unit: &str) -> Option<u64> {
         self.data.unit_ms.get(repo)?.get(step)?.get(unit).copied()
+    }
+
+    pub fn stored_unit(&self, repo: &str, step: &str, unit: &str) -> Option<StoredTime> {
+        let ms = self.unit_duration(repo, step, unit)?;
+        let marks = self.data.alone.get(repo).and_then(|steps| steps.get(step));
+        Some(StoredTime {
+            time: Duration::from_millis(ms),
+            alone: marks.is_some_and(|units| units.contains(unit)),
+        })
+    }
+
+    pub fn mark_alone(&mut self, repo: &str, step: &str, unit: &str) {
+        self.data
+            .alone
+            .entry(repo.into())
+            .or_default()
+            .entry(step.into())
+            .or_default()
+            .insert(unit.into());
+    }
+
+    /// Replaces the stored time with a measured one and clears the mark. Averaging would take
+    /// many runs to correct a time that was once guessed.
+    pub fn record_exact(&mut self, repo: &str, step: &str, unit: &str, ms: u64) {
+        self.data
+            .unit_ms
+            .entry(repo.into())
+            .or_default()
+            .entry(step.into())
+            .or_default()
+            .insert(unit.into(), ms);
+        if let Some(units) = self
+            .data
+            .alone
+            .get_mut(repo)
+            .and_then(|steps| steps.get_mut(step))
+        {
+            units.remove(unit);
+        }
+    }
+
+    /// The bytes [`Self::save`] writes.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, StoreError> {
+        Ok(record_bytes(&self.data)?)
     }
 
     pub fn save(&self) -> Result<(), StoreError> {

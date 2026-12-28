@@ -54,6 +54,7 @@ pub enum ResourceDecl {
 pub struct StepDecl {
     pub id: String,
     pub run: String,
+    pub report: Option<String>,
     pub needs: Vec<String>,
     pub units: Vec<UnitPattern>,
     pub uses: Vec<String>,
@@ -102,7 +103,15 @@ pub enum LintGate {
 pub fn load_repo(repo_root: &Path) -> Result<Option<RepoDecl>, DeclError> {
     let file = repo_root.join(REPO_FILE);
     match std::fs::read_to_string(&file) {
-        Ok(text) => parse_repo(&text, &file).map(Some),
+        Ok(text) => {
+            let source = Source {
+                file: &file,
+                text: &text,
+            };
+            RawRepo::parse(&source)?
+                .validate(&source, Some(repo_root))
+                .map(Some)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(DeclError {
             file,
@@ -115,8 +124,7 @@ pub fn load_repo(repo_root: &Path) -> Result<Option<RepoDecl>, DeclError> {
 
 pub fn parse_repo(text: &str, file: &Path) -> Result<RepoDecl, DeclError> {
     let source = Source { file, text };
-    let raw: RawRepo = toml::from_str(text).map_err(|error| source.toml_error(&error))?;
-    raw.validate(&source)
+    RawRepo::parse(&source)?.validate(&source, None)
 }
 
 impl RepoDecl {
@@ -212,6 +220,7 @@ struct RawResource {
 #[serde(deny_unknown_fields)]
 struct RawStep {
     run: Spanned<String>,
+    report: Option<Spanned<String>>,
     #[serde(default)]
     needs: Vec<Spanned<String>>,
     #[serde(default)]
@@ -239,7 +248,11 @@ struct RawLint {
 }
 
 impl RawRepo {
-    fn validate(self, source: &Source<'_>) -> Result<RepoDecl, DeclError> {
+    fn parse(source: &Source<'_>) -> Result<Self, DeclError> {
+        toml::from_str(source.text).map_err(|error| source.toml_error(&error))
+    }
+
+    fn validate(self, source: &Source<'_>, root: Option<&Path>) -> Result<RepoDecl, DeclError> {
         if *self.version.get_ref() != 1 {
             return Err(source.error(
                 Some(self.version.span()),
@@ -272,8 +285,17 @@ impl RawRepo {
                     "step ids match [a-z0-9][a-z0-9_-]{0,63}",
                 ));
             }
-            raw.get_ref()
-                .validate(source, &key, &self.steps, &resources)?;
+            let step = raw.get_ref();
+            step.validate(source, &key, &self.steps, &resources)?;
+            if let (Some(root), Some(report)) = (root, &step.report)
+                && step.report_escapes(root, report.get_ref())
+            {
+                return Err(source.error(
+                    Some(report.span()),
+                    format!("{key}.report"),
+                    "report must be inside the repo",
+                ));
+            }
         }
 
         for (name, steps) in &self.gates {
@@ -431,6 +453,32 @@ impl RawResource {
 }
 
 impl RawStep {
+    fn report_escapes(&self, root: &Path, template: &str) -> bool {
+        let Ok(root) = root.canonicalize() else {
+            return false;
+        };
+        let dir = self.dir.as_ref().map_or(".", |dir| dir.get_ref().as_str());
+        let path = Path::new(template);
+        let relative = match path.strip_prefix("{repo}") {
+            Ok(path) => path.to_owned(),
+            Err(_) => Path::new(dir).join(path),
+        };
+        let mut current = root.clone();
+        for component in relative.components() {
+            if component.as_os_str().as_encoded_bytes().contains(&b'{') {
+                break;
+            }
+            current.push(component);
+            let Ok(target) = current.canonicalize() else {
+                break;
+            };
+            if !target.starts_with(&root) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn validate(
         &self,
         source: &Source<'_>,
@@ -479,16 +527,16 @@ impl RawStep {
             }
         }
 
-        if let Some(dir) = &self.dir {
-            let path = Path::new(dir.get_ref());
-            let escapes = path
+        for (name, value) in [("dir", &self.dir), ("report", &self.report)] {
+            let Some(value) = value else { continue };
+            let escapes = Path::new(value.get_ref())
                 .components()
                 .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir));
-            if dir.get_ref().is_empty() || escapes {
+            if value.get_ref().is_empty() || escapes {
                 return Err(source.error(
-                    Some(dir.span()),
-                    format!("{key}.dir"),
-                    "dir must be a relative path inside the repo",
+                    Some(value.span()),
+                    format!("{key}.{name}"),
+                    format!("{name} must be a relative path inside the repo"),
                 ));
             }
         }
@@ -497,9 +545,13 @@ impl RawStep {
             units: !self.units.is_empty(),
             ports: &ports,
         };
-        check(self.run.get_ref(), &allowed).map_err(|message| {
-            source.error(Some(self.run.span()), format!("{key}.run"), message)
-        })?;
+        for (name, template) in [("run", Some(&self.run)), ("report", self.report.as_ref())] {
+            if let Some(template) = template {
+                check(template.get_ref(), &allowed).map_err(|message| {
+                    source.error(Some(template.span()), format!("{key}.{name}"), message)
+                })?;
+            }
+        }
         for (name, value) in &self.env {
             let env_key = format!("{key}.env.{name}");
             if !valid_env_name(name) {
@@ -519,6 +571,7 @@ impl RawStep {
         StepDecl {
             id: id.to_owned(),
             run: self.run.into_inner(),
+            report: self.report.map(Spanned::into_inner),
             needs: self.needs.into_iter().map(Spanned::into_inner).collect(),
             units: self
                 .units
