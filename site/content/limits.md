@@ -69,7 +69,7 @@ new_work = "hold-heavy"
 
 @cmd(gate-limits)
 
-These take exact values only: a number of CPUs and a size. A run that needs more threads than its limit is refused.
+These take exact values only: a number of CPUs and a size. A run that needs more threads than its limit is refused. A run's kernel limit is its size plus a margin of 25%, at least 512 MiB. A gate's total has no margin.
 
 ## One step
 
@@ -96,7 +96,7 @@ limit = { cpu = 4, memory = "4GiB" }
 
 A cgroup (control group) is the Linux feature that caps a group of processes. The status command says `limits starts only` when the active profile's CPU limit is not in the kernel. `desk` puts no CPU limit in the kernel until you set `cpu` for it.
 
-In [enforce mode](page:memory#switch-to-enforce), this version does not apply a profile's `memory` limit to starts.
+A profile's `memory` limit holds starts only in `hold`, the default memory mode. This version does not apply it in `shadow` or [enforce mode](page:memory#switch-to-enforce).
 
 A job that waits on a limit names the level that set it, for example `the gaming profile allows 8 CPUs`.
 

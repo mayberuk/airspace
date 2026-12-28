@@ -209,8 +209,8 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 ### `[memory]`
 - `mode`: what airspace does with its memory decisions. `hold`, the default, makes new starts wait
   and never stops or pauses running work. When no job runs, `hold` admits the first one. `shadow`
-  records the decisions and acts on none. `enforce` also stops jobs under memory pressure, and does
-  not apply a profile's `memory` limit to starts. With cgroup enforcement, a run with `--memory`
+  records the decisions and acts on none. `enforce` also stops jobs under memory pressure. A
+  profile's `memory` limit holds starts in `hold` only. With cgroup enforcement, a run with `--memory`
   keeps its stated-size cap. Other jobs get an estimate-based cap in `enforce` mode only, bounded by
   `unstated_ceiling` where it applies.
 - `desktop_cushion`: memory kept free for the desktop; `auto` is `max(7% of RAM, min(2 GiB, RAM / 8))`.

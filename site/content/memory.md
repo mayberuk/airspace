@@ -24,9 +24,7 @@ Besides a system that does not allow it, airspace stays advisory when configured
 
 The limit is the size you state plus a margin, and never more than the machine's memory less what your profile keeps free. The job gets no swap. If the kernel kills the job at its limit, it kills the group together. The command exits with code 71 and airspace does not retry it. The message names the limit and, when a larger size would help, says so.
 
-`--mem` is another name for `--memory`.
-
-A size does not limit a command that runs with no daemon, or one nested inside another airspace job. Both print a warning.
+`--mem` states the same size. With no daemon, or inside another airspace job, airspace cannot set the limit: it refuses `--memory` there, while `--mem` prints a warning and runs the command without a limit.
 
 ## Jobs with no stated size
 

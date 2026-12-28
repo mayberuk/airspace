@@ -156,14 +156,25 @@ def check(kind, status, run):
 def idle_waiting(path):
     def hourly(label):
         report = json.loads((path / f"history-{label}.json").read_text())
-        return {row["hour"]: row["idle_waiting_ms"] for row in report["hourly"]
-                if "idle_waiting_ms" in row}
+        rows = {}
+        for row in report["hourly"]:
+            # A daemon that records no reasons still records the waits for a thread.
+            reasons = row.get("missed_starts")
+            if reasons is None and "idle_waiting_ms" in row:
+                reasons = {"cpu": row["idle_waiting_ms"]}
+            if reasons is not None:
+                rows[row["hour"]] = reasons
+        return rows
 
     first, last = hourly("start"), hourly("end")
     if not last:
         return "unavailable"
-    elapsed = sum(max(0, ms - first.get(hour, 0)) for hour, ms in last.items())
-    return f"{elapsed / 1000:.3f} s"
+    elapsed = Counter()
+    for hour, reasons in last.items():
+        for reason, ms in reasons.items():
+            elapsed[reason] += max(0, ms - first.get(hour, {}).get(reason, 0))
+    # Kept apart by reason: one stretch can count under several, so a sum would overstate it.
+    return ", ".join(f"{reason} {ms / 1000:.3f} s" for reason, ms in sorted(elapsed.items()) if ms) or "0.000 s"
 
 
 def render(work, clones, rounds, threads, memory_kib, distribution, user, host,
@@ -257,7 +268,7 @@ def render(work, clones, rounds, threads, memory_kib, distribution, user, host,
         "",
         "A time runs from the first start to the last end. Load is the 1-minute load average just "
         "before the run. High means it exceeded a quarter of the machine's threads. Idle time "
-        "comes from the daemon's recorded CPU waits in each after batch and depends on when the "
+        "comes from the daemon's recorded waits, by reason, in each after batch and depends on when the "
         "daemon writes its history.",
         "",
         "## Load-only failures",

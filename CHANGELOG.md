@@ -26,6 +26,8 @@ Changed:
 
 - The memory rule is on. `memory.mode` is now `hold` by default: a new job waits while memory is
   short, and running work is never stopped. `aspc config set memory.mode shadow` only records.
+- With `hold`, jobs airspace has measured fewer than 40 times start one at a time, a little over
+  2 seconds apart, so a project's first gates are slower than later ones.
 - A gate's `--deadline` now counts only the time one of its jobs is running, not the time it waits.
   A gate that the old version accepted still counts from its submission.
 - `cpu.window` defaults to 2 s, not 10 s.

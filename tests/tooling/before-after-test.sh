@@ -234,7 +234,10 @@ report)
         echo '{"type":"history","hourly":[{"hour":"2026-12-27T01:00:00Z"}]}'
     else
         second=${millis#* }
-        printf '{"type":"history","hourly":[{"hour":"2026-12-27T01:00:00Z","idle_waiting_ms":%s},{"hour":"2026-12-27T02:00:00Z","idle_waiting_ms":%s}]}\n' "$first" "$second"
+        reasons=
+        # Pacing time that grows with each call, so only the difference over a batch is right.
+        if [ -e "$DATA/paced" ]; then reasons=",\"missed_starts\":{\"cpu\":$second,\"start_burst\":$((batch * 3000))}"; fi
+        printf '{"type":"history","hourly":[{"hour":"2026-12-27T01:00:00Z","idle_waiting_ms":%s},{"hour":"2026-12-27T02:00:00Z","idle_waiting_ms":%s%s}]}\n' "$first" "$second" "$reasons"
     fi ;;
 gate)
     [ "$#:$2:$3:$5" = '5:--no-local:--report:tests' ] || { echo "unexpected: aspc $*"; exit 99; }
@@ -384,12 +387,12 @@ expected=$(cat <<'DOCUMENT'
 
 | Round | First | Before | Load | Load-only failures | After | Load | Load-only failures | Idle while waiting |
 |---|---|---|---|---|---|---|---|---|
-| 1 | before | 100.0 s | 2.50 | 2 | 80.0 s | 3.50 | 0 | 1.625 s |
-| 2 | after | 130.0 s | 5.50 (high) | 0 | 70.0 s | 4.50 (high) | 1 | 3.200 s |
-| 3 | before | 90.0 s | 6.50 (high) | 1 | 95.0 s | 7.50 (high) | 2 | 0.750 s |
+| 1 | before | 100.0 s | 2.50 | 2 | 80.0 s | 3.50 | 0 | cpu 1.625 s |
+| 2 | after | 130.0 s | 5.50 (high) | 0 | 70.0 s | 4.50 (high) | 1 | cpu 3.200 s |
+| 3 | before | 90.0 s | 6.50 (high) | 1 | 95.0 s | 7.50 (high) | 2 | cpu 0.750 s |
 | Median | | 100.0 s | | | 80.0 s | | | |
 
-A time runs from the first start to the last end. Load is the 1-minute load average just before the run. High means it exceeded a quarter of the machine's threads. Idle time comes from the daemon's recorded CPU waits in each after batch and depends on when the daemon writes its history.
+A time runs from the first start to the last end. Load is the 1-minute load average just before the run. High means it exceeded a quarter of the machine's threads. Idle time comes from the daemon's recorded waits, by reason, in each after batch and depends on when the daemon writes its history.
 
 ## Load-only failures
 
@@ -557,6 +560,14 @@ run 1 --clones 1 --rounds 1
 same 'exit status' 0 "$status"
 same 'load boundary and recorded zero' '| 1 | before | 50.0 s | 4.00 | 0 | 50.0 s | 4.01 (high) | 0 | 0.000 s |' \
     "$(grep '^| 1 ' "$data/out")"
+
+fresh 'waits for other reasons are shown'
+printf '3 1000 2000\n4 1500 2000\n' >"$data/idle"
+: >"$data/paced"
+run 1 --clones 1 --rounds 1
+same 'exit status' 0 "$status"
+same 'start pacing is not dropped' 'cpu 0.500 s, start_burst 3.000 s' \
+    "$(awk -F' *[|] *' '/^\| 1 /{print $(NF-1)}' "$data/out")"
 
 # stopped NAME REASON LOG-LINE
 stopped() {

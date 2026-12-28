@@ -20,6 +20,8 @@ These figures only decide when work starts. airspace never stops, pauses or kill
 
 While the disk is stalled, a second job that is heavy or of unknown size waits while one is still running, and such starts are at least 10 seconds apart. While processor pressure is high, jobs start one at a time, and no setting changes that number.
 
+With the memory mode at `hold`, the default, a job of unknown memory use starts only after the one before it has been watched for a little over 2 seconds. A job's memory use stays unknown until airspace has 40 recorded runs of its kind, even when its step states a size. So the first gates of a project start their jobs one after another, although threads are free.
+
 ## A job from submission to result
 
 A job is either one command or a shard. A shard is one part of a test or build step that has been split up.

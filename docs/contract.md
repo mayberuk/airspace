@@ -693,7 +693,7 @@ queue wait and is not recorded.
   `{"ts":"…","event":"wait|admit|leave","id","job","kind","repo","gate","step","shard","reason","detail","position","queue_depth","busy_threads","threads","mem_available","mode","waited_ms"}`.
   `waited_ms` is set on `admit` and `leave`. Appended and flushed per line, never rewritten.
 - `utilisation.jsonl`, one object per `history_interval` (60 s):
-  `{"ts","threads","busy_avg","busy_max","mem_total","mem_available_min","psi_mem_some_avg60","running","queued","mode","enforcement","idle_waiting_ms","idle_waiting_thread_ms"}`.
+  `{"ts","threads","busy_avg","busy_max","mem_total","mem_available_min","psi_mem_some_avg60","running","queued","mode","enforcement","idle_waiting_ms","idle_waiting_thread_ms","missed_starts","disk_trips","disk_clears","jobs_used_avg","jobs_unseen_avg"}`.
   `idle_waiting_ms` is the time a thread was idle and allowed while a request waited only for a
   thread; `idle_waiting_thread_ms` is the same in thread-time.
 - `decisions.jsonl` (memory decisions):

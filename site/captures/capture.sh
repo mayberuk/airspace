@@ -304,9 +304,9 @@ captures = [
      f"running, {held} threads held for video-call, and "
      "1 orders-api integration shard waiting for the database."),
     ("why", "terminal",
-     "Demo data. Each wait record says when the gate waited and names the database as the reason.",
+     "Demo data. Each wait record says when the gate waited and why.",
      f"Output of aspc why for the orders-api gate: {waits} wait record{'s' * (waits != 1)} "
-     "naming the database resource, with queue position, busy threads and available memory."),
+     "with each reason, queue position, busy threads and available memory."),
     ("now", "image",
      "Dashboard with demo data.",
      "The dashboard's Now page: the orders-api and storefront gates running, one orders-api shard "

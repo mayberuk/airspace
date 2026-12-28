@@ -16,8 +16,8 @@ alt = "Output of aspc status on a 32-thread host named workstation: 3 shards run
 id = "why"
 kind = "terminal"
 file = "captures/why"
-caption = "Demo data. Each wait record says when the gate waited and names the database as the reason."
-alt = "Output of aspc why for the orders-api gate: 7 wait records naming the database resource, with queue position, busy threads and available memory."
+caption = "Demo data. Each wait record says when the gate waited and why."
+alt = "Output of aspc why for the orders-api gate: 7 wait records with each reason, with queue position, busy threads and available memory."
 
 [[capture]]
 id = "now"
