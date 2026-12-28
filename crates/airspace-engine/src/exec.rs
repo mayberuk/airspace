@@ -2393,6 +2393,9 @@ impl Engine {
         id: &JobId,
         running: &mut Running,
     ) -> Result<ProcessState, EngineError> {
+        if running.adopted && running.watch.cpu.counter.is_none() {
+            running.watch.cpu.charge = self.start_charge(&self.jobs[id]);
+        }
         if let Some((usage, sample)) = self.observe_process(running)? {
             self.memory.observe(id, sample, self.time.ms);
             running.count_ooms(&usage);
