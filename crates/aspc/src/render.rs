@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use airspace_decl::{SerialFile, load_repo};
-use airspace_gate::{GateOptions, GatePlan, GateSource, Room, ShardKind};
+use airspace_gate::{GateOptions, GatePlan, GateSource, Room, ShardKind, UnitTime};
 use airspace_model::{CpuList, HostFacts, MachineConfig};
 use airspace_proto::{
     DoctorCheck, DoctorDoc, EnforcementState, ExitCode, Finish, JobKind, MAX_STATUS_PAGE, Message,
@@ -656,6 +656,26 @@ struct CheckShard {
     units: Vec<String>,
 }
 
+#[cfg(test)]
+#[path = "check_tests.rs"]
+mod check_tests;
+
+fn check_durations(repo: &Path, state: &Path) -> impl Fn(&str, &str) -> Option<UnitTime> {
+    let estimates = airspace_store::Estimates::load(state).ok();
+    let key = airspace_decl::repo_key(repo);
+    let path = repo.to_string_lossy().into_owned();
+    move |step, unit| {
+        let estimates = estimates.as_ref()?;
+        let value = estimates
+            .stored_unit(&key, step, unit)
+            .or_else(|| estimates.stored_unit(&path, step, unit))?;
+        Some(UnitTime {
+            time: value.time,
+            alone: value.alone,
+        })
+    }
+}
+
 pub fn check(ctx: &Ctx, repo: Option<&Path>) -> Done {
     let repo = ctx.repo(repo)?;
     let decl = load_repo(&repo)
@@ -670,8 +690,7 @@ pub fn check(ctx: &Ctx, repo: Option<&Path>) -> Done {
     let serial = SerialFile::load(&repo).map_err(|error| decl_failure(&error))?;
     let facts = local::host_facts()?;
     let config = local::load_config(&ctx.paths, &facts)?;
-    let estimates = airspace_store::Estimates::load(&ctx.paths.state_dir).ok();
-    let repo_key = repo.to_string_lossy().into_owned();
+    let durations = check_durations(&repo, &ctx.paths.state_dir);
     let room = Room {
         host_threads: facts.threads,
         usable_threads: thread_ceiling(
@@ -680,12 +699,7 @@ pub fn check(ctx: &Ctx, repo: Option<&Path>) -> Done {
             config.cpu.headroom_threads,
         ),
     };
-    let durations = |step: &str, unit: &str| {
-        estimates
-            .as_ref()
-            .and_then(|estimates| estimates.unit_duration(&repo_key, step, unit))
-            .map(std::time::Duration::from_millis)
-    };
+
     let source = GateSource {
         repo_root: &repo,
         decl: Some(&decl),
@@ -733,7 +747,7 @@ pub fn check(ctx: &Ctx, repo: Option<&Path>) -> Done {
     }
     let doc = CheckDoc {
         kind: "check",
-        repo: repo_key,
+        repo: repo.to_string_lossy().into_owned(),
         serial_entries: serial.entries().len(),
         gates,
     };

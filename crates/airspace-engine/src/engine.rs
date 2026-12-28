@@ -74,10 +74,16 @@ impl EstimateWriter {
     }
 }
 
-impl Drop for EstimateWriter {
+impl Drop for Engine {
     fn drop(&mut self) {
         // A replacement engine must not acquire the state lock before the last rename.
-        self.collect();
+        self.estimate_writer.collect();
+        if self.deps.in_process
+            && self.estimate_writer.dirty
+            && let Err(error) = self.estimates.save()
+        {
+            eprintln!("airspace: could not save estimates: {error}");
+        }
     }
 }
 

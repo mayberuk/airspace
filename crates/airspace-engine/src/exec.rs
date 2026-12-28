@@ -1399,8 +1399,6 @@ impl Report {
 
 struct PendingReport {
     job: JobId,
-    outcome: ShardOutcome,
-    reason: Option<String>,
     result: std::sync::mpsc::Receiver<ReportResult>,
 }
 
@@ -1411,13 +1409,7 @@ pub(crate) struct Reports {
 }
 
 impl Reports {
-    fn submit(
-        &mut self,
-        report: Report,
-        job: JobId,
-        outcome: ShardOutcome,
-        reason: Option<String>,
-    ) {
+    fn submit(&mut self, report: Report, job: JobId) {
         use std::sync::mpsc;
 
         if self.reader.is_none() {
@@ -1440,12 +1432,7 @@ impl Reports {
         {
             self.reader = None;
         }
-        self.pending.push_back(PendingReport {
-            job,
-            outcome,
-            reason,
-            result,
-        });
+        self.pending.push_back(PendingReport { job, result });
     }
 }
 
@@ -2398,11 +2385,11 @@ impl Engine {
             && !matches!(shard_outcome, ShardOutcome::Interrupted { .. })
         {
             if let Some(report) = self.job_report(id, launch) {
-                self.reports
-                    .submit(report, id.clone(), shard_outcome, reason);
-                return Ok(());
+                self.reports.submit(report, id.clone());
+                self.requests.get_mut(&request_id).unwrap().pending_reports += 1;
+            } else {
+                self.learn_job(id, &ReportTimes::new());
             }
-            self.learn_job(id, &ReportTimes::new());
         }
         self.dispatch_finish(id, &request_id, shard_outcome, reason)
     }
@@ -2628,7 +2615,15 @@ impl Engine {
                 ReportTimes::new()
             });
             self.learn_job(&id, &times);
-            self.dispatch_finish(&id, &request, pending.outcome, pending.reason)?;
+            let state = self.requests.get_mut(&request).unwrap();
+            state.pending_reports -= 1;
+            if state.pending_reports == 0 {
+                if let Some((outcome, code)) = state.deferred_verdict.take() {
+                    self.finish_gate(&request, outcome, code)?;
+                } else {
+                    self.dispatch_shards(&request)?;
+                }
+            }
         }
         Ok(())
     }
@@ -2679,7 +2674,17 @@ impl Engine {
             return;
         }
         let duration = finished.duration;
-        let planned = self.duration_estimate(job, shard);
+        let remaining = times
+            .values()
+            .fold(duration, |left, &time| left.saturating_sub(millis(time)));
+        let mut planned = 0_u128;
+        let mut count = 0;
+        for unit in &shard.units {
+            if !times.contains_key(unit) {
+                planned += u128::from(self.planned_ms(job, shard, unit));
+                count += 1;
+            }
+        }
         for unit in &shard.units {
             let exact = times
                 .get(unit)
@@ -2690,15 +2695,14 @@ impl Engine {
                 self.estimates.record_exact(repo, &shard.step, unit, ms);
             } else {
                 let share = if planned == 0 {
-                    duration / u64::try_from(shard.units.len()).unwrap_or(u64::MAX)
+                    remaining / count
                 } else {
                     let weight = u128::from(self.planned_ms(job, shard, unit));
-                    u64::try_from(u128::from(duration) * weight / u128::from(planned))
-                        .unwrap_or(u64::MAX)
+                    u64::try_from(u128::from(remaining) * weight / planned).unwrap_or(u64::MAX)
                 };
                 self.estimates
                     .record_unit_duration(repo, &shard.step, unit, share);
-                if duration > planned.saturating_mul(2) {
+                if times.is_empty() && u128::from(duration) > planned.saturating_mul(2) {
                     self.estimates.mark_alone(repo, &shard.step, unit);
                 }
             }

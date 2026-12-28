@@ -76,6 +76,8 @@ pub(crate) struct Timing {
 
 pub(crate) struct RequestState {
     pub(crate) timing: Timing,
+    pub(crate) pending_reports: usize,
+    pub(crate) deferred_verdict: Option<(Outcome, i32)>,
     pub(crate) inputs: Inputs,
     pub(crate) caller: Caller,
     /// The gate environment that a resumed repro took from its original.
@@ -244,9 +246,10 @@ impl RequestState {
     }
 
     pub(crate) fn outcome(&self) -> Option<Outcome> {
-        match self.result.as_ref()? {
-            RequestResult::Run(run) => Some(run.outcome),
-            RequestResult::Gate(gate) => Some(gate.outcome),
+        match self.result.as_ref() {
+            Some(RequestResult::Run(run)) => Some(run.outcome),
+            Some(RequestResult::Gate(gate)) => Some(gate.outcome),
+            None => self.deferred_verdict.map(|(outcome, _)| outcome),
         }
     }
 
@@ -962,6 +965,8 @@ impl Engine {
             id,
             RequestState {
                 timing,
+                pending_reports: 0,
+                deferred_verdict: None,
                 fingerprints: Fingerprints {
                     recorded: fingerprint,
                     joined_as: BTreeSet::new(),
@@ -1374,11 +1379,12 @@ impl Engine {
     }
 
     pub(crate) fn dispatch_shards(&mut self, id: &RequestId) -> Result<(), EngineError> {
-        let gate = self
-            .requests
-            .get_mut(id)
-            .and_then(|r| r.gate.as_mut())
-            .expect("gate request");
+        let request = self.requests.get_mut(id).unwrap();
+        // A follow-up shard can reuse the report path before the reader opens it.
+        if request.pending_reports > 0 {
+            return Ok(());
+        }
+        let gate = request.gate.as_mut().expect("gate request");
         if gate.lint_failed {
             return self.finish_gate(id, Outcome::Failed, 1);
         }
@@ -1953,7 +1959,7 @@ impl Engine {
         reason: StopReason,
     ) -> Result<(), EngineError> {
         let request = self.requests.get_mut(id).unwrap();
-        if request.cancellation.is_some() {
+        if request.cancellation.is_some() || request.deferred_verdict.is_some() {
             return Ok(());
         }
         atomic_write(
@@ -2224,6 +2230,12 @@ impl Engine {
         outcome: Outcome,
         code: i32,
     ) -> Result<(), EngineError> {
+        let request = self.requests.get_mut(id).unwrap();
+        if request.pending_reports > 0 {
+            // The verdict is final, but the next submission needs the times before the client returns.
+            request.deferred_verdict = Some((outcome, code));
+            return Ok(());
+        }
         let result = self.gate_result(id, outcome, code);
         if !self.requests[id].writes_serial() {
             self.store_proposals(id, &result)?;

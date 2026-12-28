@@ -378,6 +378,88 @@ fn a_burst_is_saved_together_and_a_restart_loses_only_the_unsaved_tail() {
 }
 
 #[test]
+fn timing_report_cannot_reopen_a_finished_gate_for_cancellation() {
+    let sim = Sim::new("", None);
+    declare(&sim, REPORT, &["a.case"]);
+    let mut engine = sim.open();
+    let id = submit(&sim, &mut engine);
+    write_report(&sim, &sim.repo.join("tests/.junit/1-1-1.xml"), XML);
+    sim.finish(1000, 0);
+    assert!(matches!(
+        engine.cancel(&id),
+        Err(airspace_engine::EngineError::TooLate(Outcome::Passed))
+    ));
+    finish(&sim, &mut engine, &id, 0, 0);
+}
+
+#[test]
+fn timing_report_preserves_a_pre_deadline_exit_during_recovery() {
+    let sim = Sim::new("", None);
+    declare(&sim, REPORT, &["a.case"]);
+    let inputs = Arc::<KeptInputs>::default();
+    let mut engine = sim.open_keeping(&inputs);
+    let mut request = sim.gate(Guard::Off);
+    let Request::SubmitGate { deadline_ms, .. } = &mut request else {
+        unreachable!()
+    };
+    *deadline_ms = Some(100);
+    let id = engine.submit_gate(request).unwrap();
+    sim.tick(&mut engine, 1);
+    drop(engine);
+    write_report(&sim, &sim.repo.join("tests/.junit/1-1-1.xml"), XML);
+    sim.clock.advance(Duration::from_millis(98));
+    sim.finish(1000, 0);
+    sim.clock.advance(Duration::from_millis(2));
+    let mut engine = sim.open_keeping(&inputs);
+    finish(&sim, &mut engine, &id, 0, 0);
+}
+
+#[test]
+fn timing_report_leaves_only_unaccounted_wall_time_for_missing_files() {
+    let sim = Sim::new("", None);
+    declare(&sim, REPORT, &["a.case", "b.case"]);
+    let mut engine = sim.open();
+    let id = submit(&sim, &mut engine);
+    write_report(
+        &sim,
+        &sim.repo.join("tests/.junit/1-1-1.xml"),
+        r#"<testsuite><testcase file="b.case" time="36"/></testsuite>"#,
+    );
+    finish(&sim, &mut engine, &id, 40_000, 0);
+    drop(engine);
+    let estimates = Estimates::load(&sim.state).unwrap();
+    let key = repo_key(&sim.repo);
+    assert_eq!(
+        estimates.unit_duration(&key, "unit", "b.case"),
+        Some(36_000)
+    );
+    let missing = estimates.stored_unit(&key, "unit", "a.case").unwrap();
+    assert_eq!(
+        (missing.time, missing.alone),
+        (Duration::from_secs(4), false)
+    );
+}
+
+#[test]
+fn timing_estimates_survive_local_exit_between_saves() {
+    let sim = Sim::new("", None);
+    declare(&sim, "shards = 2", &["a.case", "b.case"]);
+    let mut deps = sim.deps();
+    deps.in_process = true;
+    let mut engine = Engine::open(deps).unwrap();
+    let id = submit(&sim, &mut engine);
+    sim.clock.advance(Duration::from_secs(1));
+    sim.finish(1000, 0);
+    sim.tick(&mut engine, 0);
+    finish(&sim, &mut engine, &id, 2_000, 0);
+    drop(engine);
+    let estimates = Estimates::load(&sim.state).unwrap();
+    let key = repo_key(&sim.repo);
+    assert_eq!(estimates.unit_duration(&key, "unit", "a.case"), Some(1_000));
+    assert_eq!(estimates.unit_duration(&key, "unit", "b.case"), Some(3_000));
+}
+
+#[test]
 fn a_zero_time_plan_shares_wall_time_equally_and_separates_the_files() {
     let sim = Sim::new("", None);
     declare(&sim, "", &["a.case", "b.case"]);
