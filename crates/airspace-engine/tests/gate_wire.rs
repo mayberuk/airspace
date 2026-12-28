@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use airspace_proto::{
     GateResult, Guard, GuardResult, GuardSkip, LintFinding, Message, Outcome, PROTOCOL,
-    ResourceInterruption, Response, SerialProposal, ShardResult, ShardWait, StepResult,
+    ResourceInterruption, Response, SerialProposal, ShardResult, ShardWait, StepResult, UseSummary,
 };
 use sim_support::{EPOCH, GIB, Sim};
 
@@ -301,6 +301,7 @@ fn assert_shard(
         log,
         peak_bytes,
         waits,
+        used,
     } = actual;
     assert_eq!(*shard, expected.index);
     assert_eq!(*of, expected.of);
@@ -321,4 +322,14 @@ fn assert_shard(
     assert_eq!(Path::new(log), run_dir.join(expected.log_name));
     assert_eq!(*peak_bytes, 128 * 1024);
     assert_eq!(waits, expected_waits);
+    // Without a control group nothing can be read of a command that ended before the first reading,
+    // and only this one ran past one.
+    let expected_use = (expected.unit == Some("pass.case")).then(|| UseSummary {
+        cpu_seconds: 0.0,
+        cpu_peak: 0.0,
+        cpu_limit: None,
+        memory_peak: 128 * 1024,
+        waited_ms: expected_waits.iter().map(|wait| wait.ms).sum(),
+    });
+    assert_eq!(*used, expected_use, "{log}");
 }

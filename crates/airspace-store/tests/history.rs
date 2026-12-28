@@ -29,6 +29,7 @@ fn shard(units: Vec<String>, duration_ms: u64) -> ShardResult {
         log: String::new(),
         peak_bytes: 0,
         waits: vec![],
+        used: None,
     }
 }
 
@@ -185,6 +186,7 @@ fn write_history_ledger(dir: &Path) {
                 waited_ms: 0,
                 wall_ms: 99,
                 peak_bytes: 100,
+                used: None,
             }),
         })
         .unwrap();
