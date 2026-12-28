@@ -482,6 +482,24 @@ fn report_is_a_step_template_inside_the_repository() {
 }
 
 #[test]
+fn report_symlink_outside_the_repository_is_rejected_at_load() {
+    let outside = tempfile::tempdir().unwrap();
+    let report = outside.path().join("report.xml");
+    std::fs::write(&report, "<testsuite/>").unwrap();
+    for path in ["report.xml", "{repo}/tests/report.xml"] {
+        let text =
+            format!("version = 1\n[steps.a]\nrun = 'test'\ndir = 'tests'\nreport = '{path}'\n");
+        let dir = write_repo(&text);
+        let tests = dir.path().join("tests");
+        std::fs::create_dir(&tests).unwrap();
+        std::os::unix::fs::symlink(&report, tests.join("report.xml")).unwrap();
+        let error = load_repo(dir.path()).expect_err("report points outside the repository");
+        assert_eq!(error.key, "steps.a.report");
+        assert_eq!(error.line, Some(line_of(&text, "report =")));
+    }
+}
+
+#[test]
 fn dir_must_stay_inside_the_repo() {
     let text = "version = 1\n[steps.a]\nrun = \"x\"\ndir = \"../elsewhere\"\n";
     expect_error(text, "dir =", "steps.a.dir");

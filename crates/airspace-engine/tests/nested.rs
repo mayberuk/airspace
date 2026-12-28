@@ -300,7 +300,7 @@ fn a_run_is_refused_only_for_threads_no_profile_can_give() {
     let sim = Sim::new(
         &format!(
             "{CPU}[profiles.desk]\nmax_threads = 4\n[profiles.night]\nmax_threads = 6\n\
-             [profiles.gaming]\nmax_threads = 2\n"
+             [profiles.gaming]\nmax_threads = 2\n[profiles.server]\nmax_threads = 6\n"
         ),
         None,
     );

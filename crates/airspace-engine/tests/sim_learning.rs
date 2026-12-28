@@ -118,6 +118,10 @@ fn report_survives_a_restart_and_guides_the_first_run_in_another_clone() {
     let mut sim = Sim::new("", None);
     origin(&sim, "runner:secret-fixture");
     let key = repo_key(&sim.repo);
+    let mut previous = Estimates::load(&sim.state).unwrap();
+    previous.record_exact(&key, "unit", "a.case", 7_000);
+    previous.record_exact(&key, "unit", "b.case", 3_000);
+    previous.save().unwrap();
     declare(&sim, REPORT, &["a.case", "b.case"]);
     let inputs = Arc::<KeptInputs>::default();
     let mut engine = sim.open_keeping(&inputs);
@@ -229,6 +233,26 @@ fn each_shard_reads_only_its_own_files_including_a_report_exactly_at_the_limit()
 }
 
 #[test]
+fn missing_report_without_units_explains_the_fallback_and_preserves_the_verdict() {
+    let sim = Sim::new("", None);
+    sim.declaration("version = 1\n[steps.unit]\nrun = 'test'\nreport = 'missing.xml'\n[gates]\ndefault = ['unit']\n");
+    let mut engine = sim.open();
+    let id = submit(&sim, &mut engine);
+    finish(&sim, &mut engine, &id, 500, 0);
+    let Response::Why { waits, .. } = control(&mut engine, Request::Why { id: id.to_string() })
+    else {
+        panic!("expected why")
+    };
+    assert!(
+        waits.iter().any(|row| row.step.as_deref() == Some("unit")
+            && row.reason == "report"
+            && row.detail.contains("missing")
+            && row.detail.contains("wall time")),
+        "{waits:?}"
+    );
+}
+
+#[test]
 fn unusable_reports_explain_the_fallback_and_preserve_the_verdict() {
     for (case, reason) in [
         ("missing", "missing"),
@@ -241,10 +265,17 @@ fn unusable_reports_explain_the_fallback_and_preserve_the_verdict() {
         ("outside", "outside"),
         ("parent", "outside"),
         ("xml", "invalid XML"),
+        ("xml-passing", "invalid XML"),
+        ("absolute", "outside"),
         ("unmatched", "no matching"),
     ] {
         let sim = Sim::new("", None);
-        declare(&sim, REPORT, &["a.case"]);
+        let report = if case == "absolute" {
+            "report = '{tmpdir}/results.xml'"
+        } else {
+            REPORT
+        };
+        declare(&sim, report, &["a.case"]);
         let mut engine = sim.open();
         let id = submit(&sim, &mut engine);
         let path = sim.repo.join("tests/.junit/1-1-1.xml");
@@ -286,9 +317,9 @@ fn unusable_reports_explain_the_fallback_and_preserve_the_verdict() {
             }
             "directory" => fs::create_dir(path).unwrap(),
             "pipe" => rustix::fs::mkfifoat(rustix::fs::CWD, path, rustix::fs::Mode::RUSR).unwrap(),
-            "xml" => write_report(&sim, &path, "<testsuite>"),
+            "xml" | "xml-passing" => write_report(&sim, &path, "<testsuite>"),
             "unmatched" => write_report(&sim, &path, "<testsuite/>"),
-            "missing" => {}
+            "missing" | "absolute" => {}
             _ => unreachable!(),
         }
         finish(&sim, &mut engine, &id, 13_000, i32::from(case == "xml"));
@@ -302,6 +333,9 @@ fn unusable_reports_explain_the_fallback_and_preserve_the_verdict() {
                 && row.detail.contains(reason)),
             "{case}: {waits:?}"
         );
+        if case == "parent" {
+            fs::rename(sim.repo.join("tests/.junit"), sim.repo.join("outside-link")).unwrap();
+        }
         let next = submit(&sim, &mut engine);
         assert_eq!(
             plan(&mut engine, &next),
@@ -311,26 +345,49 @@ fn unusable_reports_explain_the_fallback_and_preserve_the_verdict() {
     }
 }
 
+fn wait_for_snapshot(sim: &Sim, name: &str, expected: u64) {
+    let key = repo_key(&sim.repo);
+    let start = Instant::now();
+    loop {
+        let estimates = Estimates::load(&sim.state).unwrap();
+        if estimates.unit_duration(&key, "unit", name) == Some(expected) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "missing {name}");
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn a_burst_is_saved_together_and_a_restart_loses_only_the_unsaved_tail() {
+    use rustix::fs::inotify;
     let sim = Sim::new("[gate]\nmax_shards = 100\n", None);
     declare(&sim, "", &["first.case"]);
     let mut engine = sim.open();
     let first = submit(&sim, &mut engine);
     finish(&sim, &mut engine, &first, 100, 0);
     let path = sim.state.join("estimates.json");
-    let wait_for = |name: &str, expected: u64| {
-        let start = Instant::now();
+    wait_for_snapshot(&sim, "first.case", 100);
+    let watch =
+        inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC).unwrap();
+    inotify::add_watch(&watch, &sim.state, inotify::WatchFlags::MOVED_TO).unwrap();
+    let mut buffer = [std::mem::MaybeUninit::uninit(); 4096];
+    let mut events = inotify::Reader::new(watch, &mut buffer);
+    let mut replacements = || {
+        let mut count = 0;
         loop {
-            let estimates = Estimates::load(&sim.state).unwrap();
-            if estimates.unit_duration(&repo_key(&sim.repo), "unit", name) == Some(expected) {
-                return estimates;
+            match events.next() {
+                Ok(event) => {
+                    assert!(!event.events().contains(inotify::ReadFlags::QUEUE_OVERFLOW));
+                    if event.file_name() == Some(c"estimates.json") {
+                        count += 1;
+                    }
+                }
+                Err(rustix::io::Errno::AGAIN) => return count,
+                Err(error) => panic!("watching estimates: {error}"),
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "missing {name}");
-            std::thread::yield_now();
         }
     };
-    wait_for("first.case", 100);
     let original = fs::File::open(&path).unwrap();
     let start = sim.clock.now_ms();
     let mut files: Vec<_> = (1..100).map(|i| format!("{i}.case")).collect();
@@ -356,9 +413,13 @@ fn a_burst_is_saved_together_and_a_restart_loses_only_the_unsaved_tail() {
         fs::metadata(&path).unwrap().ino(),
         original.metadata().unwrap().ino()
     );
+    assert_eq!(replacements(), 0);
     sim.tick(&mut engine, 1);
-    let saved = wait_for("first.case", 2);
+    wait_for_snapshot(&sim, "first.case", 2);
     sim.tick(&mut engine, 1000);
+    assert_eq!(sim.clock.now_ms() - start, 6_000);
+    let saved = Estimates::load(&sim.state).unwrap();
+    assert_eq!(replacements(), 1);
     assert_ne!(
         fs::metadata(&path).unwrap().ino(),
         original.metadata().unwrap().ino()
@@ -375,6 +436,155 @@ fn a_burst_is_saved_together_and_a_restart_loses_only_the_unsaved_tail() {
     let mut engine = sim.open();
     let after = submit(&sim, &mut engine);
     assert_eq!(plan(&mut engine, &after), [(vec!["first.case".into()], 2)]);
+}
+
+#[test]
+fn a_later_save_cycle_keeps_measurements_older_than_five_seconds_after_restart() {
+    let sim = Sim::new("", None);
+    declare(&sim, "", &["a.case"]);
+    let mut engine = sim.open();
+    for ms in [100, 200] {
+        let id = submit(&sim, &mut engine);
+        finish(&sim, &mut engine, &id, ms, 0);
+        wait_for_snapshot(&sim, "a.case", ms);
+        if ms == 100 {
+            sim.tick(&mut engine, 5_000);
+        }
+    }
+    let pending = submit(&sim, &mut engine);
+    finish(&sim, &mut engine, &pending, 300, 0);
+    let measured = sim.clock.now_ms();
+    sim.tick(&mut engine, 4_699);
+    let last = submit(&sim, &mut engine);
+    finish(&sim, &mut engine, &last, 400, 0);
+    assert!(sim.clock.now_ms() - measured > 5_000);
+    drop(engine);
+    let mut engine = sim.open();
+    let after = submit(&sim, &mut engine);
+    assert_eq!(plan(&mut engine, &after), [(vec!["a.case".into()], 300)]);
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod interrupted_save {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::Command;
+
+    use super::*;
+
+    #[test]
+    fn restart_at_replacement_loads_the_last_complete_snapshot() {
+        let sim = Sim::new("", None);
+        declare(&sim, "", &["a.case"]);
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "interrupted_save::writer"])
+            .current_dir(sim.dir.path())
+            .env("TMPDIR", sim.dir.path())
+            .env("AIRSPACE_STATE_DIR", &sim.state)
+            .env("AIRSPACE_SOCKET", sim.dir.path().join("socket"))
+            .env("AIRSPACE_CONFIG", &sim.config)
+            .env("AIRSPACE_TEST_INTERRUPT_ESTIMATES", "1")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.signal(), Some(31), "{result:?}");
+        let pending = fs::read_dir(&sim.state)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+            .expect("the new snapshot must have reached rename");
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&fs::read(pending).unwrap()).unwrap();
+        assert_eq!(
+            snapshot["unit_ms"][repo_key(&sim.repo)]["unit"]["a.case"],
+            200
+        );
+        assert_eq!(
+            fs::read(sim.state.join("estimates.json")).unwrap(),
+            fs::read(sim.dir.path().join("before")).unwrap()
+        );
+        let mut engine = sim.open();
+        let next = submit(&sim, &mut engine);
+        assert_eq!(plan(&mut engine, &next), [(vec!["a.case".into()], 100)]);
+    }
+
+    #[test]
+    fn writer() {
+        if std::env::var_os("AIRSPACE_TEST_INTERRUPT_ESTIMATES").is_none() {
+            return;
+        }
+        let mut sim = Sim::new("", None);
+        sim.repo = std::env::current_dir().unwrap().join("repo");
+        sim.state = std::env::var_os("AIRSPACE_STATE_DIR").unwrap().into();
+        let mut engine = sim.open();
+        let first = submit(&sim, &mut engine);
+        finish(&sim, &mut engine, &first, 100, 0);
+        wait_for_snapshot(&sim, "a.case", 100);
+        fs::copy(sim.state.join("estimates.json"), "before").unwrap();
+        let next = submit(&sim, &mut engine);
+        finish(&sim, &mut engine, &next, 200, 0);
+        interrupt_at_rename();
+        sim.tick(&mut engine, 5_000);
+        drop(engine);
+        panic!("the snapshot was never replaced");
+    }
+
+    fn interrupt_at_rename() {
+        #[cfg(target_arch = "x86_64")]
+        let syscalls = [82, 264, 316];
+        #[cfg(target_arch = "aarch64")]
+        let syscalls = [38, 38, 276];
+        #[repr(C)]
+        struct Instruction(u16, u8, u8, u32);
+        #[repr(C)]
+        struct Program {
+            len: u16,
+            filter: *const Instruction,
+        }
+        unsafe extern "C" {
+            fn prctl(option: i32, ...) -> i32;
+        }
+        const PR_SET_DUMPABLE: i32 = 4;
+        const PR_SET_NO_NEW_PRIVS: i32 = 38;
+        const PR_SET_SECCOMP: i32 = 22;
+        const SECCOMP_MODE_FILTER: usize = 2;
+        const KILL_PROCESS: u32 = 0x8000_0000;
+        const ALLOW: u32 = 0x7fff_0000;
+        const LOAD_SYSCALL: u16 = 0x20;
+        const JUMP_IF_EQUAL: u16 = 0x15;
+        const RETURN: u16 = 0x06;
+        let filter = [
+            Instruction(LOAD_SYSCALL, 0, 0, 0),
+            Instruction(JUMP_IF_EQUAL, 2, 0, syscalls[0]),
+            Instruction(JUMP_IF_EQUAL, 1, 0, syscalls[1]),
+            Instruction(JUMP_IF_EQUAL, 0, 1, syscalls[2]),
+            Instruction(RETURN, 0, 0, KILL_PROCESS),
+            Instruction(RETURN, 0, 0, ALLOW),
+        ];
+        let program = Program {
+            len: u16::try_from(filter.len()).unwrap(),
+            filter: filter.as_ptr(),
+        };
+        // Linux copies the filter during prctl. The next snapshot writer inherits it from this thread.
+        unsafe {
+            assert_eq!(prctl(PR_SET_DUMPABLE, 0usize, 0usize, 0usize, 0usize), 0);
+            assert_eq!(
+                prctl(PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize),
+                0
+            );
+            assert_eq!(
+                prctl(
+                    PR_SET_SECCOMP,
+                    SECCOMP_MODE_FILTER,
+                    &raw const program,
+                    0usize,
+                    0usize
+                ),
+                0
+            );
+        }
+    }
 }
 
 #[test]
@@ -481,21 +691,115 @@ fn a_zero_time_plan_shares_wall_time_equally_and_separates_the_files() {
     );
 }
 
+fn seed_legacy_times(sim: &Sim) {
+    fs::create_dir(&sim.state).unwrap();
+    fs::write(
+        sim.state.join("estimates.json"),
+        serde_json::json!({
+            "peaks": {}, "unit_ms": { (sim.repo.display().to_string()): { "unit": {"a.case": 1000, "b.case": 3000} } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_new_measurement_replaces_only_its_own_legacy_time() {
+    let sim = Sim::new("", None);
+    seed_legacy_times(&sim);
+    declare(&sim, "", &["a.case"]);
+    let mut engine = sim.open();
+    let first = submit(&sim, &mut engine);
+    assert_eq!(plan(&mut engine, &first), [(vec!["a.case".into()], 1_000)]);
+    finish(&sim, &mut engine, &first, 9_000, 0);
+    drop(engine);
+    declare(&sim, "", &["a.case", "b.case"]);
+    let mut engine = sim.open();
+    let next = submit(&sim, &mut engine);
+    assert_eq!(
+        plan(&mut engine, &next),
+        [
+            (vec!["a.case".into()], 9_000),
+            (vec!["b.case".into()], 3_000),
+        ]
+    );
+}
+
+#[test]
+fn a_rejected_report_apportions_the_batch_wall_time_by_planned_duration() {
+    let sim = Sim::new("", None);
+    seed_legacy_times(&sim);
+    declare(&sim, REPORT, &["a.case", "b.case"]);
+    let mut engine = sim.open();
+    let first = submit(&sim, &mut engine);
+    assert_eq!(
+        plan(&mut engine, &first),
+        [(vec!["a.case".into(), "b.case".into()], 4_000)]
+    );
+    let path = sim.repo.join("tests/.junit/1-1-1.xml");
+    fs::write(&path, XML).unwrap();
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(sim.clock.wall() - Duration::from_secs(1))
+        .unwrap();
+    finish(&sim, &mut engine, &first, 12_000, 0);
+    let next = submit(&sim, &mut engine);
+    assert_eq!(
+        plan(&mut engine, &next),
+        [
+            (vec!["b.case".into()], 9_000),
+            (vec!["a.case".into()], 3_000),
+        ]
+    );
+}
+
+#[test]
+fn isolation_uses_the_running_batch_plan_when_an_overlapping_gate_updates_times() {
+    let sim = Sim::new("", None);
+    seed_legacy_times(&sim);
+    declare(&sim, "", &["a.case", "b.case"]);
+    let mut engine = sim.open();
+    let first = submit(&sim, &mut engine);
+    assert_eq!(
+        plan(&mut engine, &first),
+        [(vec!["a.case".into(), "b.case".into()], 4_000)]
+    );
+    let original = sim.spawner.running()[0];
+    declare(&sim, "shards = 2", &["a.case", "b.case"]);
+    let overlap = submit(&sim, &mut engine);
+    assert_eq!(plan(&mut engine, &overlap).len(), 2);
+    assert_eq!(sim.spawner.running().len(), 3);
+    sim.clock.advance(Duration::from_secs(4));
+    for pid in sim.spawner.running() {
+        if pid != original {
+            sim.finish(pid, 0);
+        }
+    }
+    sim.tick(&mut engine, 0);
+    wait_for_snapshot(&sim, "a.case", 4_000);
+    finish(&sim, &mut engine, &first, 7_999, 0);
+    declare(&sim, "", &["a.case", "b.case"]);
+    let next = submit(&sim, &mut engine);
+    assert_eq!(
+        plan(&mut engine, &next),
+        [
+            (vec!["b.case".into()], 5_250),
+            (vec!["a.case".into()], 3_750),
+        ]
+    );
+}
+
 #[test]
 fn previous_path_times_weight_wall_time_until_exact_measurements_replace_them() {
-    for (wall, alone) in [(8_000, false), (8_001, true)] {
+    for (case, wall, alone) in [
+        ("just below twice the plan", 7_999, false),
+        ("exactly twice the plan", 8_000, false),
+        ("just above twice the plan", 8_001, true),
+    ] {
         let sim = Sim::new("", None);
         declare(&sim, "", &["a.case", "b.case"]);
-        fs::create_dir(&sim.state).unwrap();
+        seed_legacy_times(&sim);
         let old = sim.repo.to_string_lossy().into_owned();
-        fs::write(
-            sim.state.join("estimates.json"),
-            serde_json::json!({
-                "peaks": {}, "unit_ms": { &old: { "unit": {"a.case": 1000, "b.case": 3000} } }
-            })
-            .to_string(),
-        )
-        .unwrap();
         let mut engine = sim.open();
         let first = submit(&sim, &mut engine);
         assert_eq!(
@@ -521,7 +825,11 @@ fn previous_path_times_weight_wall_time_until_exact_measurements_replace_them() 
         } else {
             assert_eq!(
                 plan(&mut engine, &second),
-                [(vec!["a.case".into(), "b.case".into()], 8_000)]
+                [(
+                    vec!["a.case".into(), "b.case".into()],
+                    wall / 4 + wall * 3 / 4
+                )],
+                "{case}"
             );
         }
         sim.tick(&mut engine, 5000);

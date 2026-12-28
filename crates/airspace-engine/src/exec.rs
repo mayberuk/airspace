@@ -2576,9 +2576,6 @@ impl Engine {
     fn job_report(&mut self, id: &JobId, launch: Option<LaunchRecord>) -> Option<Report> {
         let job = &self.jobs[id];
         let shard = job.shard.as_ref()?;
-        if shard.units.is_empty() {
-            return None;
-        }
         let Some(path) = launch.and_then(|record| record.report) else {
             if self.requests[&job.spec.request]
                 .timing
