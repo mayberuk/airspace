@@ -12,7 +12,7 @@ use airspace_model::{
     CpuList, HostFacts, HostSnapshot, JobId, JobSpec, MachineConfig, RequestId, WaitReason,
 };
 
-pub use controls::{Controls, Expired, UnknownProfile};
+pub use controls::{Controls, Expired, OwnLimits, UnknownProfile};
 pub use cpu::{Available, available_threads, unseen};
 pub use profiles::{affinity, is_heavy, new_work_holds, priority_of, thread_ceiling};
 pub use resources::{

@@ -17,7 +17,7 @@ use airspace_store::{
 use jiff::{SignedDuration, Timestamp};
 
 use crate::enforce::Enforcement;
-use crate::exec::{HookProcess, Job, RecordedExits, Running, StopReason, stated_limit_size};
+use crate::exec::{HookProcess, Job, RecordedExits, Running, StopReason};
 use crate::inputs::{InputStore, Keeping};
 use crate::maintenance::UPGRADING;
 use crate::prune::{Pruning, mark_pruned};
@@ -480,6 +480,7 @@ impl Engine {
         let mut positions = BTreeMap::new();
         let waits = loop {
             let running = self.sched_running();
+            self.controls.own_limits = self.own_limits();
             let plan = self.scheduler.plan(
                 &self.snapshot,
                 self.time.ms,
@@ -525,7 +526,13 @@ impl Engine {
                 Some((reason, detail)) => {
                     (reason.clone(), stopped.then(|| String::from(*detail)), None)
                 }
-                None => (wait.reason, wait.detail, Some(wait.need)),
+                None => match (wait.reason == WaitReason::GateLimit)
+                    .then(|| self.own_wait(&wait.job))
+                    .flatten()
+                {
+                    Some((reason, detail)) => (reason, Some(detail), None),
+                    None => (wait.reason, wait.detail, Some(wait.need)),
+                },
             };
             remaining.push((wait.job, reason, detail, need));
         }
@@ -601,13 +608,8 @@ impl Engine {
         if let Some(wait) = self.launch_wait(id) {
             return Ok(Some(wait));
         }
-        if stated_limit_size(&self.jobs[id].spec).is_some()
-            && let Some(cause) = self.no_limit_cause()
-        {
-            return Ok(Some((
-                WaitReason::Memory,
-                format!("no limit can be set for its --mem: {cause}"),
-            )));
+        if let Some(wait) = self.mem_flag_wait(&self.jobs[id]) {
+            return Ok(Some(wait));
         }
         let sensitive = self.disk_sensitive(&self.jobs[id]);
         if sensitive

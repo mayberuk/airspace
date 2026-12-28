@@ -28,6 +28,7 @@ use airspace_model::{
 };
 use airspace_proto::{EnforcementState, Outcome, ShardState, UseSummary};
 use airspace_provision::{Acquire, Hook};
+use airspace_sched::OwnLimits;
 use airspace_sched::{
     Candidate, Grant, Holder, Lease, ResourceKey, ResourceKind, ResourceUse, RunningJob, unseen,
 };
@@ -872,6 +873,10 @@ impl Engine {
         if job.reservation.is_some() {
             return None;
         }
+        self.own_limit_wait(job)
+    }
+
+    fn own_limit_wait(&self, job: &Job) -> Option<(WaitReason, String)> {
         let limits = self.stated_limits(job);
         if let Some(name) = limit_name(&limits)
             && let Some(cause) = self.no_limit_cause()
@@ -889,6 +894,39 @@ impl Engine {
             let detail = format!("{allowed}, {granted} granted");
             (WaitReason::GateLimit, detail)
         })
+    }
+
+    pub(crate) fn mem_flag_wait(&self, job: &Job) -> Option<(WaitReason, String)> {
+        stated_limit_size(&job.spec)?;
+        let cause = self.no_limit_cause()?;
+        let detail = format!("no limit can be set for its --mem: {cause}");
+        Some((WaitReason::Memory, detail))
+    }
+
+    /// Why a queued job's own limits keep it from starting.
+    pub(crate) fn own_wait(&self, id: &JobId) -> Option<(WaitReason, String)> {
+        let job = self.jobs.get(id)?;
+        self.own_limit_wait(job).or_else(|| self.mem_flag_wait(job))
+    }
+
+    pub(crate) fn own_limits(&self) -> OwnLimits {
+        let settable = self.no_limit_cause().is_none();
+        let mut own = OwnLimits::default();
+        for (id, job) in &self.jobs {
+            if job.reservation.is_some() {
+                continue;
+            }
+            if let Some((left, _)) = self.threads_left(job) {
+                own.threads_left.insert(job.spec.request.clone(), left);
+            }
+            if !settable
+                && (limit_name(&self.stated_limits(job)).is_some()
+                    || stated_limit_size(&job.spec).is_some())
+            {
+                own.unsettable.insert(id.clone());
+            }
+        }
+        own
     }
 
     pub(crate) fn never_limits_cause(&self) -> Option<String> {
