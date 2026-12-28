@@ -228,7 +228,10 @@ impl Pass<'_> {
             .enumerate()
             .map(|(index, queue)| (index, queue[0]))
             .filter(|(_, entry)| {
-                self.aged(entry) && (entry.spec.threads.min > 1 || !entry.uses.is_empty())
+                self.aged(entry)
+                    && (entry.spec.threads.min > 1
+                        || (!entry.uses.is_empty()
+                            && self.request_use[&entry.spec.request].charged < self.share))
             })
             .min_by_key(|(_, entry)| (entry.enqueued_ms, entry.seq))
         {
