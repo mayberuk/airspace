@@ -1191,7 +1191,6 @@ fn a_ready_run_submitted_again_by_its_id_is_not_stopped_after_a_restart() {
     assert_eq!(ended(&sim, &id), as_ended("passed", 0));
 }
 
-/// The simulated clock with a wall clock that somebody sets.
 struct SetWall {
     clock: Arc<FakeClock>,
     behind_ms: AtomicU64,

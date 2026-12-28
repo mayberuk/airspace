@@ -839,8 +839,12 @@ fn usage_summary_obeys_the_duration_json_and_report_rules() {
                 let (request, fds) = peer.request();
                 assert_eq!(request, json!({"type":"why_page","id":"r-1","limit":1}));
                 assert!(fds.is_empty());
+                let finish = json!({"outcome":"passed","cause":"passed","exit_code":0,
+                    "signal":null,"log":null,"run_dir":"/run/r-1",
+                    "started_at":"2000-01-01T00:00:00Z","ended_at":"2000-01-01T00:00:01Z",
+                    "used":usage});
                 peer.send(&json!({"type":"why_page","id":"r-1","state":"finished",
-                                  "waits":[],"next":null,"used":usage}));
+                                  "waits":[],"next":null,"finish":finish}));
             }));
         }
         let daemon = Daemon::start(scripts);

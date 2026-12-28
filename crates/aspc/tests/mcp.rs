@@ -1178,7 +1178,7 @@ fn result_wait_and_status_are_concurrent_and_finished_results_include_details() 
         started.send(()).unwrap();
         answer_status(&listener);
         let mut finished = why_reply("r-2", vec![], run_finish());
-        finished["used"] = json!({"cpu_seconds":3.25,"cpu_peak":1.5,"cpu_limit":2.5,
+        finished["finish"]["used"] = json!({"cpu_seconds":3.25,"cpu_peak":1.5,"cpu_limit":2.5,
             "memory_peak":2_097_152,"waited_ms":125});
         Peer::expect(&listener, &first_page("r-2")).reply(&finished);
         pending.reply(&state_reply("r-1", "queued"));

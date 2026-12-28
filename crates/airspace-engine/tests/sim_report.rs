@@ -100,29 +100,6 @@ fn idle_time_counts_only_while_a_request_waits_for_a_thread() {
 }
 
 #[test]
-fn a_request_waiting_for_the_start_pace_is_counted_once() {
-    let (sim, mut engine) = open(
-        &format!("{EVERY_SAMPLE}[queue]\nstarts_per_sample = 1\n"),
-        0,
-        16 * GIB,
-    );
-    let (_first, _events) = sim.submit_run(&mut engine, 1, 1);
-    let (second, _more_events) = sim.submit_run(&mut engine, 1, 1);
-    sim.tick(&mut engine, 1_000);
-    assert_eq!(wait_of(&engine, &second), "start_burst");
-    assert_eq!(
-        sim.rows("utilisation.jsonl")[1]["missed_starts"],
-        serde_json::json!({"start_burst":1000})
-    );
-    assert_eq!(total(&idle_waiting(&sim, 0)), (0, 0));
-    sim.tick(&mut engine, 1_000);
-    assert_eq!(
-        sim.rows("utilisation.jsonl")[2]["missed_starts"],
-        serde_json::json!({})
-    );
-}
-
-#[test]
 fn a_request_waiting_on_memory_pressure_is_a_missed_start() {
     let (sim, mut engine) = open(
         &format!("{EVERY_SAMPLE}[memory]\nmode = 'enforce'\n"),

@@ -193,6 +193,18 @@ fn the_short_form_cuts_each_list_and_counts_it_in_full() {
 
         let mut expected = full.clone();
         expected.queued.truncate(20);
+        expected.facts.queued_jobs = expected
+            .queued
+            .iter()
+            .map(|row| {
+                let shown = airspace_proto::QueuedJobStatus {
+                    label: None,
+                    argv: vec!["true".into()],
+                    threads: 1,
+                };
+                (row.job.clone(), shown)
+            })
+            .collect();
         expected.facts.totals = Some(StatusTotals {
             running: 1,
             queued,
