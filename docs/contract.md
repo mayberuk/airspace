@@ -561,8 +561,6 @@ the current attempt. A prior attempt with the same token could still be running.
   "queued":[{"position","id","job","kind","repo","gate","step","shard","since","reason","detail"}],
   "conflicts":[{"name","active"}]}`. `queue` returns `{"type":"queue","entries":[…same as queued…]}`;
   `why` returns `{"type":"why","id","waits":[wait records]}`, and `finish` once the request has ended.
-  The waits of a request that has ended are read from the wait log for at most 2 seconds. When that
-  was not enough, the reply holds the waits read so far and `"waits_cut":true`, which `why_page` has too.
 - `why`'s `finish`:
   `{"step","shard","outcome","cause","exit_code","signal","log","run_dir","run_dir_gone","started_at","ended_at","shards":[…],"more_shards"}`.
   `cause` is one plain sentence. `log` is absent for a gate. `run_dir_gone` is present only when the
@@ -1425,7 +1423,7 @@ per-request version metadata. Replies use the older result format.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `status` | Optional `section` (`running`, `waiting`, `gates` or `serial`) and `after` cursor, which needs a `section` | Without a `section`, a summary. With one, a page of it. Both are described below. |
+| `status` | None | Daemon status with each list limited to 20 rows. |
 | `queue` | Optional `after` cursor and `limit` from 1 to 200 (default 50) | Daemon queue page, including its next cursor. |
 | `why` | `id` | The finish record if available, the last 20 waits, and the total number of waits. |
 | `result` | `id` and optional `wait_seconds` from 0 to 50 (default 0) | The current state, plus the outcome, exit code, reason if available, and timing when finished. Gate results include failed shards and may report how many more were omitted from the daemon reply. Reaching the wait limit returns the current state successfully. |
@@ -1440,31 +1438,6 @@ unreachable, or takes over 3 seconds to answer a read, the text says how to star
 it. For an unknown request ID, the text names it and the 24-hour retention period.
 When the daemon refuses a read, such as one with a bad queue cursor, the text is the
 daemon's own message.
-
-The server keeps what it sends within a budget, counted in characters of the text item:
-4,000 for the tool definitions and instructions together, 2,000 for a reply of any tool
-but `log`, `run` and `gate`, and 4,000 for a `log` reply. A reply that would be longer is
-cut at a whole row or line, carries `cut: true`, and says in `rest` how to get the rest.
-A single value too long to fit reads `(left out: too long)`. A daemon's error message
-longer than 2,000 characters is shortened, without these fields.
-
-The `status` summary holds the `profile` in use, with its `limits` when the daemon lists
-profiles; `cpu` and `memory_bytes`, each as `total`, `free` and `in_use`; `counts` of
-`running`, `waiting` and `gates`; the three most common `wait_reasons` with their counts;
-and up to 5 `running` and 5 `waiting` rows. A row has its `id`, `job`, `label` (else the
-command, else the gate step, cut to 60 characters) and `threads`, and a waiting row has its
-`reason`. The daemon sends no label or command for a waiting run, and a thread count for a
-waiting job only when it waits for threads. The reasons are counted over at most the first
-5,000 waiting jobs; `wait_reasons_counted` is present when some were not counted.
-
-A `status` section page holds `section`, `rows`, and `next` while there is more: pass it as
-`after`. A `serial` row has its `repo`, its number of `entries` and its number of
-`proposals`, never the proposals themselves.
-
-A cut `log` reply without an `offset` keeps the newest lines, moves `offset` to the first
-byte kept, and gives in `earlier_lines_left_out` the number of lines cut from what was
-read. With an `offset` it keeps the first lines, and `next_offset` follows them. A line too
-long to fit alone is cut between two characters.
 
 `result` takes the state and the finish record from the daemon's `why_page` reply.
 `why_page` also takes an `mcp-` handle, so no read tool attaches to a request or
