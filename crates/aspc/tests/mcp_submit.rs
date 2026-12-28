@@ -1422,6 +1422,46 @@ fn run_and_gate_submit_exactly_what_was_asked_for() {
 }
 
 #[test]
+fn gate_submits_both_resource_limits_to_the_daemon() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.path("work/airspace.toml"),
+        "version = 1\n[steps.unit]\nrun = 'true'\n[gates]\nfull = ['unit']\n",
+    )
+    .unwrap();
+    let daemon = Scripted::new(&fixture);
+    let mut server = fixture.server();
+    server.send(
+        1,
+        "tools/call",
+        json!({"name":"gate","arguments":{"name":"full","cpus":8,"memory":"4GiB"}}),
+    );
+
+    let (sent, _client) = daemon
+        .submissions
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|error| {
+            panic!(
+                "gate did not reach the daemon ({error}): {}",
+                server.response()
+            )
+        });
+    assert_eq!(sent["request"]["type"], "submit_gate");
+    assert_eq!(
+        sent["options"]["limits"],
+        json!({"cpu":8.0,"memory":4_294_967_296.0})
+    );
+
+    *daemon.attach.lock().unwrap() = vec![accepted("g-1", "queued")];
+    let response = server.response();
+    assert_eq!(
+        response["result"]["structuredContent"]["id"], "g-1",
+        "{response}"
+    );
+    server.finish();
+}
+
+#[test]
 fn a_queued_run_reports_the_daemons_profile_reason() {
     let fixture = Fixture::new();
     let daemon = Scripted::new(&fixture);

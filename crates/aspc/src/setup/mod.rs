@@ -56,19 +56,38 @@ pub fn setup(ctx: &Ctx, args: &SetupArgs) -> Done {
         return Ok(ExitCode::Success);
     };
 
+    let mut claude_mcp_retry = None;
     let result = apply::apply(
         ctx,
         &agreed.plan,
         &agreed.answers,
         agreed.bundle.as_ref(),
-        &mut |step, state, detail| report(ctx, step, state, detail),
+        &mut |step, state, detail| {
+            let detail = if !ctx.json
+                && step == StepId::Claude
+                && state == State::Failed
+                && let Some((failure, command)) = agents::claude_mcp_retry(detail)
+            {
+                claude_mcp_retry = Some(command.to_owned());
+                failure
+            } else {
+                detail
+            };
+            report(ctx, step, state, detail);
+        },
     );
     let result = match result {
         // Whoever said that CI jobs may use airspace knows why the switch waits.
         Ok(NOT_SWITCHED) if agreed.asked => Ok(ExitCode::Success),
         other => other,
     };
-    finish(ctx, &layout, &agreed.plan, result)
+    let result = finish(ctx, &layout, &agreed.plan, result);
+    if let Some(command) = claude_mcp_retry {
+        print_following(&format!(
+            "To connect Claude Code's MCP server by hand, run:\n  {command}"
+        ));
+    }
+    result
 }
 
 /// Ends setup when a signal comes while it may be waiting for an answer: the handler only

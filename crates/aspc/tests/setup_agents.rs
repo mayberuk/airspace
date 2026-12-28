@@ -611,12 +611,52 @@ fn failed_claude_mcp_registration_reports_the_command_and_setup_continues() {
         fixture.agent_calls(),
         [LIST, CLAUDE_GET, GET, CLAUDE_GET, &command, GET, &codex_add]
     );
-    let failure = format!(
-        "claude claude mcp add failed: permission denied; to connect it by hand, run:\n  {command}\n"
-    );
-    let (plan, continued) = stdout.split_once(&failure).expect(&stdout);
+    let (plan, continued) = stdout
+        .split_once("claude claude mcp add failed: permission denied\n")
+        .expect(&stdout);
     assert!(plan.contains(&format!("     {command}\n")), "{stdout}");
     assert!(continued.contains("codex Codex is connected\n"), "{stdout}");
+    assert!(
+        continued.ends_with(&format!(
+            "To connect Claude Code's MCP server by hand, run:\n  {command}\n"
+        )),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn failed_claude_mcp_registration_leaves_the_manual_command_last() {
+    let fixture = Fixture::new();
+    fixture.claude_with_mcp(
+        EMPTY,
+        OK,
+        OK,
+        NO_CLAUDE_SERVER,
+        "echo 'permission denied' >&2; exit 1",
+    );
+
+    let (code, stdout, seen) = fixture.talk(&[
+        (START, "n\n"),
+        (CLAUDE, "y\n"),
+        (&choice_question(CLAUDE_MCP), "2\n"),
+        (AGREE, "y\n"),
+    ]);
+
+    assert_eq!(code, 0, "{stdout}{seen}");
+    assert!(
+        stdout.contains("Claude Code has the airspace plugin; new sessions load it\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("claude mcp add failed: permission denied"),
+        "{stdout}"
+    );
+    let command = fixture.claude_mcp_command(true);
+    assert_eq!(
+        stdout.lines().last().map(str::trim_start),
+        Some(command.as_str()),
+        "{stdout}"
+    );
 }
 
 #[test]

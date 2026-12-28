@@ -134,7 +134,7 @@ fn flag(name: &str, value: Option<&str>) -> Option<OsString> {
 fn limit_flags(arguments: &Value) -> ReadResult<Vec<OsString>> {
     let mut flags = Vec::new();
     if let Some(cpus) = arguments["cpus"].as_number() {
-        flags.push(format!("--cpu={cpus}").into());
+        flags.push(format!("--cpus={cpus}").into());
     }
     if let Some(memory) = arguments["memory"].as_str() {
         let bytes = parse_size(memory).map_err(|error| bad(format!("memory: {error}")))?;

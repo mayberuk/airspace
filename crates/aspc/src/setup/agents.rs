@@ -35,6 +35,7 @@ const MARKETPLACE: [&str; 5] = [
 ];
 const INSTALL: [&str; 4] = ["plugin", "install", PLUGIN, "--json"];
 const CLAUDE_MCP_ADD: [&str; 6] = ["mcp", "add", "--scope", "user", "airspace", "--"];
+const RUN_BY_HAND: &str = "to connect it by hand, run:\n  ";
 const CHOICES: [&str; 3] = [
     "Yes, read only: it can see the queue, waits, results and logs (recommended)",
     "Yes, and it may start and cancel its own jobs\n     Those jobs run as you, outside the \
@@ -77,6 +78,14 @@ pub enum Mode {
 }
 
 pub type Chosen = [Option<Mode>; 3];
+
+pub(super) fn claude_mcp_retry(detail: &str) -> Option<(&str, &str)> {
+    let (failure, command) = detail.rsplit_once(RUN_BY_HAND)?;
+    let failure = failure.strip_suffix("; ")?;
+    command
+        .starts_with("claude mcp add ")
+        .then_some((failure, command))
+}
 
 fn claude_access(submit: bool) -> Mode {
     if submit { Mode::Submit } else { Mode::Read }
@@ -427,7 +436,7 @@ impl Agents {
                 file.display()
             )
         } else {
-            format!("to connect it by hand, run:\n  {commands}")
+            format!("{RUN_BY_HAND}{commands}")
         }
     }
 
