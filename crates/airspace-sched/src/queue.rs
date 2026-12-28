@@ -103,6 +103,8 @@ struct Pass<'a> {
     pinned: Option<CpuList>,
     held_purposes: Option<String>,
     gate_used: BTreeMap<RequestId, u32>,
+    /// Threads this plan has admitted, per request.
+    own_used: BTreeMap<RequestId, u32>,
     book: ResourceBook,
     consumed: u32,
     /// Why only one job may start on this sample.
@@ -139,6 +141,7 @@ pub(crate) fn plan(inputs: &Inputs<'_>) -> (SchedPlan, Proposed) {
             purposes.join(",")
         }),
         gate_used,
+        own_used: BTreeMap::new(),
         book: inputs.book.clone(),
         consumed: 0,
         one_start: one_start(inputs),
@@ -370,6 +373,22 @@ impl Pass<'_> {
             }
             grant_cap = grant_cap.min(remainder);
         }
+        let own = &controls.own_limits;
+        let left = own.threads_left.get(&spec.request).map(|&left| {
+            left.saturating_sub(self.own_used.get(&spec.request).copied().unwrap_or(0))
+        });
+        if own.unsettable.contains(&spec.id) || left.is_some_and(|left| left < min) {
+            let need = Need {
+                kind: NeedKind::GateLimit,
+                name: Some(spec.request.to_string()),
+                need: u64::from(min),
+                free: u64::from(left.unwrap_or(0)),
+                total: u64::from(self.inputs.host.threads),
+                holder: None,
+            };
+            blocked.push(Blocked::new(WaitReason::GateLimit, need, false, false));
+        }
+        grant_cap = grant_cap.min(left.unwrap_or(u32::MAX));
         (blocked, grant_cap)
     }
 
@@ -434,6 +453,8 @@ impl Pass<'_> {
         self.consumed = self.consumed.saturating_add(threads);
         let used = self.gate_used.entry(spec.request.clone()).or_default();
         *used = used.saturating_add(threads);
+        let own = self.own_used.entry(spec.request.clone()).or_default();
+        *own = own.saturating_add(threads);
         self.book = trial.book;
         self.proposed.insert(
             spec.id.clone(),

@@ -11,7 +11,8 @@ use airspace_host::{
 };
 use airspace_model::RequestId;
 use airspace_proto::{
-    GateResult, Guard, Message, Outcome, Request, ResourceInterruption, Response,
+    Amount, AskedLimits, GateResult, Guard, Message, Outcome, Request, RequestOptions,
+    ResourceInterruption, Response,
 };
 use sim_support::{GIB, Sim, outcome};
 
@@ -870,4 +871,49 @@ fn a_gate_step_stating_a_size_gets_no_limit_in_shadow() {
     sim.finish(1000, 0);
     sim.tick(&mut engine, 100);
     assert_eq!(outcome(&events), (Outcome::Passed, 0));
+}
+
+#[test]
+fn a_job_blocked_by_its_requests_own_cpu_limit_holds_nothing() {
+    let sim = sim_with(
+        "shadow",
+        "[cpu]\nwindow = '1ms'\nstart_charge = '0s'\nheadroom_threads = 0\n\
+         [queue]\nbackfill_age_limit = '600s'",
+    );
+    sim.declaration(
+        "version = 1\n[steps.foura]\nrun = 'foura'\nthreads = 4\n[steps.fourb]\nrun = 'fourb'\n\
+         threads = 4\n[steps.inner]\nrun = 'inner'\n[gates]\npair = ['foura', 'fourb']\n\
+         inner = ['inner']\n",
+    );
+    let mut engine = sim.open();
+    let submit = |engine: &mut Engine, name: &str, options: &RequestOptions| {
+        let mut request = sim.gate(Guard::Off);
+        let Request::SubmitGate { gate, .. } = &mut request else {
+            unreachable!();
+        };
+        *gate = name.into();
+        engine.submit_gate_with(request, options).unwrap();
+    };
+    let limited = RequestOptions {
+        limits: Some(AskedLimits {
+            cpu: Some(Amount::Exact(4.0)),
+            memory: None,
+        }),
+        ..RequestOptions::default()
+    };
+    submit(&mut engine, "pair", &limited);
+    sim.tick(&mut engine, 2);
+    assert_eq!(sim.spawner.spawns().len(), 1);
+    // Four threads of the gate and two of outside work.
+    sim.host.set_snapshot(Sim::snapshot(6, 16 * GIB));
+    for _ in 0..11 {
+        sim.tick(&mut engine, 60_000);
+    }
+    assert_eq!(sim.spawner.spawns().len(), 1);
+    submit(&mut engine, "inner", &RequestOptions::default());
+    for _ in 0..60 {
+        sim.tick(&mut engine, 60_000);
+    }
+    assert_eq!(sim.spawner.spawns().len(), 2, "{:?}", engine.queue());
+    assert_eq!(engine.queue()[0].reason, "gate_limit");
 }

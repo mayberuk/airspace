@@ -25,7 +25,7 @@ use airspace_proto::{
 };
 use rustix::process::{Pid, WaitOptions, kill_process, waitpid};
 use serde_json::json;
-use sim_support::{Sim, outcome};
+use sim_support::{GIB, Sim, outcome};
 
 const DELEGATED: CgroupSupport = CgroupSupport {
     controllers: Controllers {
@@ -306,6 +306,42 @@ fn a_job_with_a_processor_limit_waits_while_none_can_be_set() {
                 "{cause}"
             );
         }
+    }
+}
+
+#[test]
+fn a_job_waiting_for_a_limit_that_cannot_be_set_holds_no_threads() {
+    for by_request in [true, false] {
+        let (sim, _groups) = sim_in(HolderState::NotActive);
+        sim.host.set_snapshot(Sim::snapshot(4, 16 * GIB));
+        let mut engine = sim.open();
+        let mut wide = sim.run(6, 6, false, true);
+        let Request::SubmitRun { mem_bytes, .. } = &mut wide else {
+            unreachable!()
+        };
+        if by_request {
+            let options = RequestOptions {
+                limits: Some(AskedLimits {
+                    cpu: Some(Amount::Exact(6.0)),
+                    memory: None,
+                }),
+                ..RequestOptions::default()
+            };
+            let id = engine
+                .submit_run_with(wide, &options, Some(sim.stdio()))
+                .unwrap();
+            engine.attach(id, None).unwrap();
+        } else {
+            *mem_bytes = Some(64 << 20);
+            submit(&sim, &mut engine, wide);
+        }
+        for _ in 0..40 {
+            sim.tick(&mut engine, 60_000);
+        }
+        sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, RECHECK);
+        assert_eq!(sim.spawner.spawns().len(), 1, "{:?}", engine.queue());
+        assert_eq!(engine.queue().len(), 1);
     }
 }
 
