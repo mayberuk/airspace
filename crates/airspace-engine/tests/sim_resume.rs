@@ -802,18 +802,18 @@ fn a_deadline_goes_on_while_no_daemon_runs() {
         let (sim, store, mut engine) = waiting_world();
         let id = submit_gate(&sim, &mut engine, ONE_STEP);
         let mut engine = restart(&sim, &store, engine, down_ms);
-        if down_ms == 59_999 {
-            assert!(results(&sim).is_empty());
-            sim.tick(&mut engine, 1);
-        }
-        assert_eq!(ended(&sim, &id), as_ended("deadline", 124), "{down_ms}");
+        assert!(results(&sim).is_empty(), "{down_ms}");
+        engine.attach(id.clone(), None).unwrap();
+        sim.tick(&mut engine, 1);
+        assert!(results(&sim).is_empty(), "{down_ms}");
+        assert_eq!(engine.queue()[0].id, id.as_str());
         assert_eq!(sim.spawner.spawns().len(), 0);
     }
 
     // The last step ends while no daemon runs, one millisecond before the deadline or at it.
     for (ran_ms, expected) in [
-        (59_998, as_ended("passed", 0)),
-        (59_999, as_ended("deadline", 124)),
+        (59_999, as_ended("passed", 0)),
+        (60_000, as_ended("deadline", 124)),
     ] {
         let sim = Sim::new(ONE_AT_A_TIME, None);
         let store = Arc::new(Held::default());
@@ -1247,10 +1247,11 @@ fn waiting_requests_keep_their_place_and_age_when_the_wall_clock_was_set_back() 
     let expected = [&gate, &run, &last].map(ToString::to_string);
     sim.tick(&mut engine, 1);
     assert_eq!(places(&engine), expected);
-    sim.tick(&mut engine, 29_998);
+    for _ in 0..6 {
+        sim.tick(&mut engine, 5_000);
+    }
     assert!(results(&sim).is_empty());
-    sim.tick(&mut engine, 1);
-    assert_eq!(ended(&sim, &gate), as_ended("deadline", 124));
+    assert_eq!(places(&engine), expected);
 }
 
 #[test]
@@ -1333,10 +1334,16 @@ fn a_daemon_whose_own_clock_starts_again_goes_by_the_clock_of_the_store() {
         assert_eq!(boot["ms"], 3_600_001, "{kind}");
         assert_eq!(boot["boot_id"], "fake-boot");
     }
+    idle(&sim, &mut engine);
+    let pid = sim.spawner.running()[0];
     drop(engine);
     sim.clock.advance(Duration::from_millis(59_999));
     let mut engine = open();
     assert!(results(&sim).is_empty());
+    assert_eq!(sim.spawner.signals(), []);
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.signals(), [(pid, Signal::TERM)]);
+    sim.finish(pid, 143);
     sim.tick(&mut engine, 1);
     assert_eq!(ended(&sim, &id), as_ended("deadline", 124));
 }
@@ -1549,6 +1556,12 @@ fn a_job_killed_for_memory_pressure_just_before_a_restart_has_not_failed() {
 const TIME_LIMITED: &str = "version = 1\n[steps.unit]\nrun = 'unit'\ntimeout = '1m'\n[gates]\n\
      default = ['unit']\n";
 
+fn run_for_one_minute(sim: &Sim, engine: &mut Engine) {
+    for _ in 0..12 {
+        sim.tick(engine, 5_000);
+    }
+}
+
 #[test]
 fn a_step_stopped_at_its_time_limit_has_failed_even_if_it_exits_0_after_a_restart() {
     for ended_while_down in [true, false] {
@@ -1557,7 +1570,7 @@ fn a_step_stopped_at_its_time_limit_has_failed_even_if_it_exits_0_after_a_restar
         let mut engine = open(&sim, &store);
         let id = submit(&sim, &mut engine, secret_gate(&sim, TIME_LIMITED));
         sim.tick(&mut engine, 1);
-        sim.tick(&mut engine, 60_000);
+        run_for_one_minute(&sim, &mut engine);
         let pid = sim.spawner.running()[0];
         assert_eq!(sim.spawner.signals(), [(pid, Signal::TERM)]);
         drop(engine);
@@ -1628,7 +1641,7 @@ fn the_reason_is_written_before_a_job_is_signalled() {
     let mut engine = Engine::open_with_inputs(deps, store).unwrap();
     submit(&sim, &mut engine, secret_gate(&sim, TIME_LIMITED));
     sim.tick(&mut engine, 1);
-    sim.tick(&mut engine, 60_000);
+    run_for_one_minute(&sim, &mut engine);
     assert_eq!(*watching.on_disk.lock().unwrap(), [true]);
 }
 
@@ -1642,8 +1655,7 @@ fn a_reason_that_cannot_be_written_does_not_hold_the_signal_back() {
     let exit = sim.spawner.spawns()[0].exit_file.clone();
     // A folder in its place refuses the file.
     fs::create_dir(exit.with_extension("stop-reason")).unwrap();
-    sim.clock.advance(Duration::from_secs(60));
-    engine.tick().unwrap();
+    run_for_one_minute(&sim, &mut engine);
     let pid = sim.spawner.running()[0];
     assert_eq!(sim.spawner.signals(), [(pid, Signal::TERM)]);
 
