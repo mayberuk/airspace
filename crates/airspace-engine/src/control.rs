@@ -211,9 +211,11 @@ impl Engine {
             },
             Request::Why { id } => {
                 let request = RequestId(id.clone());
+                let (waits, waits_cut) = self.all_waits(&request)?;
                 Response::Why {
-                    waits: self.why(request.clone())?,
+                    waits,
                     finish: self.finish_of(&request)?,
+                    waits_cut,
                     id,
                 }
             }

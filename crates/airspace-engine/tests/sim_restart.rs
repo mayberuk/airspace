@@ -12,9 +12,10 @@ use airspace_host::{
     CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Controllers, HolderId, HolderState, HostError,
     LeafId, LeafSettings, MemoryLimits, ProtectedFile, Signal, StartToken,
 };
+use airspace_model::RequestId;
 use airspace_proto::{EnforcementState, Guard, Message, Outcome, Request, Response};
 use serde_json::json;
-use sim_support::{Sim, outcome};
+use sim_support::{Sim, control, outcome};
 
 const DELEGATED: CgroupSupport = CgroupSupport {
     controllers: Controllers {
@@ -818,4 +819,56 @@ fn a_command_that_cannot_be_placed_is_not_run_and_waits_for_another_try() {
         sim.tick(&mut engine, 1);
         assert_eq!(outcome(&events), (Outcome::Passed, 0));
     }
+}
+
+/// Three gates of one step, of which the first ended two days ago, the second just now, and the last
+/// waits.
+#[test]
+fn a_restart_loads_the_waits_of_unfinished_requests_and_the_steps_of_recent_results_only() {
+    let sim = Sim::new("", None);
+    let store = Arc::new(Held::default());
+    let open = || Engine::open_with_inputs(sim.deps(), store.clone()).unwrap();
+    sim.declaration("version = 1\n[steps.unit]\nrun = 'unit'\n[gates]\ndefault = ['unit']\n");
+    let mut engine = open();
+    let held_gate = |engine: &mut Engine| {
+        let hold = Request::HoldStarts {
+            for_ms: None,
+            until: None,
+        };
+        control(engine, hold);
+        let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+        engine.attach(id.clone(), None).unwrap();
+        sim.tick(engine, 1);
+        id
+    };
+    let ended_gate = |engine: &mut Engine| {
+        let id = held_gate(engine);
+        control(engine, Request::ReleaseStarts {});
+        sim.tick(engine, 1);
+        sim.finish(sim.spawner.spawns().last().unwrap().pid, 5);
+        sim.tick(engine, 1);
+        id
+    };
+    let why =
+        |engine: &mut Engine, id: &RequestId| control(engine, Request::Why { id: id.to_string() });
+    let old = ended_gate(&mut engine);
+    sim.tick(&mut engine, 2 * 24 * 60 * 60 * 1000);
+    let recent = ended_gate(&mut engine);
+    let waiting = held_gate(&mut engine);
+    let ids = [&old, &recent, &waiting];
+    let before = ids.map(|id| why(&mut engine, id));
+    let causes = before.each_ref().map(|reply| match reply {
+        Response::Why { waits, finish, .. } => {
+            let shard = finish.as_ref().map(|finish| &finish.shards[0]);
+            (waits.len(), shard.map(|shard| shard.cause.as_str()))
+        }
+        reply => panic!("{reply:?}"),
+    });
+    let failed = Some("the command exited with code 5");
+    assert_eq!(causes, [(2, failed), (2, failed), (1, None)]);
+    drop(engine);
+
+    let mut engine = open();
+    assert_eq!(engine.held_history(), (1, 1));
+    assert_eq!(ids.map(|id| why(&mut engine, id)), before);
 }

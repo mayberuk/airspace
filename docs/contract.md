@@ -561,6 +561,8 @@ the current attempt. A prior attempt with the same token could still be running.
   "queued":[{"position","id","job","kind","repo","gate","step","shard","since","reason","detail"}],
   "conflicts":[{"name","active"}]}`. `queue` returns `{"type":"queue","entries":[…same as queued…]}`;
   `why` returns `{"type":"why","id","waits":[wait records]}`, and `finish` once the request has ended.
+  The waits of a request that has ended are read from the wait log for at most 2 seconds. When that
+  was not enough, the reply holds the waits read so far and `"waits_cut":true`, which `why_page` has too.
 - `why`'s `finish`:
   `{"step","shard","outcome","cause","exit_code","signal","log","run_dir","run_dir_gone","started_at","ended_at","shards":[…],"more_shards"}`.
   `cause` is one plain sentence. `log` is absent for a gate. `run_dir_gone` is present only when the

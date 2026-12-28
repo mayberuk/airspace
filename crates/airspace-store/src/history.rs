@@ -2,6 +2,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::Instant;
 
@@ -29,7 +30,8 @@ pub fn summarise_before(
     now: Timestamp,
     deadline: Option<Instant>,
 ) -> Result<HistoryDoc, StoreError> {
-    let scan = Scan { deadline };
+    let out_of_time = || deadline.is_some_and(|limit| Instant::now() >= limit);
+    let scan = Scan::new(&out_of_time);
     let from = now
         .checked_sub(SignedDuration::from_secs(i64::from(days) * 86_400))
         .unwrap_or(Timestamp::MIN);
@@ -42,7 +44,7 @@ pub fn summarise_before(
     let holds = gather_holds(summary.hold_events, &period);
 
     let mut hours = BTreeMap::<i128, Hour>::new();
-    visit_logs::<Utilisation>(scan, state_dir, "utilisation.jsonl", |row| {
+    visit_rows::<Utilisation>(scan, state_dir, "utilisation.jsonl", |row| {
         if period.contains(&row.ts) {
             let hour = hours
                 .entry(row.ts.as_nanosecond().div_euclid(HOUR_NS))
@@ -56,7 +58,7 @@ pub fn summarise_before(
         .collect();
 
     let mut waits = BTreeMap::<String, DailyWait>::new();
-    visit_logs::<Wait>(scan, state_dir, "waits.jsonl", |row| {
+    visit_rows::<Wait>(scan, state_dir, "waits.jsonl", |row| {
         if period.contains(&row.ts)
             && matches!(row.event, WaitEvent::Admit | WaitEvent::Leave)
             && let Some(ms) = row.waited_ms
@@ -90,14 +92,19 @@ fn utc_day(ts: Timestamp) -> String {
     ts.strftime("%Y-%m-%d").to_string()
 }
 
+/// A read of stored files that fails with [`io::ErrorKind::TimedOut`] once its time is up.
 #[derive(Clone, Copy)]
-struct Scan {
-    deadline: Option<Instant>,
+pub struct Scan<'a> {
+    out_of_time: &'a dyn Fn() -> bool,
 }
 
-impl Scan {
+impl<'a> Scan<'a> {
+    pub fn new(out_of_time: &'a dyn Fn() -> bool) -> Self {
+        Self { out_of_time }
+    }
+
     fn check(self) -> io::Result<()> {
-        if self.deadline.is_some_and(|limit| Instant::now() >= limit) {
+        if (self.out_of_time)() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "history scan timed out",
@@ -106,7 +113,7 @@ impl Scan {
         Ok(())
     }
 
-    fn open(self, path: &Path) -> io::Result<Option<ScanFile>> {
+    fn open(self, path: &Path) -> io::Result<Option<ScanFile<'a>>> {
         self.check()?;
         let file = match open(
             path,
@@ -132,13 +139,13 @@ impl Scan {
     }
 }
 
-struct ScanFile {
+struct ScanFile<'a> {
     file: io::Take<File>,
-    scan: Scan,
+    scan: Scan<'a>,
     identity: (u64, u64),
 }
 
-impl Read for ScanFile {
+impl Read for ScanFile<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.scan.check()?;
         let read = self.file.read(bytes)?;
@@ -152,11 +159,14 @@ fn identity(metadata: &fs::Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
-fn visit_logs<T: DeserializeOwned>(
-    scan: Scan,
+/// Visits the rows of a log and its older half, oldest first, until `visit` breaks. Only the lines
+/// that `wanted` accepts are parsed, and those that do not parse are skipped.
+pub fn visit_logs<T: DeserializeOwned>(
+    scan: Scan<'_>,
     state: &Path,
     name: &str,
-    mut visit: impl FnMut(T),
+    mut wanted: impl FnMut(&[u8]) -> bool,
+    mut visit: impl FnMut(T) -> ControlFlow<()>,
 ) -> Result<(), StoreError> {
     for path in [state.join(format!("{name}.1")), state.join(name)] {
         let Some(file) = scan.open(&path)? else {
@@ -165,8 +175,11 @@ fn visit_logs<T: DeserializeOwned>(
         let mut reader = BufReader::new(file);
         let mut bytes = Vec::new();
         while reader.read_until(b'\n', &mut bytes)? > 0 {
-            if let Ok(row) = serde_json::from_slice(&bytes) {
-                visit(row);
+            if wanted(&bytes)
+                && let Ok(row) = serde_json::from_slice(&bytes)
+                && visit(row).is_break()
+            {
+                return Ok(());
             }
             bytes.clear();
         }
@@ -174,10 +187,28 @@ fn visit_logs<T: DeserializeOwned>(
     Ok(())
 }
 
+fn visit_rows<T: DeserializeOwned>(
+    scan: Scan<'_>,
+    state: &Path,
+    name: &str,
+    mut visit: impl FnMut(T),
+) -> Result<(), StoreError> {
+    visit_logs(
+        scan,
+        state,
+        name,
+        |_| true,
+        |row| {
+            visit(row);
+            ControlFlow::Continue(())
+        },
+    )
+}
+
 /// Visits the archives, oldest first, and then the live file, with the place of each file in that
 /// order.
 fn visit_ledger(
-    scan: Scan,
+    scan: Scan<'_>,
     state: &Path,
     mut visit: impl FnMut(usize, LedgerRecord),
 ) -> Result<(), StoreError> {
@@ -506,7 +537,11 @@ struct Decision {
     estimate: Option<u64>,
 }
 
-fn memory_history(scan: Scan, state: &Path, period: &Period) -> Result<HistoryMemory, StoreError> {
+fn memory_history(
+    scan: Scan<'_>,
+    state: &Path,
+    period: &Period,
+) -> Result<HistoryMemory, StoreError> {
     let mut days = BTreeSet::new();
     let mut waited_starts = 0;
     let mut paused_starts = 0;
@@ -517,7 +552,7 @@ fn memory_history(scan: Scan, state: &Path, period: &Period) -> Result<HistoryMe
     let mut shadow_waited = BTreeSet::new();
     let mut shadow_stopped = BTreeSet::new();
     let mut latest = None;
-    visit_logs::<Decision>(scan, state, "decisions.jsonl", |row| {
+    visit_rows::<Decision>(scan, state, "decisions.jsonl", |row| {
         if !period.contains(&row.ts) {
             return;
         }

@@ -515,6 +515,7 @@ pub fn why(ctx: &Ctx, id: &str) -> Done {
         mut waits,
         finish,
         mut next,
+        mut waits_cut,
         ..
     } = response
     {
@@ -522,6 +523,7 @@ pub fn why(ctx: &Ctx, id: &str) -> Done {
             let Response::WhyPage {
                 waits: more,
                 next: following,
+                waits_cut: cut,
                 ..
             } = ctx.request(page(Some(after)))?
             else {
@@ -529,24 +531,37 @@ pub fn why(ctx: &Ctx, id: &str) -> Done {
             };
             waits.extend(more);
             next = following;
+            waits_cut |= cut;
         }
-        response = Response::Why { id, waits, finish };
+        response = Response::Why {
+            id,
+            waits,
+            finish,
+            waits_cut,
+        };
     }
-    let Response::Why { waits, finish, .. } = &response else {
+    let Response::Why {
+        waits,
+        finish,
+        waits_cut,
+        ..
+    } = &response
+    else {
         return Err(unexpected("why"));
     };
     if ctx.json {
         ctx.print_json(&response)?;
     } else {
-        print_block(&render_why(waits, finish.as_deref(), ctx.out_level))?;
+        let waits = render_waits(waits, *waits_cut, ctx.out_level);
+        print_block(&render_why(&waits, finish.as_deref()))?;
     }
     Ok(ExitCode::Success)
 }
 
 /// The cause comes first and the log path last, each where a reader of a long history finds it.
-fn render_why(waits: &[WaitRecord], finish: Option<&Finish>, level: Level) -> String {
+fn render_why(waits: &str, finish: Option<&Finish>) -> String {
     let Some(finish) = finish else {
-        return render_waits(waits, level);
+        return waits.into();
     };
     let gone = if finish.run_dir_gone { " (gone)" } else { "" };
     let mut text = format!("{}\n{}\n", finish.cause, finish_facts(finish));
@@ -563,7 +578,7 @@ fn render_why(waits: &[WaitRecord], finish: Option<&Finish>, level: Level) -> St
     if finish.more_shards > 0 {
         let _ = writeln!(text, "{} more failed shards", finish.more_shards);
     }
-    text.push_str(&render_waits(waits, level));
+    text.push_str(waits);
     if let Some(log) = &finish.log {
         let _ = writeln!(text, "log {log}");
     }
@@ -580,7 +595,7 @@ fn finish_facts(finish: &Finish) -> String {
     facts.join(" · ")
 }
 
-fn render_waits(waits: &[WaitRecord], level: Level) -> String {
+fn render_waits(waits: &[WaitRecord], cut: bool, level: Level) -> String {
     let mut text = format!("{} wait records\n", waits.len());
     for wait in waits {
         let event = format!("{:?}", wait.event).to_lowercase();
@@ -602,6 +617,9 @@ fn render_waits(waits: &[WaitRecord], level: Level) -> String {
         }
         text.push_str(&line);
         text.push('\n');
+    }
+    if cut {
+        text.push_str("some older waits were not read in time\n");
     }
     text
 }
@@ -1087,6 +1105,15 @@ mod tests {
         assert_eq!(running.len(), 2);
         assert_eq!(running[0]["argv"], serde_json::json!(["cargo", "test"]));
         assert_eq!(running[1]["argv"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn waits_say_so_only_when_some_were_not_read() {
+        assert_eq!(render_waits(&[], false, Level::None), "0 wait records\n");
+        assert_eq!(
+            render_waits(&[], true, Level::None),
+            "0 wait records\nsome older waits were not read in time\n"
+        );
     }
 
     #[test]

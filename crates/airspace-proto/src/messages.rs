@@ -563,6 +563,9 @@ pub enum Response {
         /// Set once the run or gate has finished.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         finish: Option<Box<Finish>>,
+        /// Set when the time to read the stored waits ran out, so that some are missing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        waits_cut: bool,
     },
     StatusPage {
         section: StatusSection,
@@ -581,6 +584,8 @@ pub enum Response {
         finish: Option<Box<Finish>>,
         /// Pass as `after` for the records that follow; none on the last page.
         next: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        waits_cut: bool,
     },
     Doctor(DoctorDoc),
     Profiles(ProfilesDoc),

@@ -1,7 +1,8 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use airspace_gate::{Program, ShardKind};
@@ -15,7 +16,8 @@ use airspace_proto::{
     ShardTimeline, ShardWait, StartsHold, StatusDoc, StatusFacts, StatusSection, StatusTotals,
     StepDetail, StepResult, StepState, StepSummary, ThreadsHold, WaitEvent, WaitRecord,
 };
-use airspace_store::{LedgerRecord, RequestResult};
+use airspace_store::history::{Scan, visit_logs};
+use airspace_store::{LedgerRecord, RequestResult, StoreError};
 use jiff::Timestamp;
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
@@ -24,8 +26,12 @@ use crate::control::{STARTS_TARGET, profile_source};
 use crate::engine::{count, elapsed};
 use crate::exec::{HookAction, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, TIMEOUT};
 use crate::maintenance::UPGRADING;
+use crate::reconcile::WAIT_LOG;
 use crate::requests::{Forgotten, Gate, RequestState, bad, proto_outcome};
 use crate::{Engine, EngineError};
+
+/// How long one `why` may read stored waits, since nothing else is served meanwhile.
+const WAIT_SCAN_MS: u64 = 2_000;
 
 impl Engine {
     pub fn status(&self) -> StatusDoc {
@@ -136,7 +142,12 @@ impl Engine {
         }
         let (trails, recorded) = self.trails_of(id)?;
         let result = match (held, self.forgotten.get(id)) {
-            (Some(request), _) => request.result.as_ref(),
+            // Memory holds an expired result without its steps.
+            (Some(request), _) => recorded
+                .as_ref()
+                .filter(|_| request.expired)
+                .map(|(_, result)| result)
+                .or(request.result.as_ref()),
             (None, Some(request)) if trails.is_empty() => {
                 return Ok(Some(Box::new(self.finish_without_jobs(id, request))));
             }
@@ -527,12 +538,85 @@ impl Engine {
         entries
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callers pass the id by value"
+    )]
     pub fn why(&self, id: RequestId) -> Result<Vec<WaitRecord>, EngineError> {
-        if !self.requests.contains_key(&id) && !self.forgotten.contains_key(&id) {
-            return Err(EngineError::UnknownId(id));
+        Ok(self.all_waits(&id)?.0)
+    }
+
+    /// Every wait of the request, and whether the time to read them ran out first.
+    pub(crate) fn all_waits(&self, id: &RequestId) -> Result<(Vec<WaitRecord>, bool), EngineError> {
+        if self.waits_are_stored(id)? {
+            self.stored_waits(id, 0, usize::MAX)
+        } else {
+            Ok((self.held_waits(id), false))
         }
-        let mut waits = self.waits.get(&id).cloned().unwrap_or_default();
-        for job in self.jobs.values().filter(|job| job.spec.request == id) {
+    }
+
+    fn waits_are_stored(&self, id: &RequestId) -> Result<bool, EngineError> {
+        match self.requests.get(id) {
+            Some(request) => Ok(request.result.is_some()),
+            None if self.forgotten.contains_key(id) => Ok(false),
+            None => Err(EngineError::UnknownId(id.clone())),
+        }
+    }
+
+    /// At most `most` waits of an ended request after its first `skip`, and whether the time to
+    /// read them ran out first.
+    fn stored_waits(
+        &self,
+        id: &RequestId,
+        mut skip: usize,
+        most: usize,
+    ) -> Result<(Vec<WaitRecord>, bool), EngineError> {
+        let clock = &self.deps.clock;
+        let deadline = clock.now_ms().saturating_add(WAIT_SCAN_MS);
+        let out_of_time = || clock.now_ms() >= deadline;
+        let quoted = serde_json::to_string(id.as_str())?;
+        let mut waits = Vec::new();
+        let scanned = visit_logs(
+            Scan::new(&out_of_time),
+            &self.deps.state_dir,
+            WAIT_LOG,
+            |line| std::str::from_utf8(line).is_ok_and(|line| line.contains(&quoted)),
+            |row: WaitRecord| {
+                if row.id != id.as_str() || !self.is_own_wait(id, &row) {
+                    return ControlFlow::Continue(());
+                }
+                if skip > 0 {
+                    skip -= 1;
+                    return ControlFlow::Continue(());
+                }
+                waits.push(row);
+                if waits.len() < most {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
+            },
+        );
+        match scanned {
+            Ok(()) => Ok((waits, false)),
+            Err(StoreError::Io(error)) if error.kind() == ErrorKind::TimedOut => Ok((waits, true)),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// False for a wait of an earlier request with the same id. A chosen id can be taken again once
+    /// the ledger names none of its jobs, but the log still holds their waits.
+    fn is_own_wait(&self, id: &RequestId, row: &WaitRecord) -> bool {
+        self.ledger.names_job(&JobId(row.job.clone()))
+            || row
+                .ts
+                .parse::<Timestamp>()
+                .is_ok_and(|ts| ts >= self.requests[id].submitted)
+    }
+
+    fn held_waits(&self, id: &RequestId) -> Vec<WaitRecord> {
+        let mut waits = self.waits.get(id).cloned().unwrap_or_default();
+        for job in self.jobs.values().filter(|job| job.spec.request == *id) {
             let Some(entry) = &job.wait else {
                 continue;
             };
@@ -542,7 +626,7 @@ impl Engine {
                 last.detail = format!("{}; {by}", last.detail);
             }
         }
-        Ok(waits)
+        waits
     }
 
     /// The finish rides on the first page, so that joined pages carry it once.
@@ -552,7 +636,7 @@ impl Engine {
         after: Option<&str>,
         limit: u32,
     ) -> Result<Response, EngineError> {
-        let mut waits = self.why(request.clone())?;
+        let stored = self.waits_are_stored(request)?;
         // Records are only ever appended, so a record's position is a stable cursor.
         let from = match after {
             None => 0,
@@ -574,8 +658,14 @@ impl Engine {
             Some(finish) => serde_json::to_vec(finish)?.len(),
             None => 0,
         };
-        let mut rest = waits.split_off(from.min(waits.len()));
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let (mut rest, waits_cut) = if stored {
+            // One more than fits tells whether another page follows.
+            self.stored_waits(request, from, limit.saturating_add(1))?
+        } else {
+            let mut waits = self.held_waits(request);
+            (waits.split_off(from.min(waits.len())), false)
+        };
         let fits = fitting(&rest, limit, carried)?.len();
         let next = (fits < rest.len()).then(|| (from + fits).to_string());
         rest.truncate(fits);
@@ -585,6 +675,7 @@ impl Engine {
             waits: rest,
             finish,
             next,
+            waits_cut,
         })
     }
 

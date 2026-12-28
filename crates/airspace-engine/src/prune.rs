@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, OsStr};
 use std::io;
 use std::os::fd::OwnedFd;
@@ -45,6 +45,8 @@ pub(crate) struct Pruning {
     may_compact: bool,
     /// Set until a compaction works again, so that a full disk is reported once.
     compaction_failed: bool,
+    /// The profile that each ended request last waited under. Its waits are only on disk.
+    pub(crate) last_profiles: BTreeMap<RequestId, String>,
 }
 
 struct Pass {
@@ -288,12 +290,40 @@ impl Engine {
     /// Once an hour removes old run folders, forgets the requests that lost theirs and compacts the
     /// ledger.
     pub(crate) fn clean_up(&mut self) {
+        self.drop_ended_waits();
         if !self.prune_runs() {
             return;
         }
+        self.shorten_results();
         self.forget_requests();
         if std::mem::replace(&mut self.pruning.may_compact, true) {
             self.compact_ledger();
+        }
+    }
+
+    /// Leaves the waits of each request whose result nobody still has to get to the log.
+    fn drop_ended_waits(&mut self) {
+        let (requests, profiles) = (&self.requests, &mut self.pruning.last_profiles);
+        self.waits.retain(|id, rows| {
+            let ended = requests
+                .get(id)
+                .is_some_and(|request| request.result.is_some() && request.clients.is_empty());
+            if ended && let Some(last) = rows.pop() {
+                profiles.insert(id.clone(), last.mode);
+            }
+            !ended
+        });
+    }
+
+    /// Leaves the details of each expired result to the ledger, if it has them.
+    pub(crate) fn shorten_results(&mut self) {
+        for (id, request) in &mut self.requests {
+            if request.expired
+                && self.ledger.holds_finish(id)
+                && let Some(result) = &mut request.result
+            {
+                shorten(result);
+            }
         }
     }
 
@@ -387,7 +417,8 @@ impl Engine {
             .collect();
         for id in ids {
             let rows = self.waits.remove(&id).unwrap_or_default();
-            let profile = rows.into_iter().next_back().map(|row| row.mode);
+            let kept = self.pruning.last_profiles.remove(&id);
+            let profile = rows.into_iter().next_back().map(|row| row.mode).or(kept);
             let request = self.requests.remove(&id).unwrap();
             if let Some(forgotten) = request.forget(profile) {
                 self.forgotten.insert(id.clone(), forgotten);
@@ -420,6 +451,17 @@ impl Engine {
             ("submissions", self.submissions.len()),
             ("forgotten", self.forgotten.len()),
         ]
+    }
+
+    /// For tests: the wait rows, and the steps of ended gates, that are held in memory.
+    #[doc(hidden)]
+    pub fn held_history(&self) -> (usize, usize) {
+        let results = self.requests.values().flat_map(|request| &request.result);
+        let steps = results.map(|result| match result {
+            RequestResult::Gate(gate) => gate.steps.len(),
+            RequestResult::Run(_) => 0,
+        });
+        (self.waits.values().map(Vec::len).sum(), steps.sum())
     }
 
     /// A failure leaves the ledger as it was, so it is only reported.
@@ -838,15 +880,17 @@ impl<'a> Sorting<'a> {
 
 /// What is kept of the end of a forgotten request.
 fn slim(mut record: LedgerRecord) -> LedgerRecord {
-    if let LedgerRecord::RequestFinished {
-        result: RequestResult::Gate(gate),
-        ..
-    } = &mut record
-    {
-        gate.steps.clear();
-        gate.serial_proposals.clear();
+    if let LedgerRecord::RequestFinished { result, .. } = &mut record {
+        shorten(result);
     }
     record
+}
+
+fn shorten(result: &mut RequestResult) {
+    if let RequestResult::Gate(gate) = result {
+        gate.steps = Vec::new();
+        gate.serial_proposals = Vec::new();
+    }
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ use airspace_engine::{Engine, EngineDeps, EngineError};
 use airspace_host::fake::{FakeClock, FakeSpawner};
 use airspace_host::{Channel, Clock};
 use airspace_model::RequestId;
-use airspace_proto::{Guard, Message, Outcome, PendingProposal, Request, Response};
+use airspace_proto::{Finish, Guard, Message, Outcome, PendingProposal, Request, Response};
 use airspace_store::LedgerRecord;
 use jiff::Timestamp;
 use sim_support::{Sim, control, outcome};
@@ -22,6 +22,9 @@ const HOUR: u64 = 3_600 * SECOND;
 const DAY: u64 = 24 * HOUR;
 const UNIT: &str = "version = 1\n[steps.unit]\nrun = 'test {units}'\nunits = ['*.case']\nshards = 2\n\
                     [gates]\ndefault = ['unit']\n";
+
+const TWO_STEPS: &str = "version = 1\n[steps.first]\nrun = 'run-first'\n[steps.second]\n\
+                         run = 'run-second'\nneeds = ['first']\n[gates]\ndefault = ['second']\n";
 
 /// The fake clock, with a wall time that can go back and readings that can take time.
 struct Unsteady {
@@ -148,7 +151,7 @@ fn a_pruned_run_keeps_its_history_and_its_token() {
     engine.detach(id.clone()).unwrap();
     let ledger = sim.rows("ledger.jsonl").len();
     sim.tick(&mut engine, 7 * DAY - HOUR);
-    assert_eq!(remembered(&engine), [1, 0, 1, 1, 0]);
+    assert_eq!(remembered(&engine), [1, 0, 0, 1, 0]);
     sim.tick(&mut engine, HOUR);
     assert_eq!(left(&sim), [""; 0]);
     assert_eq!(remembered(&engine), [0, 0, 0, 1, 1]);
@@ -195,6 +198,128 @@ fn a_pruned_run_keeps_its_history_and_its_token() {
             .any(|row| row["id"] == id.as_str())
     );
     assert_eq!(remembered(&sim.open()), [0; 5]);
+}
+
+/// A gate whose second step failed with code 4, with nobody attached.
+fn failed_gate(sim: &Sim, engine: &mut Engine) -> RequestId {
+    sim.declaration(TWO_STEPS);
+    let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    for code in [0, 4] {
+        sim.tick(engine, 1);
+        sim.finish(sim.spawner.spawns().last().unwrap().pid, code);
+    }
+    sim.tick(engine, 1);
+    id
+}
+
+fn finish(engine: &mut Engine, id: &RequestId) -> Finish {
+    let Response::Why { finish, .. } = control(engine, Request::Why { id: id.to_string() }) else {
+        panic!("why")
+    };
+    *finish.expect("an ended request")
+}
+
+fn failed_shard(finish: &Finish) -> (Option<&str>, Option<u32>, &str) {
+    let [shard] = &finish.shards[..] else {
+        panic!("one failed shard, {finish:?}");
+    };
+    (shard.step.as_deref(), shard.shard, &shard.cause)
+}
+
+#[test]
+fn an_expired_result_leaves_its_steps_to_the_ledger_and_is_told_as_before() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let id = failed_gate(&sim, &mut engine);
+    let before = finish(&mut engine, &id);
+    let failed = (Some("second"), Some(1), "the command exited with code 4");
+    assert_eq!(failed_shard(&before), failed);
+    let ledger = sim.rows("ledger.jsonl");
+
+    sim.tick(&mut engine, DAY - 1);
+    assert_eq!(engine.held_history().1, 2, "the result is still promised");
+    sim.tick(&mut engine, 1);
+    sim.tick(&mut engine, HOUR);
+    assert_eq!(remembered(&engine)[0], 1);
+    assert_eq!(engine.held_history().1, 0);
+    assert_eq!(finish(&mut engine, &id), before);
+    assert_eq!(
+        (before.outcome, before.exit_code),
+        (Outcome::Failed, Some(1))
+    );
+    assert_eq!(sim.rows("ledger.jsonl"), ledger);
+}
+
+#[test]
+fn a_result_whose_end_the_ledger_lacks_stays_whole() {
+    let sim = Sim::new("", None);
+    sim.declaration(TWO_STEPS);
+    let mut engine = sim.open();
+    engine.ledger_mut().fail_next_append("job_queued");
+    engine.ledger_mut().fail_next_append("request_finished");
+    let mut request = sim.gate(Guard::Off);
+    let Request::SubmitGate {
+        submission_token, ..
+    } = &mut request
+    else {
+        unreachable!()
+    };
+    *submission_token = Some("cut-short".into());
+    engine.submit_gate(request).unwrap_err();
+    let id = engine.submission_id("cut-short", None).unwrap();
+    let before = finish(&mut engine, &id);
+    let steps = engine.held_history().1;
+    assert_eq!(steps, 2);
+
+    sim.tick(&mut engine, 2 * DAY);
+    sim.tick(&mut engine, HOUR);
+    assert_eq!(engine.held_history().1, steps);
+    assert_eq!(finish(&mut engine, &id), before);
+}
+
+#[test]
+fn an_expired_gate_whose_folder_is_there_can_be_repeated() {
+    for reopen in [false, true] {
+        let sim = Sim::new("", None);
+        let mut engine = sim.open();
+        let id = failed_gate(&sim, &mut engine);
+        sim.tick(&mut engine, 2 * DAY);
+        if reopen {
+            drop(engine);
+            engine = sim.open();
+        }
+        assert_eq!(engine.held_history().1, 0, "{reopen}");
+        let mut request = repro(&id);
+        let Request::SubmitRepro { step, .. } = &mut request else {
+            unreachable!()
+        };
+        *step = Some("second".into());
+        engine.refuse_pruned_repro(&request).unwrap();
+        engine.submit_repro(request).unwrap();
+        sim.tick(&mut engine, 1);
+        let spawns = sim.spawner.spawns();
+        assert_eq!(spawns.len(), 3, "{reopen}");
+        assert_eq!(spawns[2].command, "run-second", "{reopen}");
+    }
+}
+
+#[test]
+fn proposals_no_client_took_are_stored_by_a_start_after_the_result_expired() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let id = gate_with_a_proposal(&sim, &mut engine, Guard::Write);
+    assert_eq!(pending(&sim, &mut engine), []);
+    drop(engine);
+    sim.clock.advance(Duration::from_millis(2 * DAY));
+
+    let mut engine = sim.open();
+    let listed = pending(&sim, &mut engine);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        (listed[0].gate.as_str(), listed[0].unit.as_str()),
+        (id.as_str(), "one.case")
+    );
+    assert_eq!(engine.held_history().1, 0);
 }
 
 #[test]
