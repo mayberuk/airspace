@@ -206,8 +206,18 @@ impl Pass<'_> {
         self.inputs.now_ms.saturating_sub(entry.enqueued_ms) > self.age_limit
     }
 
-    fn below_share(&self, entry: &Entry) -> bool {
-        self.request_use[&entry.spec.request].charged < self.share
+    /// A request over its share is still owed a claim for a job wider than each of its running
+    /// ones: no single finish frees enough, and narrower jobs would take every part as it frees.
+    fn owed_claim(&self, entry: &Entry) -> bool {
+        let request = &entry.spec.request;
+        self.aged(entry)
+            && (self.request_use[request].charged < self.share
+                || self
+                    .inputs
+                    .running
+                    .iter()
+                    .filter(|job| &job.request == request)
+                    .all(|job| job.threads < entry.spec.threads.min))
     }
 
     fn next_request(&self, queues: &[VecDeque<&Entry>]) -> usize {
@@ -216,9 +226,7 @@ impl Pass<'_> {
             .enumerate()
             .map(|(index, queue)| (index, queue[0]))
             .filter(|(_, entry)| {
-                self.aged(entry)
-                    && self.below_share(entry)
-                    && (entry.spec.threads.min > 1 || !entry.uses.is_empty())
+                self.owed_claim(entry) && (entry.spec.threads.min > 1 || !entry.uses.is_empty())
             })
             .min_by_key(|(_, entry)| (entry.enqueued_ms, entry.seq))
         {
@@ -321,7 +329,7 @@ impl Pass<'_> {
         let never_fits = blocked.iter().any(|blocked| blocked.never_fits);
         if self.aged(entry) && !never_fits && blocked.iter().all(|blocked| blocked.claims) {
             // Only wider jobs need idle threads to accumulate across samples.
-            if cpu_blocked && min > 1 && self.below_share(entry) && self.thread_claim.is_none() {
+            if cpu_blocked && min > 1 && self.owed_claim(entry) && self.thread_claim.is_none() {
                 self.thread_claim = Some(spec.request.clone());
             }
             if let Some(LeaseRefusal { key, kind, refusal }) = trial.refused {

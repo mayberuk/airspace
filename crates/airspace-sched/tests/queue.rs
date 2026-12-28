@@ -569,24 +569,48 @@ proptest! {
 
     #[test]
     fn finite_mixed_work_starts_within_the_age_limit_as_jobs_end(
-        widths in proptest::collection::vec(1_u32..31, 1..40),
+        widths in proptest::collection::vec(1_u32..30, 1..8),
     ) {
         let (mut sched, controls) = scheduler("");
+        for index in 1..=29 {
+            sched.enqueue(shard(&format!("first-{index}"), "gate", index, 1, 1), vec![], 0);
+        }
+        let mut running_jobs = std::collections::VecDeque::new();
+        for candidate in plan(&mut sched, 1, 0, &controls).candidates {
+            sched.on_started(&candidate.job, candidate.threads, 0);
+            running_jobs.push_back((candidate.job, candidate.threads));
+        }
+        prop_assert_eq!(running_jobs.len(), 29);
         let mut pending = std::collections::BTreeSet::new();
         for (i, width) in widths.into_iter().enumerate() {
-            let id = format!("job-{i}");
-            let request = format!("request-{}", i % 3);
-            sched.enqueue(shard(&id, &request, 1, width, width), vec![], 0);
+            let id = format!("finite-{i}");
+            sched.enqueue(shard(&id, "gate", 1, width, width), vec![], 0);
             pending.insert(JobId(id));
         }
-        // This workload can drain within the age limit even at one start per one-second batch.
-        for now_ms in (1_000..=AGE_LIMIT_MS).step_by(1_000) {
-            let pass = plan(&mut sched, 0, now_ms, &controls);
-            prop_assert!(!pass.candidates.is_empty(), "waiting: {pending:?}");
+
+        let mut arrivals = 0;
+        for now_ms in (AGE_LIMIT_MS + 1_000..=2 * AGE_LIMIT_MS).step_by(1_000) {
+            if let Some((job, _)) = running_jobs.pop_front() {
+                sched.on_finished(&job);
+            }
+            while sched.queued().filter(|spec| spec.id.0.starts_with("new-")).count() < 2 {
+                arrivals += 1;
+                sched.enqueue(shard(&format!("new-{arrivals}"), "gate", 1, 1, 1), vec![], now_ms);
+            }
+            // Another request keeps one thread for good, so the gate stays above its share.
+            let mut running_now = vec![running("other", 1, 1.0, AGE_LIMIT_MS)];
+            running_now.extend(running_jobs.iter().map(|(job, threads)| RunningJob {
+                job: job.clone(),
+                ..running("gate", *threads, f64::from(*threads), AGE_LIMIT_MS)
+            }));
+            let busy = running_now.iter().map(|job| job.threads).sum();
+
+            let pass = sched.plan(&snapshot(busy), now_ms, &controls, &running_now, &all_free);
+
             for candidate in pass.candidates {
-                prop_assert!(pending.remove(&candidate.job), "repeated {}", candidate.job);
+                pending.remove(&candidate.job);
                 sched.on_started(&candidate.job, candidate.threads, now_ms);
-                sched.on_finished(&candidate.job);
+                running_jobs.push_back((candidate.job, candidate.threads));
             }
             if pending.is_empty() {
                 break;
@@ -642,6 +666,49 @@ mod fair_share_regression {
                 );
 
                 assert_eq!(started(&pass), ["new-1"], "width {width}, busy {busy}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_aged_step_wider_than_its_gates_jobs_gathers_freed_threads() {
+        let (mut sched, controls) = scheduler("");
+        sched.enqueue(shard("wide", "a", 1, 8, 8), vec![], 0);
+        for index in 1..=20 {
+            sched.enqueue(
+                shard(&format!("next-{index}"), "a", index + 1, 1, 1),
+                vec![],
+                1,
+            );
+        }
+        let mut running_jobs = vec![running("b", 1, 1.0, AGE_LIMIT_MS)];
+        running_jobs.extend((1..=29).map(|index| RunningJob {
+            job: JobId(format!("running-a-{index}")),
+            ..running("a", 1, 1.0, AGE_LIMIT_MS)
+        }));
+
+        for freed in 0..=8 {
+            if freed > 0 {
+                let finished = running_jobs.pop().unwrap();
+                sched.on_finished(&finished.job);
+            }
+
+            let pass = sched.plan(
+                &snapshot(30 - freed),
+                AGE_LIMIT_MS + 2 + u64::from(freed),
+                &controls,
+                &running_jobs,
+                &all_free,
+            );
+
+            if freed < 8 {
+                assert!(
+                    pass.candidates.is_empty(),
+                    "started {:?} with {freed} threads free",
+                    started(&pass)
+                );
+            } else {
+                assert_eq!(started(&pass), ["wide"]);
             }
         }
     }
