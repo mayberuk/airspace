@@ -80,42 +80,6 @@ fn fixture(config: &str) -> (Sim, Arc<Host>, airspace_engine::EngineDeps) {
 }
 
 #[test]
-fn pace_limits_the_whole_sample_and_refills_on_the_next() {
-    for (config, after_one, after_two) in [
-        ("memory.mode='shadow'", 2, 4),
-        ("memory.mode='shadow'\nqueue.starts_per_sample=3", 3, 5),
-    ] {
-        let (sim, _, mut engine) = open(config);
-        for _ in 0..5 {
-            sim.submit_run(&mut engine, 1, 1);
-        }
-        sim.tick(&mut engine, 250);
-        assert_eq!(sim.spawner.running().len(), after_one);
-        assert_eq!(engine.queue().len(), 5 - after_one);
-        sim.tick(&mut engine, 250);
-        assert_eq!(sim.spawner.running().len(), after_two);
-        assert_eq!(engine.queue().len(), 5 - after_two);
-    }
-}
-
-#[test]
-fn command_ticks_share_the_start_limit_until_the_next_sample() {
-    let (sim, _, mut engine) = open("memory.mode='shadow'");
-    for _ in 0..5 {
-        sim.submit_run(&mut engine, 1, 1);
-    }
-    sim.tick(&mut engine, 250);
-    for ms in [0, 1, 100, 148] {
-        sim.tick(&mut engine, ms);
-        assert_eq!(sim.spawner.running().len(), 2);
-        assert_eq!(engine.queue().len(), 3);
-    }
-    sim.tick(&mut engine, 1);
-    assert_eq!(sim.spawner.running().len(), 4);
-    assert_eq!(engine.queue().len(), 1);
-}
-
-#[test]
 fn command_ticks_cannot_supply_a_second_blocked_sample() {
     let (sim, host, mut engine) = open("memory.mode='shadow'");
     host.read(Some(8), None);
@@ -131,8 +95,10 @@ fn command_ticks_cannot_supply_a_second_blocked_sample() {
             .iter()
             .any(|row| row["kind"] == "disk")
     );
+    assert_eq!(sim.spawner.running().len(), 3);
+    sim.submit_run(&mut engine, 1, 1);
     sim.tick(&mut engine, 1);
-    assert_eq!(sim.spawner.running().len(), 2);
+    assert_eq!(sim.spawner.running().len(), 3);
     assert_eq!(
         engine.queue()[0].detail,
         "the disk is stalled: 8 blocked tasks"

@@ -183,7 +183,7 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `resume_windows`: consecutive calm windows needed before starts resume.
 
 ### `[queue]`
-- `backfill_age_limit`: how long a request waits without starting a job before its next job goes first and keeps the threads and resources it needs from later work. Each start sets the wait back to zero.
+- `backfill_age_limit`: how long a blocked large entry waits before smaller entries stop jumping ahead of it.
 - `client_grace`: how long a waiting request survives after its caller disconnects.
 - `ready_hold`: how long an admitted `run` request waits for its caller to attach stdio.
 - `result_retention`: how long a finished gate's result is kept for `aspc attach`.

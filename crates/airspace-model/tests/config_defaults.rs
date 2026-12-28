@@ -36,7 +36,6 @@ fn no_file_resolves_every_published_default() {
     assert_eq!(c.disk.blocked, 8);
     assert!((c.disk.full - 0.10).abs() < f64::EPSILON);
     assert_eq!(c.disk.heavy_gap, Duration::from_secs(10));
-    assert_eq!(c.queue.starts_per_sample, 2);
     assert_eq!(c.memory.desktop_cushion, 4_509_715_660);
     assert_eq!(c.memory.growth_horizon, Duration::from_secs(5));
     assert_eq!(c.memory.sample_interval, Duration::from_millis(250));
@@ -324,7 +323,6 @@ full = "10%"
 heavy_gap = "10s"
 
 [queue]
-starts_per_sample = "auto"
 backfill_age_limit = "10m"
 client_grace = "30s"
 ready_hold = "2m"
@@ -392,7 +390,7 @@ max_bytes = "1GiB"
 "#;
 
 #[test]
-fn disk_and_start_limits_follow_the_machine_or_the_file() {
+fn disk_limits_follow_the_machine_or_the_file() {
     let resolve = |text: &str, threads| {
         MachineConfig::resolve_with_state_dir(
             Some(text),
@@ -400,29 +398,16 @@ fn disk_and_start_limits_follow_the_machine_or_the_file() {
             Path::new("/state"),
         )
     };
-    for (threads, blocked, starts) in [(1, 4, 1), (31, 8, 1), (32, 8, 2), (64, 16, 4)] {
-        let config = resolve(
-            "disk.blocked='auto'\nqueue.starts_per_sample='auto'",
-            threads,
-        )
-        .unwrap();
-        assert_eq!(
-            (config.disk.blocked, config.queue.starts_per_sample),
-            (blocked, starts)
-        );
+    for (threads, blocked) in [(1, 4), (31, 8), (32, 8), (64, 16)] {
+        let config = resolve("disk.blocked='auto'", threads).unwrap();
+        assert_eq!(config.disk.blocked, blocked);
     }
-    let config = resolve(
-        "disk.blocked=5\ndisk.full='13%'\ndisk.heavy_gap='5s'\nqueue.starts_per_sample=3",
-        32,
-    )
-    .unwrap();
+    let config = resolve("disk.blocked=5\ndisk.full='13%'\ndisk.heavy_gap='5s'", 32).unwrap();
     assert_eq!(config.disk.blocked, 5);
     assert!((config.disk.full - 0.13).abs() < f64::EPSILON);
     assert_eq!(config.disk.heavy_gap, Duration::from_secs(5));
-    assert_eq!(config.queue.starts_per_sample, 3);
     for bad in [
         "disk.blocked=0",
-        "queue.starts_per_sample=0",
         "disk.full='0%'",
         "disk.full='101%'",
         "disk.heavy_gap='soon'",

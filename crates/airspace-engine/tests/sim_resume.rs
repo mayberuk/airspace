@@ -342,10 +342,7 @@ struct Outage {
 
 impl Outage {
     fn new() -> (Self, Engine) {
-        let sim = Sim::new(
-            &format!("{ONE_AT_A_TIME}max_jobs = 1\n[queue]\nbackfill_age_limit = '5ms'\n"),
-            None,
-        );
+        let sim = Sim::new(ONE_AT_A_TIME, None);
         sim.declaration(EVERY_KIND);
         for unit in ["a.first", "b.first", "a.second", "b.second", "one.case"] {
             fs::write(sim.repo.join(unit), "").unwrap();
@@ -509,12 +506,8 @@ impl Outage {
         self.seen = self.sim.spawner.spawns().len();
     }
 
-    fn check(&self, case: &str, orders: &[[&str; 8]]) {
-        assert!(
-            orders.iter().any(|order| self.ran == order),
-            "{case}: {:?}",
-            self.ran
-        );
+    fn check(&self, case: &str) {
+        assert_eq!(self.ran, UNDISTURBED, "{case}");
         let mut ends: Vec<_> = results(&self.sim).into_values().collect();
         ends.sort();
         assert_eq!(
@@ -573,7 +566,7 @@ fn exit_code_of(name: &str) -> i32 {
     }
 }
 
-// Each completion advances the clock past the age limit, so the longest-waiting request goes first.
+/// Requests take turns, and within a turn the one that has waited longest goes first.
 const UNDISTURBED: [&str; 8] = [
     "first a.first",
     "first b.first",
@@ -585,26 +578,13 @@ const UNDISTURBED: [&str; 8] = [
     "unit one.case",
 ];
 
-/// `second a.second` starts in the instant that the last `unit one.case` is queued, so both requests
-/// then wait equally long. A restart that delays that start leaves the gate with the shorter wait.
-const TIE_BROKEN: [&str; 8] = [
-    "first a.first",
-    "first b.first",
-    "queued-run",
-    "fail-fast-run",
-    "unit one.case",
-    "second a.second",
-    "unit one.case",
-    "second b.second",
-];
-
 #[test]
 fn a_restart_after_any_row_changes_neither_what_runs_nor_how_it_ends() {
     let (mut world, mut engine) = Outage::new();
     let first = world.rows();
     world.drive(&mut engine, usize::MAX);
     drop(engine);
-    world.check("undisturbed", &[UNDISTURBED]);
+    world.check("undisturbed");
     let rows = world.sim.rows("ledger.jsonl");
     let next = AtomicUsize::new(first);
     // Nearly all of a cut's time is spent waiting for the disk.
@@ -639,7 +619,7 @@ fn restart_after(first: usize, cut: usize, kind: &str, released: bool) {
     let mut engine = restart(&world.sim, &world.store, engine, 1);
     world.drive(&mut engine, usize::MAX);
     drop(engine);
-    world.check(&case, &[UNDISTURBED, TIE_BROKEN]);
+    world.check(&case);
 }
 
 #[test]

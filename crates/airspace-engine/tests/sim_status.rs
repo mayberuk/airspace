@@ -249,9 +249,9 @@ fn queued_pages_return_each_row_once_in_queue_order() {
 #[test]
 fn a_queued_page_keeps_every_row_when_an_earlier_job_of_its_request_starts() {
     for cursor_gone in [false, true] {
-        let sim = Sim::new("", None).with_machine_defaults();
+        let sim = Sim::new(ONE_THREAD, None);
         sim.declaration(
-            "version = 1\n[steps.unit]\nrun = 'test {units}'\nunits = ['*.case']\nshards = 3\nthreads = 1\n\
+            "version = 1\n[steps.unit]\nrun = 'test {units}'\nunits = ['*.case']\nshards = 3\n\
              [gates]\ndefault = ['unit']\n",
         );
         for unit in ["a.case", "b.case", "c.case"] {
@@ -273,10 +273,7 @@ fn a_queued_page_keeps_every_row_when_an_earlier_job_of_its_request_starts() {
         assert_eq!(first, queued[..2]);
         // The blocker ends, so the first gate's first shard starts.
         sim.finish(1000, 0);
-        sim.tick(&mut engine, 250);
-        let running = engine.status().running;
-        assert_eq!(running.len(), 1);
-        assert_eq!(running[0].job, queued[0]);
+        sim.tick(&mut engine, 1);
         let expected = if cursor_gone {
             control(
                 &mut engine,

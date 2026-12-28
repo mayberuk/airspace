@@ -1224,7 +1224,7 @@ fn gaming_holds_a_job_that_was_heavy_before_and_states_no_memory() {
 
 #[test]
 fn a_gate_thread_limit_counts_grants_while_the_host_charges_cpu_requests() {
-    let config = format!("{CHARGED}[queue]\nstarts_per_sample = 1\n[profiles.desk]\ncpu = 20\n");
+    let config = format!("{CHARGED}[profiles.desk]\ncpu = 20\n");
     let mut sim = sim(&config);
     let mut facts = Sim::facts();
     facts.threads = 20;
