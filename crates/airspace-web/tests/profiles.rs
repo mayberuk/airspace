@@ -1479,6 +1479,80 @@ const PROFILE_BROWSER_CASES: &str = r"
 })().catch(error => { document.documentElement.dataset.profileBrowser = error.message; });
 ";
 
+fn assert_limits_cases(cases: &str) {
+    let scratch = tempfile::tempdir().unwrap();
+    let context = ctx(None);
+    let snapshot = Snapshot {
+        status: support::limits_status_fixture(),
+        profiles: support::limits_profiles_fixture(),
+    };
+    let page = render_with(
+        snapshot.status.clone(),
+        snapshot.profiles.clone(),
+        None,
+        &context,
+    )
+    .unwrap();
+    let document = airspace_web::pages::shell::document(&page, &snapshot, &context).to_string();
+    let next = json!(["list", "editor"].map(|id| json!({"id": id, "html": region(&page, id)})));
+    assert_browser_cases(scratch.path(), &document, &next, cases);
+}
+
+#[test]
+fn a_pending_use_write_leaves_the_limits_form_working() {
+    assert_limits_cases(PENDING_USE_BROWSER_CASES);
+}
+
+const PENDING_USE_BROWSER_CASES: &str = r"
+(async () => {
+  const find = selector => document.querySelector(selector);
+  const check = (value, expected, label) => {
+    if (JSON.stringify(value) !== JSON.stringify(expected)) throw Error(label + ': ' + JSON.stringify(value));
+  };
+  const errors = [];
+  window.addEventListener('error', event => errors.push(event.message));
+  const form = () => find('form[data-profile-limits]');
+  reply = new Promise(() => {});
+  find('[data-region=editor] .ed-head form').requestSubmit();
+  form().elements.cpu.value = '2.5';
+  form().elements.memory.value = '16GiB';
+  form().elements.cpu.dispatchEvent(new Event('input', {bubbles: true}));
+  check(errors, [], 'command echo while Use is pending');
+  check(form().querySelector('[data-inline-command]').textContent,
+    'aspc profile use desk --cpu 2.5 --memory 16GiB', 'limits command');
+  form().requestSubmit();
+  check(sent.map(write => write[2].limits), [undefined, {cpu: 2.5, memory: '16GiB'}], 'both writes sent');
+  document.documentElement.dataset.profileBrowser = 'pass';
+})().catch(error => { document.documentElement.dataset.profileBrowser = error.message; });
+";
+
+#[test]
+fn an_unknown_outcome_that_did_not_apply_is_not_called_current() {
+    assert_limits_cases(UNAPPLIED_BROWSER_CASES);
+}
+
+const UNAPPLIED_BROWSER_CASES: &str = r"
+(async () => {
+  const find = selector => document.querySelector(selector);
+  const check = (value, expected, label) => {
+    if (JSON.stringify(value) !== JSON.stringify(expected)) throw Error(label + ': ' + JSON.stringify(value));
+  };
+  const flush = async () => { for (let turn = 0; turn < 8; turn++) await Promise.resolve(); };
+  const form = () => find('form[data-profile-limits]');
+  const feedback = () => form().closest('[data-write-feedback]').querySelector('[data-write-message]');
+  form().elements.cpu.value = '2.5';
+  form().elements.memory.value = '16GiB';
+  reply = {status: 504, ok: false};
+  form().requestSubmit();
+  await flush();
+  feed.regions(next);
+  check(feedback().textContent,
+    'The outcome was unknown. The requested limits are not confirmed; the profile list shows the limits in force.',
+    'unconfirmed outcome');
+  document.documentElement.dataset.profileBrowser = 'pass';
+})().catch(error => { document.documentElement.dataset.profileBrowser = error.message; });
+";
+
 #[derive(Default)]
 struct Silence {
     calls: Mutex<Vec<(Caller, Message)>>,
