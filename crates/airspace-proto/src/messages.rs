@@ -1163,6 +1163,9 @@ pub struct StatusFacts {
     /// Plain sentences that `status` prints under its first line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Details by job id for the waiting rows included in a status summary page.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub queued_jobs: BTreeMap<String, QueuedJobStatus>,
     /// How long each list is in full, on a status cut short.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totals: Option<StatusTotals>,
@@ -1170,6 +1173,16 @@ pub struct StatusFacts {
     pub held: Vec<HeldBy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_survives_restart: Option<QueuedSurvivesRestart>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QueuedJobStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argv: Vec<String>,
+    /// Minimum requested hardware threads.
+    pub threads: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

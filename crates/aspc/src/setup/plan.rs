@@ -58,14 +58,53 @@ pub struct Plan {
     pub steps: Vec<Step>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Answers {
-    /// A new thread limit; `None` keeps the present one.
-    pub max_threads: Option<u32>,
+    pub limit: Option<Limit>,
     pub start: bool,
     pub linger: bool,
     pub switch: Switch,
     pub agents: Chosen,
+}
+
+#[derive(Clone, Debug)]
+pub enum Limit {
+    Server(f64),
+    DeskCpu { value: String, cpus: f64 },
+}
+
+impl Limit {
+    pub fn desk_cpu(text: &str, threads: u32) -> Option<Self> {
+        let (value, cpus) = if text.ends_with('%') {
+            let share = airspace_model::parse_percent(text)
+                .ok()
+                .filter(|share| *share > 0.0)?;
+            (text.to_owned(), airspace_model::cpu_share(threads, share))
+        } else {
+            let cpu = crate::cli::positive_cpu(text)
+                .ok()
+                .filter(|cpu| *cpu <= f64::from(threads))?;
+            (cpu.to_string(), cpu)
+        };
+        Some(Self::DeskCpu { value, cpus })
+    }
+
+    pub fn setting(&self) -> (&str, &str) {
+        match self {
+            Self::Server(_) => ("profile.default", "server"),
+            Self::DeskCpu { value, .. } => ("profiles.desk.cpu", value),
+        }
+    }
+
+    pub fn description(&self) -> String {
+        match self {
+            Self::Server(cpus) => format!("Use the server profile ({cpus} CPUs)"),
+            Self::DeskCpu { value, cpus } if value.ends_with('%') => {
+                format!("Limit airspace to {value} ({cpus} CPUs)")
+            }
+            Self::DeskCpu { cpus, .. } => format!("Limit airspace to {cpus} CPUs"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -255,13 +294,15 @@ pub fn build(machine: &Machine<'_>, checks: Vec<Check>, answers: &Answers) -> Pl
     let version = to.as_ref().map_or("", |release| release.version.as_str());
     let mut steps = Vec::new();
 
-    if let Some(threads) = answers.max_threads {
+    if let Some(limit) = &answers.limit {
+        let (key, value) = limit.setting();
         steps.push(step(
             StepId::Limit,
-            format!("Limit airspace to {threads} threads"),
+            limit.description(),
             vec![format!(
-                "{} config set profiles.desk.max_threads {threads}",
-                word(machine.own)
+                "{} config set {key} {}",
+                word(machine.own),
+                word(Path::new(value))
             )],
         ));
     }
@@ -375,13 +416,20 @@ mod tests {
             user: "alice",
         };
         let answers = Answers {
-            max_threads: None,
+            limit: None,
             start,
             linger: true,
             switch,
             agents: [None; 3],
         };
         build(&machine, Vec::new(), &answers).steps
+    }
+
+    #[test]
+    fn a_quarter_of_32_threads_is_shown_as_eight_cpus() {
+        let limit = Limit::desk_cpu("25%", 32).unwrap();
+        assert_eq!(limit.setting(), ("profiles.desk.cpu", "25%"));
+        assert_eq!(limit.description(), "Limit airspace to 25% (8 CPUs)");
     }
 
     fn switch_commands(switch: Switch) -> Vec<(Vec<String>, Option<String>)> {

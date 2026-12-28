@@ -2,7 +2,6 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::ops::RangeInclusive;
 
 use crate::Failure;
 
@@ -16,7 +15,11 @@ pub trait Ask {
         default: usize,
     ) -> Result<usize, Failure>;
     fn confirm(&mut self, question: &str, default: bool) -> Result<bool, Failure>;
-    fn number(&mut self, question: &str, range: RangeInclusive<u32>) -> Result<u32, Failure>;
+    fn amount<T>(
+        &mut self,
+        question: &str,
+        parse: impl Fn(&str) -> Option<T>,
+    ) -> Result<T, Failure>;
 }
 
 pub struct Terminal<R, W> {
@@ -99,9 +102,11 @@ impl<R: BufRead, W: Write> Ask for Terminal<R, W> {
         })
     }
 
-    fn number(&mut self, question: &str, range: RangeInclusive<u32>) -> Result<u32, Failure> {
-        self.until_usable(question, |line| {
-            line.parse().ok().filter(|number| range.contains(number))
-        })
+    fn amount<T>(
+        &mut self,
+        question: &str,
+        parse: impl Fn(&str) -> Option<T>,
+    ) -> Result<T, Failure> {
+        self.until_usable(question, parse)
     }
 }

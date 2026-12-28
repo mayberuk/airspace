@@ -25,6 +25,11 @@ const LIST: &str = "claude plugin list --json";
 const MARKETPLACE: &str = "claude plugin marketplace add mayberuk/airspace --json";
 const INSTALL: &str = "claude plugin install airspace@airspace --json";
 const GET: &str = "codex mcp get airspace --json";
+const CLAUDE_GET: &str = "claude mcp get airspace";
+const CLAUDE_MCP: &str = "Claude Code's MCP server";
+const NO_CLAUDE_SERVER: &str =
+    r#"echo 'No MCP server named "airspace". Run `claude mcp add` to add one.' >&2; exit 1"#;
+const CLAUDE_SERVER: &str = "echo 'airspace:\n  Scope: User config\n  Command: existing'";
 
 const OK: &str = "echo '{\"outcome\":\"ok\"}'";
 const EMPTY: &str = "echo '[]'";
@@ -153,6 +158,21 @@ impl Fixture {
     }
 
     fn claude(&self, list: &str, marketplace: &str, install: &str) {
+        self.claude_with_mcp(list, marketplace, install, NO_CLAUDE_SERVER, ADDED);
+    }
+
+    fn claude_mcp_command(&self, submit: bool) -> String {
+        format!(
+            "claude mcp add --scope user airspace -- {} mcp{}",
+            self.aspc(),
+            if submit { " --allow-submit" } else { "" }
+        )
+    }
+
+    fn claude_with_mcp(&self, list: &str, marketplace: &str, install: &str, get: &str, add: &str) {
+        let read = self.claude_mcp_command(false);
+        let submit = self.claude_mcp_command(true);
+        let exact = format!("'{}'|'{}'", &read[7..], &submit[7..]);
         self.agent(
             "claude",
             &[
@@ -162,6 +182,8 @@ impl Fixture {
                     marketplace,
                 ),
                 ("'plugin install airspace@airspace --json'", install),
+                ("'mcp get airspace'", get),
+                (&exact, add),
             ],
         );
     }
@@ -351,19 +373,21 @@ fn each_found_agent_is_connected_as_answered_and_only_after_the_last_yes() {
         let fixture = Fixture::new();
         fixture.all();
         let (codex, cursor) = (choice_question("Codex"), choice_question("Cursor"));
+        let claude_mcp = choice_question(CLAUDE_MCP);
 
         let (code, stdout, seen) = fixture.talk_with(
             &[],
             &[
                 (START, "n\n"),
                 (CLAUDE, "\n"),
+                (&claude_mcp, reply),
                 (&codex, reply),
                 (&cursor, reply),
                 (AGREE, "y\n"),
             ],
             |prompt| {
                 if prompt == AGREE {
-                    assert_eq!(fixture.agent_calls(), [LIST, GET]);
+                    assert_eq!(fixture.agent_calls(), [LIST, CLAUDE_GET, GET]);
                     assert!(!fixture.path("home/.cursor").exists());
                 }
             },
@@ -373,15 +397,29 @@ fn each_found_agent_is_connected_as_answered_and_only_after_the_last_yes() {
         let typed = reply.trim_end();
         assert_eq!(
             seen,
-            format!("{START} n\n{CLAUDE} \n{codex} {typed}\n{cursor} {typed}\n{AGREE} y\n")
+            format!(
+                "{START} n\n{CLAUDE} \n{claude_mcp} {typed}\n{codex} {typed}\n{cursor} {typed}\n{AGREE} y\n"
+            )
         );
         let aspc = fixture.aspc();
         let mut server = vec!["mcp"];
         server.extend(flags);
         let add = format!("codex mcp add airspace -- {aspc} {}", server.join(" "));
+        let claude_add = fixture.claude_mcp_command(!flags.is_empty());
         assert_eq!(
             fixture.agent_calls(),
-            [LIST, GET, LIST, MARKETPLACE, INSTALL, GET, &add]
+            [
+                LIST,
+                CLAUDE_GET,
+                GET,
+                LIST,
+                MARKETPLACE,
+                INSTALL,
+                CLAUDE_GET,
+                &claude_add,
+                GET,
+                &add
+            ]
         );
 
         server.extend(["--root", "${workspaceFolder}"]);
@@ -390,11 +428,18 @@ fn each_found_agent_is_connected_as_answered_and_only_after_the_last_yes() {
         let mode = fs::metadata(fixture.cursor_file()).unwrap().mode();
         assert_eq!(mode & 0o7777, 0o600);
 
-        for planned in [MARKETPLACE, INSTALL, &add, &settings.to_string()] {
+        for planned in [
+            MARKETPLACE,
+            INSTALL,
+            &claude_add,
+            &add,
+            &settings.to_string(),
+        ] {
             assert!(stdout.contains(&format!("     {planned}\n")), "{stdout}");
         }
         for ended in [
             "claude Claude Code has the airspace plugin; new sessions load it\n".to_owned(),
+            "Claude Code is connected to the airspace MCP server\n".to_owned(),
             "codex Codex is connected\n".to_owned(),
             format!("cursor created {}\n", fixture.cursor_file().display()),
         ] {
@@ -420,12 +465,14 @@ fn an_agent_that_is_not_there_is_not_mentioned() {
 #[test]
 fn a_no_to_an_agent_or_to_the_changes_connects_nothing() {
     let (codex, cursor) = (choice_question("Codex"), choice_question("Cursor"));
+    let claude_mcp = choice_question(CLAUDE_MCP);
     for (claude, reply, agree) in [("n\n", "3\n", None), ("y\n", "1\n", Some("\n"))] {
         let fixture = Fixture::new();
         fixture.all();
         let mut replies = vec![
             (START, "n\n"),
             (CLAUDE, claude),
+            (&claude_mcp, reply),
             (&codex, reply),
             (&cursor, reply),
         ];
@@ -435,7 +482,7 @@ fn a_no_to_an_agent_or_to_the_changes_connects_nothing() {
 
         assert_eq!(code, 0, "{stdout}{seen}");
         assert_eq!(seen.contains(AGREE), agree.is_some(), "{seen}");
-        assert_eq!(fixture.agent_calls(), [LIST, GET]);
+        assert_eq!(fixture.agent_calls(), [LIST, CLAUDE_GET, GET]);
         assert!(!fixture.cursor_file().exists());
     }
 }
@@ -455,8 +502,10 @@ fn yes_connects_no_agent_and_prints_how_to() {
     let file = fixture.cursor_file();
     let settings = json!({"mcpServers":{"airspace":{"command":aspc,
         "args":["mcp","--root","${workspaceFolder}"]}}});
+    let claude_add = fixture.claude_mcp_command(false);
     let notes = format!(
         "Claude Code: to connect it by hand, run:\n  {MARKETPLACE}\n  {INSTALL}\n\
+         Claude Code's MCP server: to connect it by hand, run:\n  {claude_add}\n\
          Codex: to connect it by hand, run:\n  codex mcp add airspace -- {aspc} mcp\n\
          Cursor: to connect it by hand, put this in {}:\n  {settings}\n",
         file.display()
@@ -469,7 +518,7 @@ fn yes_connects_no_agent_and_prints_how_to() {
         stdout.ends_with(&format!("There is nothing to do.\n{notes}")),
         "{stdout}"
     );
-    assert_eq!(fixture.agent_calls(), [LIST, GET]);
+    assert_eq!(fixture.agent_calls(), [LIST, CLAUDE_GET, GET]);
     assert!(!file.exists());
 
     let (code, stdout, stderr) = fixture.run(&["--yes", "--json"]);
@@ -504,7 +553,7 @@ fn an_agent_that_is_connected_is_left_alone() {
         server.extend(submit.then_some("--allow-submit"));
         // Even one that is turned off counts as there.
         let list = "echo '[{\"id\":\"airspace@airspace\",\"enabled\":false}]'";
-        fixture.claude(list, OK, OK);
+        fixture.claude_with_mcp(list, OK, OK, CLAUDE_SERVER, "exit 99");
         fixture.codex(&Fixture::codex_entry(&aspc, &server), ADDED);
         server.extend(["--root", "${workspaceFolder}"]);
         let settings = json!({"mcpServers":{"airspace":{"command":aspc,"args":server}}});
@@ -512,14 +561,19 @@ fn an_agent_that_is_connected_is_left_alone() {
         let reply = if submit { "2\n" } else { "1\n" };
         let (codex, cursor) = (choice_question("Codex"), choice_question("Cursor"));
         let connected = "Claude Code has the airspace plugin already.\n\
+                         Claude Code already has an airspace MCP server.\n\
                          Codex is connected already.\nCursor is connected already.\n";
 
         let (code, stdout, seen) =
             fixture.talk(&[(START, "n\n"), (&codex, reply), (&cursor, reply)]);
 
         assert_eq!(code, 0, "{stdout}{seen}");
-        assert!(!seen.contains(CLAUDE) && !seen.contains(AGREE), "{seen}");
+        assert!(
+            !seen.contains(CLAUDE) && !seen.contains(CLAUDE_MCP) && !seen.contains(AGREE),
+            "{seen}"
+        );
         assert!(stdout.ends_with(connected), "{stdout}");
+        assert_eq!(fixture.agent_calls(), [LIST, CLAUDE_GET, GET]);
 
         let (code, stdout, stderr) = fixture.run(&["--yes", "--dry-run"]);
 
@@ -530,6 +584,59 @@ fn an_agent_that_is_connected_is_left_alone() {
             settings.to_string()
         );
     }
+}
+
+#[test]
+fn failed_claude_mcp_registration_reports_the_command_and_setup_continues() {
+    let fixture = Fixture::new();
+    fixture.claude_with_mcp(
+        EMPTY,
+        OK,
+        OK,
+        NO_CLAUDE_SERVER,
+        "echo 'permission denied' >&2; exit 1",
+    );
+    fixture.codex(ABSENT, ADDED);
+    let (code, stdout, seen) = fixture.talk(&[
+        (START, "n\n"),
+        (CLAUDE, "n\n"),
+        (&choice_question(CLAUDE_MCP), "1\n"),
+        (&choice_question("Codex"), "1\n"),
+        (AGREE, "y\n"),
+    ]);
+    assert_eq!(code, 0, "{stdout}{seen}");
+    let command = fixture.claude_mcp_command(false);
+    let codex_add = format!("codex mcp add airspace -- {} mcp", fixture.aspc());
+    assert_eq!(
+        fixture.agent_calls(),
+        [LIST, CLAUDE_GET, GET, CLAUDE_GET, &command, GET, &codex_add]
+    );
+    let failure = format!(
+        "claude claude mcp add failed: permission denied; to connect it by hand, run:\n  {command}\n"
+    );
+    let (plan, continued) = stdout.split_once(&failure).expect(&stdout);
+    assert!(plan.contains(&format!("     {command}\n")), "{stdout}");
+    assert!(continued.contains("codex Codex is connected\n"), "{stdout}");
+}
+
+#[test]
+fn claude_mcp_lookup_errors_do_not_authorize_an_add() {
+    let fixture = Fixture::new();
+    fixture.claude_with_mcp(
+        EMPTY,
+        OK,
+        OK,
+        "echo 'configuration unreadable' >&2; exit 1",
+        "exit 99",
+    );
+    let (code, stdout, seen) = fixture.talk(&[(START, "n\n"), (CLAUDE, "n\n")]);
+    assert_eq!(code, 0, "{stdout}{seen}");
+    assert_eq!(seen, format!("{START} n\n{CLAUDE} n\n"));
+    assert_eq!(fixture.agent_calls(), [LIST, CLAUDE_GET]);
+    assert!(
+        stdout.contains("claude mcp get airspace failed: configuration unreadable"),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -636,22 +743,27 @@ fn another_airspace_plugin_stops_the_claude_plugin_only_when_it_is_enabled() {
         let fixture = Fixture::new();
         let list = format!("echo '[{{\"id\":\"airspace@fork\",\"enabled\":{enabled}}}]'");
         fixture.claude(&list, OK, OK);
+        let claude_mcp = choice_question(CLAUDE_MCP);
         let mut replies = vec![(START, "n\n")];
         if !enabled {
-            replies.extend([(CLAUDE, "y\n"), (AGREE, "y\n")]);
+            replies.push((CLAUDE, "y\n"));
+        }
+        replies.push((&claude_mcp, "3\n"));
+        if !enabled {
+            replies.push((AGREE, "y\n"));
         }
 
         let (code, stdout, seen) = fixture.talk(&replies);
 
         assert_eq!(code, 0, "{stdout}{seen}");
-        let note = "Claude Code has another plugin named airspace, airspace@fork. Setup connects \
-                    nothing, because two hooks would both rewrite commands.\n";
+        let note = "Claude Code has another plugin named airspace, airspace@fork. Setup leaves the \
+                    plugin as it is, because two hooks would both rewrite commands.\n";
         assert_eq!(stdout.contains(note), enabled, "{stdout}");
         assert_eq!(seen.contains(CLAUDE), !enabled, "{seen}");
         let added: &[&str] = if enabled {
-            &[LIST]
+            &[LIST, CLAUDE_GET]
         } else {
-            &[LIST, LIST, MARKETPLACE, INSTALL]
+            &[LIST, CLAUDE_GET, LIST, MARKETPLACE, INSTALL]
         };
         assert_eq!(fixture.agent_calls(), added);
     }
@@ -692,6 +804,7 @@ fn a_change_that_fails_is_said_and_the_other_agents_are_still_connected() {
         let (code, stdout, seen) = fixture.talk(&[
             (START, "n\n"),
             (CLAUDE, "y\n"),
+            (&choice_question(CLAUDE_MCP), "3\n"),
             (&choice_question("Codex"), "1\n"),
             (&choice_question("Cursor"), "1\n"),
             (AGREE, "y\n"),
@@ -715,7 +828,7 @@ fn a_change_that_fails_is_said_and_the_other_agents_are_still_connected() {
             "{stdout}{seen}"
         );
         let add = format!("codex mcp add airspace -- {aspc} mcp");
-        let calls = [&[LIST, GET, LIST][..], ran, &[GET, &add]].concat();
+        let calls = [&[LIST, CLAUDE_GET, GET, LIST][..], ran, &[GET, &add]].concat();
         assert_eq!(fixture.agent_calls(), calls);
     }
 }
@@ -737,7 +850,7 @@ fn an_agent_that_cannot_be_read_is_not_asked_about() {
         ),
     ] {
         let fixture = Fixture::new();
-        fixture.claude(read, OK, OK);
+        fixture.claude_with_mcp(read, OK, OK, CLAUDE_SERVER, "exit 99");
         fixture.codex(read, ADDED);
 
         let (code, stdout, seen) = fixture.talk(&[(START, "n\n")]);
@@ -748,13 +861,14 @@ fn an_agent_that_cannot_be_read_is_not_asked_about() {
         let notes = format!(
             "Claude Code: {claude_why}; to connect it by hand, run:\n  {MARKETPLACE}\n  \
              {INSTALL}\n\
+             Claude Code already has an airspace MCP server.\n\
              Codex: {codex_why}; run `codex mcp get airspace` first, because adding replaces an \
              entry of that name without asking; then to connect it by hand, run:\n  \
              codex mcp add airspace -- {aspc} mcp\n"
         );
         assert!(stdout.ends_with(&notes), "{stdout}");
         assert!(!stdout.contains(SECRET), "{stdout}");
-        assert_eq!(fixture.agent_calls(), [LIST, GET]);
+        assert_eq!(fixture.agent_calls(), [LIST, CLAUDE_GET, GET]);
     }
 }
 
@@ -767,12 +881,19 @@ fn what_appears_while_the_person_decides_is_not_overwritten() {
         entry.display()
     );
     fixture.codex(&get, ADDED);
+    let claude = format!(
+        "if [ -e '{}' ]; then {CLAUDE_SERVER}; else {NO_CLAUDE_SERVER}; fi",
+        entry.display()
+    );
+    fixture.claude_with_mcp(EMPTY, OK, OK, &claude, "exit 99");
     fixture.agent("cursor-agent", &[]);
 
     let (code, stdout, seen) = fixture.talk_with(
         &[],
         &[
             (START, "n\n"),
+            (CLAUDE, "n\n"),
+            (&choice_question(CLAUDE_MCP), "1\n"),
             (&choice_question("Codex"), "1\n"),
             (&choice_question("Cursor"), "1\n"),
             (AGREE, "y\n"),
@@ -787,7 +908,14 @@ fn what_appears_while_the_person_decides_is_not_overwritten() {
     );
 
     assert_eq!(code, 0, "{stdout}{seen}");
-    assert_eq!(fixture.agent_calls(), [GET, GET]);
+    assert_eq!(
+        fixture.agent_calls(),
+        [LIST, CLAUDE_GET, GET, CLAUDE_GET, GET]
+    );
+    assert!(
+        stdout.contains("claude Claude Code already has an airspace MCP server."),
+        "{stdout}"
+    );
     assert_eq!(fs::read_to_string(fixture.cursor_file()).unwrap(), "{}");
     assert!(
         stdout.contains("codex Codex has another airspace entry"),

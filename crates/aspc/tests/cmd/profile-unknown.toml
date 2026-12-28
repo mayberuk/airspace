@@ -3,6 +3,6 @@ args = ["profile", "use", "nosuch"]
 status.code = 64
 stdout = ""
 stderr = """
-aspc: unknown profile "nosuch"
+aspc: unknown profile "nosuch"; built-in profiles are desk, gaming, server
 ERROR_CODE=unknown_profile
 """

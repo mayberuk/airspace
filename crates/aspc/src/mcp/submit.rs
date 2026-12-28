@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use airspace_decl::load_repo;
+use airspace_model::parse_size;
 use airspace_proto::{AcceptedState, Request, Response, check_reason};
 use serde_json::{Value, json};
 
@@ -29,13 +30,16 @@ const NOT_CANCELLED: &str = "this submission is still pending: airspace has not 
     so it was not cancelled and can still run; call cancel with this handle again later";
 
 pub fn run(call: &Call) -> ReadResult {
+    if call.arguments.get("mem").is_some() && call.arguments.get("memory").is_some() {
+        return Err(bad("mem and memory cannot be used together"));
+    }
     refuse_nul(&call.arguments)?;
     let argv = strings(call, "argv");
     if argv.first().is_none_or(|program| program.is_empty()) {
         return Err(bad("argv must begin with the program to run"));
     }
     let folder = job_folder(call, "cwd")?;
-    let mut flags = Vec::new();
+    let mut flags = limit_flags(&call.arguments)?;
     for name in ["threads", "mem", "label"] {
         flags.extend(flag(name, call.arguments[name].as_str()));
     }
@@ -53,9 +57,8 @@ pub fn gate(call: &Call) -> ReadResult {
     let folder = job_folder(call, "repo")?;
     let steps = strings(call, "steps");
     refuse_steps_outside(&call.session.root, &folder, name, &steps)?;
-    let mut flags: Vec<OsString> = ["--print-logs", "none", "--client", "mcp", "--repo"]
-        .map(OsString::from)
-        .into();
+    let mut flags = limit_flags(&call.arguments)?;
+    flags.extend(["--print-logs", "none", "--client", "mcp", "--repo"].map(OsString::from));
     flags.push(folder.clone().into());
     for step in steps {
         flags.extend(flag("step", Some(step)));
@@ -126,6 +129,21 @@ fn strings<'a>(call: &'a Call, name: &str) -> Vec<&'a str> {
 /// One word, so that a value that begins with `-` is not read as a flag.
 fn flag(name: &str, value: Option<&str>) -> Option<OsString> {
     value.map(|value| format!("--{name}={value}").into())
+}
+
+fn limit_flags(arguments: &Value) -> ReadResult<Vec<OsString>> {
+    let mut flags = Vec::new();
+    if let Some(cpus) = arguments["cpus"].as_number() {
+        flags.push(format!("--cpu={cpus}").into());
+    }
+    if let Some(memory) = arguments["memory"].as_str() {
+        let bytes = parse_size(memory).map_err(|error| bad(format!("memory: {error}")))?;
+        if bytes == 0 {
+            return Err(bad("memory must be a positive size"));
+        }
+        flags.extend(flag("memory", Some(memory)));
+    }
+    Ok(flags)
 }
 
 fn job_folder(call: &Call, field: &str) -> Result<PathBuf, ToolFailure> {
@@ -210,9 +228,22 @@ fn submit(call: &Call, verb: &str, folder: PathBuf, flags: Vec<OsString>) -> Rea
     }
     let until = Instant::now() + ACCEPT_LIMIT;
     let ended = start(client).map_err(|error| cannot_start(&error))?;
+    let accepted = |id, state| {
+        let mut answer = json!({"handle":handle,"id":id,"state":state});
+        if state == AcceptedState::Queued
+            && verb == "run"
+            && ["threads", "cpus", "memory", "mem"]
+                .iter()
+                .any(|name| call.arguments.get(name).is_some())
+            && let Some(reason) = read::profile_wait(call, &handle, until)
+        {
+            answer["reason"] = json!(reason);
+        }
+        Ok(answer)
+    };
     loop {
         if let Attach::Accepted(id, state) = attach(call, &handle, until) {
-            return Ok(json!({"handle":handle,"id":id,"state":state}));
+            return accepted(id, state);
         }
         let left = until.saturating_duration_since(Instant::now());
         match ended.recv_timeout(left.min(ATTACH_AGAIN)) {
@@ -221,9 +252,7 @@ fn submit(call: &Call, verb: &str, folder: PathBuf, flags: Vec<OsString>) -> Rea
             Ok(stderr) => {
                 // The job may have ended since the last look.
                 return match (attach(call, &handle, until), refusal(&stderr)) {
-                    (Attach::Accepted(id, state), _) => {
-                        Ok(json!({"handle":handle,"id":id,"state":state}))
-                    }
+                    (Attach::Accepted(id, state), _) => accepted(id, state),
                     (_, Some(refusal)) if refusal.code == "daemon_unreachable" => {
                         Err(read::out_of_reach(&call.session))
                     }

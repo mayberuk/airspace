@@ -483,11 +483,14 @@ impl Engine {
         until: Option<&str>,
         limits: Option<AskedLimits>,
     ) -> Result<String, EngineError> {
-        let base = self
-            .deps
-            .config
-            .profile(&name)
-            .ok_or_else(|| EngineError::UnknownProfile(name.clone()))?;
+        let base = if name.is_empty() && limits.is_some() {
+            &self.controls.profile
+        } else {
+            self.deps
+                .config
+                .profile(&name)
+                .ok_or_else(|| EngineError::UnknownProfile(name.clone()))?
+        };
         let until = self.end_time(for_ms, until)?;
         let custom = limits
             .map(|limits| self.custom_profile(base.clone(), limits))

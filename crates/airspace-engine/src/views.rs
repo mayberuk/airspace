@@ -11,10 +11,11 @@ use airspace_model::{JobId, Priority, ProfileSource, RequestId, WaitReason};
 use airspace_proto::{
     AcceptedState, DoctorCheck, DoctorDoc, Finish, GateDetail, GateResult, GateState, GateSummary,
     GuardResult, GuardSkip, HeldBy, HoldsStatus, HostStatus, JobKind, LogChunk, MemoryMode, Need,
-    NeedKind, Outcome, PressureState, ProfileStatus, QueueEntry, ResourceInterruption, Response,
-    RunningEntry, SerialProposal, SerialSummary, ShardResult, ShardState, ShardSummary,
-    ShardTimeline, ShardWait, StartsHold, StatusDoc, StatusFacts, StatusSection, StatusTotals,
-    StepDetail, StepResult, StepState, StepSummary, ThreadsHold, WaitEvent, WaitRecord,
+    NeedKind, Outcome, PressureState, ProfileStatus, QueueEntry, QueuedJobStatus,
+    ResourceInterruption, Response, RunningEntry, SerialProposal, SerialSummary, ShardResult,
+    ShardState, ShardSummary, ShardTimeline, ShardWait, StartsHold, StatusDoc, StatusFacts,
+    StatusSection, StatusTotals, StepDetail, StepResult, StepState, StepSummary, ThreadsHold,
+    WaitEvent, WaitRecord,
 };
 use airspace_store::history::{Scan, visit_logs};
 use airspace_store::{LedgerRecord, RequestResult, StoreError};
@@ -146,6 +147,7 @@ impl Engine {
             profile: Some(self.profile_doc(&self.controls.active.name, &self.controls.profile)),
             notes: self.notes(),
             totals: None,
+            queued_jobs: BTreeMap::new(),
             held: self.holders(),
             queued_survives_restart: Some(self.restart_survival()),
         }
@@ -350,6 +352,31 @@ impl Engine {
             });
             doc.running.truncate(limit);
             doc.queued.truncate(limit);
+            doc.facts.queued_jobs = doc
+                .queued
+                .iter()
+                .filter_map(|row| {
+                    let job = self.jobs.get(&JobId(row.job.clone()))?;
+                    let mut label = job.spec.label.clone().filter(|label| !label.is_empty());
+                    if let Some(label) = &mut label {
+                        cut_status_text(label);
+                    }
+                    let mut argv = match &label {
+                        None => status_argv(job),
+                        Some(_) => Vec::new(),
+                    };
+                    cut_argv(&mut argv);
+                    let threads = job.spec.threads.min;
+                    Some((
+                        row.job.clone(),
+                        QueuedJobStatus {
+                            label,
+                            argv,
+                            threads,
+                        },
+                    ))
+                })
+                .collect();
             doc.gates.truncate(limit);
             doc.serial.truncate(limit);
             doc.running
@@ -1299,10 +1326,7 @@ fn running_entry(job: &Job) -> Option<RunningEntry> {
         started_at: running.started.to_string(),
         mem_current: running.resident,
         label: spec.label.clone(),
-        argv: match job.shard.as_ref().map(|shard| &shard.program) {
-            Some(Program::Shell(_)) => Vec::new(),
-            _ => spec.argv.clone(),
-        },
+        argv: status_argv(job),
     })
 }
 
@@ -1315,6 +1339,13 @@ fn waiting_entry(job: &Job) -> Option<QueueEntry> {
         entry.command.clone_from(&spec.argv);
     }
     Some(entry)
+}
+
+fn status_argv(job: &Job) -> Vec<String> {
+    match job.shard.as_ref().map(|shard| &shard.program) {
+        Some(Program::Shell(_)) => Vec::new(),
+        _ => job.spec.argv.clone(),
+    }
 }
 
 fn job_kind(job: &Job) -> JobKind {
@@ -1660,15 +1691,19 @@ fn running_key(job: &Job) -> (Reverse<Option<Timestamp>>, (usize, String)) {
 
 fn cut_argv(argv: &mut Vec<String>) {
     const ARGS: usize = 12;
-    const BYTES: usize = 200;
     argv.truncate(ARGS);
-    for arg in argv.iter_mut().filter(|arg| arg.len() > BYTES) {
+    argv.iter_mut().for_each(cut_status_text);
+}
+
+fn cut_status_text(text: &mut String) {
+    const BYTES: usize = 200;
+    if text.len() > BYTES {
         let mut end = BYTES - '…'.len_utf8();
-        while !arg.is_char_boundary(end) {
+        while !text.is_char_boundary(end) {
             end -= 1;
         }
-        arg.truncate(end);
-        arg.push('…');
+        text.truncate(end);
+        text.push('…');
     }
 }
 
@@ -1989,6 +2024,79 @@ fn signal_name(signal: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::requests::sim_support::{Sim, control};
+    use airspace_proto::Request;
+
+    #[test]
+    fn status_summary_pages_include_waiting_job_names_and_minimum_threads() {
+        let sim = Sim::new("[cpu]\nstart_charge = '0s'\nwindow = '1ms'\n", None);
+        let mut engine = sim.open();
+        control(
+            &mut engine,
+            Request::HoldStarts {
+                for_ms: Some(1_000),
+                until: None,
+            },
+        );
+        let mut named = sim.run(2, 3, false, true);
+        let Request::SubmitRun { label, .. } = &mut named else {
+            unreachable!()
+        };
+        *label = Some("check".into());
+        let named = engine.submit_run(named, sim.stdio()).unwrap();
+        let plain = engine
+            .submit_run(sim.run(1, 2, false, true), sim.stdio())
+            .unwrap();
+        for id in [&named, &plain] {
+            engine.attach(id.clone(), None).unwrap();
+        }
+        sim.tick(&mut engine, 2);
+
+        let Response::Status(doc) = control(
+            &mut engine,
+            Request::StatusPage {
+                section: None,
+                after: None,
+                limit: 2,
+            },
+        ) else {
+            panic!("expected a status summary")
+        };
+        let job = |id: &RequestId| {
+            doc.queued
+                .iter()
+                .find(|row| row.id == id.as_str())
+                .unwrap()
+                .job
+                .clone()
+        };
+        assert_eq!(
+            doc.facts.queued_jobs,
+            BTreeMap::from([
+                (
+                    job(&named),
+                    QueuedJobStatus {
+                        label: Some("check".into()),
+                        argv: vec![],
+                        threads: 2
+                    }
+                ),
+                (
+                    job(&plain),
+                    QueuedJobStatus {
+                        label: None,
+                        argv: vec![
+                            "printf".into(),
+                            "%s".into(),
+                            "two words".into(),
+                            String::new()
+                        ],
+                        threads: 1
+                    }
+                ),
+            ])
+        );
+    }
 
     #[test]
     fn a_gate_failed_by_lint_says_so() {

@@ -176,14 +176,20 @@ pub fn read_config_text(path: &Path) -> Result<Option<String>, Failure> {
 
 pub fn load_config(paths: &Paths, facts: &HostFacts) -> Result<MachineConfig, Failure> {
     let text = read_config_text(&paths.config)?;
-    MachineConfig::resolve_with_state_dir(text.as_deref(), facts, &paths.state_dir).map_err(
-        |error| {
-            Failure::new(
-                ExitCode::DeclInvalid,
-                format!("{}: {error}", paths.config.display()),
-            )
-        },
-    )
+    resolve_config(paths, facts, text.as_deref())
+}
+
+pub fn resolve_config(
+    paths: &Paths,
+    facts: &HostFacts,
+    text: Option<&str>,
+) -> Result<MachineConfig, Failure> {
+    MachineConfig::resolve_with_state_dir(text, facts, &paths.state_dir).map_err(|error| {
+        Failure::new(
+            ExitCode::DeclInvalid,
+            format!("{}: {error}", paths.config.display()),
+        )
+    })
 }
 
 pub enum Backend {

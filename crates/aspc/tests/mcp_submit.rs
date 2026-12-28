@@ -466,20 +466,21 @@ fn with_the_flag_the_submitting_tools_follow_the_reading_ones_and_say_what_they_
         );
     }
     let text = json!({"type":"string"});
+    let cpus = json!({"type":"number","exclusiveMinimum":0});
     let open = json!({"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true});
     let closed = json!({"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false});
     for (tool, properties, required, annotations) in [
         (
             &tools[5],
             json!({"argv":{"type":"array","items":{"type":"string"},"minItems":1},
-                "cwd":text,"threads":text,"mem":text,"label":text}),
+                "cwd":text,"threads":text,"label":text,"cpus":cpus,"memory":text}),
             json!(["argv"]),
             &open,
         ),
         (
             &tools[6],
             json!({"repo":text,"name":text,"steps":{"type":"array","items":{"type":"string"}},
-                "base":text,"label":text}),
+                "base":text,"label":text,"cpus":cpus,"memory":text}),
             json!([]),
             &open,
         ),
@@ -1267,7 +1268,7 @@ impl Scripted {
                         &json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,
                             "submission_fingerprints":true,"pid":1,
                             "server_version":version,
-                            "server":{"options":["follow","rejoin_ms"],"status_pages":true,
+                            "server":{"options":["follow","rejoin_ms","limits"],"status_pages":true,
                                 "why_pages":true,"why_tokens":true}}),
                     );
                     let Some(request) = line(&mut reader) else {
@@ -1334,10 +1335,20 @@ fn run_and_gate_submit_exactly_what_was_asked_for() {
                 "fail_fast":false,"preemptible":true,"id":null}),
         ),
         (
+            "run",
+            "r-2",
+            json!({"argv":["true"],"cwd":"repo","threads":"2","cpus":2.5,"memory":"1GiB"}),
+            json!({"follow":true,"rejoin_ms":1_800_000,"limits":{"cpu":2.5,"memory":1_073_741_824.0}}),
+            json!({"type":"submit_run","argv":["true"],"cwd":folder,
+                "threads":{"min":2,"max":2},"mem_bytes":null,"label":null,
+                "fail_fast":false,"preemptible":true,"id":null}),
+        ),
+        (
             "gate",
             "g-1",
-            json!({"repo":"repo","name":"full","steps":["unit","-odd"],"base":"-main","label":"-l"}),
-            json!({"rejoin_ms":1_800_000}),
+            json!({"repo":"repo","name":"full","steps":["unit","-odd"],"base":"-main","label":"-l",
+                "cpus":8,"memory":"4GiB"}),
+            json!({"rejoin_ms":1_800_000,"limits":{"cpu":8.0,"memory":4_294_967_296.0}}),
             json!({"type":"submit_gate","repo":folder,"gate":"full","steps":["unit","-odd"],
                 "base":"-main","env":{},"fallback_argv":null,"fail_fast":false,
                 "deadline_ms":null,"guard":"report","label":"-l","client":"mcp"}),
@@ -1382,11 +1393,21 @@ fn run_and_gate_submit_exactly_what_was_asked_for() {
         }
         assert_eq!(fs::read_link(proc.join("cwd")).unwrap(), Path::new(&folder));
 
-        *daemon.attach.lock().unwrap() = vec![accepted(id, "queued")];
+        let state = if id == "r-2" { "running" } else { "queued" };
+        *daemon.attach.lock().unwrap() = vec![accepted(id, state)];
+        let expected = json!({"handle":handle,"id":id,"state":state});
+        if id == "r-1" {
+            let (request, stream) = daemon.submission();
+            assert_eq!(request, json!({"type":"why_page","id":handle,"limit":1}));
+            say(
+                &stream,
+                &json!({"type":"why_page","id":id,"state":"queued","next":null,
+                "finish":null,"waits":[]}),
+            );
+        }
         let response = server.response();
         assert_eq!(
-            response["result"]["structuredContent"],
-            json!({"handle":handle,"id":id,"state":"queued"}),
+            response["result"]["structuredContent"], expected,
             "{response}"
         );
         for attach in &*daemon.attached.lock().unwrap() {
@@ -1396,6 +1417,80 @@ fn run_and_gate_submit_exactly_what_was_asked_for() {
             );
         }
         drop(client);
+    }
+    server.finish();
+}
+
+#[test]
+fn a_queued_run_reports_the_daemons_profile_reason() {
+    let fixture = Fixture::new();
+    let daemon = Scripted::new(&fixture);
+    let mut server = fixture.server();
+    server.send(
+        1,
+        "tools/call",
+        json!({"name":"run","arguments":{"argv":["true"],"threads":"2"}}),
+    );
+    let (sent, client) = daemon.submission();
+    let handle = &sent["request"]["submission_token"];
+    assert_handle(handle.as_str().unwrap());
+    assert_eq!(sent["request"]["type"], "submit_run");
+    assert_eq!(sent["request"]["threads"], json!({"min":2,"max":2}));
+    *daemon.attach.lock().unwrap() = vec![accepted("r-1", "queued")];
+
+    let (request, stream) = daemon.submission();
+    assert_eq!(request, json!({"type":"why_page","id":handle,"limit":1}));
+    let detail = "needs 2 CPUs; the gaming profile allows 1.5";
+    say(
+        &stream,
+        &json!({"type":"why_page","id":"r-1","state":"queued","next":null,
+        "finish":null,"waits":[{"ts":"2000-01-01T00:00:00Z","event":"wait","id":"r-1",
+            "job":"j-1","kind":"run","reason":"profile","detail":detail,"position":1,
+            "queue_depth":1,"busy_threads":0.0,"threads":2,"mem_available":10,"mode":"gaming"}]}),
+    );
+    let response = server.response();
+    assert_eq!(
+        response["result"]["structuredContent"],
+        json!({"handle":handle,"id":"r-1","state":"queued","reason":detail}),
+        "{response}"
+    );
+    say(&client, &run_finished());
+    server.finish();
+}
+
+#[test]
+fn submission_limits_refuse_conflicting_names_and_wrong_input_types() {
+    let fixture = Fixture::new();
+    let mut server = fixture.server();
+    assert_eq!(
+        server.refusal(
+            "run",
+            &json!({"argv":["true"],"mem":"1GiB","memory":"1GiB"})
+        ),
+        "mem and memory cannot be used together"
+    );
+    for (tool, arguments) in [
+        ("run", json!({"argv":["true"],"cpus":"2"})),
+        ("run", json!({"argv":["true"],"memory":4096})),
+        ("gate", json!({"cpus":0})),
+        ("gate", json!({"cpus":-0.5})),
+        ("gate", json!({"mem":"1GiB"})),
+    ] {
+        assert_eq!(server.refusal(tool, &arguments), "Invalid params");
+    }
+    for (tool, arguments, message) in [
+        (
+            "gate",
+            json!({"memory":"0GiB"}),
+            "memory must be a positive size",
+        ),
+        (
+            "run",
+            json!({"argv":["true"],"memory":"oops"}),
+            "memory: expected a byte count or a size with K, M, G, T, KiB, MiB, GiB or TiB",
+        ),
+    ] {
+        assert_eq!(server.refusal(tool, &arguments), message);
     }
     server.finish();
 }

@@ -91,10 +91,11 @@ pub const TOOLS: [Tool; 8] = [
         definition: || {
             submitting(
                 "run",
-                "Submit a program as a job; returns its handle at once. No shell reads argv. Runs as the user, outside the agent's sandbox. cwd is inside the server's root. threads is N or A..B; mem is like 8GiB, and a job above it can be stopped.",
+                "Submit argv without a shell and return its handle. Runs as the user, outside the agent's sandbox. cwd is inside the server's root. threads is N or A..B; cpus and memory (e.g. 8GiB) are limits.",
                 &json!({
                     "argv":{"type":"array","items":string(),"minItems":1},
-                    "cwd":string(),"threads":string(),"mem":string(),"label":string(),
+                    "cwd":string(),"threads":string(),"label":string(),
+                    "cpus":cpus(),"memory":string(),
                 }),
                 &["argv"],
                 true,
@@ -109,10 +110,10 @@ pub const TOOLS: [Tool; 8] = [
         definition: || {
             submitting(
                 "gate",
-                "Submit a gate from repo's airspace.toml; returns its handle at once. Steps run as the user, outside the agent's sandbox. repo is inside the server's root. steps limits the gate to those and their needs. base also checks test files changed since it.",
+                "Submit a gate from airspace.toml and return its handle. Runs as the user, outside the agent's sandbox. repo is inside the server's root. Includes named steps and their needs. base checks changed tests. cpus and memory (e.g. 8GiB) are limits.",
                 &json!({
                     "repo":string(),"name":string(),"steps":{"type":"array","items":string()},
-                    "base":string(),"label":string(),
+                    "base":string(),"label":string(),"cpus":cpus(),"memory":string(),
                 }),
                 &[],
                 true,
@@ -166,6 +167,10 @@ fn string() -> Value {
     json!({"type":"string"})
 }
 
+fn cpus() -> Value {
+    json!({"type":"number","exclusiveMinimum":0})
+}
+
 fn id() -> Value {
     json!({"type":"string","minLength":1,"maxLength":MAX_ID_LENGTH})
 }
@@ -185,6 +190,9 @@ pub fn valid_arguments(tool: &Tool, arguments: &Value) -> bool {
         .iter()
         .all(|key| arguments.contains_key(key.as_str().expect("field name")))
         && arguments.iter().all(|(name, value)| {
+            if tool.name == "run" && name == "mem" {
+                return value.is_string();
+            }
             let field = &schema["properties"][name];
             match field["type"].as_str() {
                 Some("string") => value.as_str().is_some_and(|value| {
@@ -195,6 +203,12 @@ pub fn valid_arguments(tool: &Tool, arguments: &Value) -> bool {
                 Some("array") => value.as_array().is_some_and(|items| {
                     items.len() as u64 >= field["minItems"].as_u64().unwrap_or(0)
                         && items.iter().all(Value::is_string)
+                }),
+                Some("number") => value.as_f64().is_some_and(|value| {
+                    value
+                        > field["exclusiveMinimum"]
+                            .as_f64()
+                            .unwrap_or(f64::NEG_INFINITY)
                 }),
                 Some("integer") => value.as_u64().is_some_and(|value| {
                     value >= field["minimum"].as_u64().unwrap_or(0)

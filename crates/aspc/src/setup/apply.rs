@@ -176,7 +176,7 @@ impl Work<'_> {
     }
 
     fn limit(&self) -> Outcome {
-        let Some(threads) = self.answers.max_threads else {
+        let Some(limit) = &self.answers.limit else {
             return Ok((State::Skipped, "the present limit stays".to_owned()));
         };
         let program = std::env::current_exe()
@@ -184,12 +184,10 @@ impl Work<'_> {
         // `config set` panics when its stderr has no reader, so it gets one here. In its own
         // group, Ctrl-C cannot cut it short.
         let mut command = self.aspc(&program);
-        command
-            .args(["config", "set", "profiles.desk.max_threads"])
-            .arg(threads.to_string())
-            .process_group(0);
+        let (key, value) = limit.setting();
+        command.args(["config", "set", key, value]).process_group(0);
         run(&mut command, "aspc config set", self.shown())?;
-        Ok(done(format!("airspace may use {threads} threads")))
+        Ok(done(limit.description()))
     }
 
     fn install(&self, bundle: &Bundle) -> Outcome {

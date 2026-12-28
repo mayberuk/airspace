@@ -42,9 +42,9 @@ use airspace_model::{
     IdSource as _, RequestKind, ThreadRange, WallIds, parse_duration, parse_size,
 };
 use airspace_proto::{
-    ExitCode, GateResult, Guard, LedgerRecordRef, Message, Outcome, PARENT_JOB_OP, PROTOCOL,
-    Request, RequestOptions, Response, RunResult, SerialProposal, Severity, Threads,
-    TruncatedGateResult,
+    Amount, AskedLimits, ExitCode, GateResult, Guard, LedgerRecordRef, Message, Outcome,
+    PARENT_JOB_OP, PROTOCOL, Request, RequestOptions, Response, RunResult, SerialProposal,
+    Severity, Threads, TruncatedGateResult,
 };
 use airspace_store::{DaemonOwner, StoreError, read_owner};
 use airspace_term::progress::render_guard_skip;
@@ -972,6 +972,7 @@ pub struct Follow {
     pub prove: Option<(u32, Option<u64>)>,
     /// `run` leaves stdout to the command, so its events are never printed as JSON.
     pub json_events: bool,
+    pub limits: Option<AskedLimits>,
 }
 
 impl Follow {
@@ -982,6 +983,7 @@ impl Follow {
             serial: SerialWrite::No,
             prove: None,
             json_events: true,
+            limits: None,
         }
     }
 }
@@ -1163,6 +1165,19 @@ fn finish_run(
     if let Some(path) = report {
         result.used = usage(stream, &result.id);
         write_report(path, &result)?;
+    } else if !ctx.json
+        && result.wall_ms >= 5_000
+        && let Some(used) = usage(stream, &result.id)
+    {
+        let average = used.cpu_seconds / Duration::from_millis(result.wall_ms).as_secs_f64();
+        let limit = used
+            .cpu_limit
+            .map_or_else(String::new, |limit| format!(" of {limit}"));
+        let waited = Duration::from_millis(used.waited_ms).as_secs_f64();
+        print_err(format_args!(
+            "used {average:.1}{limit} CPUs, peak {:.1}, waited {waited} s",
+            used.cpu_peak
+        ));
     }
     if result.outcome == Outcome::Queued {
         print_following(&result.id);
@@ -1492,6 +1507,7 @@ fn submission_token(supplied: Option<String>) -> Result<String, Failure> {
 }
 
 fn gate(ctx: &Ctx, args: GateArgs) -> Done {
+    let limits = exact_limits(args.limits.cpus, args.limits.memory.as_deref(), "--memory")?;
     let repo = ctx.repo(args.repo.as_deref())?;
     let decl = load_repo(&repo).map_err(|error| decl_failure(&error))?;
     let name = gate_name(args.name, decl.as_ref())?;
@@ -1544,12 +1560,16 @@ fn gate(ctx: &Ctx, args: GateArgs) -> Done {
         },
         prove: None,
         json_events: true,
+        limits,
     };
     submit_streaming(ctx, request, &options)
 }
 
 pub fn submit_streaming(ctx: &Ctx, request: Request, options: &Follow) -> Done {
-    let backend = match ctx.connect_or_wait("submit", fails_fast(&request))? {
+    let backend = match ctx
+        .connect_or_wait("submit", fails_fast(&request))
+        .map_err(|error| explain_limits_skew(error, options.limits.is_some()))?
+    {
         Connect::Ready(conn) => Backend::Daemon(conn),
         Connect::Absent => local::backend(ctx)?,
     };
@@ -1561,7 +1581,8 @@ pub fn submit_streaming(ctx: &Ctx, request: Request, options: &Follow) -> Done {
                 .refuse_during_maintenance()
                 .and_then(|()| engine.refuse_pruned_repro(&request))
                 .map_err(|error| local::engine_failure(&error))?;
-            let beside = caller_options(ctx, |_| true, &request);
+            let mut beside = caller_options(ctx, |_| true, &request);
+            beside.limits = options.limits;
             let mut stream = Stream::Local(local::submit(&mut engine, request, &beside)?);
             follow(ctx, &mut stream, options, false, None)
         }
@@ -1647,6 +1668,43 @@ fn names_gate_folder(command: &[String]) -> bool {
     command.iter().any(|word| names_gatedir(word))
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn exact_limits(
+    cpus: Option<f64>,
+    memory: Option<&str>,
+    memory_flag: &str,
+) -> Result<Option<AskedLimits>, Failure> {
+    let memory = memory
+        .map(|text| {
+            let bytes = parse_size(text)
+                .map_err(|error| Failure::usage(format!("{memory_flag} {text}: {error}")))?;
+            let number = bytes as f64;
+            if bytes == 0 || number as u128 != u128::from(bytes) {
+                return Err(Failure::usage(format!(
+                    "{memory_flag} {text}: expected an exactly representable size above 0"
+                )));
+            }
+            Ok(Amount::Exact(number))
+        })
+        .transpose()?;
+    Ok((cpus.is_some() || memory.is_some()).then_some(AskedLimits {
+        cpu: cpus.map(Amount::Exact),
+        memory,
+    }))
+}
+
+fn enforceable_run_limit(args: &RunArgs) -> Option<&'static str> {
+    if args.limits.cpus.is_some() {
+        Some("--cpus")
+    } else {
+        args.limits.memory.as_ref().map(|_| "--memory")
+    }
+}
+
 fn run(ctx: &Ctx, args: RunArgs) -> Done {
     // An instance can outlive a gate, so only a gate's own steps are given its folder.
     if names_gate_folder(&args.command) {
@@ -1661,30 +1719,44 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
                 .map_or(1, |count| u32::try_from(count.get()).unwrap_or(u32::MAX)),
         ),
     };
-    let mem_bytes = args
-        .mem
-        .as_deref()
-        .map(|text| {
-            parse_size(text).map_err(|error| Failure::usage(format!("--mem {text}: {error}")))
-        })
-        .transpose()?;
+    let limits = exact_limits(
+        args.limits.cpus,
+        args.limits.memory.as_deref().or(args.mem.as_deref()),
+        if args.mem.is_some() {
+            "--mem"
+        } else {
+            "--memory"
+        },
+    )?;
     if env_var("AIRSPACE_JOB_ID").is_some_and(|value| !value.is_empty()) {
+        if let Some(flag) = enforceable_run_limit(&args) {
+            return Err(Failure::usage(format!(
+                "cannot enforce {flag} for a command nested in an airspace job"
+            )));
+        }
         if ctx.no_local {
             ctx.connect()?;
         }
-        if mem_bytes.is_some() {
+        if args.mem.is_some() {
             print_err(format_args!(
                 "aspc: nested in an airspace job, so --mem sets no limit of its own"
             ));
         }
         return run_direct(ctx, &args.command, args.report.as_deref(), direct_id());
     }
-    let conn = match ctx.connect_or_wait("submit", args.fail_fast)? {
+    let required_flag = enforceable_run_limit(&args);
+    let conn = match ctx
+        .connect_or_wait("submit", args.fail_fast)
+        .map_err(|error| explain_limits_skew(error, limits.is_some()))?
+    {
         Connect::Ready(conn) => conn,
-        Connect::Absent if args.no_fallback => {
-            return Err(ctx.unreachable("--no-fallback refuses to run the command unmanaged"));
-        }
         Connect::Absent => {
+            if let Some(flag) = required_flag {
+                return Err(ctx.unreachable(&format!("cannot enforce {flag} without a daemon")));
+            }
+            if args.no_fallback {
+                return Err(ctx.unreachable("--no-fallback refuses to run the command unmanaged"));
+            }
             if args.threads.is_some()
                 && let Ok(facts) = local::host_facts()
                 && let Ok(config) = local::load_config(&ctx.paths, &facts)
@@ -1692,7 +1764,7 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
                 airspace_engine::Engine::check_run_threads(&config, facts.threads, threads.min)
                     .map_err(|error| local::engine_failure(&error))?;
             }
-            let unlimited = if mem_bytes.is_some() {
+            let unlimited = if args.mem.is_some() {
                 " and without the --mem limit"
             } else {
                 ""
@@ -1722,7 +1794,7 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
             min: threads.min,
             max: threads.max,
         },
-        mem_bytes,
+        mem_bytes: None,
         label: args.label,
         fail_fast: args.fail_fast,
         preemptible: !args.no_preempt,
@@ -1731,6 +1803,7 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
     };
     let options = Follow {
         json_events: false,
+        limits,
         ..Follow::plain(PrintLogs::Failed, args.report)
     };
     follow_daemon(ctx, conn, &request, &options, true)
@@ -1944,8 +2017,21 @@ fn follow_once(
     lost: Option<Instant>,
 ) -> Result<Sent, Failure> {
     let observer = is_attach(request);
+    if options.limits.is_some() {
+        if !conn.supports("limits") {
+            return Err(limits_version(
+                "the daemon does not support the limits option",
+            ));
+        }
+        if stdio && !conn.supports("follow") {
+            return Err(limits_version(
+                "the daemon cannot follow a run submitted with limits",
+            ));
+        }
+    }
     let stdio = stdio.then(StdHandles::new);
     let mut beside = caller_options(ctx, |option| conn.supports(option), request);
+    beside.limits = options.limits;
     // Only a run or an attach comes with descriptors, and only those have output to follow.
     let follower = (stdio.is_some() && conn.supports("follow")).then(Box::<Follower>::default);
     let stdio = stdio.filter(|_| follower.is_none());
@@ -2019,6 +2105,24 @@ fn take_confirmed_parent(nested_in: &mut Option<String>, message: &Message) -> O
             nested_in.take()
         }
         _ => None,
+    }
+}
+
+fn limits_version(message: &str) -> Failure {
+    Failure::new(
+        ExitCode::VersionSkew,
+        format!(
+            "{message}. This requires airspace {} or newer with limits support. Upgrade airspace and restart airspaced",
+            client::CLIENT_VERSION
+        ),
+    )
+}
+
+fn explain_limits_skew(error: Failure, limited: bool) -> Failure {
+    if limited && error.code == ExitCode::VersionSkew {
+        limits_version(&error.message)
+    } else {
+        error
     }
 }
 
