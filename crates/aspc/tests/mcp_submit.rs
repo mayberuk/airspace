@@ -1329,9 +1329,9 @@ fn run_and_gate_submit_exactly_what_was_asked_for() {
             "run",
             "r-1",
             json!({"argv":["true","-v"],"cwd":"repo","threads":"2..3","mem":"1GiB","label":"-odd"}),
-            json!({"follow":true,"rejoin_ms":1_800_000}),
+            json!({"follow":true,"rejoin_ms":1_800_000,"limits":{"memory":1_073_741_824.0}}),
             json!({"type":"submit_run","argv":["true","-v"],"cwd":folder,
-                "threads":{"min":2,"max":3},"mem_bytes":1_073_741_824,"label":"-odd",
+                "threads":{"min":2,"max":3},"mem_bytes":null,"label":"-odd",
                 "fail_fast":false,"preemptible":true,"id":null}),
         ),
         (
