@@ -1264,11 +1264,14 @@ fn finish_gate(
         closing.id = Some(result.id.clone());
         closing.gate = line.map(GateClosing::Full);
     }
-    if ctx.json {
-        print_following(&json_line(&result)?);
-    }
-    if let Some(path) = &options.report {
-        write_report(path, &with_usage(stream, &result.id, &result))?;
+    if ctx.json || options.report.is_some() {
+        let report = with_usage(stream, &result.id, &result);
+        if ctx.json {
+            print_following(&json_line(&report)?);
+        }
+        if let Some(path) = &options.report {
+            write_report(path, &report)?;
+        }
     }
     if code == ExitCode::Queued && !ctx.json {
         print_following(&result.id);
