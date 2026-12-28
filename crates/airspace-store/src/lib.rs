@@ -2,14 +2,16 @@
 
 pub mod estimates;
 pub mod history;
+pub mod junit;
 pub mod ledger;
 pub mod logs;
 pub mod manifest;
 pub mod owner;
 pub mod token;
 
-pub use estimates::Estimates;
+pub use estimates::{Estimates, StoredTime};
 pub use history::summarise;
+pub use junit::read_junit;
 pub use ledger::{
     JobStartToken, Ledger, LedgerRecord, RequestResult, StateDirLock, clear_stored_environments,
     lock_state_dir, lock_state_dir_blocking, stored_environments,
@@ -35,6 +37,7 @@ pub enum StoreError {
     Json(serde_json::Error),
     EngineBusy,
     LedgerVersion(u32),
+    Report(String),
 }
 
 impl fmt::Display for StoreError {
@@ -46,6 +49,7 @@ impl fmt::Display for StoreError {
             Self::LedgerVersion(version) => {
                 write!(formatter, "unsupported ledger version {version}")
             }
+            Self::Report(reason) => write!(formatter, "invalid test report: {reason}"),
         }
     }
 }
@@ -55,7 +59,7 @@ impl Error for StoreError {
         match self {
             Self::Io(error) => Some(error),
             Self::Json(error) => Some(error),
-            Self::EngineBusy | Self::LedgerVersion(_) => None,
+            Self::EngineBusy | Self::LedgerVersion(_) | Self::Report(_) => None,
         }
     }
 }
