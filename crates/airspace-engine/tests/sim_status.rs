@@ -273,7 +273,7 @@ fn a_queued_page_keeps_every_row_when_an_earlier_job_of_its_request_starts() {
         assert_eq!(first, queued[..2]);
         // The blocker ends, so the first gate's first shard starts.
         sim.finish(1000, 0);
-        sim.tick(&mut engine, 1);
+        sim.tick(&mut engine, 250);
         let running = engine.status().running;
         assert_eq!(running.len(), 1);
         assert_eq!(running[0].job, queued[0]);

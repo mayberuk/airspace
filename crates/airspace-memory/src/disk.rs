@@ -69,6 +69,15 @@ impl DiskGuard {
     }
 
     pub fn update(&mut self, reading: DiskReading<'_>, now_ms: u64) -> DiskState {
+        self.observe(reading, now_ms, true)
+    }
+
+    pub fn observe(
+        &mut self,
+        reading: DiskReading<'_>,
+        now_ms: u64,
+        new_sample: bool,
+    ) -> DiskState {
         if self.last_ms.is_some_and(|last| now_ms <= last) {
             return self.state;
         }
@@ -79,7 +88,7 @@ impl DiskGuard {
         let threshold = reading.config.full * 100.0;
         let late = reading.late_ms > 1_000
             && (reading.blocked_tasks.is_some() || reading.full_pct.is_some());
-        if late || full >= threshold || (blocked >= line && self.blocked) {
+        if late || full >= threshold || (new_sample && blocked >= line && self.blocked) {
             self.state = DiskState::Tripped;
             self.calm_since = None;
         } else if self.state == DiskState::Tripped {
@@ -93,7 +102,9 @@ impl DiskGuard {
                 self.calm_since = None;
             }
         }
-        self.blocked = blocked >= line;
+        if new_sample {
+            self.blocked = blocked >= line;
+        }
         self.state
     }
 }

@@ -542,6 +542,9 @@ fn every_planned_submission_runs_with_the_callers_home_and_path_it_was_sent_with
         );
 
         fixture.finish(pid, 0);
+        fixture
+            .clock
+            .advance(fixture.machine().memory.sample_interval);
         for client in [&mut owner, &mut retry] {
             client.recv_until("gate_finished");
         }
@@ -728,6 +731,9 @@ fn submit_run_and_gate_apply_exact_limits_over_the_socket() {
     );
     fixture.finish(pid, 0);
     assert_eq!(run.recv_until("run_finished")["outcome"], "passed");
+    fixture
+        .clock
+        .advance(fixture.machine().memory.sample_interval);
 
     let mut client = fixture.client();
     client.send(
