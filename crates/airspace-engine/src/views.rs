@@ -32,6 +32,7 @@ use crate::{Engine, EngineError};
 
 /// How long one `why` may read stored waits, since nothing else is served meanwhile.
 const WAIT_SCAN_MS: u64 = 2_000;
+const PAGE_BYTES: usize = 768 * 1024;
 
 impl Engine {
     pub fn status(&self) -> StatusDoc {
@@ -549,7 +550,12 @@ impl Engine {
     /// Every wait of the request, and whether the time to read them ran out first.
     pub(crate) fn all_waits(&self, id: &RequestId) -> Result<(Vec<WaitRecord>, bool), EngineError> {
         if self.waits_are_stored(id)? {
-            self.stored_waits(id, 0, usize::MAX)
+            let mut waits = Vec::new();
+            let cut = self.visit_stored_waits(id, 0, |row| {
+                waits.push(row);
+                ControlFlow::Continue(())
+            })?;
+            Ok((waits, cut))
         } else {
             Ok((self.held_waits(id), false))
         }
@@ -563,55 +569,45 @@ impl Engine {
         }
     }
 
-    /// At most `most` waits of an ended request after its first `skip`, and whether the time to
-    /// read them ran out first.
-    fn stored_waits(
+    fn visit_stored_waits(
         &self,
         id: &RequestId,
         mut skip: usize,
-        most: usize,
-    ) -> Result<(Vec<WaitRecord>, bool), EngineError> {
+        mut visit: impl FnMut(WaitRecord) -> ControlFlow<()>,
+    ) -> Result<bool, EngineError> {
         let clock = &self.deps.clock;
         let deadline = clock.now_ms().saturating_add(WAIT_SCAN_MS);
         let out_of_time = || clock.now_ms() >= deadline;
         let quoted = serde_json::to_string(id.as_str())?;
-        let mut waits = Vec::new();
+        let submitted = self.requests[id].submitted;
         let scanned = visit_logs(
             Scan::new(&out_of_time),
             &self.deps.state_dir,
             WAIT_LOG,
             |line| std::str::from_utf8(line).is_ok_and(|line| line.contains(&quoted)),
             |row: WaitRecord| {
-                if row.id != id.as_str() || !self.is_own_wait(id, &row) {
+                if row.id != id.as_str() || !self.is_own_wait(submitted, &row) {
                     return ControlFlow::Continue(());
                 }
                 if skip > 0 {
                     skip -= 1;
                     return ControlFlow::Continue(());
                 }
-                waits.push(row);
-                if waits.len() < most {
-                    ControlFlow::Continue(())
-                } else {
-                    ControlFlow::Break(())
-                }
+                visit(row)
             },
         );
         match scanned {
-            Ok(()) => Ok((waits, false)),
-            Err(StoreError::Io(error)) if error.kind() == ErrorKind::TimedOut => Ok((waits, true)),
+            Ok(()) => Ok(false),
+            Err(StoreError::Io(error)) if error.kind() == ErrorKind::TimedOut => Ok(true),
             Err(error) => Err(error.into()),
         }
     }
 
     /// False for a wait of an earlier request with the same id. A chosen id can be taken again once
     /// the ledger names none of its jobs, but the log still holds their waits.
-    fn is_own_wait(&self, id: &RequestId, row: &WaitRecord) -> bool {
+    pub(crate) fn is_own_wait(&self, submitted: Timestamp, row: &WaitRecord) -> bool {
         self.ledger.names_job(&JobId(row.job.clone()))
-            || row
-                .ts
-                .parse::<Timestamp>()
-                .is_ok_and(|ts| ts >= self.requests[id].submitted)
+            || row.ts.parse::<Timestamp>().is_ok_and(|ts| ts >= submitted)
     }
 
     fn held_waits(&self, id: &RequestId) -> Vec<WaitRecord> {
@@ -654,25 +650,40 @@ impl Engine {
             None => self.finish_of(request)?,
             Some(_) => None,
         };
-        let carried = match &finish {
+        let mut bytes = match &finish {
             Some(finish) => serde_json::to_vec(finish)?.len(),
             None => 0,
         };
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        let (mut rest, waits_cut) = if stored {
-            // One more than fits tells whether another page follows.
-            self.stored_waits(request, from, limit.saturating_add(1))?
-        } else {
-            let mut waits = self.held_waits(request);
-            (waits.split_off(from.min(waits.len())), false)
+        let mut waits = Vec::new();
+        let mut next = None;
+        let collect = |row: WaitRecord| {
+            if waits.len() < limit {
+                bytes += serde_json::to_vec(&row)
+                    .expect("serializable wait record")
+                    .len();
+            }
+            if waits.len() == limit || (bytes > PAGE_BYTES && !waits.is_empty()) {
+                next = Some((from + waits.len()).to_string());
+                return ControlFlow::Break(());
+            }
+            waits.push(row);
+            ControlFlow::Continue(())
         };
-        let fits = fitting(&rest, limit, carried)?.len();
-        let next = (fits < rest.len()).then(|| (from + fits).to_string());
-        rest.truncate(fits);
+        let waits_cut = if stored {
+            self.visit_stored_waits(request, from, collect)?
+        } else {
+            let _ = self
+                .held_waits(request)
+                .into_iter()
+                .skip(from)
+                .try_for_each(collect);
+            false
+        };
         Ok(Response::WhyPage {
             id: request.to_string(),
             state: Some(state),
-            waits: rest,
+            waits,
             finish,
             next,
             waits_cut,
@@ -1604,14 +1615,12 @@ fn cut_argv(argv: &mut Vec<String>) {
 
 type Page = (Vec<serde_json::Value>, Option<String>);
 
-/// The first rows of `all` for a reply that already carries `bytes`; it ends early rather than
-/// let the reply outgrow a frame.
-fn fitting<T: serde::Serialize>(
+fn page<T: serde::Serialize>(
     all: &[T],
     limit: usize,
-    mut bytes: usize,
-) -> Result<Vec<serde_json::Value>, EngineError> {
-    const PAGE_BYTES: usize = 768 * 1024;
+    cursor: impl Fn(&T) -> &String,
+) -> Result<Page, EngineError> {
+    let mut bytes = 0;
     let mut rows = Vec::new();
     for row in all.iter().take(limit) {
         let value = serde_json::to_value(row)?;
@@ -1621,15 +1630,6 @@ fn fitting<T: serde::Serialize>(
         }
         rows.push(value);
     }
-    Ok(rows)
-}
-
-fn page<T: serde::Serialize>(
-    all: &[T],
-    limit: usize,
-    cursor: impl Fn(&T) -> &String,
-) -> Result<Page, EngineError> {
-    let rows = fitting(all, limit, 0)?;
     let next = (rows.len() < all.len()).then(|| cursor(&all[rows.len() - 1]).clone());
     Ok((rows, next))
 }

@@ -175,6 +175,7 @@ pub fn visit_logs<T: DeserializeOwned>(
         let mut reader = BufReader::new(file);
         let mut bytes = Vec::new();
         while reader.read_until(b'\n', &mut bytes)? > 0 {
+            scan.check()?;
             if wanted(&bytes)
                 && let Ok(row) = serde_json::from_slice(&bytes)
                 && visit(row).is_break()

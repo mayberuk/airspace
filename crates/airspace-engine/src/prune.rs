@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use airspace_model::{JobId, RequestId};
-use airspace_proto::Request;
+use airspace_proto::{GateResult, Request};
 use airspace_store::ledger::{APPLIED, RequestResult};
 use airspace_store::{LedgerRecord, StoreError};
 use jiff::SignedDuration;
@@ -290,24 +290,22 @@ impl Engine {
     /// Once an hour removes old run folders, forgets the requests that lost theirs and compacts the
     /// ledger.
     pub(crate) fn clean_up(&mut self) {
-        self.drop_ended_waits();
+        self.release_history();
         if !self.prune_runs() {
             return;
         }
-        self.shorten_results();
         self.forget_requests();
         if std::mem::replace(&mut self.pruning.may_compact, true) {
             self.compact_ledger();
         }
     }
 
-    /// Leaves the waits of each request whose result nobody still has to get to the log.
-    fn drop_ended_waits(&mut self) {
+    pub(crate) fn drop_ended_waits(&mut self) {
         let (requests, profiles) = (&self.requests, &mut self.pruning.last_profiles);
         self.waits.retain(|id, rows| {
             let ended = requests
                 .get(id)
-                .is_some_and(|request| request.result.is_some() && request.clients.is_empty());
+                .is_some_and(|request| request.result.is_some());
             if ended && let Some(last) = rows.pop() {
                 profiles.insert(id.clone(), last.mode);
             }
@@ -315,14 +313,15 @@ impl Engine {
         });
     }
 
-    /// Leaves the details of each expired result to the ledger, if it has them.
-    pub(crate) fn shorten_results(&mut self) {
+    pub(crate) fn release_history(&mut self) {
+        self.drop_ended_waits();
         for (id, request) in &mut self.requests {
             if request.expired
+                && let Some(RequestResult::Gate(gate)) = &mut request.result
+                && (!gate.steps.is_empty() || !gate.serial_proposals.is_empty())
                 && self.ledger.holds_finish(id)
-                && let Some(result) = &mut request.result
             {
-                shorten(result);
+                shorten(gate);
             }
         }
     }
@@ -462,6 +461,14 @@ impl Engine {
             RequestResult::Run(_) => 0,
         });
         (self.waits.values().map(Vec::len).sum(), steps.sum())
+    }
+
+    #[doc(hidden)]
+    pub fn held_gate_result(&self, id: &RequestId) -> Option<&GateResult> {
+        match self.requests.get(id)?.result.as_ref()? {
+            RequestResult::Gate(gate) => Some(gate),
+            RequestResult::Run(_) => None,
+        }
     }
 
     /// A failure leaves the ledger as it was, so it is only reported.
@@ -880,17 +887,19 @@ impl<'a> Sorting<'a> {
 
 /// What is kept of the end of a forgotten request.
 fn slim(mut record: LedgerRecord) -> LedgerRecord {
-    if let LedgerRecord::RequestFinished { result, .. } = &mut record {
-        shorten(result);
+    if let LedgerRecord::RequestFinished {
+        result: RequestResult::Gate(gate),
+        ..
+    } = &mut record
+    {
+        shorten(gate);
     }
     record
 }
 
-fn shorten(result: &mut RequestResult) {
-    if let RequestResult::Gate(gate) = result {
-        gate.steps = Vec::new();
-        gate.serial_proposals = Vec::new();
-    }
+fn shorten(gate: &mut GateResult) {
+    gate.steps = Vec::new();
+    gate.serial_proposals = Vec::new();
 }
 
 #[cfg(test)]

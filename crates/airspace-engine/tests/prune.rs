@@ -150,12 +150,21 @@ fn a_pruned_run_keeps_its_history_and_its_token() {
     sim.tick(&mut engine, 1);
     engine.detach(id.clone()).unwrap();
     let ledger = sim.rows("ledger.jsonl").len();
+    let active = sim.state.join("waits.jsonl");
+    let older = sim.state.join("waits.jsonl.1");
+    let log = fs::read_to_string(&active).unwrap();
+    let (first, last) = log.split_once('\n').unwrap();
+    let first = format!("{first}\n");
+    fs::write(&older, &first).unwrap();
+    fs::write(&active, last).unwrap();
     sim.tick(&mut engine, 7 * DAY - HOUR);
     assert_eq!(remembered(&engine), [1, 0, 0, 1, 0]);
     sim.tick(&mut engine, HOUR);
     assert_eq!(left(&sim), [""; 0]);
     assert_eq!(remembered(&engine), [0, 0, 0, 1, 1]);
     assert_eq!(sim.rows("ledger.jsonl").len(), ledger);
+    assert_eq!(fs::read_to_string(&older).unwrap(), first);
+    assert_eq!(fs::read_to_string(&active).unwrap(), last);
 
     drop(engine);
     let mut engine = sim.open();
@@ -239,6 +248,14 @@ fn an_expired_result_leaves_its_steps_to_the_ledger_and_is_told_as_before() {
     sim.tick(&mut engine, DAY - 1);
     assert_eq!(engine.held_history().1, 2, "the result is still promised");
     sim.tick(&mut engine, 1);
+    assert_eq!(
+        engine.held_history().1,
+        0,
+        "retention ended between pruning passes"
+    );
+    let held = engine.held_gate_result(&id).unwrap();
+    assert_eq!((held.outcome, held.exit_code), (Outcome::Failed, 1));
+    assert_eq!(held.finished_at, "2026-12-11T00:00:00.003Z");
     sim.tick(&mut engine, HOUR);
     assert_eq!(remembered(&engine)[0], 1);
     assert_eq!(engine.held_history().1, 0);

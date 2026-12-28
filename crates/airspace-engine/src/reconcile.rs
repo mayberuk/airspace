@@ -1,5 +1,4 @@
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader};
 use std::ops::ControlFlow;
@@ -15,7 +14,6 @@ use airspace_store::history::{Scan, visit_logs};
 use airspace_store::ledger::{BootTime, JobGroup};
 use airspace_store::{LedgerRecord, RequestResult, RunManifest};
 use jiff::Timestamp;
-use serde::Deserialize;
 
 use crate::control::STARTS;
 use crate::engine::{Time, elapsed, millis};
@@ -89,21 +87,6 @@ struct Replay {
     ended_waits: HashMap<JobId, Vec<ShardWait>>,
 }
 
-/// What the replay needs of the wait rows of an ended request.
-#[derive(Deserialize)]
-struct EndedWait<'a> {
-    #[serde(borrow)]
-    id: Cow<'a, str>,
-    #[serde(borrow)]
-    job: Cow<'a, str>,
-    event: WaitEvent,
-    #[serde(borrow)]
-    reason: Cow<'a, str>,
-    #[serde(borrow)]
-    mode: Cow<'a, str>,
-    waited_ms: Option<u64>,
-}
-
 struct SavedInstance {
     repo: PathBuf,
     resource: String,
@@ -150,16 +133,24 @@ pub(crate) fn load_waits(
 impl Engine {
     pub(crate) fn reconcile(
         &mut self,
-        records: Vec<LedgerRecord>,
+        mut records: Vec<LedgerRecord>,
         unreadable_runs: &BTreeSet<RequestId>,
     ) -> Result<(), EngineError> {
         self.use_boot_clock();
         let mut replay = Replay::default();
         let mut unrequeued = BTreeMap::new();
-        for record in &records {
+        for record in &mut records {
             match record {
                 LedgerRecord::RequestFinished { ts, result } => {
-                    replay.completed.insert(result_id(result), *ts);
+                    let id = result_id(result);
+                    // Unclaimed proposals must survive until expire_requests stores them.
+                    if let RequestResult::Gate(gate) = result
+                        && !self.is_retained(*ts)
+                        && self.ledger.holds_finish(&id)
+                    {
+                        gate.steps = Vec::new();
+                    }
+                    replay.completed.insert(id, *ts);
                 }
                 LedgerRecord::JobRequeued { job, reason, .. } if reason != NOT_LAUNCHED => {
                     replay.finishes.insert(job.clone(), reason.clone());
@@ -209,7 +200,7 @@ impl Engine {
             self.remove_gate_folder(&id);
         }
         self.expire_requests()?;
-        self.shorten_results();
+        self.release_history();
         Ok(())
     }
 
@@ -220,52 +211,45 @@ impl Engine {
         records: &[LedgerRecord],
         replay: &mut Replay,
     ) -> Result<(), EngineError> {
-        let submitted: HashSet<&str> = records
+        let submitted: HashMap<_, _> = records
             .iter()
             .filter_map(|record| match record {
-                LedgerRecord::RequestSubmitted { id, .. } => Some(id.as_str()),
+                LedgerRecord::RequestSubmitted { id, ts, .. } => Some((id.as_str(), (id, *ts))),
                 _ => None,
             })
             .collect();
-        let mut profiles = std::mem::take(&mut self.pruning.last_profiles);
-        let unfinished = |line: &[u8]| {
-            let Ok(row) = serde_json::from_slice::<EndedWait>(line) else {
-                return false;
-            };
-            if !submitted.contains(&*row.id) {
-                return false;
-            }
-            let id = RequestId(row.id.into_owned());
-            let Some(ended) = replay.completed.get(&id) else {
-                return true;
-            };
-            if let (WaitEvent::Admit | WaitEvent::Leave, Some(ms)) = (row.event, row.waited_ms)
-                && self.is_retained(*ended)
-            {
-                let waits = replay.ended_waits.entry(JobId(row.job.into_owned()));
-                waits.or_default().push(ShardWait {
-                    reason: row.reason.into_owned(),
-                    ms,
-                });
-            }
-            match profiles.get_mut(&id) {
-                Some(profile) if *profile == row.mode => {}
-                Some(profile) => *profile = row.mode.into_owned(),
-                None => {
-                    profiles.insert(id, row.mode.into_owned());
-                }
-            }
-            false
-        };
+        let mut profiles = BTreeMap::new();
         let mut waits = BTreeMap::<RequestId, Vec<WaitRecord>>::new();
         visit_logs(
             Scan::new(&|| false),
             &self.deps.state_dir,
             WAIT_LOG,
-            unfinished,
+            |_| true,
             |row: WaitRecord| {
-                let id = RequestId(row.id.clone());
-                waits.entry(id).or_default().push(row);
+                let Some(&(id, start)) = submitted.get(row.id.as_str()) else {
+                    return ControlFlow::Continue(());
+                };
+                if !self.is_own_wait(start, &row) {
+                    return ControlFlow::Continue(());
+                }
+                if let Some(ended) = replay.completed.get(id) {
+                    if let (WaitEvent::Admit | WaitEvent::Leave, Some(ms)) =
+                        (row.event, row.waited_ms)
+                        && self.is_retained(*ended)
+                    {
+                        replay
+                            .ended_waits
+                            .entry(JobId(row.job))
+                            .or_default()
+                            .push(ShardWait {
+                                reason: row.reason,
+                                ms,
+                            });
+                    }
+                    profiles.insert(id.clone(), row.mode);
+                } else {
+                    waits.entry(id.clone()).or_default().push(row);
+                }
                 ControlFlow::Continue(())
             },
         )?;
@@ -362,17 +346,11 @@ impl Engine {
                     self.clear_start(&job);
                 }
             }
-            LedgerRecord::RequestFinished { ts, mut result } => {
+            LedgerRecord::RequestFinished { ts, result } => {
                 let id = result_id(&result);
                 if let Some(request) = self.requests.get_mut(&id) {
                     if let RequestResult::Gate(gate) = &result {
                         self.recent_repos.insert(gate.repo.clone(), ts);
-                    }
-                    // The proposals stay until those that no client took are stored.
-                    if let RequestResult::Gate(gate) = &mut result
-                        && request.expired
-                    {
-                        gate.steps = Vec::new();
                     }
                     request.result = Some(result);
                     request.finished = Some(ts);

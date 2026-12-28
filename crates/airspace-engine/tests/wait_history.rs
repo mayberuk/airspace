@@ -301,6 +301,70 @@ fn a_scan_past_two_seconds_answers_with_what_it_has_and_says_so() {
     assert_eq!(why(&mut engine, &id), (all, false));
 }
 
+#[test]
+fn cancelling_a_waiting_run_releases_its_rows_before_the_next_tick() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let id = waiting_run(&sim, &mut engine, sim.run(1, 1, false, true));
+    engine.cancel(&id).unwrap();
+    let rows = sim.rows("waits.jsonl");
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[3]["event"], "leave");
+    assert_eq!(engine.held_history().0, 0);
+    let (waits, cut) = why(&mut engine, &id);
+    assert_eq!((json!(waits), cut), (json!(rows), false));
+}
+
+#[test]
+fn a_page_full_in_bytes_stops_before_a_slow_tail() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let id = finished_run(&sim, &mut engine);
+    drop(engine);
+    let mut rows = sim.rows("waits.jsonl");
+    for row in &mut rows[..2] {
+        row["detail"] = json!("x".repeat(400 * 1024));
+    }
+    rows[2]["detail"] = json!("y".repeat(1024 * 1024));
+    write_rows(&sim, "waits.jsonl", &rows);
+    let (clock, mut engine) = open_slowly(&sim);
+    clock.per_reading_ms.store(6, Ordering::SeqCst);
+    let (waits, next, cut) = page(&mut engine, &id, None, 200);
+    assert_eq!((next.as_deref(), cut), (Some("1"), false));
+    assert_eq!(json!(waits), json!(&rows[..1]));
+}
+
+#[test]
+fn the_scan_checks_its_deadline_even_between_buffered_rows() {
+    use std::cell::Cell;
+    use std::ops::ControlFlow;
+
+    use airspace_store::StoreError;
+    use airspace_store::history::{Scan, visit_logs};
+
+    let sim = Sim::new("", None);
+    fs::create_dir(&sim.state).unwrap();
+    fs::write(sim.state.join("waits.jsonl"), "1\n2\n3\n").unwrap();
+    let expired = Cell::new(false);
+    let mut rows = Vec::new();
+    let result = visit_logs(
+        Scan::new(&|| expired.get()),
+        &sim.state,
+        "waits.jsonl",
+        |line| line != b"1\n",
+        |row: u32| {
+            rows.push(row);
+            expired.set(true);
+            ControlFlow::Continue(())
+        },
+    );
+    assert_eq!(rows, [2]);
+    let Err(StoreError::Io(error)) = result else {
+        panic!("expected a scan timeout, got {result:?}");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
 fn detail(engine: &mut Engine, id: &RequestId) -> GateDetail {
     let id = id.to_string();
     let Response::GateDetail(detail) = control(engine, Request::GateDetail { id }) else {
@@ -333,6 +397,32 @@ fn the_shards_of_a_recent_gate_show_their_waits_after_a_restart() {
     let mut engine = sim.open();
     assert_eq!(engine.held_history().0, 0);
     assert_eq!(detail(&mut engine, &id).shards, before.shards);
+}
+
+#[test]
+fn a_malformed_wait_cannot_add_a_wait_to_a_replayed_shard() {
+    let sim = Sim::new("", None);
+    sim.declaration("version = 1\n[steps.unit]\nrun = 'unit'\n[gates]\ndefault = ['unit']\n");
+    let mut engine = sim.open();
+    hold_starts(&mut engine);
+    let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.tick(&mut engine, 1);
+    control(&mut engine, Request::ReleaseStarts {});
+    sim.tick(&mut engine, 25);
+    sim.finish(sim.spawner.spawns()[0].pid, 0);
+    sim.tick(&mut engine, 1);
+    drop(engine);
+    let mut bad = sim.rows("waits.jsonl")[1].clone();
+    bad["position"] = json!("bad");
+    bad["waited_ms"] = json!(100);
+    write_rows(&sim, "waits.jsonl.1", &[bad]);
+    let mut engine = sim.open();
+    assert_eq!(engine.corrupt_wait_lines(), 1);
+    let expected = ShardWait {
+        reason: "hold".into(),
+        ms: 25,
+    };
+    assert_eq!(detail(&mut engine, &id).shards[0].waits, [expected]);
 }
 
 #[test]

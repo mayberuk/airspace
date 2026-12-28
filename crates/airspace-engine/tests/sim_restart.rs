@@ -870,5 +870,9 @@ fn a_restart_loads_the_waits_of_unfinished_requests_and_the_steps_of_recent_resu
 
     let mut engine = open();
     assert_eq!(engine.held_history(), (1, 1));
+    let held = engine.held_gate_result(&old).unwrap();
+    assert_eq!((held.outcome, held.exit_code), (Outcome::Failed, 1));
+    assert!(held.steps.is_empty());
+    assert_eq!(engine.held_gate_result(&recent).unwrap().steps.len(), 1);
     assert_eq!(ids.map(|id| why(&mut engine, id)), before);
 }

@@ -411,6 +411,9 @@ impl Engine {
         target: &RequestId,
         caller: CallerKind,
     ) -> Result<(), EngineError> {
+        if op == "cancel" {
+            self.drop_ended_waits();
+        }
         if self.ledger.requester.is_some() {
             return Ok(());
         }
