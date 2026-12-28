@@ -519,9 +519,7 @@ fn unit_patterns_matching_nothing_are_refused() {
     );
 }
 
-#[test]
-fn shard_specs_carry_the_step_settings() {
-    let text = r#"
+const STEP_SETTINGS: &str = r#"
 version = 1
 
 [defaults]
@@ -552,7 +550,10 @@ run = "make lint"
 [gates]
 unit = ["unit", "lint"]
 "#;
-    let decl = decl(text);
+
+#[test]
+fn requests_and_limits_apply_only_to_the_step_that_declares_them() {
+    let decl = decl(STEP_SETTINGS);
     let unit_step = &decl.steps["unit"];
     assert_eq!(
         unit_step.request,
@@ -570,7 +571,11 @@ unit = ["unit", "lint"]
     );
     assert_eq!(decl.steps["lint"].request, Amounts::default());
     assert_eq!(decl.steps["lint"].limit, Amounts::default());
+}
 
+#[test]
+fn shard_specs_carry_the_step_settings() {
+    let decl = decl(STEP_SETTINGS);
     let lister = go(2);
     let options = GateOptions {
         seed: 4242,
