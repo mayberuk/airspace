@@ -69,6 +69,27 @@ fn one_and_two_cpu_hosts_run_a_job_and_a_gate() {
 }
 
 #[test]
+fn a_one_cpu_host_runs_at_most_four_idle_jobs_at_once() {
+    let mut sim = Sim::new("", None);
+    let mut engine = open(&mut sim, 1, 16 * GIB, 12 * GIB, "");
+    let _events: Vec<_> = (0..5)
+        .map(|_| sim.submit_run(&mut engine, 1, 1).1)
+        .collect();
+    // Each job's charge has to fade before the next one fits, which takes 6 s.
+    for _ in 0..40 {
+        sim.tick(&mut engine, 1_000);
+        assert!(sim.spawner.running().len() <= 4);
+    }
+    assert_eq!(sim.spawner.running().len(), 4);
+    let queue = engine.queue();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(
+        (queue[0].reason.as_str(), queue[0].detail.as_str()),
+        ("cpu", "4 jobs is the most at once here")
+    );
+}
+
+#[test]
 fn a_4_gib_host_admits_jobs_of_unknown_size() {
     let mut sim = Sim::new("", None);
     // Room for a 512 MiB estimate above a 512 MiB cushion, and not for 1 GiB above 2 GiB.

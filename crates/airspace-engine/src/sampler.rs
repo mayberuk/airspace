@@ -6,19 +6,96 @@ use airspace_model::{HostSnapshot, WaitReason};
 use crate::engine::{Time, millis};
 use crate::{Engine, EngineDeps, EngineError};
 
-type CpuReading = (u64, BTreeMap<u32, CpuTimes>);
-
 /// The most one sample may add to the idle-while-waiting time, so that a suspended machine or a
 /// stalled daemon cannot claim hours of it.
 const MAX_SAMPLE_GAP_MS: u64 = 5_000;
 
+/// Readings of growing counters by time, oldest first.
+#[derive(Default)]
+struct Window<T>(VecDeque<(u64, T)>);
+
+impl<T> Window<T> {
+    /// The reading to measure from: the newest that is at least a window old, or else the oldest.
+    fn base(&mut self, now_ms: u64, window_ms: u64) -> Option<&(u64, T)> {
+        let cutoff = now_ms.saturating_sub(window_ms);
+        while self.0.get(1).is_some_and(|(at, _)| *at <= cutoff) {
+            self.0.pop_front();
+        }
+        self.0.front()
+    }
+
+    fn push(&mut self, now_ms: u64, reading: T) {
+        if self.0.back().is_some_and(|(at, _)| *at == now_ms) {
+            self.0.pop_back();
+        }
+        self.0.push_back((now_ms, reading));
+    }
+}
+
+/// How many threads a job kept busy over the window that the host's busy time covers.
+#[derive(Default)]
+pub(crate) struct CpuUse {
+    /// Processor time in microseconds, without the steps back of the job's own counter.
+    grown: Window<u64>,
+    total: u64,
+    counter: Option<u64>,
+    used: Option<f64>,
+    unknown_since: Option<u64>,
+    /// The first time it was followed, and its age then.
+    followed: Option<(u64, u64)>,
+}
+
+impl CpuUse {
+    /// Takes the job's counter, or `None` when it cannot be read. `age_ms` counts only the first
+    /// time, since it comes from the wall clock, which can be set.
+    pub(crate) fn read(&mut self, now_ms: u64, window_ms: u64, counter: Option<u64>, age_ms: u64) {
+        self.followed.get_or_insert((now_ms, age_ms));
+        self.used = counter.and_then(|counter| self.measure(now_ms, window_ms, counter));
+        if self.used.is_some() {
+            self.unknown_since = None;
+        } else {
+            self.unknown_since.get_or_insert(now_ms);
+        }
+    }
+
+    fn measure(&mut self, now_ms: u64, window_ms: u64, counter: u64) -> Option<f64> {
+        let grown = counter.checked_sub(self.counter.replace(counter).unwrap_or(counter));
+        self.total += grown.unwrap_or(0);
+        let base = self.grown.base(now_ms, window_ms).copied();
+        self.grown.push(now_ms, self.total);
+        grown?;
+        let (since, earlier) = base?;
+        let span_us = now_ms.saturating_sub(since) * 1_000;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "processor time within a window stays far below 2^52 microseconds"
+        )]
+        let used = (self.total - earlier) as f64 / span_us as f64;
+        (span_us > 0).then_some(used)
+    }
+
+    /// The measured use with the job's age or, without one, how long it has been unknown.
+    pub(crate) fn at(&self, now_ms: u64) -> (Option<f64>, u64) {
+        let age = if self.used.is_some() {
+            self.followed
+                .map_or(0, |(at, age)| age.saturating_add(now_ms.saturating_sub(at)))
+        } else {
+            self.unknown_since
+                .map_or(0, |since| now_ms.saturating_sub(since))
+        };
+        (self.used, age)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Sampler {
-    cpu: VecDeque<CpuReading>,
+    cpu: Window<BTreeMap<u32, CpuTimes>>,
     elapsed: u64,
     samples: u32,
     busy_sum: f64,
     busy_max: f64,
+    jobs_used_sum: f64,
+    jobs_unseen_sum: f64,
     mem_min: Option<u64>,
     previous_sample_ms: Option<u64>,
     idle_waiting_ms: u64,
@@ -26,6 +103,18 @@ pub(crate) struct Sampler {
 }
 
 impl Sampler {
+    /// For a job that starts now. It used nothing at the earlier samples, so that its use is spread
+    /// over the same time as the host's.
+    pub(crate) fn launched_now(&self, now_ms: u64) -> CpuUse {
+        CpuUse {
+            grown: Window(self.cpu.0.iter().map(|(at, _)| (*at, 0)).collect()),
+            counter: Some(0),
+            unknown_since: Some(now_ms),
+            followed: Some((now_ms, 0)),
+            ..CpuUse::default()
+        }
+    }
+
     pub(crate) fn sample(
         &mut self,
         deps: &EngineDeps,
@@ -35,11 +124,7 @@ impl Sampler {
         let mem = deps.host.meminfo()?;
         // Unreadable pressure counts as missing, so the gate restarts its calm count.
         let pressure = deps.host.pressure().unwrap_or_default();
-        let cutoff = time.ms.saturating_sub(millis(deps.config.cpu.window));
-        while self.cpu.get(1).is_some_and(|(at, _)| *at <= cutoff) {
-            self.cpu.pop_front();
-        }
-        let prior = self.cpu.front();
+        let prior = self.cpu.base(time.ms, millis(deps.config.cpu.window));
         let cpu_busy = counters
             .iter()
             .map(|(&cpu, times)| {
@@ -50,10 +135,7 @@ impl Sampler {
                 (cpu, times.busy_fraction_since(&earlier))
             })
             .collect();
-        if self.cpu.back().is_some_and(|(at, _)| *at == time.ms) {
-            self.cpu.pop_back();
-        }
-        self.cpu.push_back((time.ms, counters));
+        self.cpu.push(time.ms, counters);
         Ok((
             HostSnapshot {
                 sampled_at: time.wall,
@@ -69,7 +151,7 @@ impl Sampler {
 }
 
 impl Engine {
-    fn record_idle_waiting(&mut self) {
+    fn record_idle_waiting(&mut self, idle: u32) {
         let gap = self
             .sampler
             .previous_sample_ms
@@ -77,10 +159,6 @@ impl Engine {
             .map_or(0, |previous| {
                 self.time.ms.saturating_sub(previous).min(MAX_SAMPLE_GAP_MS)
             });
-        let idle = self
-            .scheduler
-            .available(&self.snapshot, &self.controls, &self.sched_running())
-            .free_threads;
         let for_a_thread = WaitReason::Cpu.code();
         if idle > 0
             && self
@@ -94,8 +172,13 @@ impl Engine {
     }
 
     pub(crate) fn record_utilisation(&mut self) -> Result<(), EngineError> {
-        self.record_idle_waiting();
+        let threads =
+            self.scheduler
+                .available(&self.snapshot, &self.controls, &self.sched_running());
+        self.record_idle_waiting(threads.free_threads);
         let sampler = &mut self.sampler;
+        sampler.jobs_used_sum += threads.jobs_used;
+        sampler.jobs_unseen_sum += threads.jobs_unseen;
         let busy: f64 = self.snapshot.cpu_busy.values().sum();
         sampler.busy_max = sampler.busy_max.max(busy);
         sampler.busy_sum += busy;
@@ -113,9 +196,12 @@ impl Engine {
         }
         let queued = self.queue().len();
         let sampler = &mut self.sampler;
+        let taken = f64::from(sampler.samples);
         self.utilisation_log.append(&serde_json::json!({
             "ts": self.time.wall, "threads": self.facts.threads,
-            "busy_avg": sampler.busy_sum / f64::from(sampler.samples), "busy_max": sampler.busy_max,
+            "busy_avg": sampler.busy_sum / taken, "busy_max": sampler.busy_max,
+            "jobs_used_avg": sampler.jobs_used_sum / taken,
+            "jobs_unseen_avg": sampler.jobs_unseen_sum / taken,
             "mem_total": self.snapshot.mem_total, "mem_available_min": sampler.mem_min,
             "psi_mem_some_avg60": self.pressure.memory.some.map(|line| line.avg60),
             "running": self.jobs.values().filter(|job| job.running.is_some()).count(),
@@ -128,6 +214,8 @@ impl Engine {
         sampler.samples = 0;
         sampler.busy_sum = 0.0;
         sampler.busy_max = 0.0;
+        sampler.jobs_used_sum = 0.0;
+        sampler.jobs_unseen_sum = 0.0;
         sampler.mem_min = None;
         sampler.idle_waiting_ms = 0;
         sampler.idle_waiting_thread_ms = 0;

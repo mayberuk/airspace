@@ -1,0 +1,604 @@
+mod sim_support;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, SystemTime};
+
+use airspace_engine::{Engine, EngineDeps};
+use airspace_host::fake::{FAKE_FIRST_PID, FakeClock, FakeHost};
+use airspace_host::{CgroupSupport, CgroupUsage, Clock, Controllers, SessionUsage};
+use airspace_model::{CpuList, HostFacts, HostSnapshot, MachineConfig, PressureLine};
+use airspace_proto::{Guard, Message};
+use sim_support::{GIB, Sim};
+
+const EVERY_SAMPLE: &str = "[sampler]\nhistory_interval = '1ms'\n";
+const STEP_MS: u64 = 250;
+const STEPS_PER_S: u64 = 4;
+/// More readings than any test here takes.
+const READINGS: u64 = 400;
+
+/// The fake clock with a wall clock that can be set, as after a suspend or by a time server.
+struct SetClock {
+    clock: Arc<FakeClock>,
+    offset_ms: AtomicI64,
+}
+
+impl Clock for SetClock {
+    fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    fn wall(&self) -> SystemTime {
+        let offset = self.offset_ms.load(Ordering::SeqCst);
+        let by = Duration::from_millis(offset.unsigned_abs());
+        if offset < 0 {
+            self.clock.wall() - by
+        } else {
+            self.clock.wall() + by
+        }
+    }
+}
+
+/// A host whose busy time is what its jobs use, plus `other`.
+struct World {
+    sim: Sim,
+    facts: HostFacts,
+    config: MachineConfig,
+    clock: Arc<SetClock>,
+    engine: Engine,
+    /// Threads that a job started from now on keeps busy.
+    rate: f64,
+    rates: BTreeMap<u32, f64>,
+    other: f64,
+    cpu_pressure: f64,
+    events: Vec<Receiver<Message>>,
+}
+
+impl World {
+    fn new(threads: u32, config: &str) -> Self {
+        let facts = HostFacts {
+            name: "measured".into(),
+            threads,
+            mem_total: 64 * GIB,
+            l3_cpu0: CpuList::parse("0").unwrap(),
+        };
+        let mut sim = Sim::new("", Some(support()));
+        sim.host = Arc::new(FakeHost::new(facts.clone(), snapshot(&facts, 0.0, 0.0)));
+        let text = format!("{EVERY_SAMPLE}{config}");
+        let config =
+            MachineConfig::resolve_with_state_dir(Some(&text), &facts, &sim.state).unwrap();
+        let clock = Arc::new(SetClock {
+            clock: sim.clock.clone(),
+            offset_ms: AtomicI64::new(0),
+        });
+        let engine = open(&sim, &config, &clock);
+        Self {
+            sim,
+            facts,
+            config,
+            clock,
+            engine,
+            rate: 1.0,
+            rates: BTreeMap::new(),
+            other: 0.0,
+            cpu_pressure: 0.0,
+            events: Vec::new(),
+        }
+    }
+
+    fn submit(&mut self, count: usize, min: u32, max: u32) {
+        for _ in 0..count {
+            let (_, events) = self.sim.submit_run(&mut self.engine, min, max);
+            self.events.push(events);
+        }
+    }
+
+    /// Starts a job as the first of this world, with the readings that its counter gives.
+    fn start_reading(&mut self, threads: u32, rate: f64, counters: impl IntoIterator<Item = u64>) {
+        self.rates.insert(FAKE_FIRST_PID, rate);
+        self.submit(1, threads, threads);
+        self.step();
+        self.script(FAKE_FIRST_PID, counters);
+    }
+
+    /// Ends the daemon and starts the next, with the jobs still running.
+    fn restart(self, offset_ms: i64) -> Self {
+        let Self {
+            sim,
+            config,
+            clock,
+            engine,
+            ..
+        } = self;
+        drop(engine);
+        clock.offset_ms.store(offset_ms, Ordering::SeqCst);
+        let engine = open(&sim, &config, &clock);
+        Self {
+            sim,
+            config,
+            clock,
+            engine,
+            ..self
+        }
+    }
+
+    fn step(&mut self) {
+        let running = self.sim.spawner.running();
+        let busy: f64 = running.iter().filter_map(|pid| self.rates.get(pid)).sum();
+        self.sim
+            .host
+            .set_snapshot(snapshot(&self.facts, busy + self.other, self.cpu_pressure));
+        self.sim.tick(&mut self.engine, STEP_MS);
+        for pid in self.sim.spawner.running() {
+            if self.rates.contains_key(&pid) {
+                continue;
+            }
+            self.rates.insert(pid, self.rate);
+            let rate = self.rate;
+            self.script(pid, (1..=READINGS).map(|step| used_us(rate, step)));
+        }
+    }
+
+    fn run_for(&mut self, seconds: u64) {
+        for _ in 0..seconds * STEPS_PER_S {
+            self.step();
+        }
+    }
+
+    fn script(&self, pid: u32, counters: impl IntoIterator<Item = u64>) {
+        let readings = counters.into_iter().map(|cpu_usage_usec| CgroupUsage {
+            cpu_usage_usec,
+            ..CgroupUsage::default()
+        });
+        self.groups().script_usage(&self.leaf(pid), readings);
+    }
+
+    fn groups(&self) -> &airspace_host::fake::FakeCgroups {
+        self.sim.groups.as_ref().unwrap()
+    }
+
+    fn leaf(&self, pid: u32) -> String {
+        let spawns = self.sim.spawner.spawns();
+        let spawn = spawns.iter().find(|spawn| spawn.pid == pid).unwrap();
+        self.groups()
+            .leaf_of(spawn.cgroup_procs.as_ref().unwrap())
+            .unwrap()
+    }
+
+    fn running(&self) -> usize {
+        self.sim.spawner.running().len()
+    }
+
+    /// Threads that the jobs were measured to use, and those charged beyond that, at this sample.
+    fn figures(&self) -> (f64, f64) {
+        last_figures(&self.sim)
+    }
+
+    fn assert_figures(&self, used: f64, unseen: f64, when: &str) {
+        let figures = self.figures();
+        assert!(
+            (figures.0 - used).abs() < 1e-6 && (figures.1 - unseen).abs() < 1e-6,
+            "{when}: used and unseen are {figures:?}, not {:?}",
+            (used, unseen)
+        );
+    }
+
+    fn waits(&self) -> Vec<(String, String)> {
+        let queue = self.engine.queue().into_iter();
+        queue.map(|entry| (entry.reason, entry.detail)).collect()
+    }
+}
+
+fn last_figures(sim: &Sim) -> (f64, f64) {
+    let log = std::fs::read_to_string(sim.state.join("utilisation.jsonl")).unwrap();
+    let row: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    let figure = |name: &str| row[name].as_f64().unwrap();
+    (figure("jobs_used_avg"), figure("jobs_unseen_avg"))
+}
+
+fn support() -> CgroupSupport {
+    CgroupSupport {
+        controllers: Controllers {
+            cpu: true,
+            memory: true,
+            pids: true,
+        },
+        can_create_child: true,
+    }
+}
+
+fn open(sim: &Sim, config: &MachineConfig, clock: &Arc<SetClock>) -> Engine {
+    Engine::open(EngineDeps {
+        config: config.clone(),
+        clock: clock.clone(),
+        ..sim.deps()
+    })
+    .unwrap()
+}
+
+fn snapshot(facts: &HostFacts, busy: f64, cpu_pressure: f64) -> HostSnapshot {
+    let mut snapshot = Sim::snapshot(0, 60 * GIB);
+    snapshot.mem_total = facts.mem_total;
+    snapshot.cpu_busy = (0..facts.threads)
+        .map(|cpu| (cpu, (busy - f64::from(cpu)).clamp(0.0, 1.0)))
+        .collect();
+    snapshot.psi_cpu.some = Some(PressureLine {
+        avg10: cpu_pressure,
+        total_us: 0,
+    });
+    snapshot
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "a few hundred short steps"
+)]
+fn used_us(rate: f64, steps: u64) -> u64 {
+    (rate * (steps * STEP_MS * 1_000) as f64).round() as u64
+}
+
+#[test]
+fn a_machine_fills_with_one_thread_jobs_in_seconds_and_never_past_its_free_threads() {
+    let mut world = World::new(32, "");
+    world.submit(15, 1, 1);
+    world.run_for(2);
+    assert_eq!(world.running(), 15);
+
+    // Two more than fit beside the 2 threads kept free.
+    world.submit(17, 1, 1);
+    world.run_for(4);
+    assert_eq!(world.running(), 30, "6 s after the first");
+    for _ in 0..10 * STEPS_PER_S {
+        world.step();
+        assert_eq!(world.running(), 30);
+    }
+    assert_eq!(
+        world.waits(),
+        [
+            ("cpu".into(), "need 1, 0 free".into()),
+            ("cpu".into(), "need 1, 0 free".into())
+        ]
+    );
+    world.assert_figures(30.0, 0.0, "settled");
+}
+
+#[test]
+fn a_job_is_charged_for_what_it_has_not_shown_until_it_is_six_seconds_old() {
+    let mut world = World::new(32, "");
+    world.run_for(2);
+    world.rate = 0.4;
+    world.submit(1, 1, 1);
+    world.step();
+    world.assert_figures(0.0, 1.0, "at the start");
+    // Half of the 2 s window lies before the start, as it does in the host's busy time.
+    world.run_for(1);
+    world.assert_figures(0.2, 0.8, "at 1 s");
+    world.run_for(1);
+    world.assert_figures(0.4, 0.6, "at 2 s");
+    for _ in 2 * STEPS_PER_S + 1..4 * STEPS_PER_S {
+        world.step();
+        world.assert_figures(0.4, 0.6, "before 4 s");
+    }
+    world.step();
+    world.run_for(1);
+    world.assert_figures(0.4, 0.3, "at 5 s");
+    for _ in 0..10 {
+        world.run_for(1);
+        world.assert_figures(0.4, 0.0, "from 6 s on");
+    }
+}
+
+#[test]
+fn jobs_that_use_little_of_their_grant_make_room_under_the_profile_cap() {
+    let mut world = World::new(32, "[profiles.desk]\nmax_threads = 8\n");
+    world.rate = 0.1;
+    world.submit(30, 1, 1);
+    world.step();
+    for _ in 0..4 * STEPS_PER_S {
+        assert_eq!(world.running(), 8);
+        world.step();
+    }
+    assert_eq!(world.running(), 8, "at 4 s");
+    assert_eq!(world.waits()[0].0, "profile");
+    world.run_for(2);
+    // The first eight use 0.8 of the 8 threads, and each new one is charged in full.
+    assert_eq!(world.running(), 15, "at 6 s");
+}
+
+#[test]
+fn a_job_that_cannot_be_read_is_charged_for_two_seconds_then_starts_go_one_at_a_time() {
+    let mut world = World::new(32, "");
+    world.submit(1, 4, 4);
+    world.step();
+    let pid = world.sim.spawner.running()[0];
+    world.groups().lose_leaf(&world.leaf(pid));
+
+    world.run_for(1);
+    world.rate = 0.0;
+    world.submit(3, 1, 1);
+    world.step();
+    assert_eq!(world.running(), 4, "all three start together");
+    world.step();
+    world.step();
+    world.step();
+    world.assert_figures(0.0, 7.0, "at 2 s, with the three others charged too");
+
+    world.step();
+    world.assert_figures(0.0, 3.0, "after 2 s");
+    world.submit(3, 1, 1);
+    for running in [5, 6] {
+        world.step();
+        assert_eq!(world.running(), running);
+        let (reason, detail) = world.waits().remove(0);
+        assert_eq!(reason, "cpu");
+        assert_eq!(
+            detail,
+            "the processor use of job j-0002 cannot be read, so jobs start one at a time"
+        );
+    }
+    world.step();
+    assert_eq!(world.running(), 7);
+}
+
+#[test]
+fn a_counter_that_goes_backwards_counts_as_no_reading_once() {
+    // The reading at 10 s starts again from nothing.
+    let before = (1..10 * STEPS_PER_S).map(|step| used_us(3.0, step));
+    let after = (0..READINGS).map(|step| used_us(3.0, step));
+    let mut world = World::new(32, "");
+    world.start_reading(8, 3.0, before.chain(after));
+
+    for _ in 1..10 * STEPS_PER_S {
+        world.step();
+    }
+    world.assert_figures(3.0, 0.0, "before 10 s");
+    world.step();
+    world.assert_figures(0.0, 8.0, "at the step back");
+    world.step();
+    let (used, unseen) = world.figures();
+    // At most the one step that could not be measured is missing from the window's eight.
+    assert!((2.6..=3.0).contains(&used), "{used}");
+    assert!(unseen.abs() < 1e-6, "{unseen}");
+    world.run_for(2);
+    world.assert_figures(3.0, 0.0, "a window later");
+}
+
+#[test]
+fn an_adopted_job_counts_with_its_grant_until_its_second_reading() {
+    // What is charged from then on depends on the job's own age, not on the daemon's.
+    for (seconds, unseen) in [(10, 0.0), (1, 3.0)] {
+        let mut world = World::new(32, "");
+        world.rate = 2.0;
+        world.submit(1, 5, 5);
+        world.step();
+        world.run_for(seconds);
+
+        let mut world = world.restart(0);
+        world.step();
+        world.assert_figures(0.0, 5.0, "at the first reading");
+        world.step();
+        world.assert_figures(2.0, unseen, "at the second reading");
+    }
+}
+
+#[test]
+fn an_adopted_job_that_cannot_be_read_is_charged_for_two_seconds() {
+    let mut world = World::new(32, "");
+    world.submit(1, 5, 5);
+    world.step();
+    world.run_for(10);
+    let pid = world.sim.spawner.running()[0];
+    let mut world = world.restart(0);
+    world.groups().lose_leaf(&world.leaf(pid));
+
+    world.step();
+    world.run_for(2);
+    world.assert_figures(0.0, 5.0, "2 s after the first try");
+    world.step();
+    world.assert_figures(0.0, 0.0, "after that");
+}
+
+#[test]
+fn setting_the_wall_clock_or_suspending_does_not_change_a_jobs_age() {
+    const HOUR_MS: i64 = 3_600_000;
+    for offset_ms in [HOUR_MS, -HOUR_MS] {
+        let mut world = World::new(32, "");
+        world.rate = 0.4;
+        world.submit(1, 1, 1);
+        world.step();
+        world.run_for(1);
+        world.clock.offset_ms.store(offset_ms, Ordering::SeqCst);
+        world.run_for(2);
+        world.assert_figures(0.4, 0.6, "at 3 s");
+        world.run_for(3);
+        world.assert_figures(0.4, 0.0, "at 6 s");
+    }
+}
+
+#[test]
+fn a_wall_clock_set_back_across_a_restart_makes_an_adopted_job_count_as_new() {
+    let mut world = World::new(32, "");
+    world.rate = 2.0;
+    world.submit(1, 5, 5);
+    world.step();
+    world.run_for(10);
+
+    let mut world = world.restart(-3_600_000);
+    world.step();
+    world.step();
+    world.assert_figures(2.0, 3.0, "at the second reading");
+    world.run_for(6);
+    world.assert_figures(2.0, 0.0, "6 s later");
+}
+
+#[test]
+fn a_gap_between_samples_spreads_the_use_over_the_whole_gap() {
+    // A second at one thread, then an hour in which the job used 1,800 s of processor time.
+    let hour_us = 1_800_000_000;
+    let first = (1..=STEPS_PER_S).map(|step| used_us(1.0, step));
+    let later = (0..READINGS).map(|step| 1_000_000 + hour_us + used_us(1.0, step));
+    let mut world = World::new(32, "");
+    world.run_for(2);
+    world.start_reading(4, 1.0, first.chain(later));
+    world.run_for(1);
+    world.assert_figures(0.5, 3.5, "before the gap");
+
+    world.sim.tick(&mut world.engine, 3_600_000);
+    let (used, unseen) = world.figures();
+    assert!((used - 0.5).abs() < 0.001, "{used}");
+    assert!(unseen.abs() < 1e-6, "{unseen}");
+    world.submit(3, 1, 1);
+    world.step();
+    assert_eq!(world.running(), 4);
+}
+
+#[test]
+fn starts_go_one_at_a_time_while_the_processors_are_crowded() {
+    let mut world = World::new(32, "");
+    world.rate = 0.0;
+    world.cpu_pressure = 25.5;
+    world.submit(8, 1, 1);
+    for running in 1..=3 {
+        world.step();
+        assert_eq!(world.running(), running);
+    }
+    assert_eq!(
+        world.waits()[0],
+        (
+            "cpu".into(),
+            "processor pressure is 25.5%, over the 25% that counts as crowded, so jobs start one \
+             at a time"
+                .into()
+        )
+    );
+    world.cpu_pressure = 25.0;
+    world.step();
+    assert_eq!(world.running(), 8);
+}
+
+#[test]
+fn nothing_starts_past_the_most_jobs_at_once() {
+    let mut world = World::new(32, "");
+    world.rate = 0.0;
+    world.submit(50, 1, 1);
+    for _ in 0..15 * STEPS_PER_S {
+        world.step();
+        assert!(world.running() <= 48);
+    }
+    assert_eq!(world.running(), 48);
+    let wait = (
+        String::from("cpu"),
+        String::from("48 jobs is the most at once here"),
+    );
+    assert_eq!(world.waits(), [wait.clone(), wait.clone()]);
+
+    world.sim.finish(world.sim.spawner.running()[0], 0);
+    world.step();
+    assert_eq!(world.running(), 48);
+    assert_eq!(world.waits(), [wait]);
+}
+
+#[test]
+fn a_job_without_a_group_is_measured_by_its_session() {
+    let sim = Sim::new(EVERY_SAMPLE, None);
+    let mut engine = sim.open();
+    sim.submit_run(&mut engine, 2, 2);
+    sim.tick(&mut engine, STEP_MS);
+    let pid = sim.spawner.running()[0];
+    for step in 1..=2 * STEPS_PER_S {
+        sim.host.set_session_usage(
+            pid,
+            SessionUsage {
+                processes: 1,
+                rss_bytes: 0,
+                cpu_usec: used_us(0.5, step),
+            },
+        );
+        sim.tick(&mut engine, STEP_MS);
+    }
+    let (used, unseen) = last_figures(&sim);
+    assert!((used - 0.5).abs() < 1e-6, "{used}");
+    assert!((unseen - 1.5).abs() < 1e-6, "{unseen}");
+}
+
+#[test]
+fn a_job_is_charged_anew_when_its_setup_ends_and_its_command_starts() {
+    let mut world = World::new(32, "");
+    world.sim.declaration(
+        "version = 1\n[resources.db]\nsetup = 'make'\nteardown = 'drop'\n[steps.unit]\nrun = 'unit'\n\
+         threads = 4\nuses = ['db']\n[gates]\ndefault = ['unit']\n",
+    );
+    let id = world
+        .engine
+        .submit_gate(world.sim.gate(Guard::Off))
+        .unwrap();
+    world.events.push(world.engine.attach(id, None).unwrap());
+    let tick = |world: &mut World| world.sim.tick(&mut world.engine, STEP_MS);
+    tick(&mut world);
+    let setup = world.sim.spawner.spawns().remove(0);
+    assert_eq!(setup.command, "make");
+    for _ in 0..4 * STEPS_PER_S {
+        tick(&mut world);
+        world.assert_figures(0.0, 4.0, "while its setup is young");
+    }
+    for _ in 0..2 * STEPS_PER_S {
+        tick(&mut world);
+    }
+    world.assert_figures(0.0, 0.0, "once its setup is 6 s old");
+
+    world.sim.finish(setup.pid, 0);
+    tick(&mut world);
+    assert_eq!(world.sim.spawner.spawns()[1].command, "unit");
+    world.assert_figures(0.0, 4.0, "when its command starts");
+}
+
+#[test]
+fn seeded_jobs_never_overcommit_the_machine_and_never_wait_beside_a_free_thread() {
+    const THREADS: u32 = 16;
+    let mut seed = 347_u32;
+    let mut random = |below: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) % below
+    };
+    for other in 0..4 {
+        let mut world = World::new(THREADS, "[cpu]\nmax_jobs = 1000\n");
+        world.other = f64::from(other);
+        world.run_for(2);
+        // One of the 16 threads is kept free.
+        let usable = f64::from(THREADS - 1 - other);
+        let mut started = 0;
+        for _ in 0..30 {
+            while world.engine.queue().len() < 3 {
+                let threads = 1 + random(4);
+                world.submit(1, 1, threads);
+                world.step();
+            }
+            // At most what the least grant allows, so that no job uses more than it was given.
+            world.rate = f64::from(random(11)) / 10.0;
+            for pid in world.sim.spawner.running() {
+                if random(24) == 0 {
+                    world.sim.finish(pid, 0);
+                }
+            }
+            world.step();
+            started = started.max(world.running());
+
+            let (used, unseen) = world.figures();
+            let room = (f64::from(world.engine.status().free_threads) - unseen).max(0.0);
+            assert!(
+                used + unseen + room <= usable + 1e-6,
+                "{used} used, {unseen} unseen and {room} free of {usable}"
+            );
+            assert!(
+                room < 1.0,
+                "{} jobs wait beside {room} free threads",
+                world.engine.queue().len()
+            );
+        }
+        assert!(started > 4, "only {started} jobs ran at once");
+    }
+}

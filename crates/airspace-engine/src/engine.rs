@@ -104,10 +104,7 @@ pub(crate) fn count(value: usize) -> u32 {
 pub(crate) fn scheduler_config(
     config: &airspace_model::MachineConfig,
 ) -> airspace_model::MachineConfig {
-    let mut config = config.clone();
-    // Backfill can replan against the same snapshot after a failed reservation.
-    config.cpu.start_charge = config.cpu.start_charge.max(Duration::from_millis(1));
-    config
+    config.clone()
 }
 
 fn refuse_claimed(state_dir: &Path) -> Result<(), EngineError> {
@@ -327,10 +324,18 @@ impl Engine {
         self.jobs
             .values()
             .filter_map(|job| {
+                let threads = job.reservation.as_ref()?.threads;
+                let (used, age_ms) = match &job.running {
+                    Some(running) => running.watch.cpu.at(self.time.ms),
+                    // Its resources are still being set up, so it is known to use nothing.
+                    None => (Some(0.0), self.time.ms.saturating_sub(job.reserved_ms)),
+                };
                 Some(RunningJob {
                     job: job.spec.id.clone(),
                     request: job.spec.request.clone(),
-                    threads: job.reservation.as_ref()?.threads,
+                    threads,
+                    used,
+                    age_ms,
                 })
             })
             .collect()
@@ -443,7 +448,7 @@ impl Engine {
                 Some((reason, detail)) => {
                     (reason.clone(), stopped.then(|| String::from(*detail)), None)
                 }
-                None => (wait.reason, None, Some(wait.need)),
+                None => (wait.reason, wait.detail, Some(wait.need)),
             };
             remaining.push((wait.job, reason, detail, need));
         }

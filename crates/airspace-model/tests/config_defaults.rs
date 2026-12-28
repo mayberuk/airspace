@@ -27,8 +27,10 @@ fn no_file_resolves_every_published_default() {
     );
 
     assert_eq!(c.cpu.headroom_threads, 2);
-    assert_eq!(c.cpu.window, Duration::from_secs(10));
-    assert_eq!(c.cpu.start_charge, Duration::from_secs(10));
+    assert_eq!(c.cpu.window, Duration::from_secs(2));
+    assert_eq!(c.cpu.start_charge, Duration::from_secs(4));
+    assert_eq!(c.cpu.max_jobs, 48);
+    assert!((c.cpu.crowded - 0.25).abs() < f64::EPSILON);
 
     assert_eq!(c.memory.mode, MemoryMode::Shadow);
     assert_eq!(c.memory.desktop_cushion, 4_509_715_660);
@@ -110,8 +112,10 @@ fn no_file_resolves_every_published_default() {
 const PUBLISHED_DEFAULTS: &str = r#"
 [cpu]
 headroom_threads = "auto"
-window = "10s"
-start_charge = "10s"
+window = "2s"
+start_charge = "4s"
+max_jobs = "auto"
+crowded = "25%"
 
 [memory]
 mode = "shadow"
@@ -210,6 +214,35 @@ max_bytes = "1GiB"
 "#;
 
 #[test]
+fn the_most_jobs_at_once_follows_the_threads_and_is_never_zero() {
+    let most = |threads, raw: &str| {
+        MachineConfig::resolve(Some(raw), host(threads, 60 << 30)).map(|c| c.cpu.max_jobs)
+    };
+    for (threads, jobs) in [(1, 4), (2, 4), (3, 4), (4, 6), (5, 7), (8, 12), (32, 48)] {
+        assert_eq!(most(threads, "").unwrap(), jobs, "{threads} threads");
+    }
+    assert_eq!(most(32, "[cpu]\nmax_jobs = 1\n").unwrap(), 1);
+    assert!(most(32, "[cpu]\nmax_jobs = 0\n").is_err());
+}
+
+#[test]
+fn a_stated_window_or_start_charge_is_kept() {
+    for (raw, window, start_charge) in [
+        ("[cpu]\nwindow = '10s'\n", 10, 4),
+        ("[cpu]\nstart_charge = '10s'\n", 2, 10),
+        ("[cpu]\nwindow = '3s'\nstart_charge = '7s'\n", 3, 7),
+    ] {
+        let config = MachineConfig::resolve(Some(raw), host(32, 60 << 30)).unwrap();
+        assert_eq!(config.cpu.window, Duration::from_secs(window), "{raw}");
+        assert_eq!(
+            config.cpu.start_charge,
+            Duration::from_secs(start_charge),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
 fn the_ceiling_takes_a_size_or_off_and_round_trips() {
     let facts = host(32, 60 << 30);
     for (value, expected) in [("\"12GiB\"", Some(12 << 30)), ("\"off\"", None)] {
@@ -282,6 +315,8 @@ fn fully_overridden_config_round_trips_through_toml() {
 headroom_threads = 4
 window = "7s"
 start_charge = "1500ms"
+max_jobs = 20
+crowded = "12.5%"
 
 [memory]
 mode = "enforce"

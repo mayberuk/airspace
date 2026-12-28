@@ -13,7 +13,7 @@ use airspace_model::{
 };
 
 pub use controls::{Controls, Expired, UnknownProfile};
-pub use cpu::{Available, available_threads};
+pub use cpu::{Available, available_threads, unseen};
 pub use profiles::{affinity, is_heavy, new_work_holds, priority_of, thread_ceiling};
 pub use resources::{
     Grant, Holder, Lease, PortProbe, Refusal, ResourceBook, ResourceKey, ResourceKind, ResourceUse,
@@ -40,11 +40,17 @@ pub struct Need {
     pub holder: Option<RequestId>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RunningJob {
     pub job: JobId,
     pub request: RequestId,
+    /// What it was granted.
     pub threads: u32,
+    /// Threads it kept busy over the window that the host's busy time covers; `None` when that
+    /// cannot be told.
+    pub used: Option<f64>,
+    /// Since it started or, while `used` is `None`, since its use has been unknown.
+    pub age_ms: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -64,6 +70,8 @@ pub struct Wait {
     pub position: u32,
     pub need: Need,
     pub never_fits: bool,
+    /// The cause in words, where `need` does not tell it.
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,12 +89,6 @@ pub(crate) struct Entry {
     pub(crate) seq: u64,
 }
 
-#[derive(Clone, Debug)]
-struct Charge {
-    threads: u32,
-    started_ms: u64,
-}
-
 #[derive(Debug)]
 pub struct Scheduler {
     config: MachineConfig,
@@ -94,7 +96,7 @@ pub struct Scheduler {
     queue: Vec<Entry>,
     next_seq: u64,
     book: ResourceBook,
-    charges: BTreeMap<JobId, Charge>,
+    last_start_ms: Option<u64>,
     proposed: BTreeMap<JobId, Vec<(ResourceKey, Grant)>>,
 }
 
@@ -107,7 +109,7 @@ impl Scheduler {
             queue: Vec::new(),
             next_seq: 0,
             book,
-            charges: BTreeMap::new(),
+            last_start_ms: None,
             proposed: BTreeMap::new(),
         }
     }
@@ -138,6 +140,7 @@ impl Scheduler {
         self.queue.iter().map(|entry| &entry.spec)
     }
 
+    /// `now_ms` names the sample: plans and starts with the same one share its limit on starts.
     pub fn plan(
         &mut self,
         snapshot: &HostSnapshot,
@@ -146,9 +149,6 @@ impl Scheduler {
         running: &[RunningJob],
         probe: &dyn PortProbe,
     ) -> SchedPlan {
-        let window = millis(self.config.cpu.start_charge);
-        self.charges
-            .retain(|_, charge| now_ms.saturating_sub(charge.started_ms) < window);
         let (plan, proposed) = queue::plan(&queue::Inputs {
             config: &self.config,
             host: &self.host,
@@ -158,7 +158,7 @@ impl Scheduler {
             now_ms,
             controls,
             running,
-            charged: self.charged(),
+            started: self.last_start_ms == Some(now_ms),
             probe,
         });
         self.proposed = proposed;
@@ -171,18 +171,11 @@ impl Scheduler {
         controls: &Controls,
         running: &[RunningJob],
     ) -> Available {
-        available_threads(
-            snapshot,
-            &self.config.cpu,
-            controls,
-            running_threads(running),
-            self.charged(),
-        )
+        available_threads(snapshot, &self.config.cpu, controls, running)
     }
 
-    /// Takes a planned job off the queue, commits the leases its plan granted and charges its
-    /// threads against idle until `start_charge` passes.
-    pub fn on_started(&mut self, job: &JobId, threads: u32, now_ms: u64) {
+    /// Takes a planned job off the queue and commits the leases its plan granted.
+    pub fn on_started(&mut self, job: &JobId, _threads: u32, now_ms: u64) {
         if let Some(index) = self.queue.iter().position(|entry| &entry.spec.id == job) {
             let entry = self.queue.remove(index);
             let holder = Holder {
@@ -193,17 +186,10 @@ impl Scheduler {
                 self.book.commit(&holder, &key, grant);
             }
         }
-        self.charges.insert(
-            job.clone(),
-            Charge {
-                threads,
-                started_ms: now_ms,
-            },
-        );
+        self.last_start_ms = Some(now_ms);
     }
 
     pub fn on_finished(&mut self, job: &JobId) -> Vec<Lease> {
-        self.charges.remove(job);
         self.proposed.remove(job);
         self.book.release(job)
     }
@@ -225,18 +211,6 @@ impl Scheduler {
     pub fn resources_mut(&mut self) -> &mut ResourceBook {
         &mut self.book
     }
-
-    fn charged(&self) -> u32 {
-        self.charges
-            .values()
-            .fold(0, |sum, charge| sum.saturating_add(charge.threads))
-    }
-}
-
-pub(crate) fn running_threads(running: &[RunningJob]) -> u32 {
-    running
-        .iter()
-        .fold(0, |sum, job| sum.saturating_add(job.threads))
 }
 
 pub(crate) fn millis(duration: std::time::Duration) -> u64 {

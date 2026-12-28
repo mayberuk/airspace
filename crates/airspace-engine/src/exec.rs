@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{elapsed, millis};
 use crate::requests::{Inputs, inputs_lost, safe_component};
+use crate::sampler::CpuUse;
 use crate::{Engine, EngineError};
 pub(crate) use hooks::{HookAction, HookProcess, HookRecord};
 use relay::{Client, InputSocket, RunOf, index_path, poll_clients, pump_clients};
@@ -84,6 +85,8 @@ pub(crate) struct Job {
     pub(crate) wait_since: Option<Timestamp>,
     pub(crate) waits: Vec<airspace_proto::ShardWait>,
     pub(crate) reservation: Option<Candidate>,
+    /// When `reservation` was made, on the engine's clock.
+    pub(crate) reserved_ms: u64,
     pub(crate) running: Option<Running>,
     pub(crate) started: Option<Timestamp>,
     /// The start a requeue cleared, which a status page cursor may still stand on.
@@ -132,6 +135,7 @@ impl Job {
             wait_since: None,
             waits: Vec::new(),
             reservation: None,
+            reserved_ms: 0,
             running: None,
             started: None,
             requeued_start: None,
@@ -193,7 +197,7 @@ pub(crate) struct Running {
 }
 
 /// What following a process has shown so far.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) struct Watch {
     /// The memory figures are from an earlier reading.
     pub(crate) stale: bool,
@@ -201,6 +205,16 @@ pub(crate) struct Watch {
     pub(crate) shim_lost: bool,
     /// Nothing of the command can be left: its group was seen empty, or the machine restarted.
     pub(crate) emptied: bool,
+    pub(crate) cpu: CpuUse,
+}
+
+impl Watch {
+    fn launched(cpu: CpuUse) -> Self {
+        Self {
+            cpu,
+            ..Self::default()
+        }
+    }
 }
 
 impl Running {
@@ -463,6 +477,7 @@ impl Engine {
         let job = self.jobs.get_mut(&id).unwrap();
         job.granted_threads = Some(candidate.threads);
         job.reservation = Some(candidate);
+        job.reserved_ms = self.time.ms;
         self.provision(&id)?;
         Ok(self.launch_wait(&id))
     }
@@ -655,6 +670,7 @@ impl Engine {
             leases,
             affinity,
         });
+        job.reserved_ms = self.time.ms;
         job.instances = instances;
     }
 
@@ -1109,7 +1125,7 @@ impl Engine {
             adopted: false,
             oom_kills: 0,
             limit_ooms: 0,
-            watch: Watch::default(),
+            watch: Watch::launched(self.sampler.launched_now(self.time.ms)),
         });
         job.started = Some(self.time.wall);
         job.estimate_ms = record.estimate_ms;
@@ -1896,9 +1912,10 @@ impl Engine {
         let advice = if cut {
             String::new()
         } else if let Some(shard) = &job.shard {
-            let effect = match self.deps.config.memory.mode {
-                MemoryMode::Shadow => "leaves that step with no memory limit",
-                MemoryMode::Enforce => "limits that step by its memory estimate instead",
+            let effect = if self.deps.config.memory.mode == MemoryMode::Enforce {
+                "limits that step by its memory estimate instead"
+            } else {
+                "leaves that step with no memory limit"
             };
             format!(
                 "; to allow more, set `mem` under [steps.{}] in airspace.toml, which {effect}",
@@ -1999,12 +2016,22 @@ impl Engine {
             let usage = self.deps.host.session_usage(running.pid).ok();
             usage.map(|usage| {
                 let rss = usage.rss_bytes;
-                (CgroupUsage::default(), Usage::Session { rss }, rss)
+                let group = CgroupUsage {
+                    cpu_usage_usec: usage.cpu_usec,
+                    ..CgroupUsage::default()
+                };
+                (group, Usage::Session { rss }, rss)
             })
         } else {
             None
         };
         running.watch.stale = reading.is_none();
+        running.watch.cpu.read(
+            self.time.ms,
+            millis(self.deps.config.cpu.window),
+            reading.as_ref().map(|(group, ..)| group.cpu_usage_usec),
+            elapsed(running.started, self.time.wall),
+        );
         let Some((group, usage, peak)) = reading else {
             return Ok(None);
         };

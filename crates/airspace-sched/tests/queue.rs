@@ -237,6 +237,7 @@ fn an_aged_entry_that_can_never_fit_is_reported_and_backfill_continues() {
                 holder: None,
             },
             never_fits: true,
+            detail: None,
         }]
     );
 }

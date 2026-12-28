@@ -163,6 +163,8 @@ fn the_thread_cap_counts_running_work() {
         job: JobId("j1".into()),
         request: RequestId("g-j1".into()),
         threads: 12,
+        used: Some(12.0),
+        age_ms: 60_000,
     }];
 
     let plan = plan(&mut sched, idle, &controls, &running);

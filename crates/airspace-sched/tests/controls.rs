@@ -117,6 +117,8 @@ fn running(job: &str, request: &str, threads: u32) -> RunningJob {
         job: JobId(job.into()),
         request: RequestId(request.into()),
         threads,
+        used: Some(f64::from(threads)),
+        age_ms: 60_000,
     }
 }
 

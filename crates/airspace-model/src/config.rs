@@ -211,9 +211,12 @@ config_table! {
     CpuConfig, CpuTable, threads: u32 {
         headroom_threads: u32 as Auto<u32> => auto(headroom_threads, (threads / 16).max(1).min(threads.saturating_sub(1))),
         #[serde(serialize_with = "serialize_time")]
-        window: Duration as Time => value(window, Duration::from_secs(10)),
+        window: Duration as Time => value(window, Duration::from_secs(2)),
         #[serde(serialize_with = "serialize_time")]
-        start_charge: Duration as Time => value(start_charge, Duration::from_secs(10)),
+        start_charge: Duration as Time => value(start_charge, Duration::from_secs(4)),
+        max_jobs: u32 as Auto<MaxJobs> => auto(max_jobs, threads.saturating_add(threads / 2).max(4)),
+        #[serde(serialize_with = "serialize_percent")]
+        crowded: f64 as Percent => value(crowded, 0.25),
     }
 }
 
@@ -677,6 +680,12 @@ config_value!(Ceiling(Option<u64>), SizeInput, |input| match input {
     SizeInput::Text(text) => parse_size(&text)
         .map_err(|error| error.to_string())
         .and_then(ceiling),
+});
+
+config_value!(MaxJobs(u32), u32, |jobs| if jobs == 0 {
+    Err("max_jobs of 0 would start nothing")
+} else {
+    Ok(jobs)
 });
 
 config_value!(LogCap(Option<u64>), SizeInput, |input| {
