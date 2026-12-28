@@ -421,9 +421,15 @@ fn readable_size(bytes: u64) -> String {
 
 impl Engine {
     pub(crate) fn job_estimate(&self, job: &Job) -> Estimate {
-        let (class, _) = estimate_key(job, &self.requests[&job.spec.request].timing.key);
+        let (mut class, _) = estimate_key(job, &self.requests[&job.spec.request].timing.key);
+        let mut peaks = self.estimates.peaks(&class);
+        if peaks.is_empty() {
+            let checkout = job.spec.repo.as_deref().unwrap_or(&job.spec.cwd);
+            class.repo = checkout.to_string_lossy().into_owned();
+            peaks = self.estimates.peaks(&class);
+        }
         estimate(
-            self.estimates.peaks(&class),
+            peaks,
             job.retry_prior.or(job.spec.mem_bytes),
             &self.deps.config.memory,
         )
@@ -847,7 +853,7 @@ impl Engine {
                 .shard
                 .as_ref()
                 .and_then(|shard| request.timing.reports.get(&shard.step))
-                .and_then(|template| render(template, &sub).ok().map(PathBuf::from)),
+                .and_then(|template| report_path(template, &sub)),
             threads: candidate.threads,
             ports: sub.port_bases,
             estimate_ms: dur,
@@ -1451,6 +1457,23 @@ fn argv_command(argv: &[String]) -> String {
             .collect::<Vec<_>>()
             .join(" ")
     )
+}
+
+fn report_path(template: &str, sub: &Substitution) -> Option<PathBuf> {
+    let mut path = String::new();
+    let mut start = 0;
+    for (at, field) in template.match_indices("{units}") {
+        let prefix = &template[start..at];
+        let braces = prefix.len() - prefix.trim_end_matches('{').len();
+        if !braces.is_multiple_of(2) {
+            continue;
+        }
+        path.push_str(&render(prefix, sub).ok()?);
+        path.push_str(&sub.units.as_ref()?.join(" "));
+        start = at + field.len();
+    }
+    path.push_str(&render(&template[start..], sub).ok()?);
+    Some(path.into())
 }
 
 fn job_command(
@@ -2614,7 +2637,7 @@ impl Engine {
             self.learn_job(&id, &times);
             let state = self.requests.get_mut(&request).unwrap();
             state.pending_reports -= 1;
-            if state.pending_reports == 0 {
+            if state.pending_reports == 0 && state.result.is_none() {
                 if let Some((outcome, code)) = state.deferred_verdict.take() {
                     self.finish_gate(&request, outcome, code)?;
                 } else {
@@ -2838,6 +2861,79 @@ fn stop_detail(reason: StopReason) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::requests::sim_support::{GIB, Sim};
+    use airspace_proto::Guard;
+
+    #[test]
+    fn checkout_peaks_apply_until_the_repository_has_its_own_sample() {
+        let sim = Sim::new(
+            "[memory]\nunknown_estimate = '1GiB'\nestimate_margin = '25%'\n",
+            None,
+        );
+        fs::create_dir(sim.repo.join("tests")).unwrap();
+        sim.declaration(
+            "version = 1\n[steps.unit]\nrun = 'test'\ndir = 'tests'\n[gates]\ndefault = ['unit']\n",
+        );
+        let mut previous = airspace_store::Estimates::load(&sim.state).unwrap();
+        for tool in ["test", "printf"] {
+            let class = class_key_for(&[tool.into()], &sim.repo.to_string_lossy());
+            previous.record_peak(&class, 1, 4 * GIB);
+        }
+        previous.save().unwrap();
+
+        let mut engine = sim.open();
+        engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+        let _run = sim.submit_run(&mut engine, 1, 1);
+        assert_eq!(engine.jobs.len(), 2);
+        for job in engine.jobs.values() {
+            assert_eq!(engine.job_estimate(job).bytes, 5 * GIB);
+            let (class, fingerprint) = estimate_key(job, &airspace_decl::repo_key(&sim.repo));
+            engine.estimates.record_peak(&class, fingerprint, 2 * GIB);
+            assert_eq!(engine.job_estimate(job).bytes, 5 * GIB / 2);
+        }
+    }
+
+    fn pending_report(sim: &Sim, engine: &mut Engine) -> (RequestId, ReportTask) {
+        sim.declaration(
+            "version = 1\n[steps.unit]\nrun = 'test {units}'\nunits = ['*.case']\n\
+             report = '{{units}}-{shard}-{units}.xml'\n\
+             [steps.next]\nrun = 'true'\nneeds = ['unit']\n[gates]\ndefault = ['unit', 'next']\n",
+        );
+        fs::write(sim.repo.join("kid's {shard}.case"), "").unwrap();
+        let (reader, tasks) = std::sync::mpsc::channel();
+        engine.reports.reader = Some(reader);
+        let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+        sim.tick(engine, 1);
+        sim.finish(sim.spawner.running()[0], 0);
+        sim.tick(engine, 1);
+        (id, tasks.try_recv().unwrap())
+    }
+
+    #[test]
+    fn a_late_report_cannot_dispatch_the_next_step_of_an_abandoned_gate() {
+        let sim = Sim::new("", None);
+        let mut engine = sim.open();
+        let (id, (_, send)) = pending_report(&sim, &mut engine);
+        engine.abandon_request(&id, "could not record a start".into());
+        assert!(engine.requests[&id].result.is_some());
+
+        send.send(Ok(ReportTimes::new())).unwrap();
+        engine.poll_reports().unwrap();
+        assert_eq!(engine.requests[&id].pending_reports, 0);
+        assert_eq!(engine.jobs.len(), 1);
+    }
+
+    #[test]
+    fn report_paths_keep_literal_unit_names_while_commands_quote_them() {
+        let sim = Sim::new("", None);
+        let mut engine = sim.open();
+        let (_, (report, _send)) = pending_report(&sim, &mut engine);
+        assert_eq!(
+            sim.spawner.spawns()[0].command,
+            r"test 'kid'\''s {shard}.case'"
+        );
+        assert_eq!(report.path, Path::new("{units}-1-kid's {shard}.case.xml"));
+    }
 
     #[test]
     fn a_taken_temp_folder_name_is_never_adopted_and_another_is_drawn() {
