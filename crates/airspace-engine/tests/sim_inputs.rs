@@ -168,7 +168,8 @@ fn files_hold(dir: &std::path::Path, needle: &str) -> bool {
         if path.is_dir() {
             files_hold(&path, needle)
         } else {
-            String::from_utf8_lossy(&fs::read(path).unwrap()).contains(needle)
+            sim_support::read_listed(&path)
+                .is_some_and(|bytes| String::from_utf8_lossy(&bytes).contains(needle))
         }
     })
 }

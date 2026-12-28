@@ -75,7 +75,9 @@ fn holding(dir: &Path, values: &[&str], read: &mut usize) -> Vec<String> {
             found.extend(holding(&entry.path(), values, read));
         } else if kind.is_file() {
             *read += 1;
-            let bytes = fs::read(entry.path()).unwrap();
+            let Some(bytes) = support::read_listed(&entry.path()) else {
+                continue;
+            };
             for value in values {
                 if bytes
                     .windows(value.len())

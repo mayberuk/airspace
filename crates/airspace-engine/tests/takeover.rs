@@ -19,8 +19,8 @@ fn snapshot(root: &Path) -> Snapshot {
             if path.is_dir() {
                 found.insert(path.clone(), None);
                 pending.push(path);
-            } else {
-                found.insert(path.clone(), Some(fs::read(&path).unwrap()));
+            } else if let Some(bytes) = sim_support::read_listed(&path) {
+                found.insert(path.clone(), Some(bytes));
             }
         }
     }

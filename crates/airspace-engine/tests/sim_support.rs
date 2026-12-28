@@ -318,3 +318,18 @@ pub fn outcome(events: &Receiver<Message>) -> (airspace_proto::Outcome, i32) {
         })
         .expect("terminal event")
 }
+
+/// `None` when a listed temporary file is gone: the estimates writer thread renames one into place
+/// while the engine is alive.
+pub fn read_listed(path: &std::path::Path) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && path.extension().is_some_and(|extension| extension == "tmp") =>
+        {
+            None
+        }
+        Err(error) => panic!("read {}: {error}", path.display()),
+    }
+}

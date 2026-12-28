@@ -180,7 +180,9 @@ fn a_full_store_refuses_with_exit_75_and_leaves_the_ledger_without_a_trace() {
             assert!(holds(&output.stderr, FULL), "{output:?}");
             assert_eq!(submitted(daemon.state()).len(), 1);
             for path in files(daemon.state()) {
-                let bytes = fs::read(&path).unwrap();
+                let Some(bytes) = support::read_listed(&path) else {
+                    continue;
+                };
                 assert!(!holds(&bytes, "refused-work"), "{}", path.display());
             }
         },

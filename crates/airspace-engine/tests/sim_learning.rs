@@ -103,7 +103,9 @@ fn check_files(dir: &Path) {
         if path.is_dir() {
             check_files(&path);
         } else if path.is_file() {
-            let data = fs::read(&path).unwrap();
+            let Some(data) = sim_support::read_listed(&path) else {
+                continue;
+            };
             assert!(
                 !String::from_utf8_lossy(&data).contains("secret-fixture"),
                 "{}",
