@@ -25,6 +25,7 @@
 - [Connect your coding agents to airspace](https://mayberuk.github.io/airspace/agents/index.md): Run builds and tests from Claude Code, Codex and other agents through one scheduler on a Linux machine.
 - [Split a slow test suite](https://mayberuk.github.io/airspace/gates/index.md): Split a slow test suite into parallel shards with airspace.toml, and keep the tests that cannot run together in a serial lane.
 - [Memory limits for parallel builds and tests](https://mayberuk.github.io/airspace/memory/index.md): Set memory limits for parallel builds and tests on Linux: estimates from past runs, sizes per job, and record-only or enforce mode.
+- [Machine limits for builds and tests](https://mayberuk.github.io/airspace/limits/index.md): Limit the CPUs and memory that builds and tests take: built-in profiles, limits for one run or step, and what happens to running work.
 - [Fix slow machines, killed jobs and load-only test failures](https://mayberuk.github.io/airspace/troubleshooting/index.md): Find out why a build waits, why a job was killed or why tests fail only under load, and what to do about each on a Linux machine.
 
 ## Reference
