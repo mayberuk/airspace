@@ -1,6 +1,6 @@
 mod support;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -1053,6 +1053,67 @@ fn profiles_require_sign_in_before_reading_the_daemon() {
     assert!(response.text().contains(r#"action="/login""#));
     assert!(!response.text().contains(r#"data-region="list""#));
     backend.assert_calls(&[]);
+}
+
+#[test]
+fn profiles_show_loading_while_the_first_reading_is_held() {
+    for online in [true, false] {
+        let (reply, held) = mpsc::channel();
+        let mut script = vec![(Request::Status {}, Reply::Wait(held))];
+        if online {
+            script.push((
+                Request::ProfileList {},
+                Response::Profiles(support::profiles_fixture()).into(),
+            ));
+        }
+        let backend = ScriptedBackend::script(script);
+        let addr = run(&backend);
+        let mut socket = connect(addr);
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            socket,
+            "GET /profiles HTTP/1.1\r\nHost: {addr}\r\n{}\r\n\r\n",
+            support::TEST_AUTH
+        )
+        .unwrap();
+        backend.wait_for_calls(1);
+
+        let mut response = BufReader::new(socket);
+        let mut received = String::new();
+        while !received.contains("Loading profiles") {
+            assert_ne!(
+                response
+                    .read_line(&mut received)
+                    .expect("profiles should show loading before the first daemon reply"),
+                0
+            );
+        }
+        assert!(received.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(!received.contains(r#"data-profile="gaming""#));
+
+        if online {
+            reply
+                .send(Message::Response(Response::Status(Box::new(
+                    support::status_fixture(),
+                ))))
+                .unwrap();
+        } else {
+            drop(reply);
+        }
+        let mut settled = String::new();
+        response.read_to_string(&mut settled).unwrap();
+        if online {
+            assert!(settled.contains(r#"data-profile="gaming""#));
+            assert!(settled.contains(r#"data-profile="desk""#));
+            backend.assert_calls(&READS);
+        } else {
+            assert!(settled.contains("Offline"));
+            assert!(settled.contains("data-reload-on-contact"));
+            backend.assert_calls(&[Request::Status {}]);
+        }
+    }
 }
 
 #[test]

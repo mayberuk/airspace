@@ -14,6 +14,10 @@ const HOLD: &str =
     r#"<svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4v8m4-8v8"/></svg>"#;
 
 pub fn document(page: &Page, snapshot: &Snapshot, ctx: &Ctx) -> Html {
+    wrap(&page.title, &page_body(page, snapshot, ctx))
+}
+
+pub(crate) fn page_body(page: &Page, snapshot: &Snapshot, ctx: &Ctx) -> Html {
     let reading = header(snapshot, ctx);
     let tabs = tabs(page.tab);
     let offline = states::offline_banner(ctx, snapshot.status.sampled_at.parse().ok(), true);
@@ -30,22 +34,38 @@ pub fn document(page: &Page, snapshot: &Snapshot, ctx: &Ctx) -> Html {
         body,
         r#"</main><footer class="echo"><code data-echo data-default="{command}">{command}</code><span class="hint"><kbd>c</kbd>copy</span></footer><div class="toasts" data-toasts role="status"></div>"#,
     );
-    wrap(&page.title, &Html::raw(body))
+    Html::raw(body)
+}
+
+pub(crate) fn profiles_loading() -> Html {
+    let head = head("Profiles");
+    Html::raw(format!(
+        r#"{head}<style>[data-profiles-loading]:has(~ main) {{ display: none }}</style></head>
+        <body><div class="body" role="status" data-profiles-loading><strong>Loading profiles…</strong></div>"#
+    ))
+}
+
+pub(crate) fn offline_body(ctx: &Ctx) -> Html {
+    let offline = states::offline_banner(ctx, None, false);
+    Html::raw(format!(
+        r#"<main class="body" data-live data-reload-on-contact>{offline}</main>"#
+    ))
 }
 
 pub fn login(refused: bool) -> Html {
+    wrap("Sign in", &login_body(refused))
+}
+
+pub(crate) fn login_body(refused: bool) -> Html {
     let label = if refused {
         "Token refused"
     } else {
         "Dashboard token"
     };
-    wrap(
-        "Sign in",
-        &Html::raw(format!(
-            r#"<main class="access">{KEY}<div><strong>{label}</strong>
+    Html::raw(format!(
+        r#"<main class="access">{KEY}<div><strong>{label}</strong>
             <form class="tok" method="post" action="/login"><input type="password" name="token" aria-label="Token" placeholder="aspc dashboard token" required pattern="[a-f0-9]{{64}}" autocomplete="off" spellcheck="false"><button type="submit">Unlock</button></form></div></main>"#,
-        )),
-    )
+    ))
 }
 
 fn default_command(tab: Tab) -> &'static str {
@@ -223,12 +243,17 @@ fn shell_word(value: &str) -> String {
 }
 
 pub(super) fn wrap(title: &str, body: &Html) -> Html {
+    let head = head(title);
+    Html::raw(format!("{head}</head><body>{body}</body></html>"))
+}
+
+fn head(title: &str) -> Html {
     Html::raw(format!(
         r#"<!doctype html><html lang="en" class="as"><head><meta charset="utf-8">
          <meta name="viewport" content="width=device-width, initial-scale=1">
          <title>{}</title><link rel="stylesheet" href="/assets/app.css">
          <link rel="icon" href="/favicon.svg"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
-         <script src="/assets/app.js" defer></script></head><body>{body}</body></html>"#,
+         <script src="/assets/app.js" defer></script>"#,
         Html::text(title),
     ))
 }
