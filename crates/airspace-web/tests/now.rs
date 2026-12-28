@@ -787,6 +787,37 @@ fn the_page_is_served_with_its_four_regions() {
 }
 
 #[test]
+fn the_header_and_menu_show_active_limits_and_memory_excess() {
+    use airspace_web::pages::shell;
+
+    let profiles = support::limits_profiles_fixture();
+    let mut status = support::limits_status_fixture();
+    let active = status.facts.profile.as_mut().unwrap();
+    active.cpu = 32.0;
+    active.memory_bytes = 64 << 30;
+    let snapshot = Snapshot { status, profiles };
+    let header = shell::header(&snapshot, &ctx()).html.to_string();
+    assert_eq!(count(&header, "8 of 32 CPUs · 16 of 64 GiB"), 2);
+    assert!(!header.contains("over the limit"));
+
+    let mut snapshot = snapshot;
+    let active = snapshot.status.facts.profile.as_mut().unwrap();
+    active.memory_bytes = 14 << 30;
+    snapshot.status.running[0].mem_current += 107_374_182;
+    snapshot.status.facts.notes =
+        vec!["limits starts only: delegated CPU controller unavailable".into()];
+    let header = shell::header(&snapshot, &ctx()).html.to_string();
+    assert!(
+        header.contains("over the limit by 2.1 GiB; new work waits"),
+        "{header}"
+    );
+    assert!(
+        header.contains("Limits apply to new starts only · delegated CPU controller unavailable"),
+        "{header}"
+    );
+}
+
+#[test]
 fn a_failed_status_reading_answers_with_the_lost_contact_document() {
     let backend = ScriptedBackend::script([(Request::Status {}, Reply::Fail)]);
     let response = get(run(&backend), "/");

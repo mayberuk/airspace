@@ -32,6 +32,47 @@ const MAX_PIPS: u64 = 32;
 
 const SERIAL_REASON: &str = "fails when run beside other shards; passes alone";
 
+pub(super) fn limits_reading(status: &airspace_proto::StatusDoc) -> Option<(String, String)> {
+    let profile = status.facts.profile.as_ref().filter(|profile| {
+        super::profiles::has_limits(profile) && profile.name == status.profile.name
+    })?;
+    let (cpu, memory) = status
+        .running
+        .iter()
+        .fold((0_u64, 0_u64), |(cpu, memory), job| {
+            (
+                cpu.saturating_add(u64::from(job.threads)),
+                memory.saturating_add(job.mem_current),
+            )
+        });
+    let (memory_used, memory_limit) = (fmt::size(memory), fmt::size(profile.memory_bytes));
+    let memory_used = memory_used
+        .rsplit_once(' ')
+        .zip(memory_limit.rsplit_once(' '))
+        .filter(|((_, used_unit), (_, limit_unit))| used_unit == limit_unit)
+        .map_or(memory_used.as_str(), |((amount, _), _)| amount);
+    let summary = format!(
+        "{cpu} of {} CPUs · {memory_used} of {memory_limit}",
+        profile.cpu
+    );
+    let mut notes = Vec::new();
+    if memory > profile.memory_bytes {
+        notes.push(format!(
+            "over the limit by {}; new work waits",
+            fmt::size(memory - profile.memory_bytes)
+        ));
+    }
+    if let Some(note) = status.facts.notes.iter().find(|note| {
+        note.as_str() == "limits starts only" || note.starts_with("limits starts only: ")
+    }) {
+        let reason = note
+            .strip_prefix("limits starts only: ")
+            .unwrap_or(&status.enforcement.reason);
+        notes.push(format!("Limits apply to new starts only · {reason}"));
+    }
+    Some((summary, notes.join(" · ")))
+}
+
 pub fn render(request: &PageRequest<'_>) -> Result<Page, PageError> {
     let snapshot = request.snapshot;
     let ctx = request.ctx;

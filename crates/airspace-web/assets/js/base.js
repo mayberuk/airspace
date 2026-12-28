@@ -87,7 +87,7 @@
         if (regionHtml.get(id) === html) continue;
         const region = [...document.querySelectorAll("[data-region]")].find(element => element.dataset.region === id);
         if (region) {
-          if (region.outerHTML !== html) region.outerHTML = html;
+          if (region.outerHTML !== html) updateRegion(region, html, regionHtml.get(id));
           regionHtml.set(id, html);
         }
       }
@@ -110,6 +110,51 @@
     });
     source.addEventListener("signed-out", () => location.reload());
     source.addEventListener("toast", event => toast(JSON.parse(event.data).html, true));
+  }
+
+  function updateRegion(region, html, previous) {
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const next = template.content.firstElementChild;
+    if (!next) {
+      region.outerHTML = html;
+      return;
+    }
+    const readings = next.querySelectorAll("[data-limit-reading]");
+    if (previous && readings.length) {
+      const before = document.createElement("template");
+      before.innerHTML = previous;
+      const after = next.cloneNode(true);
+      for (const part of [...before.content.querySelectorAll("[data-limit-reading]"),
+        ...after.querySelectorAll("[data-limit-reading]")]) part.replaceChildren();
+      if (before.content.firstElementChild.outerHTML === after.outerHTML) {
+        region.querySelectorAll("[data-limit-reading]").forEach((part, index) => {
+          if (part.innerHTML !== readings[index].innerHTML) part.replaceChildren(...readings[index].childNodes);
+        });
+        return;
+      }
+    }
+    const saved = new Map([...region.querySelectorAll("[data-write-feedback]")]
+      .map(group => [group.dataset.writeFeedback, group]));
+    for (const group of next.querySelectorAll("[data-write-feedback]")) {
+      const old = saved.get(group.dataset.writeFeedback);
+      if (!old) continue;
+      group.querySelector("[data-write-message]").textContent = old.querySelector("[data-write-message]").textContent;
+      const previousFields = old.querySelectorAll("input[type=text]");
+      group.querySelectorAll("input[type=text]").forEach((input, index) => {
+        const previousInput = previousFields[index];
+        if (previousInput && previousInput.value !== previousInput.defaultValue) input.value = previousInput.value;
+      });
+    }
+    for (const group of next.querySelectorAll("[data-duration-group][id]")) {
+      const old = document.getElementById(group.id);
+      if (old && region.contains(old)) group.replaceWith(old);
+    }
+    if (region.querySelector('[data-menu-toggle][aria-expanded="true"]')) {
+      const menu = next.querySelector("[data-menu-root]");
+      if (menu) setMenu(menu, true);
+    }
+    region.replaceWith(next);
   }
 
   function toast(content, markup = false) {
@@ -162,8 +207,16 @@
   function argsFor(control, stepper) {
     const args = JSON.parse(control.dataset.args || "{}");
     if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("Invalid arguments");
+    if (control.hasAttribute("data-profile-limits")) {
+      const cpu = control.elements.cpu.value.trim();
+      args.limits = {
+        cpu: cpu && Number.isFinite(Number(cpu)) ? Number(cpu) : cpu,
+        memory: control.elements.memory.value.trim()
+      };
+    }
     const source = durationSource(control);
     for (const [name, value] of fields(control, source)) {
+      if (args.limits && (name === "cpu" || name === "memory")) continue;
       if (value === "" && (name === "for_ms" || name === "until")) continue;
       if (["threads", "for_ms", "runs", "seed"].includes(name) && value !== "") {
         args[name] = Number(value);
@@ -189,16 +242,26 @@
     const args = pending.get(keyFor(control))?.args || argsFor(control);
     const duration = args.until ? " --until " + args.until
       : args.for_ms ? " --for " + (args.for_ms / 3600000) + "h" : "";
+    if (control.hasAttribute("data-profile-limits")) {
+      const {cpu, memory} = args.limits;
+      return base + " --cpu " + shellWord(String(cpu)) + " --memory " + shellWord(memory) + duration;
+    }
     if (control.dataset.durationSource) return base + duration;
     if (control.matches("form.hold-form")) {
       const purpose = args.purpose || "";
-      const word = /^[\w.-]+$/.test(purpose) ? purpose : "'" + purpose.replace(/'/g, "'\"'\"'") + "'";
-      return "aspc hold threads " + (args.threads || 1) + " --purpose " + word + duration;
+      return "aspc hold threads " + (args.threads || 1) + " --purpose " + shellWord(purpose) + duration;
     }
     return base;
   }
 
+  function shellWord(value) {
+    return /^[\w.%-]+$/.test(value) ? value : "'" + value.replace(/'/g, "'\"'\"'") + "'";
+  }
+
   function echo() {
+    for (const form of document.querySelectorAll("form[data-profile-limits]")) {
+      form.querySelector("[data-inline-command]").textContent = command(form);
+    }
     if (!echoes) return;
     const hoveredControl = hovered?.isConnected ? hovered : null;
     const control = hoveredControl || document.activeElement?.closest("[data-cmd]");
@@ -226,11 +289,16 @@
     }
   }
 
+  function unlock(key, write) {
+    for (const input of write.disabled) input.disabled = false;
+    pending.delete(key);
+  }
+
   function settleWrites() {
     for (const [key, write] of pending) {
       if (!write.waiting) continue;
-      for (const input of write.disabled) input.disabled = false;
-      pending.delete(key);
+      unlock(key, write);
+      if (write.unknown) write.feedback?.("The outcome was unknown. The displayed values are current.");
     }
     for (const control of document.querySelectorAll("[data-op]")) {
       const write = pending.get(keyFor(control));
@@ -250,21 +318,40 @@
     }, 2500);
   }
 
+  function writeFeedback(control) {
+    const group = control.closest("[data-write-feedback]");
+    if (!group) return null;
+    const key = group.dataset.writeFeedback;
+    return message => {
+      const current = [...document.querySelectorAll("[data-write-feedback]")]
+        .find(candidate => candidate.dataset.writeFeedback === key);
+      if (current) current.querySelector("[data-write-message]").textContent = message;
+    };
+  }
+
   async function post(control, stepper) {
     const op = control.dataset.op;
     const key = keyFor(control);
     if (pending.has(key) || control.disabled) return;
+    const feedback = writeFeedback(control);
+    const report = feedback || toast;
+    const reportUnknown = () => {
+      write.unknown = true;
+      report(feedback ? "The outcome is unknown. Reading profiles again…" : "No answer");
+    };
     let args;
     try {
       args = argsFor(control, stepper);
     } catch {
-      toast("Invalid control");
+      report("Invalid control");
       return;
     }
     if (!args) return;
     const source = durationSource(control);
     if (source && !source.querySelector("[name=until]").reportValidity()) return;
-    const write = {args, disabled: [], waiting: false};
+    if (feedback) feedback("");
+    let refused = false;
+    const write = {args, disabled: [], waiting: false, feedback};
     pending.set(key, write);
     disable(control, write);
     try {
@@ -275,19 +362,25 @@
       });
       if (response.status === 401) {
         location.reload();
-      } else if (response.status === 409) {
+      } else if (response.status === 409 && !feedback) {
         toast((args.id ? args.id + " " : "") + "cancel too late");
       } else if (response.status === 504) {
-        toast("No answer");
+        reportUnknown();
       } else if (!response.ok) {
         const error = await response.json().catch(() => ({}));
-        toast(error.message || "Change refused");
+        if (error.code === "outcome_unknown") {
+          reportUnknown();
+        } else {
+          report(error.message || "Change refused");
+          refused = Boolean(feedback);
+        }
       }
     } catch {
-      toast("No answer");
+      reportUnknown();
     } finally {
       write.waiting = true;
-      awaitReading();
+      if (refused) unlock(key, write);
+      else awaitReading();
     }
   }
 
@@ -380,6 +473,7 @@
   document.addEventListener("input", echo);
 
   if (live) {
+    echo();
     openFeed();
     setInterval(tick, 1000);
   }

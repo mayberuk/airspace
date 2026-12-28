@@ -10,7 +10,9 @@ use airspace_engine::{
     Stdio,
 };
 use airspace_model::RequestId;
-use airspace_proto::{Message, Request, RequestOptions, Response, is_write, remote_allowed};
+use airspace_proto::{
+    AskedLimits, Message, Request, RequestOptions, Response, is_write, remote_allowed,
+};
 use airspace_store::{read_or_mint_token, token_matches};
 
 use crate::ServeError;
@@ -284,6 +286,22 @@ impl EngineHandle {
         request: Message,
     ) -> Result<Receiver<Message>, ServeError> {
         self.dispatch_before(caller, request, Instant::now() + Duration::from_secs(5))
+    }
+
+    pub fn dispatch_profile_limits(
+        &self,
+        caller: Caller,
+        request: Message,
+        limits: AskedLimits,
+    ) -> Result<Receiver<Message>, ServeError> {
+        self.dispatch_options(
+            caller,
+            request,
+            RequestOptions {
+                limits: Some(limits),
+                ..RequestOptions::default()
+            },
+        )
     }
 
     pub fn dispatch_before(

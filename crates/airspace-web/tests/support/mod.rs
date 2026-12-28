@@ -131,10 +131,38 @@ impl Backend for ScriptedBackend {
 }
 
 pub fn status_fixture() -> StatusDoc {
-    serde_json::from_str(include_str!("../fixtures/status.json")).unwrap()
+    let mut status: StatusDoc =
+        serde_json::from_str(include_str!("../fixtures/status.json")).unwrap();
+    status.facts.profile = None;
+    status
+}
+
+pub fn limits_status_fixture() -> StatusDoc {
+    let mut status: StatusDoc =
+        serde_json::from_str(include_str!("../fixtures/status.json")).unwrap();
+    for job in &mut status.running {
+        job.threads = 2;
+        job.mem_current = 4 << 30;
+    }
+    status
 }
 
 pub fn profiles_fixture() -> ProfilesDoc {
+    let mut doc = limits_profiles_fixture();
+    for profile in &mut doc.profiles {
+        profile.built_in = false;
+        profile.cpu = 0.0;
+        profile.memory_bytes = 0;
+        profile.keep_free_cpu = 0;
+        profile.enforced = false;
+        if profile.name == "server" {
+            profile.name = "away".into();
+        }
+    }
+    doc
+}
+
+pub fn limits_profiles_fixture() -> ProfilesDoc {
     serde_json::from_str(include_str!("../fixtures/profiles.json")).unwrap()
 }
 
@@ -206,6 +234,124 @@ pub fn run(backend: &ScriptedBackend) -> SocketAddr {
     assert!(running.bound[0].ip().is_loopback());
     assert_ne!(running.bound[0].port(), 0);
     running.bound[0]
+}
+
+pub struct ProfileDaemon {
+    _scratch: tempfile::TempDir,
+    daemon: airspace_server::Running,
+    addr: SocketAddr,
+
+    pub token: String,
+}
+
+impl ProfileDaemon {
+    pub fn start(machine: &str) -> Self {
+        use airspace_engine::{Engine, EngineDeps};
+        use airspace_host::fake::{FakeClock, FakeHost, FakePorts, FakeSpawner};
+        use airspace_model::{
+            CounterIds, CpuList, HostFacts, HostSnapshot, MachineConfig, PressureSample,
+        };
+
+        let scratch = tempfile::tempdir().unwrap();
+        let state = scratch.path().join("state");
+        let config_path = scratch.path().join("machine.toml");
+        std::fs::write(&config_path, machine).unwrap();
+        let wall: jiff::Timestamp = "2026-12-11T00:00:00Z".parse().unwrap();
+        let clock = Arc::new(FakeClock::new(wall.try_into().unwrap()));
+        let facts = HostFacts {
+            name: "fake".into(),
+            threads: 32,
+            mem_total: 100 << 30,
+            l3_cpu0: CpuList::parse("0-31").unwrap(),
+        };
+        let config = MachineConfig::resolve_with_state_dir(Some(machine), &facts, &state).unwrap();
+        let server = airspace_server::ServerConfig::new(
+            scratch.path().join("airspace.sock"),
+            &config,
+            &state,
+        );
+        let host = FakeHost::new(
+            facts,
+            HostSnapshot {
+                sampled_at: wall,
+                cpu_busy: (0..32).map(|cpu| (cpu, 0.0)).collect(),
+                mem_available: 100 << 30,
+                mem_total: 100 << 30,
+                psi_cpu: PressureSample::default(),
+                psi_memory: PressureSample::default(),
+            },
+        );
+        let engine = Engine::open(EngineDeps {
+            config,
+            state_dir: state,
+            config_path: config_path.clone(),
+            clock,
+            host: Arc::new(host),
+            cgroups: None,
+            spawner: Arc::new(FakeSpawner::new()),
+            ports: Arc::new(FakePorts::new()),
+            ids: Arc::new(CounterIds::default()),
+            go: Arc::new(airspace_decl::GoList),
+            in_process: false,
+            zone: jiff::tz::TimeZone::UTC,
+        })
+        .unwrap();
+        let daemon = airspace_server::start(server, engine).unwrap();
+        let Response::Token { token } =
+            Self::local(&daemon, Request::DashboardToken { rotate: false })
+        else {
+            panic!("expected dashboard token");
+        };
+        let addr = serve(
+            WebConfig {
+                config_path,
+                ..self::config()
+            },
+            daemon.handle.clone(),
+        )
+        .unwrap()
+        .bound[0];
+        Self {
+            _scratch: scratch,
+            daemon,
+            addr,
+            token,
+        }
+    }
+
+    fn local(daemon: &airspace_server::Running, request: Request) -> Response {
+        let events = daemon
+            .handle
+            .dispatch(Caller::Local, Message::Request(request))
+            .unwrap();
+        let Message::Response(response) = events.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected a response");
+        };
+        response
+    }
+
+    pub fn query(&self, request: Request) -> Response {
+        Self::local(&self.daemon, request)
+    }
+
+    pub fn page(&self) -> HttpResponse {
+        exchange(
+            self.addr,
+            format!(
+                "GET /profiles HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\r\n",
+                self.addr, self.token
+            )
+            .as_bytes(),
+        )
+    }
+
+    pub fn write_limits(&self, token: Option<&str>, body: &str) -> HttpResponse {
+        let bearer = token.map(|token| format!("Bearer {token}"));
+        let mut headers = vec![("Content-Type", "application/json")];
+        headers.extend(bearer.as_deref().map(|token| ("Authorization", token)));
+        post(self.addr, "/api/profile_use", &headers, body.as_bytes())
+    }
 }
 
 pub fn config() -> WebConfig {

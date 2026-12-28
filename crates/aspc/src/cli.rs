@@ -422,8 +422,14 @@ pub enum ProfileCommand {
     },
     /// Switch profile, optionally until a time.
     Use {
-        /// The profile to switch to
+        /// The profile to switch to or use as the base for custom limits
         name: String,
+        /// Custom CPU limit as a number, percentage or auto
+        #[arg(long, value_name = "AMOUNT")]
+        cpu: Option<String>,
+        /// Custom memory limit as a size, percentage or auto
+        #[arg(long, value_name = "AMOUNT")]
+        memory: Option<String>,
         /// Switch back after DUR
         #[arg(long = "for", value_name = "DUR", conflicts_with = "until")]
         for_: Option<String>,

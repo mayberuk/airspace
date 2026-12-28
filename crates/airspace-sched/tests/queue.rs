@@ -6,8 +6,9 @@ use airspace_model::{
     ThreadRange, WaitReason,
 };
 use airspace_sched::{
-    Controls, Need, NeedKind, ResourceKind, ResourceUse, SchedPlan, Scheduler, Wait,
+    Controls, Need, NeedKind, ResourceKind, ResourceUse, RunningJob, SchedPlan, Scheduler, Wait,
 };
+use proptest::prelude::*;
 
 const AGE_LIMIT_MS: u64 = 600_000;
 
@@ -90,22 +91,246 @@ fn reasons(plan: &SchedPlan) -> Vec<(&str, u32, String)> {
 }
 
 #[test]
-fn round_robin_interleaves_two_gates_by_shard() {
-    let (mut sched, controls) = scheduler("");
-    for index in 1..=3 {
-        sched.enqueue(shard(&format!("a{index}"), "ga", index, 1, 1), vec![], 0);
+fn request_use_includes_unseen_and_changes_with_each_grant() {
+    let (mut sched, controls) = scheduler("[cpu]\nstart_charge = \"1s\"\n");
+    for index in [3, 1, 2] {
+        sched.enqueue(shard(&format!("a{index}"), "ga", index, 2, 2), vec![], 0);
+        sched.enqueue(shard(&format!("b{index}"), "gb", index, 2, 2), vec![], 5);
     }
-    for index in 1..=3 {
-        sched.enqueue(shard(&format!("b{index}"), "gb", index, 1, 1), vec![], 5);
+    let running = [running("ga", 4, 0.0, 100), running("gb", 12, 1.0, 2_000)];
+
+    let plan = sched.plan(&snapshot(1), 10, &controls, &running, &all_free);
+
+    assert_eq!(started(&plan), ["b1", "b2", "a1", "b3", "a2", "a3"]);
+}
+
+fn running(request: &str, threads: u32, used: f64, age_ms: u64) -> RunningJob {
+    RunningJob {
+        job: JobId(format!("running-{request}")),
+        request: RequestId(request.into()),
+        threads,
+        used: Some(used),
+        age_ms,
     }
-
-    let plan = plan(&mut sched, 0, 10, &controls);
-
-    assert_eq!(started(&plan), ["a1", "b1", "a2", "b2", "a3", "b3"]);
 }
 
 #[test]
-fn round_robin_positions_show_in_the_waits_when_nothing_fits() {
+fn the_older_request_wins_within_half_a_thread_of_the_least_use() {
+    for (usage, expected) in [(4.0, "old-next"), (4.5, "old-next"), (4.625, "new")] {
+        let (mut sched, controls) = scheduler("");
+        let mut first = shard("old-first", "z-old", 1, 1, 1);
+        first.kind = JobKind::Run;
+        sched.enqueue(first, vec![], 0);
+        assert_eq!(started(&plan(&mut sched, 29, 0, &controls)), ["old-first"]);
+        sched.on_started(&JobId("old-first".into()), 1, 0);
+        sched.enqueue(shard("new", "a-new", 1, 1, 1), vec![], 1);
+        sched.enqueue(shard("old-next", "z-old", 2, 1, 1), vec![], 2);
+        let running = [
+            running("z-old", 6, usage, 60_000),
+            running("a-new", 4, 4.0, 60_000),
+        ];
+
+        let plan = sched.plan(&snapshot(29), 60_000, &controls, &running, &all_free);
+
+        assert_eq!(started(&plan), [expected], "older request uses {usage}");
+    }
+}
+
+#[test]
+fn full_machine_credit_is_limited_by_the_deficit_and_others_excess() {
+    for (name, enforced, max_jobs, busy, uses, min, max, expected, wait) in [
+        ("deficit", true, 48, 32, [20.0, 10.0, 0.0], 1, 8, 5, "cpu"),
+        ("excess", true, 48, 32, [16.75, 0.0, 0.0], 1, 8, 1, "cpu"),
+        (
+            "two donors",
+            true,
+            48,
+            32,
+            [11.75, 0.0, 12.5],
+            1,
+            8,
+            4,
+            "cpu",
+        ),
+        (
+            "too little excess",
+            true,
+            48,
+            32,
+            [15.75, 0.0, 0.0],
+            1,
+            8,
+            0,
+            "cpu",
+        ),
+        (
+            "at its share",
+            true,
+            48,
+            32,
+            [18.0, 15.0, 0.0],
+            1,
+            8,
+            0,
+            "cpu",
+        ),
+        (
+            "no enforcement",
+            false,
+            48,
+            32,
+            [20.0, 10.0, 0.0],
+            1,
+            8,
+            0,
+            "cpu",
+        ),
+        ("max jobs", true, 2, 32, [20.0, 10.0, 0.0], 1, 8, 0, "cpu"),
+        ("spare room", true, 48, 25, [20.0, 0.0, 0.0], 1, 8, 5, ""),
+        (
+            "partial room",
+            true,
+            48,
+            27,
+            [20.0, 0.0, 0.0],
+            4,
+            8,
+            0,
+            "cpu",
+        ),
+        (
+            "job too wide",
+            true,
+            48,
+            32,
+            [20.0, 10.0, 0.0],
+            6,
+            8,
+            0,
+            "cpu",
+        ),
+    ] {
+        let (mut sched, mut controls) = scheduler(&format!("[cpu]\nmax_jobs = {max_jobs}\n"));
+        controls.set_enforced(enforced);
+        sched.enqueue(shard("next", "borrower", 1, min, max), vec![], 0);
+        let running: Vec<_> = ["donor", "borrower", "other"]
+            .into_iter()
+            .zip(uses)
+            .filter(|&(_, used)| used > 0.0)
+            .map(|(request, used)| running(request, 32, used, 60_000))
+            .collect();
+
+        let plan = sched.plan(&snapshot(busy), 60_000, &controls, &running, &all_free);
+        let grants: Vec<_> = plan
+            .candidates
+            .iter()
+            .map(|candidate| (candidate.job.as_str(), candidate.threads))
+            .collect();
+        if expected == 0 {
+            assert_eq!(grants, [], "{name}");
+            assert_eq!(reasons(&plan), [("next", 1, wait.into())], "{name}");
+            if name == "max jobs" {
+                assert_eq!(
+                    plan.waits[0].detail.as_deref(),
+                    Some("2 jobs is the most at once here")
+                );
+            }
+        } else {
+            assert_eq!(grants, [("next", expected)], "{name}");
+            assert_eq!(plan.waits, [], "{name}");
+        }
+    }
+}
+
+#[test]
+fn credit_uses_the_fractional_profile_cap_at_capacity() {
+    let (mut sched, mut controls) = scheduler("[profiles.desk]\ncpu = 9.5\n");
+    controls.set_enforced(true);
+    sched.enqueue(shard("next", "borrower", 1, 1, 8), vec![], 0);
+    let running = [running("donor", 10, 9.5, 60_000)];
+
+    let plan = sched.plan(&snapshot(10), 60_000, &controls, &running, &all_free);
+
+    assert_eq!(started(&plan), ["next"]);
+    assert_eq!(plan.candidates[0].threads, 4);
+    assert!(plan.waits.is_empty());
+}
+
+#[test]
+fn named_cpu_holds_leave_no_credit() {
+    let (mut sched, mut controls) = scheduler("");
+    controls.set_enforced(true);
+    controls.holds.threads.insert(
+        "outside work".into(),
+        airspace_model::ThreadsHold {
+            threads: 1,
+            until: "2026-12-11T12:01:00Z".parse().unwrap(),
+        },
+    );
+    sched.enqueue(shard("next", "borrower", 1, 1, 8), vec![], 0);
+    let running = [running("donor", 29, 29.0, 60_000)];
+
+    let plan = sched.plan(&snapshot(29), 60_000, &controls, &running, &all_free);
+
+    assert!(plan.candidates.is_empty());
+    assert_eq!(reasons(&plan), [("next", 1, "held".into())]);
+}
+
+#[test]
+fn only_one_job_uses_credit_and_control_waits_still_apply() {
+    for (name, min, limit, uses, hold, reason) in [
+        ("starts held", 1, 30, vec![], true, "hold"),
+        ("gate limit", 1, 0, vec![], false, "gate_limit"),
+        (
+            "resource",
+            1,
+            30,
+            vec![ResourceUse {
+                name: "db".into(),
+                kind: ResourceKind::Capacity(0),
+                exact_base: None,
+            }],
+            false,
+            "resource:db",
+        ),
+        ("never fits", 31, 31, vec![], false, "cpu"),
+        ("one loan", 1, 30, vec![], false, "cpu"),
+    ] {
+        let (mut sched, mut controls) = scheduler("");
+        controls.set_enforced(true);
+        if hold {
+            controls.holds.starts = Some(airspace_model::StartsHold { until: None });
+        }
+        controls
+            .gate_limits
+            .insert(RequestId("borrower".into()), limit);
+        sched.enqueue(shard("first", "borrower", 1, min, min), uses.clone(), 0);
+        sched.enqueue(shard("next", "borrower", 2, min, min), uses, 0);
+        let running = [running("donor", 30, 30.0, 60_000)];
+
+        let plan = sched.plan(&snapshot(32), 60_000, &controls, &running, &all_free);
+
+        if name == "one loan" {
+            assert_eq!(started(&plan), ["first"]);
+            assert_eq!(plan.candidates[0].threads, 1);
+            assert_eq!(reasons(&plan), [("next", 2, reason.into())]);
+        } else {
+            assert!(plan.candidates.is_empty(), "{name}: {:?}", plan.candidates);
+            assert_eq!(
+                reasons(&plan),
+                [("first", 1, reason.into()), ("next", 2, reason.into())],
+                "{name}"
+            );
+            assert!(
+                plan.waits.iter().all(|wait| wait.never_fits == !hold),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn positions_show_request_order_when_nothing_fits() {
     let (mut sched, controls) = scheduler("");
     sched.enqueue(shard("a1", "ga", 1, 4, 4), vec![], 0);
     sched.enqueue(shard("a2", "ga", 2, 4, 4), vec![], 0);
@@ -117,8 +342,8 @@ fn round_robin_positions_show_in_the_waits_when_nothing_fits() {
         reasons(&plan),
         [
             ("a1", 1, "cpu".into()),
-            ("b1", 2, "cpu".into()),
-            ("a2", 3, "cpu".into()),
+            ("a2", 2, "cpu".into()),
+            ("b1", 3, "cpu".into()),
         ]
     );
 }
@@ -313,6 +538,58 @@ fn an_entry_blocked_for_a_higher_reason_reports_that_reason_behind_an_aged_entry
         reasons(&plan),
         [("big", 1, "cpu".into()), ("s1", 2, "resource:db".into())]
     );
+}
+
+proptest! {
+    #[test]
+    fn an_aged_fit_has_first_claim_as_jobs_end(
+        width in 2_u32..30,
+        arrivals in proptest::collection::vec(1_u32..10, 1..12),
+    ) {
+        let (mut sched, controls) = scheduler("");
+        sched.enqueue(shard("wide", "older", 1, width, width), vec![], 0);
+        for (i, min) in arrivals.into_iter().enumerate() {
+            let id = format!("new-{i}");
+            sched.enqueue(shard(&id, &id, 1, min, min), vec![], AGE_LIMIT_MS);
+        }
+        let running = [running("older", 1, 1.0, AGE_LIMIT_MS)];
+        let released = sched.plan(
+            &snapshot(30 - width),
+            AGE_LIMIT_MS + 1,
+            &controls,
+            &running,
+            &all_free,
+        );
+        prop_assert_eq!(started(&released), ["wide"]);
+    }
+
+    #[test]
+    fn finite_mixed_work_starts_within_the_age_limit_as_jobs_end(
+        widths in proptest::collection::vec(1_u32..31, 1..40),
+    ) {
+        let (mut sched, controls) = scheduler("");
+        let mut pending = std::collections::BTreeSet::new();
+        for (i, width) in widths.into_iter().enumerate() {
+            let id = format!("job-{i}");
+            let request = format!("request-{}", i % 3);
+            sched.enqueue(shard(&id, &request, 1, width, width), vec![], 0);
+            pending.insert(JobId(id));
+        }
+        // This workload can drain within the age limit even at one start per one-second batch.
+        for now_ms in (1_000..=AGE_LIMIT_MS).step_by(1_000) {
+            let pass = plan(&mut sched, 0, now_ms, &controls);
+            prop_assert!(!pass.candidates.is_empty(), "waiting: {pending:?}");
+            for candidate in pass.candidates {
+                prop_assert!(pending.remove(&candidate.job), "repeated {}", candidate.job);
+                sched.on_started(&candidate.job, candidate.threads, now_ms);
+                sched.on_finished(&candidate.job);
+            }
+            if pending.is_empty() {
+                break;
+            }
+        }
+        prop_assert!(pending.is_empty(), "still waiting: {pending:?}");
+    }
 }
 
 #[test]

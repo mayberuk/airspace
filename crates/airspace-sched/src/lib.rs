@@ -96,6 +96,7 @@ pub struct Scheduler {
     host: HostFacts,
     queue: Vec<Entry>,
     next_seq: u64,
+    request_order: BTreeMap<RequestId, (u64, u64)>,
     book: ResourceBook,
     last_start_ms: Option<u64>,
     proposed: BTreeMap<JobId, Vec<(ResourceKey, Grant)>>,
@@ -109,6 +110,7 @@ impl Scheduler {
             host,
             queue: Vec::new(),
             next_seq: 0,
+            request_order: BTreeMap::new(),
             book,
             last_start_ms: None,
             proposed: BTreeMap::new(),
@@ -122,6 +124,12 @@ impl Scheduler {
             return false;
         }
         self.next_seq += 1;
+        let submitted = (now_ms, self.next_seq);
+        let order = self
+            .request_order
+            .entry(spec.request.clone())
+            .or_insert(submitted);
+        *order = (*order).min(submitted);
         self.queue.push(Entry {
             spec,
             peak: None,
@@ -157,18 +165,21 @@ impl Scheduler {
         running: &[RunningJob],
         probe: &dyn PortProbe,
     ) -> SchedPlan {
-        let (plan, proposed) = queue::plan(&queue::Inputs {
-            config: &self.config,
-            host: &self.host,
-            queue: &self.queue,
-            book: &self.book,
-            snapshot,
-            now_ms,
-            controls,
-            running,
-            started: self.last_start_ms == Some(now_ms),
-            probe,
-        });
+        let (plan, proposed) = queue::plan(
+            &queue::Inputs {
+                config: &self.config,
+                host: &self.host,
+                queue: &self.queue,
+                book: &self.book,
+                snapshot,
+                now_ms,
+                controls,
+                running,
+                started: self.last_start_ms == Some(now_ms),
+                probe,
+            },
+            &mut self.request_order,
+        );
         self.proposed = proposed;
         plan
     }

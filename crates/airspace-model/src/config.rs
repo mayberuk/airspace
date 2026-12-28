@@ -23,6 +23,7 @@ pub struct MachineConfig {
     pub cpu: CpuConfig,
     pub memory: MemoryConfig,
     pub pressure: PressureConfig,
+    pub disk: DiskConfig,
     pub queue: QueueConfig,
     pub profile: ProfileConfig,
     #[serde(serialize_with = "serialize_profiles")]
@@ -87,7 +88,8 @@ impl MachineConfig {
             cpu,
             memory,
             pressure: table.pressure.resolve(),
-            queue: table.queue.resolve(),
+            disk: table.disk.resolve(host.threads),
+            queue: table.queue.resolve(host.threads),
             profile: ProfileConfig { default },
             profiles,
             dashboard: table.dashboard.resolve(state_dir),
@@ -149,6 +151,7 @@ struct MachineTable {
     cpu: CpuTable,
     memory: MemoryTable,
     pressure: PressureTable,
+    disk: DiskTable,
     queue: QueueTable,
     profile: ProfileSelection,
     profiles: BTreeMap<String, ProfileTable>,
@@ -208,7 +211,7 @@ config_table! {
 
 config_table! {
     MemoryConfig, MemoryTable, total: u64 {
-        mode: MemoryMode => mode.unwrap_or(MemoryMode::Shadow),
+        mode: MemoryMode => mode.unwrap_or(MemoryMode::Hold),
         #[serde(serialize_with = "serialize_size")]
         desktop_cushion: u64 as Auto<Size> => auto(desktop_cushion, share_or_floor(total, 7, 2 * GIB, 8)),
         #[serde(serialize_with = "serialize_time")]
@@ -265,7 +268,18 @@ config_table! {
 }
 
 config_table! {
-    QueueConfig, QueueTable {
+    DiskConfig, DiskTable, threads: u32 {
+        blocked: u32 as Auto<std::num::NonZeroU32> => auto(blocked, threads.div_ceil(4).max(4)),
+        #[serde(serialize_with = "serialize_percent")]
+        full: f64 as DiskFull => value(full, 0.10),
+        #[serde(serialize_with = "serialize_time")]
+        heavy_gap: Duration as Time => value(heavy_gap, Duration::from_secs(10)),
+    }
+}
+
+config_table! {
+    QueueConfig, QueueTable, threads: u32 {
+        starts_per_sample: u32 as Auto<std::num::NonZeroU32> => auto(starts_per_sample, (threads / 16).max(1)),
         #[serde(serialize_with = "serialize_time")]
         backfill_age_limit: Duration as Time => value(backfill_age_limit, Duration::from_secs(600)),
         #[serde(serialize_with = "serialize_time")]
@@ -388,6 +402,7 @@ pub struct Conflict {
 #[serde(rename_all = "kebab-case")]
 pub enum MemoryMode {
     Shadow,
+    Hold,
     Enforce,
 }
 
@@ -978,6 +993,9 @@ fn ceiling(bytes: u64) -> Result<Option<u64>, String> {
 }
 config_value!(Time(Duration), String, |text: String| parse_duration(&text));
 config_value!(Percent(f64), String, |text: String| parse_percent(&text));
+config_value!(DiskFull(f64), String, |text: String| {
+    positive_percent(&text).ok_or("disk.full must be above 0% through 100%")
+});
 config_value!(Percentile(u32), u32, |value| {
     if (1..=100).contains(&value) {
         Ok(value)

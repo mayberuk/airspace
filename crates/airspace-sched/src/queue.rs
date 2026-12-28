@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use airspace_model::{
     CpuList, HostFacts, HostSnapshot, JobId, MachineConfig, NewWork, Profile, RequestId, WaitReason,
@@ -9,7 +9,7 @@ use crate::cpu::{covers, unaccounted, whole};
 use crate::{
     Available, Candidate, Controls, Entry, Grant, Holder, Lease, Need, NeedKind, PortProbe,
     Refusal, ResourceBook, ResourceKey, ResourceKind, RunningJob, SchedPlan, Wait, affinity,
-    available_threads, millis, new_work_holds, priority_of, thread_ceiling,
+    available_threads, millis, new_work_holds, priority_of, thread_ceiling, unseen,
 };
 
 impl Entry {
@@ -36,29 +36,10 @@ pub(crate) struct Inputs<'a> {
 
 pub(crate) type Proposed = BTreeMap<JobId, Vec<(ResourceKey, Grant)>>;
 
-/// Priority class first, then round-robin across requests (each request's k-th queued entry
-/// before any request's k+1-th), then submission time.
-pub(crate) fn order<'a>(queue: &'a [Entry], controls: &Controls) -> Vec<&'a Entry> {
-    let mut by_request: BTreeMap<&RequestId, Vec<&Entry>> = BTreeMap::new();
-    for entry in queue {
-        by_request
-            .entry(&entry.spec.request)
-            .or_default()
-            .push(entry);
-    }
-    let mut keyed = Vec::with_capacity(queue.len());
-    for mut entries in by_request.into_values() {
-        entries.sort_by_key(|entry| (entry.enqueued_ms, entry.spec.shard.unwrap_or(0), entry.seq));
-        for (rank, entry) in entries.into_iter().enumerate() {
-            let priority = priority_of(&controls.profile, &entry.spec);
-            keyed.push((
-                (Reverse(priority), rank, entry.enqueued_ms, entry.seq),
-                entry,
-            ));
-        }
-    }
-    keyed.sort_by_key(|(key, _)| *key);
-    keyed.into_iter().map(|(_, entry)| entry).collect()
+#[derive(Default)]
+struct RequestUse {
+    charged: f64,
+    granted: u32,
 }
 
 struct Blocked {
@@ -102,7 +83,9 @@ struct Pass<'a> {
     age_limit: u64,
     pinned: Option<CpuList>,
     held_purposes: Option<String>,
-    gate_used: BTreeMap<RequestId, u32>,
+    request_use: BTreeMap<&'a RequestId, RequestUse>,
+    share: f64,
+    used_credit: bool,
     book: ResourceBook,
     consumed: u32,
     /// Why only one job may start on this sample.
@@ -114,7 +97,10 @@ struct Pass<'a> {
     proposed: Proposed,
 }
 
-pub(crate) fn plan(inputs: &Inputs<'_>) -> (SchedPlan, Proposed) {
+pub(crate) fn plan(
+    inputs: &Inputs<'_>,
+    request_order: &mut BTreeMap<RequestId, (u64, u64)>,
+) -> (SchedPlan, Proposed) {
     let Inputs {
         config,
         host,
@@ -123,11 +109,27 @@ pub(crate) fn plan(inputs: &Inputs<'_>) -> (SchedPlan, Proposed) {
     } = *inputs;
     let profile = &controls.profile;
     let available = available_threads(inputs.snapshot, &config.cpu, controls, inputs.running);
-    let mut gate_used: BTreeMap<RequestId, u32> = BTreeMap::new();
+    let start_charge = millis(config.cpu.start_charge);
+    let mut request_use: BTreeMap<&RequestId, RequestUse> = BTreeMap::new();
     for job in inputs.running {
-        let used = gate_used.entry(job.request.clone()).or_default();
-        *used = used.saturating_add(job.threads);
+        let usage = request_use.entry(&job.request).or_default();
+        usage.charged += job.used.unwrap_or(0.0) + unseen(job, start_charge);
+        usage.granted = usage.granted.saturating_add(job.threads);
     }
+    let mut priorities = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
+    for entry in inputs.queue {
+        let request = &entry.spec.request;
+        request_use.entry(request).or_default();
+        priorities
+            .entry(Reverse(priority_of(profile, &entry.spec)))
+            .or_default()
+            .entry(request)
+            .or_default()
+            .push(entry);
+    }
+    request_order.retain(|id, _| request_use.contains_key(id));
+    let share =
+        profile.cpu / f64::from(u32::try_from(request_use.len()).unwrap_or(u32::MAX).max(1));
     let mut pass = Pass {
         inputs,
         available,
@@ -138,7 +140,9 @@ pub(crate) fn plan(inputs: &Inputs<'_>) -> (SchedPlan, Proposed) {
             let purposes: Vec<&str> = controls.holds.threads.keys().map(String::as_str).collect();
             purposes.join(",")
         }),
-        gate_used,
+        request_use,
+        share,
+        used_credit: false,
         book: inputs.book.clone(),
         consumed: 0,
         one_start: one_start(inputs),
@@ -152,8 +156,28 @@ pub(crate) fn plan(inputs: &Inputs<'_>) -> (SchedPlan, Proposed) {
         },
         proposed: Proposed::new(),
     };
-    for (index, entry) in order(inputs.queue, controls).into_iter().enumerate() {
-        pass.place(entry, u32::try_from(index + 1).unwrap_or(u32::MAX));
+    let mut position = 0_u32;
+    for requests in priorities.into_values() {
+        let mut queues: Vec<VecDeque<_>> = requests
+            .into_values()
+            .map(|mut entries| {
+                entries.sort_by_key(|entry| {
+                    (entry.enqueued_ms, entry.spec.shard.unwrap_or(0), entry.seq)
+                });
+                VecDeque::from(entries)
+            })
+            .collect();
+        queues.sort_by_key(|queue| request_order[&queue[0].spec.request]);
+        while !queues.is_empty() {
+            let index = pass.next_request(&queues);
+            let queue = &mut queues[index];
+            let entry = queue.pop_front().expect("queue has a next entry");
+            position = position.saturating_add(1);
+            pass.place(entry, position);
+            if queue.is_empty() {
+                queues.remove(index);
+            }
+        }
     }
     (pass.plan, pass.proposed)
 }
@@ -175,12 +199,61 @@ fn one_start(inputs: &Inputs<'_>) -> Option<String> {
 }
 
 impl Pass<'_> {
+    fn aged(&self, entry: &Entry) -> bool {
+        self.inputs.now_ms.saturating_sub(entry.enqueued_ms) > self.age_limit
+    }
+
+    fn next_request(&self, queues: &[VecDeque<&Entry>]) -> usize {
+        if let Some((index, _)) = queues
+            .iter()
+            .enumerate()
+            .map(|(index, queue)| (index, queue[0]))
+            .filter(|(_, entry)| self.aged(entry))
+            .min_by_key(|(_, entry)| (entry.enqueued_ms, entry.seq))
+        {
+            return index;
+        }
+        let usage = |queue: &VecDeque<&Entry>| self.request_use[&queue[0].spec.request].charged;
+        let least = queues
+            .iter()
+            .map(usage)
+            .min_by(f64::total_cmp)
+            .unwrap_or_default();
+        queues
+            .iter()
+            .position(|queue| usage(queue) <= least + 0.5)
+            .expect("at least the least-used request fits the tie range")
+    }
+
+    fn credit(&self, request: &RequestId, budget: Available) -> u32 {
+        if self.used_credit
+            || whole(budget.threads) > 0
+            || budget.held_threads > 0
+            || !self.inputs.controls.enforced()
+        {
+            return 0;
+        }
+        let deficit = self.share - self.request_use[request].charged;
+        if whole(deficit) == 0 {
+            return 0;
+        }
+        let excess: f64 = self
+            .request_use
+            .iter()
+            .filter(|&(&other, _)| other != request)
+            .map(|(_, usage)| (usage.charged - self.share).max(0.0))
+            .sum();
+        whole(deficit.min(excess))
+    }
+
     fn place(&mut self, entry: &Entry, position: u32) {
         let spec = &entry.spec;
         let min = spec.threads.min;
         let budget = self.available.after(self.consumed);
-        let cpu_blocked = !covers(budget.threads, min);
-        let (mut blocked, grant_cap) = self.control_blockers(entry, budget);
+        let ordinary = whole(budget.threads);
+        let credit = self.credit(&spec.request, budget);
+        let cpu_blocked = ordinary.max(credit) < min;
+        let (mut blocked, grant_cap) = self.control_blockers(entry, budget, cpu_blocked);
         let trial = self.lease_trial(entry);
         if let Some(LeaseRefusal { key, refusal, .. }) = &trial.refused {
             blocked.push(Blocked::new(
@@ -228,14 +301,14 @@ impl Pass<'_> {
                     detail: None,
                 });
             } else {
-                self.admit(entry, trial, grant_cap.min(whole(budget.threads)));
+                self.used_credit |= ordinary < min;
+                self.admit(entry, trial, grant_cap.min(ordinary.max(credit)));
             }
             return;
         }
 
         let never_fits = blocked.iter().any(|blocked| blocked.never_fits);
-        let aged = self.inputs.now_ms.saturating_sub(entry.enqueued_ms) > self.age_limit;
-        if aged && !never_fits && blocked.iter().all(|blocked| blocked.claims) {
+        if self.aged(entry) && !never_fits && blocked.iter().all(|blocked| blocked.claims) {
             if cpu_blocked && self.thread_claim.is_none() {
                 self.thread_claim = Some(spec.request.clone());
             }
@@ -311,7 +384,12 @@ impl Pass<'_> {
         }
     }
 
-    fn control_blockers(&self, entry: &Entry, budget: Available) -> (Vec<Blocked>, u32) {
+    fn control_blockers(
+        &self,
+        entry: &Entry,
+        budget: Available,
+        cpu_blocked: bool,
+    ) -> (Vec<Blocked>, u32) {
         let Inputs {
             config,
             host,
@@ -340,17 +418,14 @@ impl Pass<'_> {
                 ..Blocked::new(WaitReason::Cpu, need, false, true)
             });
         }
-        if min <= self.ceiling
-            && !covers(budget.threads, min)
-            && cpu_reason(budget, min) == WaitReason::Profile
-        {
+        if min <= self.ceiling && cpu_blocked && cpu_reason(budget, min) == WaitReason::Profile {
             let need = self.threads_need(NeedKind::Profile, profile_name, min, budget);
             blocked.push(Blocked::new(WaitReason::Profile, need, false, true));
         }
 
         let mut grant_cap = spec.threads.max;
         if let Some(&limit) = controls.gate_limits.get(&spec.request) {
-            let used = self.gate_used.get(&spec.request).copied().unwrap_or(0);
+            let used = self.request_use[&spec.request].granted;
             let remainder = limit.saturating_sub(used);
             if remainder < min {
                 let need = Need {
@@ -432,8 +507,12 @@ impl Pass<'_> {
     fn admit(&mut self, entry: &Entry, trial: Trial, threads: u32) {
         let spec = &entry.spec;
         self.consumed = self.consumed.saturating_add(threads);
-        let used = self.gate_used.entry(spec.request.clone()).or_default();
-        *used = used.saturating_add(threads);
+        let usage = self
+            .request_use
+            .get_mut(&spec.request)
+            .expect("queued request");
+        usage.charged += f64::from(threads);
+        usage.granted = usage.granted.saturating_add(threads);
         self.book = trial.book;
         self.proposed.insert(
             spec.id.clone(),
