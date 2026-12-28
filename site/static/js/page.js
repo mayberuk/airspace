@@ -426,24 +426,31 @@ const setCores = n => { demo = false; own.cores = Math.min(8, Math.max(1, n)); d
 const drag = e => { const r = cores.getBoundingClientRect(); setCores(Math.ceil((e.clientX - r.left) / r.width * 8)); };
 // A finger coming down may be the start of a scroll, so it changes nothing until it has
 // lifted as a tap or moved sideways. A mouse cannot scroll this way, and acts at once.
+// Browsers choose between scrolling and dragging within about 15px, and thumbs curve, so
+// the direction is read once, beyond that.
+const SETTLED = 24;
 let touch = null;
 cores.addEventListener('pointerdown', e => {
   if (e.pointerType === 'mouse') { cores.setPointerCapture(e.pointerId); drag(e); }
-  else touch = { id: e.pointerId, x: e.clientX, y: e.clientY, sideways: false };
+  else touch ??= { id: e.pointerId, x: e.clientX, y: e.clientY, sideways: null, was: [chosen, own.cores] };
 });
 cores.addEventListener('pointermove', e => {
   if (e.pointerType === 'mouse') { if (cores.hasPointerCapture(e.pointerId)) drag(e); return; }
   if (touch?.id !== e.pointerId) return;
-  const across = Math.abs(e.clientX - touch.x);
-  touch.sideways ||= across > 8 && across > Math.abs(e.clientY - touch.y);
+  const across = Math.abs(e.clientX - touch.x), along = Math.abs(e.clientY - touch.y);
+  if (touch.sideways === null && Math.hypot(across, along) > SETTLED) touch.sideways = across > along;
   if (touch.sideways) drag(e);
 });
 cores.addEventListener('pointerup', e => {
   if (touch?.id !== e.pointerId) return;
-  if (Math.hypot(e.clientX - touch.x, e.clientY - touch.y) <= 8) drag(e);
+  if (touch.sideways === null) drag(e);
   touch = null;
 });
-cores.addEventListener('pointercancel', () => { touch = null; });
+cores.addEventListener('pointercancel', e => {
+  if (touch?.id !== e.pointerId) return;
+  if (touch.sideways) { own.cores = touch.was[1]; dial(touch.was[0]); }
+  touch = null;
+});
 cores.addEventListener('keydown', e => {
   const by = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1, Home: -8, End: 8 }[e.key]; if (!by) return;
   e.preventDefault(); setCores((chosen === 'own' ? own.cores : DIAL[chosen][1]) + by);
