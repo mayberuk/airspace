@@ -69,7 +69,6 @@ impl World {
         let text = format!("{EVERY_SAMPLE}{config}");
         let mut config =
             MachineConfig::resolve_with_state_dir(Some(&text), &facts, &sim.state).unwrap();
-        config.queue.starts_per_sample = u32::MAX;
         config.memory.mode = airspace_model::MemoryMode::Shadow;
         let clock = Arc::new(SetClock {
             clock: sim.clock.clone(),

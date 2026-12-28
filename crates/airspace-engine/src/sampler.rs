@@ -103,7 +103,6 @@ pub(crate) struct Sampler {
     pub(crate) disk_wait: Option<String>,
     disk_trips: u32,
     disk_clears: u32,
-    pub(crate) starts: u32,
     interval_start_ms: u64,
     due_ms: Option<u64>,
     previous_sample_ms: Option<u64>,
@@ -180,7 +179,6 @@ impl Engine {
         let new_sample = sampler.due_ms.is_none()
             || self.time.ms.saturating_sub(sampler.interval_start_ms) >= interval;
         if new_sample {
-            sampler.starts = 0;
             sampler.interval_start_ms = self.time.ms;
         }
         let due = sampler.interval_start_ms.saturating_add(interval);

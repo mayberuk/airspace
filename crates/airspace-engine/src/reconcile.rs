@@ -1005,8 +1005,6 @@ impl Engine {
             affinity: None,
         });
         self.scheduler.remove(id);
-        let started_ms = now_ms.saturating_sub(elapsed(ts, self.time.wall));
-        self.scheduler.restore_start(&request, id, started_ms);
         self.requests
             .get_mut(&request)
             .unwrap()

@@ -1203,7 +1203,6 @@ impl Engine {
         job.instances.clear();
         job.hook_env.clear();
         job.next_resource = 0;
-        self.scheduler.undo_start(&job.spec.request, id);
         self.scheduler
             .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
         let request = job.spec.request.clone();

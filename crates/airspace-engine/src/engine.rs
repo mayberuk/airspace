@@ -476,7 +476,6 @@ impl Engine {
         };
         self.logged_memory_waits
             .retain(|id| self.jobs.get(id).is_some_and(|job| job.wait.is_some()));
-        let mut memory_claim = None;
         let mut deferred = BTreeMap::new();
         let mut positions = BTreeMap::new();
         let waits = loop {
@@ -509,10 +508,8 @@ impl Engine {
                 if !self.jobs.contains_key(&id) {
                     continue;
                 }
-                if let Some(wait) =
-                    self.candidate_wait(candidate, held.as_ref(), &mut memory_claim)?
-                {
-                    self.scheduler.set_aside(&id);
+                if let Some(wait) = self.candidate_wait(candidate, held.as_ref())? {
+                    self.scheduler.remove(&id);
                     deferred.insert(id, wait);
                     rejected = true;
                 }
@@ -522,7 +519,6 @@ impl Engine {
             }
         };
 
-        self.scheduler.restore_set_aside();
         let mut remaining = Vec::with_capacity(deferred.len() + waits.len());
         for wait in waits {
             let (reason, detail, need) = match &held {
@@ -537,9 +533,7 @@ impl Engine {
             let Some(job) = self.jobs.get(&id) else {
                 continue;
             };
-            if job.ready_at.is_some() {
-                self.scheduler.remove(&id);
-            } else {
+            if job.ready_at.is_none() {
                 self.scheduler
                     .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
             }
@@ -599,7 +593,6 @@ impl Engine {
         &mut self,
         candidate: airspace_sched::Candidate,
         held: Option<&(WaitReason, &str)>,
-        memory_claim: &mut Option<RequestId>,
     ) -> Result<Option<(WaitReason, String)>, EngineError> {
         if let Some((reason, detail)) = held {
             return Ok(Some((reason.clone(), String::from(*detail))));
@@ -616,12 +609,6 @@ impl Engine {
                 format!("no limit can be set for its --mem: {cause}"),
             )));
         }
-        if self.sampler.starts >= self.deps.config.queue.starts_per_sample {
-            return Ok(Some((
-                WaitReason::StartBurst,
-                "waiting for the next sample".into(),
-            )));
-        }
         let sensitive = self.disk_sensitive(&self.jobs[id]);
         if sensitive
             && self
@@ -631,12 +618,6 @@ impl Engine {
             && let Some(detail) = self.sampler.disk_wait.clone()
         {
             return Ok(Some((WaitReason::Pressure, detail)));
-        }
-        if let Some(older) = memory_claim {
-            return Ok(Some((
-                WaitReason::AgeLimit,
-                format!("waiting for memory for older request {older}"),
-            )));
         }
         let estimate = self.job_estimate(&self.jobs[id]);
         let assessment = self.memory.assess(
@@ -654,24 +635,18 @@ impl Engine {
                 self.record_decision(&assessment.decision)?;
                 self.logged_memory_waits.insert(id.clone());
             }
-            let job = &self.jobs[id];
-            if reason == WaitReason::Memory && self.scheduler.past_age_limit(id) {
-                *memory_claim = Some(job.spec.request.clone());
-            }
             return Ok(Some((reason, detail)));
         }
         self.record_decision(&assessment.decision)?;
         let id = id.clone();
         let wait = self.admit_candidate(candidate, estimate)?;
-        if self
-            .jobs
-            .get(&id)
-            .is_some_and(|job| job.reservation.is_some())
+        if sensitive
+            && self
+                .jobs
+                .get(&id)
+                .is_some_and(|job| job.reservation.is_some())
         {
-            self.sampler.starts += 1;
-            if sensitive {
-                self.sampler.disk.record_heavy_or_unknown(id, self.time.ms);
-            }
+            self.sampler.disk.record_heavy_or_unknown(id, self.time.ms);
         }
         Ok(wait)
     }

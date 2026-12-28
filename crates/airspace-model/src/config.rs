@@ -89,7 +89,7 @@ impl MachineConfig {
             memory,
             pressure: table.pressure.resolve(),
             disk: table.disk.resolve(host.threads),
-            queue: table.queue.resolve(host.threads),
+            queue: table.queue.resolve(),
             profile: ProfileConfig { default },
             profiles,
             dashboard: table.dashboard.resolve(state_dir),
@@ -278,8 +278,7 @@ config_table! {
 }
 
 config_table! {
-    QueueConfig, QueueTable, threads: u32 {
-        starts_per_sample: u32 as Auto<std::num::NonZeroU32> => auto(starts_per_sample, (threads / 16).max(1)),
+    QueueConfig, QueueTable {
         #[serde(serialize_with = "serialize_time")]
         backfill_age_limit: Duration as Time => value(backfill_age_limit, Duration::from_secs(600)),
         #[serde(serialize_with = "serialize_time")]

@@ -153,9 +153,6 @@ impl Sim {
         let mut config =
             MachineConfig::resolve_with_state_dir(Some(&text), &facts, &self.state).unwrap();
         if !self.use_machine_defaults {
-            if !text.contains("starts_per_sample") {
-                config.queue.starts_per_sample = u32::MAX;
-            }
             // Unknown jobs otherwise wait for two settled samples before they can overlap.
             if !text.contains("memory") {
                 config.memory.mode = airspace_model::MemoryMode::Shadow;
