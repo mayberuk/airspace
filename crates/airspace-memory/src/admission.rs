@@ -168,6 +168,19 @@ impl MemoryModel {
             && pending.is_empty();
         let verdict = if first {
             MemVerdict::Admit
+        } else if let Some(detail) = self.pressure_hold(pending) {
+            MemVerdict::Wait {
+                reason: WaitReason::Pressure,
+                detail,
+            }
+        } else if estimate.bursty()
+            && (self.config.mode == MemoryMode::Enforce || estimate.bytes <= room)
+            && let Some(other) = self.unobserved_burst(pending)
+        {
+            MemVerdict::Wait {
+                reason: WaitReason::StartBurst,
+                detail: format!("start_burst: {other} is still unobserved"),
+            }
         } else if let Some((name, total)) = &self.profile
             && (resident > *total || (profile_room <= host_room && estimate.bytes > profile_room))
         {
@@ -185,11 +198,6 @@ impl MemoryModel {
                 reason: WaitReason::Memory,
                 detail,
             }
-        } else if let Some(detail) = self.pressure_hold(pending) {
-            MemVerdict::Wait {
-                reason: WaitReason::Pressure,
-                detail,
-            }
         } else if estimate.bytes > room {
             MemVerdict::Wait {
                 reason: WaitReason::Memory,
@@ -199,11 +207,6 @@ impl MemoryModel {
                     size(room),
                     size(self.cushion)
                 ),
-            }
-        } else if let Some(other) = self.unobserved_burst(pending).filter(|_| estimate.bursty()) {
-            MemVerdict::Wait {
-                reason: WaitReason::StartBurst,
-                detail: format!("start_burst: {other} is still unobserved"),
             }
         } else {
             MemVerdict::Admit
