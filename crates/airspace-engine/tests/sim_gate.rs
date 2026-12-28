@@ -47,7 +47,7 @@ fn dependencies_unlock_on_success_and_failed_need_skips_dependents() {
 }
 
 #[test]
-fn deadline_cancels_a_queued_gate_without_starting() {
+fn a_deadline_does_not_run_while_its_gate_is_queued() {
     let sim = Sim::new("", None);
     sim.host.set_snapshot(Sim::snapshot(8, 16 * GIB));
     sim.declaration(STEPS);

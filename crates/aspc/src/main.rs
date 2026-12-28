@@ -1173,7 +1173,7 @@ fn finish_run(
         let limit = used
             .cpu_limit
             .map_or_else(String::new, |limit| format!(" of {limit}"));
-        let waited = Duration::from_millis(used.waited_ms).as_secs_f64();
+        let waited = used.waited_ms.saturating_add(500) / 1000;
         print_err(format_args!(
             "used {average:.1}{limit} CPUs, peak {:.1}, waited {waited} s",
             used.cpu_peak
@@ -1261,15 +1261,19 @@ fn finish_gate(
     {
         print_err(format_args!("aspc: {}", missing.detail));
     }
-    for stopped in result
-        .resource_interruptions
-        .iter()
-        .filter(|item| item.detail.starts_with("memory_cap:"))
-    {
-        print_err(format_args!(
-            "aspc: gate {} {} shard {}: {}",
-            result.id, stopped.step, stopped.shard, stopped.detail
-        ));
+    for stopped in result.resource_interruptions.iter().filter(|item| {
+        item.detail.starts_with("memory_cap:")
+            || matches!(item.kind.as_str(), "deadline" | "profile")
+    }) {
+        // The deadline ends the gate as a whole, so its entry names no step.
+        if stopped.step.is_empty() {
+            print_err(format_args!("aspc: gate {}: {}", result.id, stopped.detail));
+        } else {
+            print_err(format_args!(
+                "aspc: gate {} {} shard {}: {}",
+                result.id, stopped.step, stopped.shard, stopped.detail
+            ));
+        }
     }
     print_logs(&result, options.print_logs);
     let code = gate_exit(&result, options.prove.is_some());

@@ -832,7 +832,7 @@ fn usage_summary_obeys_the_duration_json_and_report_rules() {
             peer.send(&run_finished(wall_ms));
         })];
         let used = json!({"cpu_seconds":9.5,"cpu_peak":6.2,"cpu_limit":8.0,
-                          "memory_peak":99,"waited_ms":4000});
+                          "memory_peak":99,"waited_ms":4217});
         if shown || report {
             let usage = used.clone();
             scripts.push(script(move |peer| {
@@ -947,6 +947,25 @@ fn a_gate_stopped_for_memory_tells_the_caller_why() {
     assert!(
         stderr(&output)
             .contains("aspc: gate g-8 unit shard 1: memory_cap: the kernel killed this step\n"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_gate_past_its_deadline_tells_the_caller_how_long_it_ran_and_waited() {
+    let daemon = Daemon::start(vec![script(|peer| {
+        peer.request();
+        peer.send(&json!({"type": "accepted", "id": "g-9", "state": "queued"}));
+        let mut result = gate_result("g-9", "deadline", 74, &json!([]));
+        result["resource_interruptions"] = json!([{"step": "", "shard": 0,
+            "kind": "deadline", "detail": "ran 10 m of the 10 m allowed; waited 42 m"}]);
+        peer.send(&json!({"type": "gate_finished", "id": "g-9", "result": result}));
+    })]);
+    let repo = repo_with(&daemon, DECLARATION);
+    let output = daemon.command(&repo, &["gate"]).output().unwrap();
+    assert!(
+        stderr(&output).contains("aspc: gate g-9: ran 10 m of the 10 m allowed; waited 42 m\n"),
         "{}",
         stderr(&output)
     );

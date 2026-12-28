@@ -234,7 +234,10 @@ impl Engine {
         let pace = WaitReason::StartBurst.code();
         let pressure = WaitReason::Pressure.code();
         let queued = self.queue();
-        let cpu_waiting = queued.iter().any(|entry| entry.reason == cpu);
+        // A wait for a limit that cannot be set carries the CPU code and waits for no thread.
+        let cpu_waiting = queued
+            .iter()
+            .any(|entry| entry.reason == cpu && !entry.detail.starts_with("no CPU limit"));
         if cpu_waiting {
             self.sampler.idle_waiting_thread_ms += gap * u64::from(idle);
         }

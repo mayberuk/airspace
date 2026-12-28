@@ -542,6 +542,23 @@ fn a_switch_that_no_row_of_the_job_shows_yet_sets_the_rate_of_the_downtime() {
 }
 
 #[test]
+fn a_changed_default_profile_leaves_the_time_before_the_restart_as_it_was() {
+    let mut world = World::new(TIMED, true);
+    let (id, _events) = world.gate(None);
+    world.pass(5 * MINUTE);
+    let config = std::fs::read_to_string(&world.sim.config).unwrap();
+    let changed = format!("{config}[profile]\ndefault = 'gaming'\n");
+    std::fs::write(&world.sim.config, changed).unwrap();
+    world.restart(SECOND);
+    world.engine().attach(id, None).unwrap();
+    // Five of the ten minutes are left, and `gaming` has a quarter of the processors of `desk`.
+    world.pass(19 * MINUTE);
+    assert_eq!(world.signalled(), []);
+    world.pass(2 * MINUTE);
+    assert_ne!(world.signalled(), []);
+}
+
+#[test]
 fn a_gate_that_waits_through_a_restart_uses_none_of_its_deadline() {
     let mut world = World::new(TWO_STEPS, true);
     let (id, _events) = world.gate(Some(10 * MINUTE));

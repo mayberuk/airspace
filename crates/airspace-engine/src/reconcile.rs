@@ -420,11 +420,13 @@ impl Engine {
             job.running = Some(process);
             let state = state?;
             let mut clock = if let Some((at, time)) = clocks.jobs.get(&id) {
-                // A switch just before the end of the earlier daemon has no row of the job yet.
-                let last = if time.now.profile == pace.profile {
-                    time.now.clone()
-                } else {
+                // A switch just before the end of the earlier daemon has no row of the job yet. A
+                // default changed in the machine file is no switch, and leaves the past as it was.
+                let switched = self.profile_set_at.is_some_and(|set| set >= at.wall);
+                let last = if switched {
                     pace.clone()
+                } else {
+                    time.now.clone()
                 };
                 let mut clock = JobClock::restored(time.clone());
                 clock.add(ran_until(&state, now.since(*at), now), &last);
