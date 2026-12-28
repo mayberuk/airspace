@@ -818,6 +818,36 @@ fn the_header_and_menu_show_active_limits_and_memory_excess() {
 }
 
 #[test]
+fn the_header_and_profile_menu_round_measured_cpu_use() {
+    use airspace_web::pages::shell;
+
+    let mut status = support::limits_status_fixture();
+    let active = status.facts.profile.as_mut().unwrap();
+    active.cpu = 32.0;
+    active.memory_bytes = 64 << 30;
+    let mut snapshot = Snapshot {
+        status,
+        profiles: support::limits_profiles_fixture(),
+    };
+
+    for (used, expected) in [(7.612_345_678_9, "7.6"), (7.96, "8")] {
+        snapshot.status.facts.cpu_used = Some(used);
+        let header = shell::header(&snapshot, &ctx()).html.to_string();
+        let reading = format!("{expected} of 32 CPUs · 16 of 64 GiB");
+        assert!(
+            header.contains(&format!(r#"<span data-limit-reading>{reading}</span>"#)),
+            "profile menu should show {reading}"
+        );
+        assert!(
+            header.contains(&format!(
+                r#"<span title="CPU use and resident memory of running jobs">{reading}</span>"#
+            )),
+            "header should show {reading}"
+        );
+    }
+}
+
+#[test]
 fn a_failed_status_reading_answers_with_the_lost_contact_document() {
     let backend = ScriptedBackend::script([(Request::Status {}, Reply::Fail)]);
     let response = get(run(&backend), "/");
