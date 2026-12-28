@@ -84,8 +84,13 @@ pub fn header(snapshot: &Snapshot, ctx: &Ctx) -> Region {
     let summary = reading.as_ref().map(|(summary, _)| summary.as_str());
     let menu = profile_menu(snapshot, &note, summary);
     let limits = reading.as_ref().map_or_else(String::new, |(summary, note)| {
+        let cpu = if status.facts.cpu_used.is_some() {
+            "CPU use"
+        } else {
+            "CPU grants"
+        };
         format!(
-            r#"<div class="fine" style="order:4;flex-basis:100%" data-limit-reading><span title="CPU grants and resident memory of running jobs">{}</span>{}</div>"#,
+            r#"<div class="fine" style="order:4;flex-basis:100%" data-limit-reading><span title="{cpu} and resident memory of running jobs">{}</span>{}</div>"#,
             Html::text(summary),
             if note.is_empty() {
                 String::new()
@@ -152,7 +157,7 @@ fn profile_menu(snapshot: &Snapshot, note: &str, limits: Option<&str>) -> Html {
             ("opt", String::new())
         };
         let cap = if let Some(limits) = limits.filter(|_| current) {
-            format!(r#"<span data-limit-reading>{}</span>"#, Html::text(limits))
+            format!("<span data-limit-reading>{}</span>", Html::text(limits))
         } else if profiles::has_limits(profile) {
             format!("{} CPUs · {}", profile.cpu, fmt::size(profile.memory_bytes))
         } else {
