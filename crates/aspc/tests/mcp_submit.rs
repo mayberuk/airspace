@@ -122,6 +122,7 @@ impl Fixture {
             ("PREFIX", "prefix"),
             ("SYSTEMD_USER_DIR", "units"),
             ("XDG_RUNTIME_DIR", "runtime"),
+            ("TMPDIR", "runtime"),
             ("XDG_CONFIG_HOME", "config"),
             ("PATH", "bin"),
         ] {

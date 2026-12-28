@@ -43,6 +43,7 @@ impl Fixture {
             ("PREFIX", "prefix"),
             ("SYSTEMD_USER_DIR", "units"),
             ("XDG_RUNTIME_DIR", "runtime"),
+            ("TMPDIR", "runtime"),
             ("XDG_CONFIG_HOME", "config"),
             ("PATH", "stubs"),
         ] {
@@ -1293,6 +1294,43 @@ fn eof_ends_a_pending_wait_without_sending_cancellation() {
 }
 
 #[test]
+fn task_poll_recovers_after_losing_the_daemon_while_fetching_waits() {
+    let fixture = Fixture::new();
+    let listener = fixture.daemon();
+    let handle = "mcp-00000000-0000-4000-8000-000000000001";
+    let daemon = thread::spawn(move || {
+        let queued = state_reply("r-1", "queued");
+        Peer::expect(&listener, &first_page(handle)).reply(&queued);
+        drop(Peer::expect(&listener, &why_request(handle)));
+        Peer::expect(&listener, &first_page(handle)).reply(&queued);
+        Peer::expect(&listener, &why_request(handle)).reply(&why_reply(
+            "r-1",
+            waits(0, 1),
+            Value::Null,
+        ));
+    });
+    let mut server = fixture.server_with(&["mcp", "--allow-submit"]);
+    let poll = |id| {
+        let mut request = modern(id, "tasks/get", json!({"taskId":handle}));
+        request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
+            json!({"extensions":{"io.modelcontextprotocol/tasks":{}}});
+        request
+    };
+    server.send(&poll(1));
+    let error = server.response();
+    expect_error(&error, &json!(1), -32603);
+    assert_eq!(error["error"]["message"], RETRY);
+    server.send(&poll(2));
+    let response = server.response();
+    let task = &response["result"];
+    assert_eq!(task["taskId"], handle);
+    assert_eq!(task["status"], "working");
+    assert_eq!(task["statusMessage"], "waiting (threads): wait 0");
+    server.finish();
+    daemon.join().unwrap();
+}
+
+#[test]
 fn daemon_loss_during_a_call_stays_inside_a_json_tool_error() {
     let fixture = Fixture::new();
     let listener = fixture.daemon();
@@ -2029,6 +2067,7 @@ fn profiles_reply() -> Value {
     json!({"type":"profiles","default":"desk",
         "active":{"name":"desk","source":"default","until":null,"set_at":null},
         "profiles":[{"name":"desk","builtin":true,"keep_cpus":"1","max_threads":7,
+            "cpu":7.0,"memory_bytes":90,"keep_free_cpu":1,"built_in":true,"enforced":true,
             "margin_bytes":10,"new_work":"start","priority":{}}]})
 }
 
@@ -2040,7 +2079,8 @@ fn answer_status(listener: &UnixListener) {
 fn status_summary() -> Value {
     json!({
         "profile":{"name":"desk","source":"default","until":null,
-            "limits":{"keep_cpus":"1","max_threads":7,"margin_bytes":10,"new_work":"start"}},
+            "limits":{"keep_cpus":"1","max_threads":7,"margin_bytes":10,"new_work":"start",
+                "cpu":7.0,"memory_bytes":90,"keep_free_cpu":1,"built_in":true,"enforced":true}},
         "cpu":{"total":8,"free":6,"in_use":1.0},
         "memory_bytes":{"total":100,"free":80,"in_use":20},
         "counts":{"running":0,"waiting":0,"gates":0},

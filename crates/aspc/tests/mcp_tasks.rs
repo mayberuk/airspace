@@ -99,6 +99,7 @@ impl Fixture {
             ("PREFIX", "prefix"),
             ("SYSTEMD_USER_DIR", "units"),
             ("XDG_RUNTIME_DIR", "runtime"),
+            ("TMPDIR", "runtime"),
             ("XDG_CONFIG_HOME", "config"),
             ("PATH", "bin"),
         ] {
@@ -501,12 +502,14 @@ fn a_result_past_its_retention_is_an_expired_task() {
 fn an_id_that_names_no_task_is_refused_with_invalid_params() {
     let fixture = Fixture::real();
     fixture.aspc(&["run", "--id", "mcp-chosen", "--", "true"]);
+    let cli_id = "mcp-00000000-0000-4000-8000-000000000002";
+    fixture.aspc(&["run", "--id", cli_id, "--", "true"]);
     let mut server = fixture.server();
     let real = server.task(&["true"]);
     let ended = server.end(&real);
     let request = ended["result"]["structuredContent"]["id"].as_str().unwrap();
     let long = format!("mcp-{}", "x".repeat(2_000));
-    for id in [HANDLE, "mcp-chosen", request, "", &long, "mcp-\"\n"] {
+    for id in [HANDLE, cli_id, "mcp-chosen", request, "", &long, "mcp-\"\n"] {
         for (method, params) in [
             ("tasks/get", json!({"taskId":id})),
             ("tasks/cancel", json!({"taskId":id})),
@@ -515,7 +518,7 @@ fn an_id_that_names_no_task_is_refused_with_invalid_params() {
             let (code, message) = server.error(method, params);
             assert_eq!(code, -32602, "{method} {id}: {message}");
             assert!(message.chars().count() <= 2_000);
-            if id == HANDLE {
+            if id == HANDLE || id == cli_id {
                 assert_eq!(
                     message,
                     format!("airspace has no request {id}; results are kept for 24 hours")
@@ -561,6 +564,7 @@ fn an_update_is_acknowledged_and_changes_nothing() {
 fn a_client_that_does_not_declare_the_extension_gets_the_handle_and_no_task() {
     let fixture = Fixture::real();
     let mut server = fixture.server();
+    let task = server.task(&["true"]);
     for capabilities in [
         json!({}),
         json!({"extensions":{}}),
@@ -574,6 +578,7 @@ fn a_client_that_does_not_declare_the_extension_gets_the_handle_and_no_task() {
         let answer = &result["structuredContent"];
         let (handle, id) = (&answer["handle"], &answer["id"]);
         assert!(handle.as_str().unwrap().starts_with("mcp-"));
+        assert_ne!(handle, &task);
         assert_eq!(
             result,
             json!({"resultType":"complete","isError":false,
@@ -595,7 +600,8 @@ fn a_client_that_does_not_declare_the_extension_gets_the_handle_and_no_task() {
 #[test]
 fn a_client_on_an_older_specification_gets_the_handle_and_no_task_methods() {
     let fixture = Fixture::real();
-    for version in ["2025-11-25", "2025-06-18", "2025-03-26"] {
+    let versions = ["2025-11-25", "2025-06-18", "2025-03-26"];
+    for (index, version) in versions.into_iter().enumerate() {
         let mut server = fixture.server();
         let ask = |id: u32, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         let opened = server.write(&ask(
@@ -617,11 +623,18 @@ fn a_client_on_an_older_specification_gets_the_handle_and_no_task_methods() {
             answer["handle"].as_str().unwrap().starts_with("mcp-"),
             "{ran}"
         );
+        let submission = fs::read_to_string(fixture.path("state/ledger.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["rec"].take())
+            .filter(|record| record["type"] == "request_submitted")
+            .nth(index)
+            .unwrap();
         assert_eq!(
             result,
             &json!({"isError":false,
-                "structuredContent":{"handle":answer["handle"],"id":answer["id"],
-                    "state":answer["state"]},
+                "structuredContent":{"handle":submission["request"]["submission_token"],
+                    "id":submission["id"],"state":answer["state"]},
                 "content":[{"type":"text","text":answer.to_string()}]})
         );
         for method in ["tasks/get", "tasks/cancel", "tasks/update"] {
@@ -891,6 +904,67 @@ fn the_message_names_the_wait_that_is_still_open() {
 }
 
 #[test]
+fn task_poll_tracks_a_change_from_cpu_to_memory_on_the_same_connection() {
+    let fixture = Fixture::new();
+    let (id, submitted) = request_id("r", 30);
+    let at = |seconds| submitted + SignedDuration::from_secs(seconds);
+    let cpu = wait_record("wait", "j-1", "threads", "need 4, 2 free", at(1));
+    let left = wait_record("leave", "j-1", "threads", "need 4, 2 free", at(2));
+    let memory = wait_record("wait", "j-1", "memory", "need 8 GiB, 2 GiB free", at(3));
+    let waits = Arc::new(Mutex::new(json!([cpu])));
+    let later = json!([cpu, left, memory]);
+    let current = Arc::clone(&waits);
+    let _daemon = Fake::new(&fixture, move |request| {
+        Some(if *request == first_page(HANDLE) {
+            page(&id, "queued", &json!([cpu]))
+        } else if *request == all_waits(HANDLE, None) {
+            page(&id, "queued", &current.lock().unwrap())
+        } else {
+            unknown_id()
+        })
+    });
+    let mut server = fixture.server();
+    let first = server.get(HANDLE);
+    assert_eq!(first["status"], "working");
+    assert_eq!(first["statusMessage"], "waiting (threads): need 4, 2 free");
+
+    *waits.lock().unwrap() = later;
+    let second = server.get(HANDLE);
+    assert_eq!(second["status"], "working");
+    assert_eq!(
+        second["statusMessage"],
+        "waiting (memory): need 8 GiB, 2 GiB free"
+    );
+    assert_eq!(second["lastUpdatedAt"], at(3).to_string());
+}
+
+#[test]
+fn task_poll_keeps_a_recent_result_even_when_submission_predates_retention() {
+    let fixture = Fixture::with_queue("result_retention = '1999ms'");
+    let (id, submitted) = request_id("r", 120);
+    let run = id.clone();
+    let _daemon = Fake::new(&fixture, move |request| {
+        if *request != first_page(HANDLE) {
+            return Some(unknown_id());
+        }
+        let ended = Timestamp::now() - SignedDuration::from_millis(1_100);
+        let mut reply = page(&run, "finished", &json!([]));
+        reply["finish"] = finish("failed", "tests failed", ended);
+        Some(reply)
+    });
+
+    let task = fixture.server().get(HANDLE);
+    assert_eq!(task["status"], "completed");
+    assert_eq!(task["createdAt"], submitted.to_string());
+    let result = &task["result"]["structuredContent"];
+    assert_eq!(result["id"], id);
+    assert_eq!(result["outcome"], "failed");
+    assert_eq!(result["exit_code"], 70);
+    let elapsed = time(&result["ended_at"]).duration_since(submitted);
+    assert_eq!(task["ttlMs"], json!(elapsed.as_millis() + 1_999));
+}
+
+#[test]
 fn a_poll_is_asked_for_every_two_seconds_in_the_first_minute_and_every_five_after_it() {
     for (age, interval) in [(0, 2_000), (30, 2_000), (61, 5_000), (90_000, 5_000)] {
         let (id, _) = request_id("r", age);
@@ -908,24 +982,30 @@ fn a_poll_is_asked_for_every_two_seconds_in_the_first_minute_and_every_five_afte
 fn each_way_to_end_has_its_status() {
     let (id, submitted) = request_id("r", 100);
     let ended = submitted + SignedDuration::from_secs(40);
-    for (outcome, status) in [
-        ("passed", "completed"),
-        ("failed", "completed"),
-        ("deadline", "completed"),
-        ("preempted", "completed"),
-        ("resource_interrupted", "completed"),
-        ("skipped", "completed"),
-        ("cancelled", "cancelled"),
-        ("error", "failed"),
+    let gate = id.replacen("r-", "g-", 1);
+    for (request, outcome, status, code) in [
+        (&id, "passed", "completed", 70),
+        (&gate, "passed", "completed", 0),
+        (&id, "failed", "completed", 70),
+        (&id, "deadline", "completed", 70),
+        (&id, "preempted", "completed", 70),
+        (&id, "resource_interrupted", "completed", 70),
+        (&id, "skipped", "completed", 70),
+        (&id, "cancelled", "cancelled", 70),
+        (&id, "error", "failed", 70),
     ] {
-        let mut first = page(&id, "finished", &json!([]));
+        let mut first = page(request, "finished", &json!([]));
         first["finish"] = finish(outcome, "why it ended", ended);
+        first["finish"]["exit_code"] = json!(code);
         let task = seen_as(first, vec![]);
         let mut expected = json!({"resultType":"complete","taskId":HANDLE,"status":status,
             "createdAt":submitted.to_string(),"lastUpdatedAt":ended.to_string(),
             "ttlMs":40_000 + DAY_MS,"pollIntervalMs":5_000});
-        let mut answer = json!({"id":id,"state":"finished","outcome":outcome,"exit_code":70,
+        let mut answer = json!({"id":request,"state":"finished","outcome":outcome,"exit_code":code,
             "reason":"why it ended","started_at":null,"ended_at":ended.to_string()});
+        if request == &gate {
+            answer["failed_shards"] = json!([]);
+        }
         match status {
             "completed" => {
                 expected["result"] = json!({"structuredContent":answer,"isError":false,
