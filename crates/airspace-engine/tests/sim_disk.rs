@@ -99,6 +99,47 @@ fn pace_limits_the_whole_sample_and_refills_on_the_next() {
 }
 
 #[test]
+fn command_ticks_share_the_start_limit_until_the_next_sample() {
+    let (sim, _, mut engine) = open("memory.mode='shadow'");
+    for _ in 0..5 {
+        sim.submit_run(&mut engine, 1, 1);
+    }
+    sim.tick(&mut engine, 250);
+    for ms in [0, 1, 100, 148] {
+        sim.tick(&mut engine, ms);
+        assert_eq!(sim.spawner.running().len(), 2);
+        assert_eq!(engine.queue().len(), 3);
+    }
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.running().len(), 4);
+    assert_eq!(engine.queue().len(), 1);
+}
+
+#[test]
+fn command_ticks_cannot_supply_a_second_blocked_sample() {
+    let (sim, host, mut engine) = open("memory.mode='shadow'");
+    host.read(Some(8), None);
+    sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 250);
+    sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.running().len(), 2);
+    sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 248);
+    assert!(
+        !sim.rows("decisions.jsonl")
+            .iter()
+            .any(|row| row["kind"] == "disk")
+    );
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.running().len(), 2);
+    assert_eq!(
+        engine.queue()[0].detail,
+        "the disk is stalled: 8 blocked tasks"
+    );
+}
+
+#[test]
 fn blocked_tasks_hold_heavy_and_unknown_but_one_recorded_small_peak_is_light() {
     let (sim, host, mut engine) = open("memory.mode='shadow'\nsampler.history_interval='3001ms'");
     let seed = sim.start_beside(&mut engine);

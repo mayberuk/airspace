@@ -318,7 +318,7 @@ impl Engine {
         engine.forget_requests();
         engine.expire_controls()?;
         engine.recheck_enforcement();
-        engine.update_disk()?;
+        engine.update_admission_sample()?;
         for job in engine.jobs.values().filter(|job| job.reservation.is_some()) {
             if engine.disk_sensitive(job) {
                 engine
@@ -355,7 +355,7 @@ impl Engine {
         self.dispose_orphans()?;
         self.expire_requests()?;
         self.recheck_enforcement();
-        self.update_disk()?;
+        self.update_admission_sample()?;
         self.memory
             .set_profile(&self.controls.active.name, self.controls.profile.memory);
         let update = self
@@ -376,7 +376,7 @@ impl Engine {
     pub fn run_loop(&mut self, stop: &AtomicBool) -> Result<(), EngineError> {
         while !stop.load(Ordering::Acquire) {
             self.tick()?;
-            let interval = self.sample_interval();
+            let interval = self.time_to_sample();
             let sampled = Instant::now();
             while !stop.load(Ordering::Acquire) {
                 let remaining = interval.saturating_sub(sampled.elapsed());
@@ -477,7 +477,6 @@ impl Engine {
         self.logged_memory_waits
             .retain(|id| self.jobs.get(id).is_some_and(|job| job.wait.is_some()));
         let mut memory_claim = None;
-        let mut starts_left = self.deps.config.queue.starts_per_sample;
         let mut deferred = BTreeMap::new();
         let mut positions = BTreeMap::new();
         let waits = loop {
@@ -510,12 +509,9 @@ impl Engine {
                 if !self.jobs.contains_key(&id) {
                     continue;
                 }
-                if let Some(wait) = self.candidate_wait(
-                    candidate,
-                    held.as_ref(),
-                    &mut starts_left,
-                    &mut memory_claim,
-                )? {
+                if let Some(wait) =
+                    self.candidate_wait(candidate, held.as_ref(), &mut memory_claim)?
+                {
                     self.scheduler.remove(&id);
                     deferred.insert(id, wait);
                     rejected = true;
@@ -600,7 +596,6 @@ impl Engine {
         &mut self,
         candidate: airspace_sched::Candidate,
         held: Option<&(WaitReason, &str)>,
-        starts_left: &mut u32,
         memory_claim: &mut Option<RequestId>,
     ) -> Result<Option<(WaitReason, String)>, EngineError> {
         if let Some((reason, detail)) = held {
@@ -618,7 +613,7 @@ impl Engine {
                 format!("no limit can be set for its --mem: {cause}"),
             )));
         }
-        if *starts_left == 0 {
+        if self.sampler.starts >= self.deps.config.queue.starts_per_sample {
             return Ok(Some((
                 WaitReason::StartBurst,
                 "waiting for the next sample".into(),
@@ -674,7 +669,7 @@ impl Engine {
             .get(&id)
             .is_some_and(|job| job.reservation.is_some())
         {
-            *starts_left -= 1;
+            self.sampler.starts += 1;
             if sensitive {
                 self.sampler.disk.record_heavy_or_unknown(id, self.time.ms);
             }

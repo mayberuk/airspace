@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 
 use airspace_host::{CpuTimes, Pressure};
 use airspace_memory::{DiskGuard, DiskReading, DiskState};
@@ -102,6 +103,8 @@ pub(crate) struct Sampler {
     pub(crate) disk_wait: Option<String>,
     disk_trips: u32,
     disk_clears: u32,
+    pub(crate) starts: u32,
+    interval_start_ms: u64,
     due_ms: Option<u64>,
     previous_sample_ms: Option<u64>,
     idle_waiting_ms: u64,
@@ -157,7 +160,7 @@ impl Sampler {
 }
 
 impl Engine {
-    pub(crate) fn sample_interval(&self) -> std::time::Duration {
+    fn sample_interval(&self) -> Duration {
         let memory = &self.deps.config.memory;
         if self.jobs.is_empty() && self.hooks.is_empty() && self.recovered_setups.is_empty() {
             memory.idle_sample_interval
@@ -166,9 +169,21 @@ impl Engine {
         }
     }
 
-    pub(crate) fn update_disk(&mut self) -> Result<(), EngineError> {
-        let due = self.time.ms.saturating_add(millis(self.sample_interval()));
+    pub(crate) fn time_to_sample(&self) -> Duration {
+        let due = self.sampler.due_ms.unwrap_or(self.time.ms);
+        Duration::from_millis(due.saturating_sub(self.deps.clock.now_ms()))
+    }
+
+    pub(crate) fn update_admission_sample(&mut self) -> Result<(), EngineError> {
+        let interval = millis(self.sample_interval());
         let sampler = &mut self.sampler;
+        let new_sample = sampler.due_ms.is_none()
+            || self.time.ms.saturating_sub(sampler.interval_start_ms) >= interval;
+        if new_sample {
+            sampler.starts = 0;
+            sampler.interval_start_ms = self.time.ms;
+        }
+        let due = sampler.interval_start_ms.saturating_add(interval);
         let late_ms = sampler
             .due_ms
             .replace(due)
@@ -185,7 +200,7 @@ impl Engine {
                 .is_some_and(|job| job.reservation.is_some())
         });
         let previous = sampler.disk.state();
-        let state = sampler.disk.update(reading, self.time.ms);
+        let state = sampler.disk.observe(reading, self.time.ms, new_sample);
         sampler.disk_wait = (state == DiskState::Tripped).then(|| reading.detail());
         if previous != state {
             let (would, detail) = if let Some(detail) = &sampler.disk_wait {
