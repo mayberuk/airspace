@@ -122,7 +122,7 @@ To see what the machine is doing, ask for the status:
 
 @capture(status)
 
-The first line names the host, the active profile (how much of the machine airspace may use) and the enforcement: `cgroup` means kernel limits can apply, `advisory` means they do not. The `cpu` and `mem` lines show what is in use and what is free. Under them are holds, running jobs and the queue, each queued entry with its reason.
+The first line names the host, the active profile (how much of the machine airspace may use) and the enforcement: `cgroup` means kernel limits can apply, `advisory` means they do not. The `cpu` and `memory` lines show the total, the profile's limit, what is in use and what is free to start. Then come the memory rule, holds, running jobs and the queue, each queued entry with its reason.
 
 ## Your first wait
 
@@ -144,6 +144,7 @@ In a project that declares no gate named `tests`, this runs as a single step, wi
 
 - [Connect your agents](page:agents), so their builds and tests join the same queue.
 - [See how scheduling works](page:how-it-works).
+- [Limit what builds and tests may take](page:limits).
 
 ## Update
 

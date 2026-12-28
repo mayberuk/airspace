@@ -67,7 +67,19 @@ An agent with this option can run programs as your user, so give it only to agen
 
 @cmd(mcp-root)
 
-A submission returns a handle at once, and every wait is limited in time, so the agent asks again instead of hanging. The server offers no settings, upgrades, tokens or shell command strings.
+A submission returns a handle at once, and every wait is limited in time, so the agent asks again instead of hanging. A run or a gate can carry a CPU and a memory [limit](page:limits).
+
+### Tasks
+
+A client that supports the tasks extension of MCP can receive a submitted run or gate as a task. It then asks for the task until the job ends, and can cancel it. While the job waits, the task's status message says why. The daemon keeps the job, so another server can find the task by its id.
+
+### Reply sizes
+
+Replies are kept short so they do not fill the agent's context. A reply is at most 2,000 characters, and a log reply at most 4,000. A reply that was cut says `cut` and tells the agent how to get the rest. The status reply lists at most 5 running and 5 waiting jobs, and the 3 most common wait reasons.
+
+### What an agent may not do
+
+No tool switches a profile, holds or releases work, changes a gate's thread limit or edits settings. No tool upgrades airspace, shows the dashboard token or takes a shell command string. A limit that an agent states can only narrow what the active profile allows.
 
 @endif
 

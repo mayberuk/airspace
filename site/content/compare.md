@@ -27,9 +27,19 @@ Choose airspace when several agents share one Linux machine and you want their b
 | [Nx Cloud](https://nx.dev/docs/features/ci-features/distribute-task-execution) | Distribute continuous integration tasks across machines. |
 | [Bazel remote execution](https://bazel.build/remote/rbe) | Run Bazel builds and tests across machines. |
 
+## Docker and Kubernetes limits
+
+[Docker](https://docs.docker.com/engine/containers/resource_constraints/) can cap the CPUs and memory of a container. By default a container has no such cap. [Kubernetes](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/) takes a request and a limit for each container: it uses the request to choose a machine, and the limit is enforced on that machine.
+
+Use them when each job needs its own image, file system or network, or when work must be placed across several machines. airspace does none of that. It runs ordinary commands as your user on one machine, starts them as capacity frees up, and limits them with the [machine limits](page:limits) you set.
+
+The words are close: `cpu`, `memory`, `request` and `limit`. Sizes such as `8GiB` and `8Gi` are both accepted. The `m` suffix for a thousandth of a CPU is not: write `0.4`.
+
+A container that a test starts through a Docker daemon is outside every airspace limit, so give it limits of its own.
+
 ## How this was checked
 
-This comparison uses the linked project documentation as of 26 December 2026. We did not run or benchmark the tools. Send corrections to the [airspace issue tracker](https://github.com/mayberuk/airspace/issues).
+This comparison uses the linked project documentation as of 26 December 2026, and the Docker and Kubernetes pages as of 28 December 2026. We did not run or benchmark the tools. Send corrections to the [airspace issue tracker](https://github.com/mayberuk/airspace/issues).
 
 ## Using them together
 

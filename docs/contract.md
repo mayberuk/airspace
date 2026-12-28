@@ -118,8 +118,8 @@ running a command directly. The state directory stays unchanged. Local-only comm
 
 | Verb | Synopsis | Does |
 |---|---|---|
-| run | `aspc run [--threads N or A..B] [--mem SIZE] [--label TEXT] [--fail-fast] [--id ID] [--no-preempt] [--no-fallback] [--rejoin-for DUR] [--submission-token TOKEN] [--report FILE] -- CMD ARGS...` | Queues CMD as one job, runs it with the caller's cwd, environment and stdio when admitted, exits with its status. Without `--threads` it asks for `1..8`, or `1..N` on a host with N < 8 available CPUs. `--mem` states the memory CMD needs and, under cgroup enforcement, limits it (see Memory limit of a run). A `--threads` whose least value is above the largest thread ceiling any profile gives this host is refused with `bad_request`: `N threads can never be free here: this machine gives a job at most M`. A count that only the present profile forbids waits. |
-| gate | `aspc gate [NAME] [--repo DIR] [--step ID]... [--base REV] [--env K=V]... [--env-file FILE] [--fail-fast] [--deadline DUR] [--guard write or report or off] [--print-logs failed or all or none] [--label TEXT] [--client NAME] [--no-local] [--rejoin-for DUR] [--submission-token TOKEN] [--report FILE] [-- CMD ARGS...]` | Runs gate NAME of the repo's `airspace.toml`. CMD is the fallback single step used when the repo has no `airspace.toml` or does not declare NAME. |
+| run | `aspc run [--threads N or A..B] [--cpus N] [--memory SIZE] [--mem SIZE] [--label TEXT] [--fail-fast] [--id ID] [--no-preempt] [--no-fallback] [--rejoin-for DUR] [--submission-token TOKEN] [--report FILE] -- CMD ARGS...` | Queues CMD as one job, runs it with the caller's cwd, environment and stdio when admitted, exits with its status. Without `--threads` it asks for `1..8`, or `1..N` on a host with N < 8 available CPUs. `--memory` states the memory CMD needs and, under cgroup enforcement, limits it (see Memory limit of a run). `--mem` is another name for it; giving both is a usage error. `--cpus` limits the CPUs it may use (see Stated CPU and memory limits). A `--threads` whose least value is above the largest thread ceiling any profile gives this host is refused with `bad_request`: `N threads can never be free here: this machine gives a job at most M`. A count that only the present profile forbids waits. |
+| gate | `aspc gate [NAME] [--repo DIR] [--step ID]... [--base REV] [--env K=V]... [--env-file FILE] [--fail-fast] [--deadline DUR] [--guard write or report or off] [--print-logs failed or all or none] [--label TEXT] [--client NAME] [--cpus N] [--memory SIZE] [--no-local] [--rejoin-for DUR] [--submission-token TOKEN] [--report FILE] [-- CMD ARGS...]` | Runs gate NAME of the repo's `airspace.toml`. CMD is the fallback single step used when the repo has no `airspace.toml` or does not declare NAME. |
 | attach | `aspc attach (ID or --submission-token TOKEN) [--rejoin-for DUR] [--report FILE]` | Re-attaches to a queued, running or finished request; same output and exit codes as the original verb. Attaching to a `run` request prints its output from the first byte; a daemon that cannot be followed takes the new caller's stdio instead. |
 | cancel | `aspc cancel ID [--reason TEXT]` | Cancels a request; running jobs are stopped. |
 | status | `aspc status [--line] [--full] [--section running or queued or gates or serial]` | Host use, active profile, holds, enforcement, memory-model mode, running jobs, queue summary, serial-lane entries of the repo at cwd, daemon and client versions. `--line` prints the one-line segment (see Terminal output). `--json` gives the short document, `--full` the whole one and `--section` every row of one list (see Status limits and pages). |
@@ -128,11 +128,11 @@ running a command directly. The state directory stays unchanged. Local-only comm
 | check | `aspc check [--repo DIR]` | Validates `airspace.toml` and `airspace.serial.toml`; prints resolved gates, steps, units and shard plan. |
 | lint | `aspc lint [PATH]... [--repo DIR] [--base REV]` | Flags unsafe test patterns (see Lint rules) in the given files, or in test files changed since REV. |
 | serial | `aspc serial list` / `add --step S --unit U --reason TEXT [--evidence TEXT] [--note TEXT]` / `remove --step S --unit U` / `dismiss --step S --unit U` / `prove --step S --unit U [--runs N] [--seed N]` | Reads or edits `airspace.serial.toml` keeping comments; `list` also shows pending proposals; `dismiss` drops a pending proposal; `prove` runs the unit in parallel N times, each in a shuffled order, and removes the entry only if every run passes. Every subcommand takes `--repo DIR`. |
-| profile | `aspc profile [list or show [NAME] or use NAME [--for DUR or --until TIME] [--reason TEXT]]` | Lists profiles, shows one (default: the active one), or switches; a timed switch returns to `[profile] default` when it ends. The setting survives restarts. |
+| profile | `aspc profile [list or show [NAME] or use [NAME] [--cpu AMOUNT] [--memory AMOUNT] [--for DUR or --until TIME] [--reason TEXT]]` | Lists profiles, shows one (default: the active one), or switches; a timed switch returns to `[profile] default` when it ends. The setting survives restarts. `use` with `--cpu` or `--memory` (a number or size, a percentage or `auto`) switches to the profile `custom`: the named profile, or without NAME the active one, with those amounts. |
 | hold | `aspc hold starts [--for DUR or --until TIME] [--reason TEXT]` / `aspc hold threads N --purpose NAME (--for DUR or --until TIME) [--reason TEXT]` | Holds every new start, or keeps N threads out of airspace's use for a named purpose. Running work is never stopped. |
 | release | `aspc release starts [--reason TEXT]` / `aspc release threads NAME [--reason TEXT]` | Ends a hold early. |
 | limit | `aspc limit ID --threads N or none [--reason TEXT]` | Caps the threads a gate's running shards may hold together; `none` clears it. Running shards are never stopped. |
-| config | `aspc config set KEY VALUE` | Sets one dotted machine.toml key (for example `profiles.gaming.max_threads 12`), keeping comments; refuses a value that fails validation. |
+| config | `aspc config set KEY VALUE` | Sets one dotted machine.toml key (for example `profiles.gaming.cpu 12`), keeping comments; refuses a value that fails validation. |
 | dashboard | `aspc dashboard token [--rotate]` | Prints the dashboard token, minting it when absent; `--rotate` replaces it. |
 | top | `aspc top [--interval DUR] [--once]` | Live board of host use, running and queued work, redrawn every `--interval` (1 s); `--once`, or stdout not a terminal, prints one frame. `q` or Ctrl-C quits. |
 | repro | `aspc repro ID --shard N [--step S] [--rejoin-for DUR] [--submission-token TOKEN] [--report FILE]` | Re-runs one shard with its units, port blocks and seed. A shard with custom environment inputs requires the original engine to still hold them, and its resource setup hooks get the original submission's environment. Otherwise it exits 64 before any hook or step runs. Resubmit the gate. |
@@ -433,7 +433,7 @@ the current attempt. A prior attempt with the same token could still be running.
   no longer holds. A false or omitted flag does not mean the daemon lacks that refusal, and the CLI
   accepts replies from older daemons that omit the flag.
 - A daemon's hello also carries `"server":{"commit":"<40 hex>","state_dir":"/abs",
-  "options":["caller_env","reason","follow","rejoin_ms","parent_job"],"status_pages":true,
+  "options":["caller_env","reason","follow","rejoin_ms","parent_job","limits"],"status_pages":true,
   "why_pages":true,"why_tokens":true,"maintenance":true}`.
   `commit` is the build. A client sends an option only when `options` names it, `status_page` only
   when `status_pages` is true, `why_page` only when `why_pages` is true, a submission token as its `id` only when `why_tokens`
@@ -450,6 +450,9 @@ the current attempt. A prior attempt with the same token could still be running.
   - `follow`: true when the client prints output from the log.
   - `rejoin_ms`: how long to keep the request while its client is away.
   - `parent_job`: the job that the client of a `submit_gate` or `submit_repro` runs inside.
+  - `limits`: `{"cpu":4,"memory":"2GiB"}`, either or both, for `submit_run` and `submit_gate`.
+    A percentage or `auto` answers `bad_request`:
+    `a run or a gate takes exact limits, such as 4 CPUs or 2GiB, not a percentage or auto`.
 
   `caller_env` changes what runs, so it is part of the submission fingerprint. The others are not.
   A client computes the fingerprint once and reuses it for every rejoin.
@@ -505,7 +508,7 @@ the current attempt. A prior attempt with the same token could still be running.
     `{"type":"serial_prove","repo":"/abs","step":"unit","unit":"…","runs":3,"seed":null,"label":null,"client":null}`
     (streams like `submit_gate`).
   - `{"type":"submit_repro","id":"g-…","step":null,"shard":6,"label":null}` (streams like `submit_gate`).
-  - `{"type":"config_set","key":"profiles.gaming.max_threads","value":"12"}` (`value` is TOML value
+  - `{"type":"config_set","key":"profiles.gaming.cpu","value":"12"}` (`value` is TOML value
     text; a bare word is read as a string).
   - `{"type":"dashboard_token","rotate":false}`.
   - Dashboard reads: `{"type":"gate_detail","id":"g-…"}`,
@@ -526,7 +529,8 @@ the current attempt. A prior attempt with the same token could still be running.
   `unknown_profile`, `submission_conflict`, `lint_unknown`, `outcome_unknown`, `result_truncated`,
   `inputs_full`, `maintenance`.
 - `profiles`: `{"type":"profiles","active":{"name","source":"default|set","until":null|"<ts>","set_at"},
-  "default":"desk","profiles":[{"name","builtin","keep_cpus":"0-7,16-23","max_threads","margin_bytes",
+  "default":"desk","profiles":[{"name","builtin","built_in","enforced","cpu","memory_bytes","keep_free_cpu",
+  "keep_cpus":"0-7,16-23","max_threads","margin_bytes",
   "new_work":"start|hold-heavy|hold-all","priority":{"<client>":"low|normal|high"}}]}` with every dial
   resolved for this host.
 - `serial`: `{"type":"serial","repo","entries":[{"step","unit","reason","evidence","since","note"}],
@@ -565,6 +569,19 @@ the current attempt. A prior attempt with the same token could still be running.
   the job starts with, regardless of what it waits for, and is omitted when this value is unavailable.
   `queue` returns `{"type":"queue","entries":[…same as queued…]}`. `why` returns
   `{"type":"why","id","waits":[wait records]}`, and `finish` once the request has ended.
+- `status`'s `facts` also holds, each left out when empty: `memory_rule` (`shadow`, `hold` or
+  `enforce`; `memory_model` says `shadow` for `hold`), `cpu_used` (CPUs), `memory_used` (bytes),
+  `cpu` and `memory` (each `{"total","usable","limit","reserved","used","used_elsewhere",
+  "free_to_start"}`), `running_cpu` (CPUs by job id), `gate_progress` (by gate id,
+  `{"running","remaining_ms"}`), `profile` (the active profile as `profiles` lists it) and, on a
+  summary page, `queued_jobs` (by job id, `{"label","argv","threads"}`).
+- A finished run, gate or shard can carry
+  `"used":{"cpu_seconds","cpu_peak","cpu_limit","memory_peak","waited_ms"}`; `cpu_limit` is there
+  only when the step or the request stated one.
+- A `why` or `why_page` reply carries `"waits_cut":true` when the time to read the stored waits ran
+  out, so that some are missing. It is left out otherwise.
+- A gate that ends at its deadline lists a `resource_interruptions` entry with `"kind":"deadline"`
+  and the detail `ran X of the Y allowed; waited Z`.
 - `why`'s `finish`:
   `{"step","shard","outcome","cause","exit_code","signal","log","run_dir","run_dir_gone","started_at","ended_at","shards":[…],"more_shards"}`.
   `cause` is one plain sentence. `log` is absent for a gate. `run_dir_gone` is present only when the
@@ -639,20 +656,35 @@ reply, and with `result_truncated` when that reply would be over 1 MiB.
   "stops":[{"ts","repo","step","job","bytes"}]}}`. `one_at_a_time_ms` is the sum of every shard's
   duration; `slowest_units` holds the ten units with the highest median; `days_recorded` counts
   distinct days present in `decisions.jsonl`. Hours and days are UTC; a reader localises them.
-  `held_windows[].to` is `null` while the hold is still open. An `hourly` entry also holds
+  `held_windows[].to` is `null` while the hold is still open. `history` can also hold
+  `memory_rule`, `refused_calls` (`[{"op","target","client","result","count","first","last"}]`) and
+  `suggested_values` (`[{"repo","step","runs","missing","lines"}]`): the `request` and `limit` lines
+  that past runs of a step suggest. A step with fewer than 10 runs has `missing`, how many more are
+  needed, and no lines. An `hourly` entry also holds
   `idle_waiting_ms` and `idle_waiting_thread_ms` (see Durable logs); both are absent when no row of
-  that hour recorded them, which is not the same as zero.
+  that hour recorded them, which is not the same as zero. `missed_starts` (milliseconds by wait
+  reason) is left out in the same way.
 
 ## Wait reasons
-`cpu` (measured idle threads below the job's minimum), `memory` (an enforced memory decision or a
-requested memory limit that cannot be set),
-`resource:<name>` (pool, capacity or port block full), `profile` (the active profile's kept CPUs,
-thread cap or `new_work` policy holds it), `hold` (new starts are held), `held` (it would fit
-without the threads held for a named purpose), `gate_limit` (its gate's thread limit is reached),
-`pressure` (memory pressure pause, enforce mode only), `start_burst` (a large or unknown start is
-still unobserved), `age_limit` (held so an older entry past `backfill_age_limit` gets first claim),
-`reconciling` (daemon restart reconcile), `engine_busy` (in-process engine lock held),
-`not_attached`. A step waiting for its `needs` is not a queue wait and is not recorded.
+| Reason | A job waits because |
+|---|---|
+| `cpu` | Fewer CPUs are free than its minimum, the profile's CPU limit is in use, processor pressure is over `cpu.crowded` (jobs then start one at a time), or `cpu.max_jobs` jobs already run. |
+| `memory` | The memory rule (`hold` or `enforce`) or the profile's memory limit has no room for it, or a stated memory limit cannot be set. |
+| `resource:<name>` | A pool, capacity or port block is full. |
+| `profile` | The active profile's CPU limit, kept CPUs or `new_work` policy holds it. |
+| `hold` | New starts are held. |
+| `held` | It would fit without the threads held for a named purpose. |
+| `gate_limit` | A limit of its gate or request is reached: `limit`, or `--cpus` or `--memory`. |
+| `pressure` | Memory pressure paused new starts, or the disk is stalled. |
+| `start_burst` | A large or unknown start is still unobserved. |
+| `age_limit` | An older entry past `queue.backfill_age_limit` gets first claim. |
+| `reconciling` | The daemon is reconciling after a restart. |
+| `engine_busy` | The in-process engine lock is held. |
+| `not_attached` | No client supplied the stdio of a ready run. |
+
+The record's `detail` names the cause and the level that set it, for example
+`needs 8 CPUs; the gaming profile allows 4; fits in desk`. A step waiting for its `needs` is not a
+queue wait and is not recorded.
 
 <a id="durable-logs-read-by-other-parts"></a>
 
@@ -666,7 +698,7 @@ still unobserved), `age_limit` (held so an older entry past `backfill_age_limit`
   thread; `idle_waiting_thread_ms` is the same in thread-time.
 - `decisions.jsonl` (memory decisions):
   `{"ts","kind":"admit|pause|resume|stop|cap","job","would":"admit|wait|pause|resume|stop","enforced":false,"mem_available","cushion","growth_sum","estimate","psi_some","psi_full","detail"}`.
-  `enforced` repeats `memory.mode`; the `cap` row of a `run` with `--mem`, and a row whose `detail` begins
+  `enforced` repeats `memory.mode`; the `cap` row of a `run` with `--memory`, and a row whose `detail` begins
   `ceiling`, are applied in either mode.
 - In `waits.jsonl` and `utilisation.jsonl` the `mode` value is the active profile's name.
 
@@ -774,8 +806,8 @@ daemon creates no group and enables no controller under `airspace.service`. It w
 `cgroup.kill` only to one job's group.
 
 While the holder is ready, every command has its own group; in advisory mode the group has a CPU
-weight and no limits. A `run` with `--mem` waits while no limit can be set, whatever the reason.
-While the holder is down, running jobs keep their groups, and a new job without `--mem` has no group
+weight and no limits. A `run` with `--memory` waits while no limit can be set, whatever the reason.
+While the holder is down, running jobs keep their groups, and a new job without `--memory` has no group
 of its own: it runs in the group of `airspace.service`. The daemon and those jobs share that one
 group, so an out-of-memory kill there can take the daemon as well as the jobs. systemd cannot start
 the holder again while processes are inside it; the daemon starts it when the last one ends.
@@ -923,7 +955,7 @@ is asked only when it applies, in this order. Enter takes the default.
 
 | Question | Meaning |
 |---|---|
-| How much of this machine may airspace use? | The value of `profiles.desk.max_threads`: the present limit (default), half of the threads, or a number from 1 to the present limit. A step writes it only when it differs. Not asked by the installed program when `machine.toml` states a limit. |
+| How much of this machine may airspace use? | The value of `profiles.desk.max_threads` (the older name of `cpu`): the present limit (default), half of the threads, or a number from 1 to the present limit. A step writes it only when it differs. Not asked by the installed program when `machine.toml` states a limit. |
 | Start airspace now, and each time you log in? | Default yes. Not asked when an installed airspace answers. No installs without starting. |
 | Keep airspace running after you log out? | Default yes: lingering, which agents and jobs over SSH need. Not asked when lingering is on. |
 | Switch from A to B now? | Asked for an install of another commit. Default yes, or no when the release has a lower version. No keeps the installed version and only adds the new one beside it. |
@@ -1087,7 +1119,10 @@ needs   = ["install"]
 units   = ["scripts/**/*.test.ts", "go:./internal/..."]
 uses    = ["mysql", "e2e-ports"]
 threads = "2..6"                  # per shard; the scheduler picks from measured idle
-mem     = "2GiB"                  # optional prior for the estimate; a step with it has no memory ceiling
+mem     = "2GiB"                  # same setting as request.memory; a step with it has no memory ceiling
+# request = { cpu = 2, memory = "2GiB" }  # what a shard normally uses; state mem or request.memory, not both
+# limit   = { cpu = 4, memory = "4GiB" }  # the most a shard may use
+# report  = "reports/unit-{shard}.xml"    # JUnit XML file a shard writes, read for test times
 env     = { WEBAPP_E2E_PORT_BASE = "{port_base}" }
 dir     = "."                     # relative to the repo root
 timeout = "20m"
@@ -1106,6 +1141,17 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   `capacity`. Any other combination, an unknown key, an unknown resource in `uses`, an unknown step
   in `needs` or `[gates]`, a cycle in `needs`, or an unknown placeholder is a validation error
   (exit 65) naming the file, line and key.
+- `request` and `limit` take `cpu` (a number of CPUs above 0) and `memory` (a size). Neither has a
+  default. `mem` is the older name of `request.memory`; giving both is an error:
+  `mem and request.memory are the same setting; state only one of them`. A limit below its request
+  is an error, such as `the limit of 512MiB is below the request of 2GiB`.
+- `report` has no default. It names a path inside the repo, or else the error is
+  `report must be inside the repo`; it may use the placeholders of `run`, but not start with
+  `{tmpdir}` or `{gatedir}`. The report of a shard that ran to its own end, passed or failed,
+  gives the time of each test file, which the next run uses to share files between shards. A report that is missing, outside the repo, a
+  symlink, not a regular file, over 32 MiB, unchanged since the shard started, not valid XML, or
+  without a time for any of the shard's files gives one warning, and timing falls back to the
+  shard's own duration.
 - `units`: entries are globs relative to `dir` (globset syntax, `**` crosses directories, `*` does
   not cross `/`, `{a,b}` alternation); an entry starting with `go:` is a Go package pattern expanded
   with `go list` in `dir` into `./relative/package` paths. A unit is one file or one Go package.
@@ -1150,25 +1196,33 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   affinity excluding them; stdout and stderr to the shard log; stdin `/dev/null`. Under cgroup
   enforcement, a shard whose step states no `mem` runs under the ceiling below. A step that states
   `mem`, whatever the size, gets no limit in shadow mode and one from its estimate in enforce mode.
-- Memory limit of a run: under cgroup enforcement, `aspc run --mem SIZE` gives the job's leaf
+- Memory limit of a run: under cgroup enforcement, `aspc run --memory SIZE` gives the job's leaf
   `memory.max` = SIZE plus `cap_margin` (at least `cap_margin_min`), never above RAM minus the active
-  profile's `margin`, with `memory.swap.max = 0` and `memory.oom.group = 1`. This holds in shadow and
-  enforce mode alike, and past peaks do not change it. A run with `--mem` that is killed by the kernel
+  profile's `keep_free.memory`, with `memory.swap.max = 0` and `memory.oom.group = 1`. This holds in shadow and
+  enforce mode alike, and past peaks do not change it. A run with `--memory` that is killed by the kernel
   for memory exits 71, is not started again, and reports a `reason` beginning `memory_cap:` that names
-  the limit and SIZE. That reason advises a larger `--mem` only when the run reached its own limit and
+  the limit and SIZE. That reason advises a larger `--memory` only when the run reached its own limit and
   RAM did not cut that limit short; a kill because the machine or a parent group ran out of memory
   says so. A kill by systemd-oomd, which sends plain SIGKILLs and leaves the kernel's counter at 0,
   exits 70 without this message. A command that had already ended when the kill came keeps its own
   exit status. When the daemon was down as the run ended, the run left no exit record, and its cgroup
   cannot be read at restart, it exits 70 with a `reason` beginning `lost:` that names the limit and
-  SIZE. A run without `--mem` gets the ceiling below. `--mem` limits
-  nothing when no daemon answers or in a `run` nested inside an airspace job. Both warn on stderr.
-  A managed run with `--mem` waits until its limit can be set. Processes CMD moves to another
+  SIZE. A run without `--memory` gets the ceiling below. The older name `--mem`
+  limits nothing when no daemon answers or in a `run` nested inside an airspace job, and both warn
+  on stderr. `--memory` and `--cpus` are refused there instead.
+  A managed run with `--memory` waits until its limit can be set. Processes CMD moves to another
   cgroup (`systemd-run --scope`) leave the limit.
+- Stated CPU and memory limits: `request` and `limit` on a step, and `--cpus` and `--memory` on a
+  run or a gate. A step's limit holds for each shard. A gate's `--cpus` and `--memory` are one total
+  that all its shards share. Under cgroup enforcement the CPU limit is written to the job's group
+  and read back. A limit this machine cannot set is refused,
+  `this machine cannot enforce a cpu limit: <cause>` (or `memory`), or the job waits with that
+  cause; it is never ignored. `--cpus` or `--memory` nested inside an airspace job exits 64 with
+  `cannot enforce --cpus for a command nested in an airspace job`, and without a daemon exits 69.
 - Ceiling for jobs that state no size: under cgroup enforcement, a run without `--mem` and a shard
   whose step has no `mem` get `memory.max` = `[memory] unstated_ceiling` (60% of RAM by default,
   `"off"` for no ceiling),
-  never above RAM minus the active profile's `margin` (a margin that leaves nothing does not cut it),
+  never above RAM minus the active profile's `keep_free.memory` (one that leaves nothing does not cut it),
   with `memory.swap.max` = 8 GiB and `memory.oom.group = 1`. In enforce mode, a lower estimate-based
   limit takes precedence and allows no swap. In shadow mode with the ceiling `"off"`, a job with no
   stated size gets no memory or swap limit from airspace.
@@ -1283,21 +1337,34 @@ Each reason in `guard_skips` is one of these:
   those names overrides its built-in values; any other name is defined by writing its table (or
   `aspc config set profiles.<name>.<dial> …`). There is no automatic switching. After a manual edit,
   run `systemctl --user restart airspace.service`.
-- `server` gives airspace every thread, keeps half of desk's memory margin and starts everything.
-  `gaming` gives it a quarter of the threads and of the memory and uses `hold-heavy`.
-- `cpu` (a number of processors, a percentage or `auto`) is the total the jobs may use; `max_threads`
-  is its older name. `memory` (a size, a percentage or `auto`) is the memory total.
-- Other dials, each optional (an unset dial takes the profile's built-in value, else desk's):
+  The built-in figures, where a share is of the machine's RAM:
+
+  | Profile | `cpu` | `memory` | `keep_free.cpu` | `keep_free.memory` | `new_work` |
+  |---|---|---|---|---|---|
+  | `desk` | threads less 2 | RAM less `keep_free.memory` | 2 | from `memory.desktop_cushion` | `start` |
+  | `gaming` | a quarter of the threads | a quarter of the RAM | 2 | as `desk` | `hold-heavy` |
+  | `server` | every thread | RAM less `keep_free.memory` | 0 | half of `desk`'s | `start` |
+
+- `cpu` (a number of CPUs, a percentage or `auto`) is the total the jobs may use together. `memory`
+  (a size, a percentage or `auto`) is their memory total. `keep_free.cpu` and `keep_free.memory` are
+  left unused for everything else. `auto` is the built-in value.
+- Old names keep working: `max_threads` is `cpu`, `margin` is `keep_free.memory`, and
+  `[cpu] headroom_threads` is `keep_free.cpu` for every profile that does not set its own.
+- The other dials, each optional (an unset dial takes the profile's built-in value, else desk's):
   `keep_cpus` (CPU list kept free of airspace work by affinity and left out of the idle count;
-  default `""`), `cpu` (`auto` = host threads minus `headroom_threads`, 30 on 32), `margin` (memory
-  kept free for the desktop; `auto` =
-  `memory.desktop_cushion`, about 4.2 GiB on 60 GiB),
-  `new_work` (`start`; `hold-heavy` holds new jobs whose memory estimate is at least `large_cutoff`
-  or whose maximum threads is at least a quarter of the host; `hold-all` holds every new start),
-  `priority` (a map from a client name or a repo directory's base name to `low`, `normal` or `high`;
-  higher classes are ordered first within the round-robin; nothing is stopped for priority).
-- Example profile: `[profiles.gaming] keep_cpus = "0-7,16-23"`,
-  `max_threads = 12`, `margin = "8GiB"`, `new_work = "hold-heavy"`, `priority = { api = "low" }`.
+  default `""`), `new_work` (`start`; `hold-heavy` holds new jobs that are heavy, meaning an
+  estimate of at least `memory.heavy` or a minimum of threads that is at least 2 and at least a
+  quarter of the host; `hold-all` holds every new start), `priority` (a map from a client name or a
+  repo directory's base name to `low`, `normal` or `high`; higher classes are ordered first within
+  the round-robin; nothing is stopped for priority).
+- Example profile: `[profiles.gaming] keep_cpus = "0-7,16-23"`, `cpu = 12`,
+  `keep_free = { memory = "8GiB" }`, `new_work = "hold-heavy"`, `priority = { api = "low" }`.
+- A profile's CPU limit is written as `cpu.max` on the jobs group when cgroup enforcement is on and
+  a CPU figure is stated; otherwise it limits starts only, and `status` says so. Its memory limit
+  holds starts only, and is not applied while `memory.mode` is `enforce`.
+- A switch never stops, pauses or kills running work. A lower CPU limit slows it at once where the
+  limit is written. No memory is taken back. Threads already granted stay granted, and `keep_cpus`
+  applies to jobs started afterwards.
 - `aspc profile use NAME --for DUR` or `--until TIME` returns to `[profile] default` when the time
   passes; the active profile, its source and its end time are durable across daemon restarts.
 - Holds: `hold starts` stops new starts (running work continues) until released or until its time;
@@ -1406,7 +1473,15 @@ The dashboard accepts the `Host` and `Origin` values listed in `[dashboard] host
 A version refuses a `machine.toml` with a key it does not know. Before a rollback to a version
 without them, remove `[client] pass_env`, `[logs] max_bytes`, `[pressure] resume_full`,
 `[dashboard] hosts`, `[route] extra`, `[route] skip` and `[memory] unstated_ceiling`, together with
-a table that is then empty.
+a table that is then empty. Also remove, when set: `[cpu] max_jobs` and `crowded`, `[memory] heavy`,
+the `[disk]` table, and a profile's `cpu`, `memory` and `keep_free`. `memory.mode = "hold"` is new
+too. An older version gives `airspace.toml` steps with `request`, `limit` or `report` the same
+refusal.
+
+Defaults that changed: `memory.mode` is `hold` (was `shadow`), `cpu.window` 2 s (was 10 s) and
+`cpu.start_charge` 4 s (was 10 s). New defaults: `cpu.max_jobs` one and a half times the threads,
+`cpu.crowded` 25%, `memory.heavy` 1.5 times `memory.default_estimate`, `disk.blocked` a quarter of
+the threads, `disk.full` 10% and `disk.heavy_gap` 10 s.
 
 ## MCP server
 
@@ -1431,15 +1506,18 @@ per-request version metadata. Replies use the older result format.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `status` | None | Daemon status with each list limited to 20 rows. |
+| `status` | Optional `section` (`running`, `waiting`, `gates` or `serial`) and `after` cursor | Without `section`, a summary: the profile and its limits, `cpu`, `memory_bytes`, `counts`, `wait_reasons` (3 at most), `wait_reasons_counted`, `memory_rule`, and up to 5 `running` and 5 `waiting` rows. With one, rows of that list, up to 50. |
 | `queue` | Optional `after` cursor and `limit` from 1 to 200 (default 50) | Daemon queue page, including its next cursor. |
-| `why` | `id` | The finish record if available, the last 20 waits, and the total number of waits. |
+| `why` | `id` | The finish record if available, the last 20 waits, `waits_total`, and `waits_cut` when some stored waits could not be read in time. |
 | `result` | `id` and optional `wait_seconds` from 0 to 50 (default 0) | The current state, plus the outcome, exit code, reason if available, and timing when finished. Gate results include failed shards and may report how many more were omitted from the daemon reply. Reaching the wait limit returns the current state successfully. |
 | `log` | `id`, `step` (required for gates), optional `shard` (default 1; the shards of a gate count from 1), byte `offset`, and `max_bytes` from 1 to 65536 (default 16384) | Lossy UTF-8 `text`, `offset`, `next_offset`, `total_bytes`, the request's `state`, and `complete`, which is true when the request has finished and the read reached the end of the log. Without an offset, it returns the tail, using up to 64 daemon log reads. |
 
 An `id` can be a request ID or an `mcp-` submission handle, from 1 to 1024
 characters. These tools advertise read-only access. Every tool rejects undeclared
-arguments. A successful call returns an
+arguments. A reply holds at most
+2,000 characters, and a `log` reply 4,000. A reply that was cut carries `cut: true` and `rest`,
+which says how to read the remainder. A `log` tail that leaves lines out says how many in
+`earlier_lines_left_out`. The tool definitions fit in 4,000 characters. A successful call returns an
 object in `structuredContent` and the same JSON as a single text item. A tool
 failure returns `isError: true` and one plain text item. If the daemon is
 unreachable, or takes over 3 seconds to answer a read, the text says how to start
@@ -1480,8 +1558,8 @@ Jobs run as the user, outside the agent's sandbox.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `run` | `argv` (the program and its arguments), and optional `cwd`, `threads` (`N` or `A..B`), `mem` (such as `8GiB`) and `label` | `handle`, the request's `id` and its `state`. |
-| `gate` | Optional `repo`, `name`, `steps` (a list), `base` and `label` | As `run`. |
+| `run` | `argv` (the program and its arguments), and optional `cwd`, `threads` (`N` or `A..B`), `cpus`, `memory` (such as `8GiB`; `mem` is another name, not both) and `label` | `handle`, the request's `id` and its `state`. |
+| `gate` | Optional `repo`, `name`, `steps` (a list), `base`, `label`, `cpus` and `memory` | As `run`. |
 | `cancel` | `handle`, and optional `reason` of 1 to 200 characters (default `cancelled by an agent`) | What `result` answers once the request has ended. A request that had already ended gives its result too. |
 
 `run` and `gate` return once the daemon has accepted the request, and do not wait for
@@ -1525,6 +1603,17 @@ with -32602. It waits up to 50 seconds for the job to stop, and then answers wit
 state the job has.
 
 A server that runs inside an airspace job refuses to submit.
+
+### Tasks
+
+A client that states the extension `io.modelcontextprotocol/tasks` can get a task for `run` or
+`gate`, once airspace has confirmed the job. It then uses `tasks/get` and `tasks/cancel`;
+`tasks/update` is accepted and changes nothing. A task's status is `working`, `completed`, `failed`
+or `cancelled`, and its `statusMessage` holds at most 300 characters. The poll interval is 2 s for
+the first minute and 5 s after it. A task lasts as long as the job's result is kept.
+
+An agent may submit, read and cancel its own jobs. No tool switches a profile, holds or releases
+starts, sets a gate limit or writes machine config.
 
 | JSON-RPC code | Meaning |
 |---|---|
@@ -1579,15 +1668,18 @@ A server that runs inside an airspace job refuses to submit.
   name the active profile, holds and gate limits; point at `aspc report` for the week).
 
 ## Known limits
-- A job's threads stay reserved while it sleeps or waits on disk or network, and so does an idle thread hold: give such work fewer `--threads`, and end a hold with `aspc release` when it is not in use.
-- Each start is charged its full grant for the first 10 s: expect short jobs that start together to queue, or shorten `[cpu] start_charge`.
-- A gate keeps running its other shards after one fails, and its `--deadline` counts time in the queue: stop it with `aspc cancel ID`, and leave room for queueing in a deadline.
+- A job that sleeps or waits is charged what it uses once its start charge has faded, but still counts towards `cpu.max_jobs`, and an idle thread hold keeps its threads: end a hold with `aspc release` when it is not in use.
+- Each start is charged its full grant for 4 s, falling to nothing at 6 s: expect short jobs that start together to queue, or shorten `[cpu] start_charge`.
+- A gate keeps running its other shards after one fails: stop it with `aspc cancel ID`.
+- A gate's `--deadline` counts only the time one of its jobs is running, so a queued gate does not reach it: cancel a gate that should not wait. A gate that an older version accepted still counts from its submission.
+- A profile's memory limit is not applied in `enforce` mode: use `hold`, or state `--memory` or a step's `limit`.
+- A container that a job starts through a Docker daemon is outside every airspace limit: limit it with Docker's own options.
 - The routing hook leaves a command with a heredoc or `$(...)` alone: write `aspc run -- ` before the heavy command yourself.
-- Two accounts on one machine each hand out the whole machine: lower each account's profile `max_threads` and raise its `margin`.
+- Two accounts on one machine each hand out the whole machine: lower each account's profile `cpu` and raise its `keep_free.memory`.
 - A process left behind by a job that ended normally is reported in the daemon's log, not stopped: find it with `journalctl --user -u airspace.service` and stop it yourself.
-- Disk stall is not measured, so many linkers at once can still slow the machine: give the heavy step a `capacity` resource or fewer threads.
+- The disk guard only holds starts, so linkers already running can still slow the machine: give the heavy step a `capacity` resource or fewer threads.
 - Nothing restarts a daemon that is running but stuck: run `systemctl --user restart airspace.service`; its jobs keep running.
 - `aspc run` gives a command pipes, not a terminal: run interactive commands without it, with `AIRSPACE_NO_ROUTE=1` when the hook would add it.
-- Time and memory estimates belong to a checkout path, so a new worktree starts without any: state `--mem` or a step's `mem` where the size matters.
+- Time and memory estimates belong to a repository: its `origin` address, else its common git folder, else its path. A repository without history starts without any: state `--memory` or a step's `request` where the size matters.
 - `aspc run` sets `AIRSPACE_THREADS` only, not `GOMAXPROCS` or `CARGO_BUILD_JOBS`: set them from it in the command, as in `aspc run -- sh -c 'CARGO_BUILD_JOBS=$AIRSPACE_THREADS cargo build'`.
 - A sandbox that hides the socket's owner makes the client say it cannot verify the daemon's user id: run `aspc` outside the sandbox.

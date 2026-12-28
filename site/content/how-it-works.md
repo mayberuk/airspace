@@ -10,11 +10,15 @@ airspace decides at the moment a job could start, from what the machine is doing
 
 ## What airspace measures
 
-- **Idle threads.** How many hardware threads are busy, averaged over a short window. A few are kept as headroom for your desktop. A job that just started counts against the idle threads before its own use shows up.
-- **Free memory.** How much memory is still available, less a margin kept for the desktop.
+- **Idle threads.** How many hardware threads are busy, averaged over 2 seconds. A few are kept free for your desktop.
+- **What each job really uses.** A new job is charged the threads it was granted and does not use yet, in full for 4 seconds, falling to nothing at 6. After that only its measured use counts. A job that sleeps does not keep threads reserved.
+- **Free memory.** How much memory is still available, less the memory kept free for the desktop.
 - **Memory pressure.** The Linux measure of how long processes stall while waiting for memory, called pressure stall information.
+- **A stalled disk.** Tasks blocked on the disk, time spent waiting for it, and late memory samples.
 
-Idle threads help decide when work starts. By default, airspace records what it would do under memory pressure and can still set per-job limits. See [Memory limits](page:memory) for the defaults and how to change them.
+These figures only decide when work starts. airspace never stops, pauses or kills running work to make room. A job still ends if you cancel it, if it passes a memory limit or a time limit, or under the [enforce memory mode](page:memory#switch-to-enforce) if you turn it on.
+
+While the disk is stalled, a second job that is heavy or of unknown size waits while one is still running, and such starts are at least 10 seconds apart. While processor pressure is high, jobs start one at a time, and no setting changes that number.
 
 ## A job from submission to result
 
@@ -29,7 +33,7 @@ A job is either one command or a shard. A shard is one part of a test or build s
    @cmd(gate-unit)
 
 2. The daemon records the job and puts it in the queue. A gate becomes its steps, and a step may become several shards. A step waits for the steps it needs.
-3. The job starts when enough threads are idle, the resources it uses are free, and no hold or profile rule keeps it back.
+3. The job starts when enough threads are idle, the resources it uses are free, and no hold, profile rule, [limit](page:limits) or disk stall keeps it back.
 4. It runs as its own process group. A single command gets your working directory, environment and input and output. A shard writes to a log file and receives a smaller environment, described on [Test gates](page:gates#what-a-shard-receives).
 5. You get the result. A single command exits with its own status. A gate reports each step and shard, and prints the logs of the failed ones. A finished gate's result is kept for a while.
 
@@ -41,7 +45,7 @@ Each job asks for a number of threads or a range:
 
 The scheduler grants a number from what is idle. A shard is told that number. With control group (cgroup) enforcement, the grant also sets the job's processor weight. A weight decides the share under contention. It is not a hard ceiling.
 
-The queue is ordered by taking turns, and a profile can put a client or a repository in a higher or lower priority class. A smaller job may start ahead of a large one that does not fit yet. That could starve the large job, so after it has waited past an age limit, airspace stops letting others jump ahead and gives it the first claim on what frees up.
+The queue is ordered by taking turns between requests. airspace does not divide the machine into equal shares. A profile can put a client or a repository in a higher or lower priority class. A smaller job may start ahead of a large one that does not fit yet. That could starve the large job, so after it has waited past an age limit (10 minutes by default), it gets the first claim on the threads it needs. Until enough are free, jobs behind it wait, even narrow ones that would fit.
 
 ## Every wait has a recorded reason
 
@@ -70,7 +74,7 @@ airspace runs without root. It signals and limits only the processes it started.
 
 ## Profiles and holds
 
-A profile says how much of the machine airspace may use: which cores to leave free, how many threads it may hold, how much memory to leave, and whether new work may start. Switch for a set time, and it returns to the default afterwards:
+A profile says how much of the machine airspace may use: which processors to leave free, how many CPUs and how much memory its jobs may use together, and whether new work may start. See [Machine limits](page:limits). Switch for a set time, and it returns to the default afterwards:
 
 @cmd(profile-for)
 
@@ -78,4 +82,4 @@ A hold keeps threads free for something airspace does not run, such as a video c
 
 @cmd(hold-threads)
 
-Running work is never stopped by a hold.
+Running work is never stopped by a hold or by a profile switch.

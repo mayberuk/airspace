@@ -53,6 +53,15 @@ title = "Memory limits for parallel builds and tests"
 description = "Set memory limits for parallel builds and tests on Linux: estimates from past runs, sizes per job, and record-only or enforce mode."
 
 [[page]]
+id = "limits"
+path = "/limits/"
+source = "content/limits.md"
+group = "use"
+nav = "Machine limits"
+title = "Machine limits for builds and tests"
+description = "Limit the CPUs and memory that builds and tests take: built-in profiles, limits for one run or step, and what happens to running work."
+
+[[page]]
 id = "troubleshooting"
 path = "/troubleshooting/"
 source = "content/troubleshooting.md"

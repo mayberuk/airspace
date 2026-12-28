@@ -56,9 +56,64 @@ The check validates the file and prints the plan. When you run the gate, the set
 
 A unit is one test file, or one Go package when an entry starts with `go:`. airspace expands the `units` patterns and groups the units into shards. A step without `units` runs as one shard.
 
-With `shards = "auto"`, the default, airspace aims for a target length per shard, using how long each unit took before. To change the plan, set `shard_target` under `[defaults]`, or set `shards` on a step to a fixed number or range. Then print the new plan:
+With `shards = "auto"`, the default, airspace sizes each shard from how long its units took before. It divides the step's planned time by the threads the [active profile](page:limits) allows, so a machine with more threads gets shorter, more numerous shards. A planned shard is at least 10 s and at most `shard_target`, which is 60 s unless you change it. A `shard_target` under 10 s is used as it is.
+
+To change the plan, set `shard_target` under `[defaults]`, or set `shards` on a step to a fixed number or range. Then print the new plan:
 
 @cmd(check)
+
+## Test times from a report
+
+airspace learns how long each test file takes. It learns more exactly when a step writes a JUnit XML report and names it with `report`:
+
+```toml
+[steps.unit]
+run = "pytest --junitxml=reports/unit-{shard}.xml {units}"
+units = ["tests/**/test_*.py"]
+report = "reports/unit-{shard}.xml"
+```
+
+Give each shard its own file with `{shard}`. The path must be inside the repository, and the shard must write it while it runs. A report may be at most 32 MiB. If airspace cannot use a report, it warns and falls back to the shard's own time.
+
+With no report, a shard that runs over twice its planned time gets its files run one to a shard the next time, so the slow one can be found.
+
+Times belong to the repository, not to the folder of a checkout. A second clone or a worktree starts with what the first one learned.
+
+## A slow file
+
+A shard cannot be split inside one file. Give a file that takes longer than a shard its own step, with several workers, and keep it out of the other step's `units`. Here it has its own folder:
+
+```toml
+version = 1
+
+[steps.unit]
+run = "pytest --junitxml=reports/unit-{shard}.xml {units}"
+units = ["tests/unit/**/test_*.py"]
+report = "reports/unit-{shard}.xml"
+
+[steps.matrix]
+run = "pytest -n {threads} tests/slow/test_matrix.py"
+threads = "2..6"
+
+[gates]
+unit = ["unit", "matrix"]
+```
+
+`pytest -n` needs the pytest-xdist plugin. `{threads}` is the number airspace granted the shard, so the file's workers count against the same machine as everything else.
+
+## Requests and limits
+
+A step can say what each of its shards normally uses, and the most it may use:
+
+```toml
+[steps.integration]
+run = "npx vitest run {units}"
+units = ["tests/integration/**/*.test.ts"]
+request = { cpu = 1.5, memory = "2GiB" }
+limit = { cpu = 3, memory = "4GiB" }
+```
+
+`request` guides when a shard starts. `limit` caps each shard in the kernel, which needs cgroup enforcement. `mem` is another name for `request.memory`, so state one of the two. A `limit` below its `request` is refused. A CPU `limit` also caps the threads a shard is given, rounded down, and at least 1. More on [machine limits](page:limits).
 
 ## What a shard receives
 

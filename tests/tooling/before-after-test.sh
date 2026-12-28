@@ -109,7 +109,8 @@ finish() {
     echo $((base + seconds - size + clone)) >"$DATA/clock"
     if [ "$clone" -eq "$size" ]; then
         echo $((batch + 1)) >"$DATA/batch"
-        echo "$((batch + 1)).50 9.00 9.00 1/100 100" >"$DATA/proc/loadavg"
+        load=$(sed -n "$((batch + 2))p" "$DATA/loads")
+        echo "${load:-$((batch + 1)).50} 9.00 9.00 1/100 100" >"$DATA/proc/loadavg"
     fi
     : >"$here/done-$clone"
 }
@@ -137,6 +138,7 @@ case "$*" in
     echo "pip $*" >>"$DATA/calls"
     [ ! -e "$DATA/pip-fails" ] || { echo 'stub: no matching distribution'; exit 1; } ;;
 '-m pytest -n auto --junit-xml='*)
+    [ "$#" = 9 ] && [ "$6 $7 $8 $9" = 'testing/acceptance_test.py testing/freeze/tests/test_doctest.txt testing/python/fixtures.py testing/test_a.py' ] || exit 99
     . "$STUBS/batch.sh"
     begin pytest
     case "$crash" in
@@ -157,15 +159,24 @@ case "$*" in
     junit "${5#--junit-xml=}" -
     finish
     ! grep -q "^$batch $clone - " "$DATA/fails" || exit 1 ;;
-'-m pytest --junit-xml='*)
+'-m pytest --junit-xml='* | '-m pytest -n 3 --junit-xml='*)
+    if [ "$3" = -n ]; then
+        [ "$#" = 6 ] && [ "$6" = testing/test_a.py ] || exit 99
+        report_arg=$5
+    else
+        [ "$#" = 4 ] && [ "$4" = testing/test_a.py ] || exit 99
+        report_arg=$3
+    fi
     . "$STUBS/batch.sh"
     clone=${PWD%/repo}
     clone=${clone##*/clone-}
     batch=$(cat "$DATA/batch")
     echo "$*" >>"$DATA/shard-args"
-    file=${3#--junit-xml=}
-    shard=${file##*/shard-}
+    file=${report_arg#--junit-xml=}
+    shard=${file##*/}
+    shard=${shard#shard-}
     shard=${shard%%-*}
+    shard=${shard%.xml}
     if [ "$shard" = 2 ] && grep -q "^$batch $clone silentrerun$" "$DATA/crash" &&
         ! mkdir "$DATA/ran-$batch-$clone" 2>/dev/null; then
         junit "$file" none
@@ -185,21 +196,53 @@ STUB
 # `gate` runs the command line of the airspace.toml it finds, once for each of two shards, and once
 # more for shard 2 where the batch has units that the guard runs alone.
 stub aspc <<'STUB'
+socket=
+if [ "$1" = --socket ]; then
+    socket=$2
+    shift 2
+fi
+[ "$socket" = "$EXPECTED_SOCKET" ] || { echo "unexpected socket: $socket"; exit 99; }
 case "$1" in
 status)
-    echo "aspc $*" >>"$DATA/calls"
+    printf 'aspc|%s|%s\n' "$socket" "$*" >>"$DATA/calls"
     [ "$*" = 'status --no-local' ] || exit 99
     [ ! -e "$DATA/no-daemon" ] || { echo 'aspc: no daemon at the socket'; exit 69; } ;;
 version)
+    [ "$*" = 'version --no-local' ] || exit 99
+    [ ! -e "$DATA/no-version" ] || { echo 'stub: version unavailable'; exit 69; }
     echo 'aspc 0.1.0 (abc12345) · protocol 1'
-    echo 'daemon 0.1.0 (abc12345) · pid 4242'
+    if [ -n "$socket" ]; then
+        echo 'daemon 0.2.0 (def67890) · pid 4231'
+    else
+        echo 'daemon 0.1.0 (abc12345) · pid 4242'
+    fi
     echo 'repro refuses a missing environment: yes' ;;
+report)
+    [ "$*" = 'report --json --days 2' ] || exit 99
+    batch=$(cat "$DATA/batch")
+    if [ -e "$DATA/no-report" ] && [ "$batch" = "$(cat "$DATA/no-report")" ]; then
+        echo 'stub: report unavailable' >&2
+        exit 69
+    fi
+    if [ -e "$DATA/bad-history" ]; then
+        echo '{"type":"history",'
+        exit 0
+    fi
+    millis=$(sed -n "s/^${batch} //p" "$DATA/idle")
+    first=${millis%% *}
+    if [ -z "$first" ]; then
+        echo '{"type":"history","hourly":[{"hour":"2026-12-27T01:00:00Z"}]}'
+    else
+        second=${millis#* }
+        printf '{"type":"history","hourly":[{"hour":"2026-12-27T01:00:00Z","idle_waiting_ms":%s},{"hour":"2026-12-27T02:00:00Z","idle_waiting_ms":%s}]}\n' "$first" "$second"
+    fi ;;
 gate)
     [ "$#:$2:$3:$5" = '5:--no-local:--report:tests' ] || { echo "unexpected: aspc $*"; exit 99; }
     report=$4
     . "$STUBS/batch.sh"
     begin gate
     cp airspace.toml "$DATA/toml-$clone"
+    mkdir -p .junit
     case "$crash" in
     exit71) echo 'stub: stopped for memory'; finish; exit 71 ;;
     noreport) echo 'stub: no report'; finish; exit 0 ;;
@@ -211,7 +254,7 @@ gate)
     entries=
     status=0
     for shard in $shards; do
-        line=$(echo "$command" | sed "s|{shard}|$shard|; s|{units}|testing/test_a.py|")
+        line=$(echo "$command" | sed "s|{shard}|$shard|g; s|{threads}|3|g; s|{units}|testing/test_a.py|")
         code=0
         sh -c "$line" || code=$?
         [ "$code" -eq 0 ] || status=1
@@ -227,7 +270,7 @@ gate)
     done
     case "$crash" in
     shard2) echo 'stub: a shard was interrupted'; status=1; junit .junit/shard-2-again.xml 2; entries="$entries,{\"shard\":2,\"of\":2,\"exit_code\":2}" ;;
-    noshardjunit) echo 'stub: a shard wrote nothing'; rm .junit/shard-1-*.xml ;;
+    noshardjunit) echo 'stub: a shard wrote nothing'; rm -f .junit/1.xml .junit/shard-1-*.xml ;;
     cleanfail) echo 'stub: failed with no failed test'; status=1; outcome=failed ;;
     interrupted) echo 'stub: resources ran out'; status=1; outcome=resource_interrupted ;;
     esac
@@ -255,7 +298,7 @@ stub uname <<'STUB'
 echo buildbox.example
 STUB
 
-for tool in bash sh mktemp rm mkdir cp mv find sort sed cat sleep grep; do
+for tool in bash sh mktemp rm mkdir cp mv find sort sed cat sleep grep flock chmod; do
     ln -s "$(command -v "$tool")" "$stubs/$tool"
 done
 
@@ -273,6 +316,9 @@ fresh() {
     : >"$data/fails"
     : >"$data/crash"
     : >"$data/guard"
+    : >"$data/idle"
+    : >"$data/loads"
+    expected_socket=
     echo 0 >"$data/batch"
     echo 1000 >"$data/clock"
     seconds 50 50 50 50 50 50 50 50
@@ -293,6 +339,7 @@ run() {
     status=0
     env -i PATH="$bin" HOME="$data/home" TMPDIR="$data/tmp" DATA="$data" STUBS="$bin" \
         CLONES="$clones" REAL_PYTHON="$python" BENCH_PROC="$data/proc" BENCH_OS_RELEASE="$data/os-release" \
+        EXPECTED_SOCKET="$expected_socket" \
         AIRSPACE_STATE_DIR="$data/state" AIRSPACE_SOCKET="$data/socket" AIRSPACE_CONFIG="$data/machine.toml" \
         "$bash" "$script" "$@" >"$data/out" 2>"$data/err" || status=$?
     output=$(cat "$data/out")
@@ -320,6 +367,7 @@ cat >"$data/fails" <<'FAILS'
 7 2 1 failure|testing.test_b|test_path[@REPO@/x real=@REAL@ home=@HOME@/y by @USER@ on @HOST@ alias @SHORT@]
 FAILS
 printf '4 3 1\n7 1 2\n' >"$data/guard"
+printf '3 1000 2000\n4 1500 3125\n5 4700 3125\n7 4800 3500\n8 4800 4250\n' >"$data/idle"
 run 4
 same 'exit status' 0 "$status"
 expected=$(cat <<'DOCUMENT'
@@ -328,20 +376,20 @@ expected=$(cat <<'DOCUMENT'
 4 agents test one project at once on one machine. The project is pytest 9.2.0 (commit ae1d0ff57b8bd4252da9ade7353523ac0ac73281), cloned 4 times, each clone with its own virtual environment.
 
 - Before: every clone runs `python -m pytest -n auto` at the same time.
-- After: every clone runs `aspc gate tests` at the same time, on the same test files in single-threaded shards.
+- After: every clone runs `aspc gate tests` at the same time, on the same test files with the `xdist` declaration (1 to 8 workers per shard).
 
 **airspace was faster.** The median round took 80.0 s with `aspc gate` and 100.0 s with `pytest -n auto`, 20% less time.
 
 ## Rounds
 
-| Round | First | Before | Load | Load-only failures | After | Load | Load-only failures |
-|---|---|---|---|---|---|---|---|
-| 1 | before | 100.0 s | 2.50 | 2 | 80.0 s | 3.50 | 0 |
-| 2 | after | 130.0 s | 5.50 | 0 | 70.0 s | 4.50 | 1 |
-| 3 | before | 90.0 s | 6.50 | 1 | 95.0 s | 7.50 | 2 |
-| Median | | 100.0 s | | | 80.0 s | | |
+| Round | First | Before | Load | Load-only failures | After | Load | Load-only failures | Idle while waiting |
+|---|---|---|---|---|---|---|---|---|
+| 1 | before | 100.0 s | 2.50 | 2 | 80.0 s | 3.50 | 0 | 1.625 s |
+| 2 | after | 130.0 s | 5.50 (high) | 0 | 70.0 s | 4.50 (high) | 1 | 3.200 s |
+| 3 | before | 90.0 s | 6.50 (high) | 1 | 95.0 s | 7.50 (high) | 2 | 0.750 s |
+| Median | | 100.0 s | | | 80.0 s | | | |
 
-A time runs from the first start to the last end. Load is the 1-minute load average just before the run.
+A time runs from the first start to the last end. Load is the 1-minute load average just before the run. High means it exceeded a quarter of the machine's threads. Idle time comes from the daemon's recorded CPU waits in each after batch and depends on when the daemon writes its history.
 
 ## Load-only failures
 
@@ -392,14 +440,15 @@ toml=$(cat <<'TOML'
 version = 1
 
 [steps.tests]
-run = "../venv/bin/python -m pytest --junit-xml=.junit/shard-{shard}-$$.xml {units}"
+run = "flock .junit/{shard}.lock ../pytest-report .junit/{shard}.xml ../venv/bin/python -m pytest -n {threads} --junit-xml=.junit/{shard}.xml {units}"
+report = ".junit/{shard}.xml"
 units = [
   "testing/acceptance_test.py",
   "testing/freeze/tests/test_doctest.txt",
   "testing/python/fixtures.py",
   "testing/test_a.py",
 ]
-threads = 1
+threads = "1..8"
 shards = "auto"
 
 [gates]
@@ -431,8 +480,8 @@ while IFS=';' read -r name rounds batches verdict medians; do
         "$(grep 'bench/before-after.sh' "$data/out")"
     same 'lists with no failure' 2 "$(grep -c '^- None\.$' "$data/out")"
 done <<'ROWS'
-airspace slower, an even number of rounds;2;5 5 10 30 40 20;**`pytest -n auto` was faster.** The median round took 35.0 s with `aspc gate` and 15.0 s with `pytest -n auto`, 133% more time.;| Median | | 15.0 s | | | 35.0 s | | |
-both sides equal;1;5 5 40 40;**Neither side was faster.** The median round took 40.0 s with `aspc gate` and 40.0 s with `pytest -n auto`.;| Median | | 40.0 s | | | 40.0 s | | |
+airspace slower, an even number of rounds;2;5 5 10 30 40 20;**`pytest -n auto` was faster.** The median round took 35.0 s with `aspc gate` and 15.0 s with `pytest -n auto`, 133% more time.;| Median | | 15.0 s | | | 35.0 s | | | |
+both sides equal;1;5 5 40 40;**Neither side was faster.** The median round took 40.0 s with `aspc gate` and 40.0 s with `pytest -n auto`.;| Median | | 40.0 s | | | 40.0 s | | | |
 ROWS
 
 fresh '--keep'
@@ -442,17 +491,18 @@ kept=$(left_behind)
 [ -f "$kept/clone-1/repo/airspace.toml" ] || fail 'the clones are gone'
 grep -qF "before-after: kept $kept" "$data/err" || fail "did not say where: $errors"
 
-for arguments in --frobnicate extra --clones '--clones 0' '--clones two' '--rounds -1' '--rounds 1.5'; do
+for arguments in --frobnicate extra --clones '--clones 0' '--clones two' '--rounds -1' '--rounds 1.5' \
+    --declaration '--declaration other' --socket '--socket --keep'; do
     fresh "arguments $arguments"
     # shellcheck disable=SC2086
     run 1 $arguments
     same 'exit status' 64 "$status"
-    same 'message' 'usage: before-after.sh [--clones N] [--rounds N] [--keep]' "$errors"
+    same 'message' 'usage: before-after.sh [--clones N] [--rounds N] [--declaration xdist|plain] [--socket PATH] [--keep]' "$errors"
     same 'output' '' "$output"
     same 'calls' '' "$(cat "$data/calls")"
 done
 
-for tool in git python3 aspc; do
+for tool in git python3 aspc flock; do
     fresh "no $tool"
     rm "$bin/$tool"
     run 1
@@ -469,7 +519,44 @@ same 'exit status' 2 "$status"
 same 'message' 'before-after: no airspace daemon: aspc status failed
 aspc: no daemon at the socket' "$errors"
 same 'output' '' "$output"
-same 'calls' 'aspc status --no-local' "$(cat "$data/calls")"
+same 'calls' 'aspc||status --no-local' "$(cat "$data/calls")"
+
+fresh 'a missing named daemon does not fall back or clone'
+expected_socket=$data/private.sock
+: >"$data/no-daemon"
+run 1 --socket "$expected_socket"
+same 'exit status' 2 "$status"
+same 'message' 'before-after: no airspace daemon: aspc status failed
+aspc: no daemon at the socket' "$errors"
+same 'output' '' "$output"
+same 'calls' "aspc|$expected_socket|status --no-local" "$(cat "$data/calls")"
+same 'temporary folders left' '' "$(left_behind)"
+
+fresh 'plain declaration and a relative socket with spaces'
+expected_socket=$PWD/private\ daemon.sock
+run 1 --clones 1 --rounds 1 --declaration plain --socket './private daemon.sock'
+same 'exit status' 0 "$status"
+same 'daemon build' '- airspace: aspc 0.1.0 (abc12345) · protocol 1; daemon 0.2.0 (def67890)' \
+    "$(grep '^- airspace: aspc' "$data/out")"
+same 'declaration identified' "- After: every clone runs \`aspc gate tests\` at the same time, on the same test files with the \`plain\` declaration (one worker per shard)." \
+    "$(grep '^- After:' "$data/out")"
+same 'repeat command' "    bash bench/before-after.sh --clones 1 --rounds 1 --declaration plain --socket \"\$AIRSPACE_SOCKET\"" \
+    "$(grep 'bench/before-after.sh' "$data/out")"
+plain=$(printf '%s\n' "$toml" | sed \
+    -e '/^run = /c\run = "../venv/bin/python -m pytest --junit-xml=.junit/shard-{shard}-$$.xml {units}"' \
+    -e '/^report = /d' \
+    -e 's/^threads = "1\.\.8"$/threads = 1/')
+same 'plain airspace.toml' "$plain" "$(cat "$data/toml-1")"
+same 'history without idle telemetry' '| 1 | before | 50.0 s | 2.50 | 0 | 50.0 s | 3.50 | 0 | unavailable |' \
+    "$(grep '^| 1 ' "$data/out")"
+
+fresh 'load at exactly one quarter is ordinary'
+printf '0.10\n1.50\n4.00\n4.01\n' >"$data/loads"
+printf '3 1000 2000\n4 1000 2000\n' >"$data/idle"
+run 1 --clones 1 --rounds 1
+same 'exit status' 0 "$status"
+same 'load boundary and recorded zero' '| 1 | before | 50.0 s | 4.00 | 0 | 50.0 s | 4.01 (high) | 0 | 0.000 s |' \
+    "$(grep '^| 1 ' "$data/out")"
 
 # stopped NAME REASON LOG-LINE
 stopped() {
@@ -481,6 +568,27 @@ stopped() {
     { [ -f "$log" ] && grep -qF -- "$2" "$log"; } || fail "the named log does not hold '$2': $errors"
     same 'temporary folders left' '' "$(left_behind)"
 }
+
+fresh 'the daemon version cannot be read'
+: >"$data/no-version"
+run 1 --clones 1 --rounds 1
+same 'exit status' 2 "$status"
+same 'message' 'before-after: aspc version failed
+stub: version unavailable' "$errors"
+same 'output' '' "$output"
+same 'calls' 'aspc||status --no-local' "$(cat "$data/calls")"
+
+for batch in 3 4; do
+    fresh "the daemon history cannot be read at batch $batch"
+    echo "$batch" >"$data/no-report"
+    run 1 --clones 1 --rounds 1
+    stopped 'round 1, after: could not read daemon history' 'stub: report unavailable'
+done
+
+fresh 'the daemon history is malformed'
+: >"$data/bad-history"
+run 1 --clones 1 --rounds 1
+stopped 'the document could not be written' 'JSONDecodeError'
 
 # name | crash line | reason | a line of the named log
 while IFS='|' read -r name crash reason logged; do

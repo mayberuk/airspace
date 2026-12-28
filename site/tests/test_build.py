@@ -404,7 +404,7 @@ class WholeSite(unittest.TestCase):
         self.assertLessEqual({"--enable", "--no-ci-fence"}, checked)
 
     def test_command_reaches_page_and_copy(self):
-        command = "aspc run --mem 8GiB -- cargo build"
+        command = "aspc run --memory 8GiB -- cargo build"
         self.assertIn(command, "".join(self.parse("get-started/index.html").text))
         self.assertIn(f"```sh\n{command}\n```", (self.out / "get-started/index.md").read_text())
 

@@ -12,18 +12,34 @@ proc=${BENCH_PROC:-/proc}
 os_release=${BENCH_OS_RELEASE:-/etc/os-release}
 
 usage() {
-    echo 'usage: before-after.sh [--clones N] [--rounds N] [--keep]' >&2
+    echo 'usage: before-after.sh [--clones N] [--rounds N] [--declaration xdist|plain] [--socket PATH] [--keep]' >&2
     exit 64
 }
 
 clones=4
 rounds=3
+declaration=xdist
+aspc_cmd=(aspc)
+socket=
 keep=
 while [ $# -gt 0 ]; do
     case $1 in
     --clones | --rounds)
         [[ ${2-} =~ ^[1-9][0-9]*$ ]] || usage
         if [ "$1" = --clones ]; then clones=$2; else rounds=$2; fi
+        shift 2
+        ;;
+    --declaration)
+        case ${2-} in xdist | plain) declaration=$2 ;; *) usage ;; esac
+        shift 2
+        ;;
+    --socket)
+        case ${2-} in
+            '' | --*) usage ;;
+            /*) socket=$2 ;;
+            *) socket=$PWD/${2#./} ;;
+        esac
+        aspc_cmd=(aspc --socket "$socket")
         shift 2
         ;;
     --keep)
@@ -34,15 +50,22 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-for tool in git python3 aspc; do
+required=(git python3 aspc)
+[ "$declaration" = plain ] || required+=(flock)
+for tool in "${required[@]}"; do
     command -v "$tool" >/dev/null 2>&1 || {
         echo "before-after: $tool is missing" >&2
         exit 2
     }
 done
 # Without --no-local, `aspc` answers from an in-process engine when there is no daemon.
-answer=$(aspc status --no-local 2>&1) || {
+answer=$("${aspc_cmd[@]}" status --no-local 2>&1) || {
     printf 'before-after: no airspace daemon: aspc status failed\n%s\n' "$answer" >&2
+    exit 2
+}
+
+build=$("${aspc_cmd[@]}" version --no-local 2>&1) || {
+    printf 'before-after: aspc version failed\n%s\n' "$build" >&2
     exit 2
 }
 
@@ -82,6 +105,7 @@ import statistics
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
+from decimal import Decimal
 from pathlib import Path
 
 
@@ -116,20 +140,34 @@ def check(kind, status, run):
             if case.find("failure") is not None or case.find("error") is not None:
                 owner = case.get("classname")
                 failed.add(f"{owner}::{case.get('name')}" if owner else case.get("name"))
-                failed_files.append(file.name)
+                failed_files.append(file)
     if kind == "gate":
         # A rerun keeps its shard's number, so each exit 1 needs a file of its own.
         for number in sorted({shard["shard"] for shard in entries}):
             exited = sum(shard["shard"] == number and shard["exit_code"] == 1 for shard in entries)
-            if exited > sum(name.startswith(f"shard-{number}-") for name in set(failed_files)):
+            if exited > sum(file.name == f"{number}.xml" or file.name.startswith(f"shard-{number}-")
+                            for file in set(failed_files)):
                 stop(f"shard {number} exited 1 with no failed test")
     if status == 1 and not failed:
         stop("exited 1 with no failed test")
     (run / "result.json").write_text(json.dumps({"failed": sorted(failed), "alone": alone}))
 
 
+def idle_waiting(path):
+    def hourly(label):
+        report = json.loads((path / f"history-{label}.json").read_text())
+        return {row["hour"]: row["idle_waiting_ms"] for row in report["hourly"]
+                if "idle_waiting_ms" in row}
+
+    first, last = hourly("start"), hourly("end")
+    if not last:
+        return "unavailable"
+    elapsed = sum(max(0, ms - first.get(hour, 0)) for hour, ms in last.items())
+    return f"{elapsed / 1000:.3f} s"
+
+
 def render(work, clones, rounds, threads, memory_kib, distribution, user, host,
-           airspace, python, pytest, tag, commit, xdist):
+           airspace, python, pytest, tag, commit, xdist, declaration, private_socket):
     runs = Path(work) / "runs"
 
     def result(*parts):
@@ -168,7 +206,10 @@ def render(work, clones, rounds, threads, memory_kib, distribution, user, host,
             rerun += outcome["alone"]
         times[side].append(int(nanoseconds))
         row = rows.setdefault(number, {"first": side})
-        row[side] = f"{seconds(int(nanoseconds))} | {load} | {count}"
+        marked_load = f"{load} (high)" if Decimal(load) * 4 > int(threads) else load
+        row[side] = f"{seconds(int(nanoseconds))} | {marked_load} | {count}"
+        if side == "after":
+            row[side] += f" | {idle_waiting(runs / f'round-{number}-after')}"
 
     before = statistics.median(times["before"])
     after = statistics.median(times["after"])
@@ -189,6 +230,12 @@ def render(work, clones, rounds, threads, memory_kib, distribution, user, host,
         return found or ["- None."]
 
     daemon = "; ".join(re.sub(r" · pid \d+", "", line) for line in airspace.splitlines()[:2])
+    workers = "one worker per shard" if declaration == "plain" else "1 to 8 workers per shard"
+    repeat = f"bash bench/before-after.sh --clones {clones} --rounds {rounds}"
+    if declaration == "plain":
+        repeat += " --declaration plain"
+    if private_socket:
+        repeat += ' --socket "$AIRSPACE_SOCKET"'
     out = [
         "# `pytest -n auto` against `aspc gate`",
         "",
@@ -196,20 +243,22 @@ def render(work, clones, rounds, threads, memory_kib, distribution, user, host,
         f"(commit {commit}), cloned {clones} times, each clone with its own virtual environment.",
         "",
         "- Before: every clone runs `python -m pytest -n auto` at the same time.",
-        "- After: every clone runs `aspc gate tests` at the same time, on the same test files in "
-        "single-threaded shards.",
+        "- After: every clone runs `aspc gate tests` at the same time, on the same test files with "
+        f"the `{declaration}` declaration ({workers}).",
         "",
         verdict,
         "",
         "## Rounds",
         "",
-        "| Round | First | Before | Load | Load-only failures | After | Load | Load-only failures |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Round | First | Before | Load | Load-only failures | After | Load | Load-only failures | Idle while waiting |",
+        "|---|---|---|---|---|---|---|---|---|",
         *[f"| {number} | {row['first']} | {row['before']} | {row['after']} |" for number, row in rows.items()],
-        f"| Median | | {seconds(before)} | | | {seconds(after)} | | |",
+        f"| Median | | {seconds(before)} | | | {seconds(after)} | | | |",
         "",
         "A time runs from the first start to the last end. Load is the 1-minute load average just "
-        "before the run.",
+        "before the run. High means it exceeded a quarter of the machine's threads. Idle time "
+        "comes from the daemon's recorded CPU waits in each after batch and depends on when the "
+        "daemon writes its history.",
         "",
         "## Load-only failures",
         "",
@@ -237,7 +286,7 @@ def render(work, clones, rounds, threads, memory_kib, distribution, user, host,
         "",
         "## Repeat it",
         "",
-        f"    bash bench/before-after.sh --clones {clones} --rounds {rounds}",
+        f"    {repeat}",
         "",
         "## Limits",
         "",
@@ -301,24 +350,57 @@ units=$(cd "$work/clone-1/repo" && find testing \
     -o -name build -o -name dist \) -prune -o \
     -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name 'test*.txt' -o -path 'testing/python/*.py' \) \
     -print | LC_ALL=C sort)
+mapfile -t files <<<"$units"
 for i in "${all_clones[@]}"; do
+    if [ "$declaration" = xdist ]; then
+        # Guard attempts reuse a shard number, so keep the preceding XML under a unique name.
+        cat >"$work/clone-$i/pytest-report" <<'SH'
+#!/bin/sh
+set -eu
+report=$1
+shift
+if [ -f "$report" ]; then
+    shard=${report##*/}
+    mv "$report" ".junit/shard-${shard%.xml}-$$.xml"
+fi
+exec "$@"
+SH
+        chmod +x "$work/clone-$i/pytest-report"
+    fi
     {
         printf 'version = 1\n\n[steps.tests]\n'
-        # The guard runs a failed shard again under the same number; the process id keeps both files.
-        printf '%s\n' 'run = "../venv/bin/python -m pytest --junit-xml=.junit/shard-{shard}-$$.xml {units}"'
+        if [ "$declaration" = plain ]; then
+            printf '%s\n' 'run = "../venv/bin/python -m pytest --junit-xml=.junit/shard-{shard}-$$.xml {units}"'
+        else
+            printf '%s\n' \
+                'run = "flock .junit/{shard}.lock ../pytest-report .junit/{shard}.xml ../venv/bin/python -m pytest -n {threads} --junit-xml=.junit/{shard}.xml {units}"' \
+                'report = ".junit/{shard}.xml"'
+        fi
         printf 'units = [\n'
         printf '%s\n' "$units" | sed 's/.*/  "&",/'
-        printf ']\nthreads = 1\nshards = "auto"\n\n[gates]\ntests = ["tests"]\n'
+        printf ']\n'
+        if [ "$declaration" = plain ]; then
+            printf 'threads = 1\n'
+        else
+            printf 'threads = "1..8"\n'
+        fi
+        printf 'shards = "auto"\n\n[gates]\ntests = ["tests"]\n'
     } >"$work/clone-$i/repo/airspace.toml"
 done
 
 pytest_run() {
     cd "$work/clone-$1/repo" &&
-        exec ../venv/bin/python -m pytest -n auto --junit-xml="$2/junit/all.xml" >"$2/log" 2>&1
+        exec ../venv/bin/python -m pytest -n auto --junit-xml="$2/junit/all.xml" "${files[@]}" >"$2/log" 2>&1
 }
 
 gate_run() {
-    cd "$work/clone-$1/repo" && exec aspc gate --no-local --report "$2/report.json" tests >"$2/log" 2>&1
+    cd "$work/clone-$1/repo" &&
+        exec "${aspc_cmd[@]}" gate --no-local --report "$2/report.json" tests >"$2/log" 2>&1
+}
+
+history() {
+    "${aspc_cmd[@]}" report --json --days 2 >"$1" 2>"$1.log" ||
+        die "$2: could not read daemon history" "$1.log"
 }
 
 # together KIND NAME LABEL CLONE... starts one run in each clone and waits for the last. It sets
@@ -327,10 +409,16 @@ together() {
     local kind=$1 dir=$work/runs/$2 label=$3 i n pid started status reason
     shift 3
     local statuses=()
+    for i in "$@"; do
+        mkdir -p "$dir/$i"
+        if [ "$kind" = gate ] && [ "$declaration" = xdist ]; then
+            mkdir -p "$work/clone-$i/repo/.junit"
+        fi
+    done
+    [ "$kind" != gate ] || history "$dir/history-start.json" "$label"
     read -r load _ <"$proc/loadavg"
     started=$(date +%s%N)
     for i in "$@"; do
-        mkdir -p "$dir/$i"
         "${kind}_run" "$i" "$dir/$i" &
         pids+=($!)
     done
@@ -341,6 +429,7 @@ together() {
     done
     elapsed=$(($(date +%s%N) - started))
     pids=()
+    [ "$kind" != gate ] || history "$dir/history-end.json" "$label"
     n=0
     for i in "$@"; do
         [ "$kind" != gate ] || [ ! -d "$work/clone-$i/repo/.junit" ] ||
@@ -373,8 +462,8 @@ venv_python=$work/clone-1/venv/bin/python
 python3 -I "$work/tool/report.py" render "$work" "$clones" "$rounds" "$(nproc)" \
     "$(sed -n 's/^MemTotal: *\([0-9]*\) kB$/\1/p' "$proc/meminfo")" \
     "$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$os_release")" \
-    "$(id -un)" "$(uname -n)" "$(aspc version)" "$("$venv_python" --version)" \
+    "$(id -un)" "$(uname -n)" "$build" "$("$venv_python" --version)" \
     "$(cd "$work/clone-1/repo" && "$venv_python" -m pytest --version 2>&1)" \
-    "$pytest_tag" "$pytest_commit" "$xdist_version" >"$work/document.md" 2>"$work/render.log" ||
+    "$pytest_tag" "$pytest_commit" "$xdist_version" "$declaration" "$socket" >"$work/document.md" 2>"$work/render.log" ||
     die 'the document could not be written' "$work/render.log"
 cat "$work/document.md"

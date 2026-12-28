@@ -78,7 +78,7 @@ status = "available"
 
 [[command]]
 id = "run-mem"
-run = "aspc run --mem 8GiB -- cargo build"
+run = "aspc run --memory 8GiB -- cargo build"
 verb = "run"
 status = "available"
 
@@ -419,4 +419,40 @@ status = "available"
 id = "first-run"
 run = "aspc run --no-fallback -- printf 'Hello from airspace\\n'"
 verb = "run"
+status = "available"
+
+[[command]]
+id = "run-limits"
+run = "aspc run --cpus 4 --memory 8GiB -- cargo build"
+verb = "run"
+status = "available"
+
+[[command]]
+id = "gate-limits"
+run = "aspc gate unit --cpus 8 --memory 16GiB"
+verb = "gate"
+status = "available"
+
+[[command]]
+id = "profile-gaming"
+run = "aspc profile use gaming"
+verb = "profile use"
+status = "available"
+
+[[command]]
+id = "profile-custom"
+run = "aspc profile use --cpu 50% --memory 8GiB"
+verb = "profile use"
+status = "available"
+
+[[command]]
+id = "memory-hold"
+run = "aspc config set memory.mode hold"
+verb = "config set"
+status = "available"
+
+[[command]]
+id = "report-json"
+run = "aspc report --json"
+verb = "report"
 status = "available"

@@ -9,7 +9,9 @@ The first release will hold:
 - `airspaced`, a Linux scheduler that runs builds and tests as graphs of shards on the host's idle
   capacity and records why each one waits
 - `aspc`, the command-line client, with a local fallback for some commands when no daemon runs
-- profiles that set how much of the machine airspace may use
+- profiles that set how many CPUs and how much memory airspace may use
+- CPU and memory requests and limits for gate steps, and limits for a run or a gate
+- test times read from a report, to share test files between shards
 - install, upgrade and roll back as two systemd user units
 - a web dashboard protected by a token
 - a Claude Code plugin that routes heavy commands through `aspc`
@@ -17,3 +19,31 @@ The first release will hold:
 - `aspc setup`, which checks the machine, asks plain questions and shows every step first
 - `aspc mcp`, an MCP server that is read only unless you allow it to submit jobs
 - a plugin marketplace named `airspace`, to install the Claude Code plugin from this repository
+
+### If you are upgrading an earlier build
+
+Changed:
+
+- The memory rule is on. `memory.mode` is now `hold` by default: a new job waits while memory is
+  short, and running work is never stopped. `aspc config set memory.mode shadow` only records.
+- A gate's `--deadline` now counts only the time one of its jobs is running, not the time it waits.
+  A gate that the old version accepted still counts from its submission.
+- `cpu.window` defaults to 2 s, not 10 s.
+- `cpu.start_charge` defaults to 4 s, not 10 s. The charge fades to nothing at 6 s.
+- A job is counted by the CPUs it uses, not by the threads it was granted, once its start charge has
+  faded.
+
+New:
+
+- A guard holds new heavy jobs while the disk is stalled (`[disk]` in `machine.toml`).
+- `cpu.max_jobs`, `cpu.crowded` and `memory.heavy` in `machine.toml`.
+- `cpu`, `memory` and `keep_free` in a profile. `aspc profile use` takes `--cpu` and `--memory`.
+- `--cpus` and `--memory` on `aspc run` and `aspc gate`.
+- `request`, `limit` and `report` on a step in `airspace.toml`.
+- Tasks and size limits on replies in `aspc mcp`.
+
+Old names still work: `--mem` (`--memory`), a step's `mem` (`request.memory`), `max_threads`
+(`cpu`), `margin` (`keep_free.memory`) and `cpu.headroom_threads` (`keep_free.cpu`).
+
+Before you go back to an earlier version, remove the new keys from `machine.toml` and
+`airspace.toml`: it refuses a file with a key it does not know.

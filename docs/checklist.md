@@ -57,7 +57,8 @@ Module: `crates/airspace-memory/src/pressure.rs`, `crates/airspace-engine/src/en
 
 Status: **partial**. "Agents never" holds by construction: an agent session is not an airspace job,
 so the scheduler has no handle to it. No test asserts that directly; the filter above is what is
-tested. Pressure stops act only in `enforce` mode. In `shadow` mode the engine records the decision
+tested. Pressure stops act only in `enforce` mode. In `hold` mode, the default, new starts wait and
+nothing running is signalled. In `shadow` mode the engine records the decision
 and signals nothing, tested by `shadow_records_memory_wait_pause_and_stop_but_starts_and_never_signals`
 in `crates/airspace-engine/tests/sim_pressure.rs`. See the deferred list below.
 
@@ -213,7 +214,7 @@ Status: **by design**. No test asserts the absence. See Open decisions below.
 | Learned peaks | `crates/airspace-memory/src/estimate.rs` | `tail_is_the_ninety_fifth_percentile_with_percent_margin` | met |
 | Durable ledger and reconcile | `crates/airspace-store/src/ledger.rs`, `crates/airspace-engine/src/reconcile.rs` | `reopen_preserves_order_and_duplicates`; `a_death_at_any_step_of_a_compaction_loses_no_live_record`; `reconcile_releases_admission_after_thirty_seconds` | met |
 | Process identity by start token | `crates/airspace-host/src/procfs.rs` | `foreign_boot_or_recycled_token_reports_lost_and_never_signals` | met |
-| Hard memory ceiling with systemd-oomd, for jobs | `crates/airspace-host/src/cgroup.rs` (writes `memory.max` for a run with `--mem`, for a job that states no size, and for every job in enforce mode, from `crates/airspace-engine/src/exec.rs`) | `a_leaf_with_memory_limits_also_gets_max_swap_max_and_oom_group` (`crates/airspace-host/tests/cgroupfs.rs`); `model_cap_decision_is_enforced_in_enforce_mode` (`crates/airspace-memory/tests/caps.rs`) | **deferred**: see below |
+| Hard memory ceiling with systemd-oomd, for jobs | `crates/airspace-host/src/cgroup.rs` (writes `memory.max` for a run with `--memory`, for a job that states no size, and for every job in enforce mode, from `crates/airspace-engine/src/exec.rs`) | `a_leaf_with_memory_limits_also_gets_max_swap_max_and_oom_group` (`crates/airspace-host/tests/cgroupfs.rs`); `model_cap_decision_is_enforced_in_enforce_mode` (`crates/airspace-memory/tests/caps.rs`) | **deferred**: see below |
 | Agents never stopped | by construction (see rule 3) | none | by design |
 | CPU-history sampler | `crates/airspace-engine/src/sampler.rs` (`record_utilisation` writes `utilisation.jsonl`, log opened in `engine.rs`); `crates/airspace-store/src/history.rs` (reads it) | `seven_days_roll_up_utc_thread_use_and_hold_windows` covers the read side | **partial**: no test checks the write cadence |
 | Status and queue commands | `crates/airspace-engine/src/views.rs`, `crates/aspc/src/render.rs` | `status_json_prints_each_running_argv_as_the_daemon_sent_it` (`crates/aspc/tests/cli_cmd.rs`); `queue_and_why_answer_from_the_in_process_engine` (`crates/aspc/tests/cli_local.rs`); `status_and_queue_answer_their_documents_with_the_queued_request` (`crates/airspace-server/tests/server.rs`) | met |
@@ -271,14 +272,15 @@ with its setup environment and keeps the lease of one it already knows.
 Unmet: items the code does not meet, or meets only in part, for a decision.
 
 1. **Deferred: hard per-job memory ceiling with systemd-oomd.** The cgroup `memory.max` cap is
-   written for a `run` with `--mem`, for a job that states no size (`memory.unstated_ceiling`), and for
+   written for a `run` with `--memory`, for a stated limit, for a job that states no size (`memory.unstated_ceiling`), and for
    every job when `memory.mode = "enforce"`
    (`crates/airspace-engine/src/exec.rs`; `crates/airspace-engine/tests/sim_limits.rs`). Neither unit file
    sets a `ManagedOOM*` option; `packaging/tests/install-dry-run.sh` checks their text. `aspc doctor`
    has a `systemd-oomd` row (`crates/aspc/src/render.rs`). Proposed: waive until memory
    enforcement is switched on.
-2. **Deferred: pressure stops act only in enforce mode.** In shadow mode the engine records would-be
-   pauses and stops in `decisions.jsonl` and starts shards anyway. Proposed: defer with item 1.
+2. **Deferred: pressure stops act only in enforce mode.** In hold mode, the default, the engine
+   holds new starts and stops nothing. In shadow mode it records would-be pauses and stops in
+   `decisions.jsonl` and starts shards anyway. Proposed: defer with item 1.
 3. **Waive: rule 11 met by absence.** The search found nothing, but no test asserts the absence.
    Proposed: waive.
 4. **Partial coverage, no code change proposed:** the doctor checks other than `socket`,
