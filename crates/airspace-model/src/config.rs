@@ -570,6 +570,7 @@ impl ProfileTable {
         defaults: &ProfileDefaults,
         base: &ProfileDefaults,
     ) -> Result<Profile, ConfigError> {
+        let legacy_threads = self.max_threads.is_some();
         let cpu = aliases(raw, self.max_threads, self.cpu, "max_threads and cpu")?;
         let margin = aliases(
             raw,
@@ -589,6 +590,7 @@ impl ProfileTable {
                     .into(),
             };
             match value.get_ref() {
+                toml::Value::Integer(0) if legacy_threads => (0.0, true),
                 toml::Value::String(s) if s == "auto" => (free, false),
                 toml::Value::String(s) => (
                     cpu_share(host.threads, positive_percent(s).ok_or_else(invalid)?),
@@ -739,7 +741,10 @@ fn serialize_profiles<S: Serializer>(
     #[derive(Serialize)]
     struct ConfigProfile<'a> {
         keep_cpus: &'a CpuList,
-        cpu: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cpu: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_threads: Option<u32>,
         #[serde(serialize_with = "serialize_size")]
         memory: u64,
         keep_free: Reserves,
@@ -752,7 +757,8 @@ fn serialize_profiles<S: Serializer>(
             name,
             ConfigProfile {
                 keep_cpus: &profile.keep_cpus,
-                cpu: profile.cpu,
+                cpu: (profile.cpu > 0.0).then_some(profile.cpu),
+                max_threads: (profile.cpu == 0.0).then_some(0),
                 memory: profile.memory,
                 keep_free: Reserves {
                     cpu: profile.keep_free_cpu,

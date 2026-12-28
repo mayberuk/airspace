@@ -207,6 +207,31 @@ fn old_keys_alone_and_percentage_floors_work_for_defined_profiles() {
 }
 
 #[test]
+fn only_legacy_max_threads_can_set_a_zero_cpu_limit() {
+    let facts = host(8, 16 << 30);
+    let raw = "[profiles.desk]\nmax_threads = 0\n[profiles.quiet]\n";
+    let config = MachineConfig::resolve(Some(raw), &facts).unwrap();
+    let printed = config.to_toml();
+    let reloaded = MachineConfig::resolve(Some(&printed), &facts).unwrap();
+    for name in ["desk", "quiet"] {
+        let profile = &config.profiles[name];
+        assert_eq!((profile.cpu, profile.cpu_stated), (0.0, true));
+        assert_eq!(&reloaded.profiles[name], profile);
+    }
+    for invalid in [
+        "cpu = 0",
+        "cpu = 0.0",
+        "max_threads = -1",
+        "max_threads = '0%'",
+    ] {
+        let raw = format!("[profiles.desk]\n{invalid}");
+        let error = MachineConfig::resolve(Some(&raw), &facts).unwrap_err();
+        assert_eq!(error.line(), 2, "{invalid}");
+        assert!(error.to_string().contains("positive number"), "{error}");
+    }
+}
+
+#[test]
 fn conflicting_profile_keys_name_both_and_the_second_line() {
     for (first, second, a, b) in [
         ("max_threads = 3", "cpu = 4", "max_threads", "cpu"),
