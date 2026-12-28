@@ -26,6 +26,7 @@ const REMOTE_WRITES: [&str; 12] = [
     "config_set",
 ];
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+const BAD_WRITE_BODY: &str = "the body does not describe this write";
 
 pub(crate) fn handle(
     request: &Request,
@@ -47,8 +48,9 @@ pub(crate) fn handle(
     if !is_json(request.header("content-type")) {
         return refuse(415, "json_required", "the body must be application/json");
     }
-    let Some((message, limits)) = parse(&request.body, op) else {
-        return refuse(400, "bad_request", "the body does not describe this write");
+    let (message, limits) = match parse(&request.body, op) {
+        Ok(write) => write,
+        Err(message) => return refuse(400, "bad_request", &message),
     };
     let credential = match (bearer, session) {
         (None, Some(id)) => WriteCredential::Session(sessions.clone(), id.to_owned()),
@@ -70,25 +72,26 @@ fn refuse(status: u16, code: &str, message: &str) -> Response<'static> {
     Response::json(status, &json!({ "code": code, "message": message }))
 }
 
-fn parse(body: &[u8], op: &str) -> Option<(Message, Option<AskedLimits>)> {
+fn parse(body: &[u8], op: &str) -> Result<(Message, Option<AskedLimits>), String> {
     let Ok(Value::Object(mut fields)) = serde_json::from_slice(body) else {
-        return None;
+        return Err(BAD_WRITE_BODY.into());
     };
     let limits = match fields.remove("limits") {
         None => None,
         Some(value @ Value::Object(_)) if op == "profile_use" => {
-            let limits: AskedLimits = serde_json::from_value(value).ok()?;
+            let limits: AskedLimits =
+                serde_json::from_value(value).map_err(|error| error.to_string())?;
             if limits == AskedLimits::default() {
-                return None;
+                return Err(BAD_WRITE_BODY.into());
             }
             Some(limits)
         }
-        Some(_) => return None,
+        Some(_) => return Err(BAD_WRITE_BODY.into()),
     };
     fields.insert("type".into(), op.into());
     match serde_json::from_value(Value::Object(fields)) {
-        Ok(message @ Message::Request(_)) => Some((message, limits)),
-        _ => None,
+        Ok(message @ Message::Request(_)) => Ok((message, limits)),
+        _ => Err(BAD_WRITE_BODY.into()),
     }
 }
 

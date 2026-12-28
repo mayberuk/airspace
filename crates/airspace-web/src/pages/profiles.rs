@@ -152,9 +152,14 @@ pub(super) fn has_limits(profile: &ProfileDoc) -> bool {
 }
 
 pub(super) fn temporary_profile(doc: &ProfilesDoc, profile: &ProfileDoc) -> bool {
+    // ProfileList sorts configured names (including desk) and appends temporary limits.
     profile.name == "custom"
         && doc.active.name == profile.name
         && doc.active.source == airspace_proto::ProfileSource::Set
+        && doc
+            .profiles
+            .last()
+            .is_some_and(|last| last.name == profile.name)
         && has_limits(profile)
 }
 
@@ -192,8 +197,27 @@ fn editor(
             toml_block(profile, config_path),
         )
     };
-    let custom = if modern {
-        other_limits(profile, if temporary { &doc.default } else { name })
+    let custom = if temporary {
+        let matching = doc.profiles.iter().find(|base| {
+            base.name != profile.name
+                && base.new_work == profile.new_work
+                && base.keep_free_cpu == profile.keep_free_cpu
+                && base.margin_bytes == profile.margin_bytes
+                && base.keep_cpus == profile.keep_cpus
+                && base.priority == profile.priority
+        });
+        let base = matching.map_or(doc.default.as_str(), |base| base.name.as_str());
+        let policy = if matching.is_some() {
+            format!("Keeps the scheduling rules from {}.", Html::text(base))
+        } else {
+            format!(
+                "Uses the start policy, reserves, kept CPUs and priorities from {}.",
+                Html::text(base)
+            )
+        };
+        other_limits(profile, base, &policy)
+    } else if modern {
+        other_limits(profile, name, "")
     } else {
         String::new()
     };
@@ -209,7 +233,7 @@ fn editor(
     }
 }
 
-fn other_limits(profile: &ProfileDoc, base: &str) -> String {
+fn other_limits(profile: &ProfileDoc, base: &str, policy: &str) -> String {
     let args = attr(&json!({ "name": base }).to_string());
     let command = attr(&format!("aspc profile use {}", shell_word(base)));
     let cpu = if profile.cpu > 0.0 {
@@ -222,8 +246,13 @@ fn other_limits(profile: &ProfileDoc, base: &str) -> String {
     } else {
         String::new()
     };
+    let policy = if policy.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<p class="fine">{policy}</p>"#)
+    };
     format!(
-        r#"<div class="dials" data-write-feedback="other-limits"><h3>Use other limits now</h3>
+        r#"<div class="dials" data-write-feedback="other-limits"><h3>Use other limits now</h3>{policy}
 <form class="hold-form" data-profile-limits data-op="profile_use" data-args="{args}" data-cmd="{command}" data-write data-duration-source="{DURATION_ID}">
 <div class="for" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px"><label>CPU <input type="text" name="cpu" value="{cpu}" size="6" inputmode="decimal" required></label>
 <label>Memory <input type="text" name="memory" value="{memory}" size="9" required></label>

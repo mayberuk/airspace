@@ -270,6 +270,93 @@ fn a_temporary_profile_shows_its_limits_and_expiry_without_editing_it() {
 }
 
 #[test]
+fn review_the_configured_custom_profile_stays_editable_when_active() {
+    let daemon = support::ProfileDaemon::start(
+        "[profiles.custom]\ncpu = 6\nmemory = '12GiB'\nnew_work = 'hold-heavy'\n",
+    );
+    let response = daemon.query(Request::ProfileUse {
+        name: "custom".into(),
+        for_ms: Some(3_600_000),
+        until: None,
+    });
+    assert!(matches!(response, Response::Applied { .. }), "{response:?}");
+
+    let page = daemon.page();
+    assert_eq!(page.status, 200);
+    let html = page.text();
+    let row = list_row(html, "custom");
+    assert!(row.contains("in use · until 01:00"), "{row}");
+    assert!(row.contains(r#"href="/profiles/custom""#), "{row}");
+    assert!(html.contains("Use custom…"));
+    assert!(!writes_to(html, "profiles.custom.cpu").is_empty());
+    assert!(!writes_to(html, "profiles.custom.new_work").is_empty());
+    assert!(html.contains("[profiles.custom]"));
+    assert!(html.contains(r#"data-write-feedback="menu-profile-custom""#));
+
+    let applied = daemon.write_limits(
+        Some(&daemon.token),
+        r#"{"name":"custom","for_ms":3600000,"limits":{"cpu":6,"memory":"12GiB"}}"#,
+    );
+    assert_eq!(applied.status, 200, "{}", applied.text());
+    let page = daemon.page();
+    let html = page.text();
+    let row = list_row(html, "custom");
+    assert!(row.contains(r#"href="/profiles""#), "{row}");
+    assert!(row.contains("in use · until 01:00"), "{row}");
+    assert!(writes_to(html, "profiles.custom.cpu").is_empty());
+    assert!(!html.contains(r#"data-write-feedback="menu-profile-custom""#));
+}
+
+#[test]
+fn review_reapplying_temporary_limits_keeps_the_gaming_base() {
+    let daemon = support::ProfileDaemon::start("");
+    let response = daemon.write_limits(
+        Some(&daemon.token),
+        r#"{"name":"gaming","for_ms":3600000,"limits":{"cpu":6,"memory":"12GiB"}}"#,
+    );
+    assert_eq!(response.status, 200, "{}", response.text());
+
+    let page = daemon.page();
+    assert_eq!(page.status, 200);
+    let forms = tags(page.text(), "data-profile-limits");
+    assert_eq!(forms.len(), 1);
+    let mut request = args(forms[0]);
+    assert_eq!(request["name"], "gaming");
+    request["limits"] = json!({"cpu":6,"memory":"14GiB"});
+    let response = daemon.write_limits(Some(&daemon.token), &request.to_string());
+    assert_eq!(response.status, 200, "{}", response.text());
+
+    let Response::Profiles(doc) = daemon.query(Request::ProfileList {}) else {
+        panic!("expected profiles");
+    };
+    let active = doc
+        .profiles
+        .iter()
+        .find(|p| p.name == doc.active.name)
+        .unwrap();
+    let gaming = doc.profiles.iter().find(|p| p.name == "gaming").unwrap();
+    assert_eq!(active.new_work, NewWork::HoldHeavy);
+    assert_eq!(active.memory_bytes, 14 << 30);
+    assert_eq!(active.margin_bytes, gaming.margin_bytes);
+    assert_eq!(active.keep_free_cpu, gaming.keep_free_cpu);
+    assert_eq!(active.keep_cpus, gaming.keep_cpus);
+    assert_eq!(active.priority, gaming.priority);
+
+    let changed = daemon.query(Request::ConfigSet {
+        key: "profiles.gaming.new_work".into(),
+        value: "start".into(),
+    });
+    assert!(matches!(changed, Response::Applied { .. }), "{changed:?}");
+    let page = daemon.page();
+    let forms = tags(page.text(), "data-profile-limits");
+    assert_eq!(args(forms[0])["name"], "desk");
+    assert!(
+        page.text()
+            .contains("Uses the start policy, reserves, kept CPUs and priorities from desk.")
+    );
+}
+
+#[test]
 fn the_limit_steppers_use_the_new_config_keys_with_matching_commands() {
     let page = render_with(
         support::status_fixture(),
