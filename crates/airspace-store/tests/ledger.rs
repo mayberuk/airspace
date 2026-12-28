@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use airspace_model::{JobId, RequestId};
+use airspace_model::{CpuList, JobId, RequestId};
 use airspace_store::ledger::CompactionFailure;
 use airspace_store::{Ledger, LedgerRecord, StoreError, lock_state_dir, lock_state_dir_blocking};
 use jiff::{Timestamp, civil::DateTime};
@@ -36,7 +36,7 @@ fn profile_rows_with_and_without_resolved_custom_values_reopen() {
         threads: 8,
         mem_total: 16 << 30,
         name: "test".into(),
-        l3_cpu0: Default::default(),
+        l3_cpu0: CpuList::default(),
     };
     let mut profile = airspace_model::MachineConfig::resolve_with_state_dir(None, &host, state)
         .unwrap()

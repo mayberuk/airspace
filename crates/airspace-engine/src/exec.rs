@@ -2691,14 +2691,13 @@ impl Engine {
             if let Some(ms) = exact {
                 self.estimates.record_exact(repo, &shard.step, unit, ms);
             } else {
-                let share = if planned == 0 {
-                    remaining / count
-                } else {
-                    let weight = u128::from(self.planned_ms(job, shard, unit));
-                    u64::try_from(u128::from(remaining) * weight / planned).unwrap_or(u64::MAX)
+                let weight = u128::from(self.planned_ms(job, shard, unit));
+                let unit_ms = match (u128::from(remaining) * weight).checked_div(planned) {
+                    Some(ms) => u64::try_from(ms).unwrap_or(u64::MAX),
+                    None => remaining / count,
                 };
                 self.estimates
-                    .record_unit_duration(repo, &shard.step, unit, share);
+                    .record_unit_duration(repo, &shard.step, unit, unit_ms);
                 if times.is_empty() && u128::from(duration) > planned.saturating_mul(2) {
                     self.estimates.mark_alone(repo, &shard.step, unit);
                 }
