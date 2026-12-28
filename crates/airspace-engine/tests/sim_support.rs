@@ -152,11 +152,9 @@ impl Sim {
         let facts = Self::facts();
         let mut config =
             MachineConfig::resolve_with_state_dir(Some(&text), &facts, &self.state).unwrap();
-        if !self.use_machine_defaults {
-            // Unknown jobs otherwise wait for two settled samples before they can overlap.
-            if !text.contains("memory") {
-                config.memory.mode = airspace_model::MemoryMode::Shadow;
-            }
+        // Unknown jobs otherwise wait for two settled samples before they can overlap.
+        if !self.use_machine_defaults && !text.contains("memory") {
+            config.memory.mode = airspace_model::MemoryMode::Shadow;
         }
         let default_config =
             MachineConfig::resolve_with_state_dir(None, &facts, &self.state).unwrap();
