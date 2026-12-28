@@ -36,6 +36,17 @@ pub(crate) struct Inputs<'a> {
 
 pub(crate) type Proposed = BTreeMap<JobId, Vec<(ResourceKey, Grant)>>;
 
+/// A gate has nothing queued or running between two of its steps and must keep its place; the
+/// scheduler is not told when a request ends, so an absent one is forgotten only after this long.
+const ORDER_KEPT_MS: u64 = 600_000;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RequestOrder {
+    /// When its first job was queued, and that job's sequence number.
+    pub(crate) submitted: (u64, u64),
+    pub(crate) seen_ms: u64,
+}
+
 #[derive(Default)]
 struct RequestUse {
     charged: f64,
@@ -99,7 +110,7 @@ struct Pass<'a> {
 
 pub(crate) fn plan(
     inputs: &Inputs<'_>,
-    request_order: &mut BTreeMap<RequestId, (u64, u64)>,
+    request_order: &mut BTreeMap<RequestId, RequestOrder>,
 ) -> (SchedPlan, Proposed) {
     let Inputs {
         config,
@@ -130,7 +141,12 @@ pub(crate) fn plan(
             .or_default()
             .push(entry);
     }
-    request_order.retain(|id, _| request_use.contains_key(id));
+    request_order.retain(|id, order| {
+        if request_use.contains_key(id) {
+            order.seen_ms = inputs.now_ms;
+        }
+        inputs.now_ms.saturating_sub(order.seen_ms) <= ORDER_KEPT_MS
+    });
     let share =
         profile.cpu / f64::from(u32::try_from(request_use.len()).unwrap_or(u32::MAX).max(1));
     let mut pass = Pass {
@@ -170,7 +186,7 @@ pub(crate) fn plan(
                 VecDeque::from(entries)
             })
             .collect();
-        queues.sort_by_key(|queue| request_order[&queue[0].spec.request]);
+        queues.sort_by_key(|queue| request_order[&queue[0].spec.request].submitted);
         while !queues.is_empty() {
             let index = pass.next_request(&queues);
             let queue = &mut queues[index];
@@ -206,27 +222,13 @@ impl Pass<'_> {
         self.inputs.now_ms.saturating_sub(entry.enqueued_ms) > self.age_limit
     }
 
-    /// A request over its share is still owed a claim for a job wider than each of its running
-    /// ones: no single finish frees enough, and narrower jobs would take every part as it frees.
-    fn owed_claim(&self, entry: &Entry) -> bool {
-        let request = &entry.spec.request;
-        self.aged(entry)
-            && (self.request_use[request].charged < self.share
-                || self
-                    .inputs
-                    .running
-                    .iter()
-                    .filter(|job| &job.request == request)
-                    .all(|job| job.threads < entry.spec.threads.min))
-    }
-
     fn next_request(&self, queues: &[VecDeque<&Entry>]) -> usize {
         if let Some((index, _)) = queues
             .iter()
             .enumerate()
             .map(|(index, queue)| (index, queue[0]))
             .filter(|(_, entry)| {
-                self.owed_claim(entry) && (entry.spec.threads.min > 1 || !entry.uses.is_empty())
+                self.aged(entry) && (entry.spec.threads.min > 1 || !entry.uses.is_empty())
             })
             .min_by_key(|(_, entry)| (entry.enqueued_ms, entry.seq))
         {
@@ -329,7 +331,7 @@ impl Pass<'_> {
         let never_fits = blocked.iter().any(|blocked| blocked.never_fits);
         if self.aged(entry) && !never_fits && blocked.iter().all(|blocked| blocked.claims) {
             // Only wider jobs need idle threads to accumulate across samples.
-            if cpu_blocked && min > 1 && self.owed_claim(entry) && self.thread_claim.is_none() {
+            if cpu_blocked && min > 1 && self.thread_claim.is_none() {
                 self.thread_claim = Some(spec.request.clone());
             }
             if let Some(LeaseRefusal { key, kind, refusal }) = trial.refused {
