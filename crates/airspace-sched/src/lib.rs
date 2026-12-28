@@ -96,7 +96,7 @@ pub struct Scheduler {
     host: HostFacts,
     queue: Vec<Entry>,
     next_seq: u64,
-    request_order: BTreeMap<RequestId, (u64, u64)>,
+    request_order: BTreeMap<RequestId, queue::RequestOrder>,
     book: ResourceBook,
     last_start_ms: Option<u64>,
     proposed: BTreeMap<JobId, Vec<(ResourceKey, Grant)>>,
@@ -128,8 +128,11 @@ impl Scheduler {
         let order = self
             .request_order
             .entry(spec.request.clone())
-            .or_insert(submitted);
-        *order = (*order).min(submitted);
+            .or_insert(queue::RequestOrder {
+                submitted,
+                seen_ms: now_ms,
+            });
+        order.submitted = order.submitted.min(submitted);
         self.queue.push(Entry {
             spec,
             peak: None,

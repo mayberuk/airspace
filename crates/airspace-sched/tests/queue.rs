@@ -665,7 +665,21 @@ mod fair_share_regression {
                     &all_free,
                 );
 
-                assert_eq!(started(&pass), ["new-1"], "width {width}, busy {busy}");
+                let context = format!("width {width}, busy {busy}");
+                if width == 1 {
+                    assert_eq!(started(&pass), ["new-1"], "{context}");
+                } else if busy < 30 {
+                    // A job needing more than one thread has first claim once it has aged.
+                    assert_eq!(started(&pass), ["old-16"], "{context}");
+                } else {
+                    assert!(pass.candidates.is_empty(), "{context}");
+                    let new = pass.waits.iter().find(|wait| wait.job.as_str() == "new-1");
+                    assert_eq!(
+                        new.map(|wait| &wait.reason),
+                        Some(&WaitReason::AgeLimit),
+                        "{context}"
+                    );
+                }
             }
         }
     }
@@ -711,6 +725,71 @@ mod fair_share_regression {
                 assert_eq!(started(&pass), ["wide"]);
             }
         }
+    }
+
+    #[test]
+    fn an_aged_step_has_first_claim_whatever_its_requests_share() {
+        // The share is 15: the widest job of `a`, then the one-thread jobs that keep `a` there.
+        for (widest, narrow_a) in [(20, 0), (8, 7)] {
+            let (mut sched, controls) = scheduler("");
+            sched.enqueue(shard("wide", "a", 1, 8, 8), vec![], 0);
+            let mut running_jobs = vec![running("a", widest, f64::from(widest), AGE_LIMIT_MS)];
+            running_jobs.extend((1..=narrow_a).map(|index| RunningJob {
+                job: JobId(format!("running-a-{index}")),
+                ..running("a", 1, 1.0, AGE_LIMIT_MS)
+            }));
+            running_jobs.extend((1..=30 - widest - narrow_a).map(|index| RunningJob {
+                job: JobId(format!("running-b-{index}")),
+                ..running("b", 1, 1.0, AGE_LIMIT_MS)
+            }));
+
+            for freed in 0..=8 {
+                let now_ms = AGE_LIMIT_MS + 1 + u64::from(freed);
+                if freed > 0 {
+                    let finished = running_jobs.pop().unwrap();
+                    sched.on_finished(&finished.job);
+                    sched.enqueue(
+                        shard(&format!("b-{freed}"), "b", freed, 1, 1),
+                        vec![],
+                        now_ms,
+                    );
+                }
+
+                let pass = sched.plan(
+                    &snapshot(30 - freed),
+                    now_ms,
+                    &controls,
+                    &running_jobs,
+                    &all_free,
+                );
+
+                if freed < 8 {
+                    assert!(
+                        pass.candidates.is_empty(),
+                        "started {:?} with {freed} threads free beside a {widest}-thread job",
+                        started(&pass)
+                    );
+                } else {
+                    assert_eq!(started(&pass), ["wide"], "beside a {widest}-thread job");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_gate_keeps_its_place_while_it_is_between_steps() {
+        let (mut sched, controls) = scheduler("");
+        sched.enqueue(shard("old-first", "old", 1, 1, 1), vec![], 0);
+        assert_eq!(started(&plan(&mut sched, 29, 0, &controls)), ["old-first"]);
+        sched.on_started(&JobId("old-first".into()), 1, 0);
+        sched.enqueue(shard("new-first", "new", 1, 1, 1), vec![], 1);
+        sched.on_finished(&JobId("old-first".into()));
+        plan(&mut sched, 30, 1_000, &controls);
+
+        sched.enqueue(shard("old-next", "old", 2, 1, 1), vec![], 2_000);
+        let pass = plan(&mut sched, 29, 2_000, &controls);
+
+        assert_eq!(started(&pass), ["old-next"]);
     }
 
     #[test]
