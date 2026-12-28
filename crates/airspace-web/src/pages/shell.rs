@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use airspace_proto::{NewWork, ProfileSource, ProfileStatus};
 use serde_json::json;
 
-use super::{Ctx, Page, Region, Snapshot, Tab, fmt, states, svg};
+use super::{Ctx, Page, Region, Snapshot, Tab, fmt, now, profiles, states, svg};
 use crate::html::{Html, attr};
 
 const MARK: &str = r##"<svg class="mark" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.75" fill="none" stroke="#A8D5A2" stroke-width="1.5"/><path d="M8 8 L5.95 2.36 A6 6 0 0 1 13.20 5 Z" fill="#DDF0D8" opacity=".85"/><circle cx="8" cy="8" r="1.2" fill="#DDF0D8"/></svg>"##;
@@ -80,7 +80,20 @@ pub fn header(snapshot: &Snapshot, ctx: &Ctx) -> Region {
     let active = &status.profile;
     let note = profile_note(active, ctx);
     let until = profile_until(active, ctx);
-    let menu = profile_menu(snapshot, &note);
+    let reading = now::limits_reading(status);
+    let summary = reading.as_ref().map(|(summary, _)| summary.as_str());
+    let menu = profile_menu(snapshot, &note, summary);
+    let limits = reading.as_ref().map_or_else(String::new, |(summary, note)| {
+        format!(
+            r#"<div class="fine" style="order:4;flex-basis:100%" data-limit-reading><span title="CPU grants and resident memory of running jobs">{}</span>{}</div>"#,
+            Html::text(summary),
+            if note.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<p style="color:var(--wait)">{}</p>"#, Html::text(note))
+            }
+        )
+    });
     let held = status.holds.starts.is_some();
     let (op, command) = if held {
         ("release_starts", "aspc release starts")
@@ -94,7 +107,7 @@ pub fn header(snapshot: &Snapshot, ctx: &Ctx) -> Region {
             <div class="bar-end"><div class="profile-control" data-menu-root>
             <button class="profile" type="button" data-menu-toggle aria-expanded="false" aria-controls="profile-menu"><span class="dot"></span><span class="profile-name">{}</span>{until}{CHEVRON}</button>{menu}</div>
             <button class="switch" type="button" role="switch" aria-checked="{held}" aria-label="Hold new starts" data-op="{op}" data-args="{{}}" data-cmd="{command}" data-write>
-            <i aria-hidden="true"></i><span class="lbl">Hold new starts</span><span class="lbl-s" aria-hidden="true">Hold</span></button></div></div>"#,
+            <i aria-hidden="true"></i><span class="lbl">Hold new starts</span><span class="lbl-s" aria-hidden="true">Hold</span></button></div>{limits}</div>"#,
             Html::text(&status.host.name),
             Html::text(&active.name),
         )),
@@ -125,7 +138,7 @@ fn profile_note(profile: &ProfileStatus, ctx: &Ctx) -> String {
     }
 }
 
-fn profile_menu(snapshot: &Snapshot, note: &str) -> Html {
+fn profile_menu(snapshot: &Snapshot, note: &str, limits: Option<&str>) -> Html {
     let mut menu = String::from(
         r#"<div id="profile-menu" class="menu" aria-label="Profiles and thread holds" data-menu hidden>"#,
     );
@@ -138,19 +151,34 @@ fn profile_menu(snapshot: &Snapshot, note: &str) -> Html {
         } else {
             ("opt", String::new())
         };
-        let busy = svg::bar32(profile.max_threads, total);
-        let margin = fmt::size(profile.margin_bytes);
+        let cap = if let Some(limits) = limits.filter(|_| current) {
+            format!(r#"<span data-limit-reading>{}</span>"#, Html::text(limits))
+        } else if profiles::has_limits(profile) {
+            format!("{} CPUs · {}", profile.cpu, fmt::size(profile.memory_bytes))
+        } else {
+            let busy = svg::bar32(profile.max_threads, total);
+            format!("{busy} · {}", fmt::size(profile.margin_bytes))
+        };
         let hold_mark = match profile.new_work {
             NewWork::HoldHeavy => format!(r#"<span class="hold-mark">{HOLD}heavy</span>"#),
             NewWork::HoldAll => format!(r#"<span class="hold-mark">{HOLD}all</span>"#),
             NewWork::Start => String::new(),
         };
-        let args = attr(&json!({ "name": profile.name }).to_string());
-        let cmd = attr(&format!("aspc profile use {}", shell_word(&profile.name)));
-        let _ = write!(
-            menu,
-            r#"<form data-op="profile_use" data-args="{args}" data-cmd="{cmd}" data-write data-duration-source="profile-duration"><button type="submit" class="{class}"><span class="dot"></span><b>{name}{note}</b><span class="profile-cap">{busy} · {margin}{hold_mark}</span></button></form>"#,
-        );
+        if profiles::temporary_profile(&snapshot.profiles, profile) {
+            let _ = write!(
+                menu,
+                r#"<div class="opt cur"><b>{name}{note}</b><p class="profile-cap">{cap}{hold_mark}</p></div>"#,
+            );
+        } else {
+            let args = attr(&json!({ "name": profile.name }).to_string());
+            let cmd = attr(&format!("aspc profile use {}", shell_word(&profile.name)));
+            let key = attr(&profile.name);
+            let message = profiles::WRITE_MESSAGE;
+            let _ = write!(
+                menu,
+                r#"<form data-write-feedback="menu-profile-{key}" data-op="profile_use" data-args="{args}" data-cmd="{cmd}" data-write data-duration-source="profile-duration"><button type="submit" class="{class}"><span class="dot"></span><b>{name}{note}</b><span class="profile-cap">{cap}{hold_mark}</span></button>{message}</form>"#,
+            );
+        }
     }
     menu.push_str(r#"<div id="profile-duration" class="for" data-duration-group data-write>"#);
     menu.push_str(duration_options(true));
@@ -169,7 +197,7 @@ fn profile_menu(snapshot: &Snapshot, note: &str) -> Html {
     Html::raw(menu)
 }
 
-fn duration_options(indefinite: bool) -> &'static str {
+pub(super) fn duration_options(indefinite: bool) -> &'static str {
     if indefinite {
         r#"<span class="seg" role="group" aria-label="For"><button type="button" data-duration="" aria-pressed="true" aria-label="Until I switch back">∞</button><button type="button" data-duration="3600000" aria-pressed="false">1 h</button><button type="button" data-duration="7200000" aria-pressed="false">2 h</button><button type="button" data-duration="until" aria-pressed="false">Until…</button></span><input type="hidden" name="for_ms" value=""><input type="time" name="until" aria-label="Until" disabled hidden>"#
     } else {

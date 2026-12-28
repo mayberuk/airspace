@@ -473,6 +473,17 @@ const STEP_STOPPED_AT_CEILING: &str = "memory_cap: the kernel killed this step f
      step with no memory limit";
 
 #[test]
+fn hold_records_the_rule_without_adding_an_estimate_limit() {
+    let sim = sim_with("hold", CEILING);
+    let mut engine = sim.open();
+    start_run(&sim, &mut engine, None);
+    assert_eq!(memory_limits(&sim), [Some(under_ceiling(64 * MIB))]);
+    let rows = sim.rows("decisions.jsonl");
+    assert_eq!(rows[0]["memory_rule"], "hold");
+    assert_eq!(rows[0]["kind"], "admit");
+}
+
+#[test]
 fn an_unstated_run_under_the_ceiling_passes() {
     let sim = sim_with("shadow", CEILING);
     let mut engine = sim.open();

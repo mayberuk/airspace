@@ -199,6 +199,103 @@ fn the_list_shows_every_profile_with_its_thread_bar_margin_and_marks() {
 }
 
 #[test]
+fn the_three_built_ins_show_limits_reserves_and_start_policy() {
+    let page = render_with(
+        support::status_fixture(),
+        support::limits_profiles_fixture(),
+        None,
+        &ctx(None),
+    )
+    .unwrap();
+    let html = region(&page, "list");
+    assert_eq!(tags(&html, "data-profile=").len(), 3);
+    for (name, limits, reserves, policy, mark) in [
+        (
+            "desk",
+            "30 CPUs · 55 GiB",
+            "2 CPUs · 4.2 GiB kept free",
+            "Starts",
+            "<em>in use · default</em>",
+        ),
+        (
+            "gaming",
+            "8 CPUs · 15 GiB",
+            "2 CPUs · 8 GiB kept free",
+            "Hold heavy",
+            "",
+        ),
+        (
+            "server",
+            "32 CPUs · 57.5 GiB",
+            "0 CPUs · 2 GiB kept free",
+            "Starts",
+            "",
+        ),
+    ] {
+        let row = list_row(&html, name);
+        assert!(words(&row).contains(limits), "{row}");
+        assert!(words(&row).contains(reserves), "{row}");
+        assert!(words(&row).contains(policy), "{row}");
+        assert!(words(&row).contains("Built in"), "{row}");
+        assert_eq!(row.contains("<em>"), !mark.is_empty(), "{row}");
+        assert!(row.contains(mark), "{row}");
+    }
+}
+
+#[test]
+fn a_temporary_profile_shows_its_limits_and_expiry_without_editing_it() {
+    let mut profiles = support::limits_profiles_fixture();
+    let mut temporary = profiles.profiles[0].clone();
+    temporary.name = "custom".into();
+    temporary.builtin = false;
+    temporary.built_in = false;
+    temporary.cpu = 2.5;
+    temporary.memory_bytes = 16 << 30;
+    profiles.active.name = temporary.name.clone();
+    profiles.active.source = airspace_proto::ProfileSource::Set;
+    profiles.active.until = Some("2026-12-11T22:15:00Z".into());
+    profiles.profiles.push(temporary);
+    let page = render_with(support::status_fixture(), profiles, None, &ctx(None)).unwrap();
+    let custom = list_row(&region(&page, "list"), "custom");
+    assert!(custom.contains("<em>in use · until 22:15</em>"), "{custom}");
+    assert!(words(&custom).contains("2.5 CPUs · 16 GiB"), "{custom}");
+    assert!(!custom.contains("Built in"), "{custom}");
+    let editor = region(&page, "editor");
+    let writes = tags(&editor, r#"data-op="profile_use""#);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(args(writes[0]), json!({"name":"desk"}));
+    assert_eq!(attribute(writes[0], "data-duration-source"), "use-duration");
+    assert!(writes[0].contains("data-profile-limits"));
+    assert!(!editor.contains("profiles.custom."));
+}
+
+#[test]
+fn the_limit_steppers_use_the_new_config_keys_with_matching_commands() {
+    let page = render_with(
+        support::status_fixture(),
+        support::limits_profiles_fixture(),
+        Some("gaming"),
+        &ctx(None),
+    )
+    .unwrap();
+    let html = region(&page, "editor");
+    for (key, expected) in [
+        ("profiles.gaming.cpu", ["7.5", "8.5"]),
+        ("profiles.gaming.memory", ["14.5GiB", "15.5GiB"]),
+        ("profiles.gaming.keep_free.cpu", ["1", "3"]),
+        ("profiles.gaming.keep_free.memory", ["7.5GiB", "8.5GiB"]),
+    ] {
+        assert_eq!(values(&html, key), expected);
+        for (tag, value) in writes_to(&html, key).into_iter().zip(expected) {
+            assert_eq!(
+                attribute(tag, "data-cmd"),
+                format!("aspc config set {key} {value}")
+            );
+        }
+    }
+}
+
+#[test]
 fn in_use_and_default_marks_follow_the_reading_independently() {
     let mut docs = support::profiles_fixture();
     docs.active.name = "gaming".into();
@@ -944,6 +1041,21 @@ fn region_of(document: &str, id: &str) -> String {
 }
 
 #[test]
+fn profiles_require_sign_in_before_reading_the_daemon() {
+    let backend = ScriptedBackend::default();
+    let addr = run(&backend);
+    let response = exchange(
+        addr,
+        format!("GET /profiles HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(response.status, 401);
+    assert!(response.text().contains("Dashboard token"));
+    assert!(response.text().contains(r#"action="/login""#));
+    assert!(!response.text().contains(r#"data-region="list""#));
+    backend.assert_calls(&[]);
+}
+
+#[test]
 fn a_failed_profile_list_read_answers_the_lost_contact_document() {
     for reply in [Reply::Fail, Reply::Closed] {
         let backend = ScriptedBackend::script([
@@ -1060,6 +1172,157 @@ fn a_lost_profile_list_reading_recovers_on_the_next_reading_of_the_stream() {
         Request::ProfileList {},
     ]);
 }
+
+#[test]
+fn refusals_keep_entered_limits_and_unknown_outcomes_reload_the_values() {
+    use std::process::Command;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let context = ctx(None);
+    let snapshot = Snapshot {
+        status: support::limits_status_fixture(),
+        profiles: support::limits_profiles_fixture(),
+    };
+    let page = render_with(
+        snapshot.status.clone(),
+        snapshot.profiles.clone(),
+        None,
+        &context,
+    )
+    .unwrap();
+    let document = airspace_web::pages::shell::document(&page, &snapshot, &context).to_string();
+    let mut changed = snapshot.profiles;
+    let mut custom = changed.profiles[0].clone();
+    custom.name = "custom".into();
+    custom.builtin = false;
+    custom.built_in = false;
+    custom.cpu = 2.5;
+    custom.memory_bytes = 16 << 30;
+    changed.active.name = "custom".into();
+    changed.active.source = airspace_proto::ProfileSource::Set;
+    changed.active.until = Some("2026-12-11T21:52:00Z".into());
+    changed.profiles.push(custom);
+    let new_page = render_with(snapshot.status, changed, None, &context).unwrap();
+    let next = json!(["list", "editor"].map(|id| json!({"id": id, "html": region(&new_page, id)})));
+    let html = document
+        .replace(r#"<script src="/assets/app.js" defer></script>"#, "")
+        .replace("</body>", &format!(
+            "<script>{PROFILE_BROWSER_SETUP} const next = {next};</script><script>{}</script><script>{PROFILE_BROWSER_CASES}</script></body>",
+            include_str!("../assets/js/base.js"),
+        ));
+    let file = scratch.path().join("profiles.html");
+    std::fs::write(&file, html).unwrap();
+    let browser =
+        std::env::var_os("AIRSPACE_TEST_CHROME").unwrap_or_else(|| "google-chrome".into());
+    let output = Command::new(browser)
+        .args([
+            "--headless",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-background-networking",
+            "--no-first-run",
+            "--dump-dom",
+            "--virtual-time-budget=1000",
+        ])
+        .arg(format!(
+            "--user-data-dir={}",
+            scratch.path().join("chrome").display()
+        ))
+        .arg(format!("file://{}", file.display()))
+        .env("AIRSPACE_STATE_DIR", scratch.path().join("state"))
+        .env("AIRSPACE_SOCKET", scratch.path().join("socket"))
+        .env("AIRSPACE_CONFIG", scratch.path().join("config"))
+        .output();
+    let output = match output {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && std::env::var_os("AIRSPACE_TEST_CHROME").is_none() =>
+        {
+            eprintln!("browser assertions require Google Chrome or AIRSPACE_TEST_CHROME");
+            return;
+        }
+        output => output.unwrap(),
+    };
+    let dom = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        dom.contains(r#"data-profile-browser="pass""#),
+        "{}",
+        dom.lines()
+            .find(|line| line.contains("data-profile-browser="))
+            .unwrap_or(&dom)
+    );
+}
+
+const PROFILE_BROWSER_SETUP: &str = r"
+const sent = [], timers = [];
+let feed, reply;
+class TestFeed extends EventTarget {
+  constructor(url) { super(); this.url = url; feed = this; }
+  close() { this.closed = true; }
+  regions(regions) {
+    this.dispatchEvent(new MessageEvent('regions', {data: JSON.stringify({sampled_at: '2026-12-11T20:52:00Z', regions})}));
+  }
+}
+window.EventSource = TestFeed;
+window.setInterval = () => {};
+window.setTimeout = (run, delay) => { timers.push({run, delay}); };
+window.fetch = async (path, options) => {
+  sent.push([path, options.method, JSON.parse(options.body)]);
+  return reply;
+};
+";
+
+const PROFILE_BROWSER_CASES: &str = r"
+(async () => {
+  const find = selector => document.querySelector(selector);
+  const check = (value, expected, label) => {
+    if (JSON.stringify(value) !== JSON.stringify(expected)) throw Error(label + ': ' + JSON.stringify(value));
+  };
+  const form = () => find('form[data-profile-limits]');
+  const cpu = () => form().elements.cpu;
+  const memory = () => form().elements.memory;
+  const feedback = () => form().closest('[data-write-feedback]').querySelector('[data-write-message]');
+  const submit = () => form().requestSubmit();
+  const flush = async () => { for (let turn = 0; turn < 8; turn++) await Promise.resolve(); };
+  cpu().value = '2.5';
+  memory().value = '16GiB';
+  find('#use-duration button[data-duration=\'3600000\']').click();
+  cpu().focus();
+  check(find('[data-echo]').textContent, 'aspc profile use desk --cpu 2.5 --memory 16GiB --for 1h', 'command echo');
+  reply = {status: 400, ok: false, json: async () => ({code: 'bad_request', message: 'CPU controller unavailable'})};
+  submit();
+  const posted = ['/api/profile_use', 'POST', {name: 'desk', for_ms: 3600000, limits: {cpu: 2.5, memory: '16GiB'}}];
+  const [path, method, args] = sent.at(-1);
+  check([path, method, args.name, args.for_ms, args.limits], [posted[0], posted[1], 'desk', 3600000, posted[2].limits], 'sent limits and duration');
+  await flush();
+  check(feedback().textContent, 'CPU controller unavailable', 'daemon refusal');
+  check(find('[data-toasts]').textContent, '', 'no edge toast');
+  const editor = () => find('[data-region=editor]');
+  feed.regions([{id: 'editor', html: editor().outerHTML.replace('<h2>desk</h2>', '<h2>Desk</h2>')}]);
+  check([cpu().value, memory().value], ['2.5', '16GiB'], 'entered limits after a reading');
+  check(feedback().textContent, 'CPU controller unavailable', 'refusal after a reading');
+
+  reply = {status: 504, ok: false};
+  submit();
+  await flush();
+  check(feedback().textContent, 'The outcome is unknown. Reading profiles again…', 'unknown outcome');
+  const previousFeed = feed;
+  timers.find(timer => timer.delay === 2500).run();
+  check(previousFeed.closed, true, 'reload profile readings');
+  check(feed.url, '/events?view=' + encodeURIComponent(location.pathname), 'reload this view');
+  feed.regions(next);
+  check(find('[data-profile=custom] em').textContent, 'in use · until 21:52', 'display the active profile and expiry');
+  check(find('[data-profile=custom]').closest('li').querySelector('.pc').textContent, '2.5 CPUs · 16 GiB', 'display the limits that hold');
+  check(feedback().textContent, 'The outcome was unknown. The displayed values are current.', 'reconciled outcome');
+  check(sent.length, 2, 'refresh never resubmits a write');
+  document.documentElement.dataset.profileBrowser = 'pass';
+})().catch(error => { document.documentElement.dataset.profileBrowser = error.message; });
+";
 
 #[derive(Default)]
 struct Silence {

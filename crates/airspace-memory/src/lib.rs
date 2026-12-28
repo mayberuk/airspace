@@ -2,18 +2,19 @@
 
 mod admission;
 mod caps;
+mod disk;
 mod estimate;
 mod pressure;
 
 pub use admission::{Assessment, Growth, MemVerdict, MemoryModel, Usage};
 pub use caps::{CapVerdict, cap_for, retry_allowed, retry_estimate};
+pub use disk::{DiskGuard, DiskReading, DiskState};
 pub use estimate::{Confidence, Estimate, estimate};
 pub use pressure::{PressureGate, PressureState, PressureUpdate, Stop, Victim};
 
 use airspace_model::JobId;
 
-/// One `decisions.jsonl` row: what memory model D would do. `enforced` mirrors `memory.mode`; a
-/// shadow-mode caller acts on none of them but the `cap` of a job that states a size or has a ceiling.
+/// A policy decision for `decisions.jsonl`, including decisions observed only in shadow mode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decision {
     pub ts_ms: u64,

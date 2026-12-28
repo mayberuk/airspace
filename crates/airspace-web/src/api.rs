@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use airspace_proto::{Message, Response as DaemonResponse};
+use airspace_proto::{AskedLimits, Message, Response as DaemonResponse};
 use airspace_server::Caller;
 use serde_json::{Value, json};
 
@@ -47,14 +47,14 @@ pub(crate) fn handle(
     if !is_json(request.header("content-type")) {
         return refuse(415, "json_required", "the body must be application/json");
     }
-    let Some(message) = parse(&request.body, op) else {
+    let Some((message, limits)) = parse(&request.body, op) else {
         return refuse(400, "bad_request", "the body does not describe this write");
     };
     let credential = match (bearer, session) {
         (None, Some(id)) => WriteCredential::Session(sessions.clone(), id.to_owned()),
         (bearer, _) => WriteCredential::Bearer(bearer.map(str::to_owned)),
     };
-    let outcome = dispatch(backend, credential, message);
+    let outcome = dispatch(backend, credential, message, limits);
     if let (None, Some(id), Outcome::Reply(reply)) = (bearer, session, &outcome)
         && matches!(
             reply.as_ref(),
@@ -70,13 +70,24 @@ fn refuse(status: u16, code: &str, message: &str) -> Response<'static> {
     Response::json(status, &json!({ "code": code, "message": message }))
 }
 
-fn parse(body: &[u8], op: &str) -> Option<Message> {
+fn parse(body: &[u8], op: &str) -> Option<(Message, Option<AskedLimits>)> {
     let Ok(Value::Object(mut fields)) = serde_json::from_slice(body) else {
         return None;
     };
+    let limits = match fields.remove("limits") {
+        None => None,
+        Some(value @ Value::Object(_)) if op == "profile_use" => {
+            let limits: AskedLimits = serde_json::from_value(value).ok()?;
+            if limits == AskedLimits::default() {
+                return None;
+            }
+            Some(limits)
+        }
+        Some(_) => return None,
+    };
     fields.insert("type".into(), op.into());
     match serde_json::from_value(Value::Object(fields)) {
-        Ok(message @ Message::Request(_)) => Some(message),
+        Ok(message @ Message::Request(_)) => Some((message, limits)),
         _ => None,
     }
 }
@@ -101,7 +112,12 @@ enum Outcome {
     Unauthorized,
 }
 
-fn dispatch(backend: &Arc<dyn Backend>, credential: WriteCredential, message: Message) -> Outcome {
+fn dispatch(
+    backend: &Arc<dyn Backend>,
+    credential: WriteCredential,
+    message: Message,
+    limits: Option<AskedLimits>,
+) -> Outcome {
     let deadline = Instant::now() + REPLY_TIMEOUT;
     let backend = Arc::clone(backend);
     let (send, first) = mpsc::channel();
@@ -118,7 +134,12 @@ fn dispatch(backend: &Arc<dyn Backend>, credential: WriteCredential, message: Me
                     Some(token.to_string())
                 }
             };
-            let Ok(events) = backend.dispatch(Caller::Remote { token }, message) else {
+            let caller = Caller::Remote { token };
+            let dispatched = match limits {
+                Some(limits) => backend.dispatch_profile_limits(caller, message, limits),
+                None => backend.dispatch(caller, message),
+            };
+            let Ok(events) = dispatched else {
                 let _ = send.send(Outcome::Unavailable);
                 return;
             };

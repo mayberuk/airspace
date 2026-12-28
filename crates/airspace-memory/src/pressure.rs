@@ -69,7 +69,7 @@ pub(crate) enum Reopen {
 pub struct PressureGate {
     config: PressureConfig,
     cushion: u64,
-    enforced: bool,
+    mode: MemoryMode,
     state: PressureState,
     baseline: Option<Reading>,
     high_some_windows: u32,
@@ -86,7 +86,7 @@ impl PressureGate {
         Self {
             config: pressure.clone(),
             cushion: memory.desktop_cushion,
-            enforced: memory.mode == MemoryMode::Enforce,
+            mode: memory.mode,
             state: PressureState::Open,
             baseline: None,
             high_some_windows: 0,
@@ -158,7 +158,9 @@ impl PressureGate {
         let stop = full >= self.config.urgent_full
             || (self.high_some_windows >= self.config.stop_windows
                 && host.mem_available < self.cushion);
-        let next = if stop {
+        let next = if stop && self.mode == MemoryMode::Hold {
+            PressureState::Paused
+        } else if stop {
             PressureState::Stopping
         } else {
             match self.state {
@@ -284,7 +286,7 @@ impl PressureGate {
             kind,
             job,
             would,
-            enforced: self.enforced,
+            enforced: self.mode != MemoryMode::Shadow,
             mem_available: self.mem_available,
             cushion: self.cushion,
             growth_sum: 0,

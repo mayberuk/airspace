@@ -34,6 +34,113 @@ fn pressure(sim: &Sim, engine: &mut airspace_engine::Engine, total_us: u64, ms: 
 }
 
 #[test]
+fn default_holds_a_second_start_until_memory_returns() {
+    let sim = Sim::new(
+        "memory.desktop_cushion='2GiB'\nmemory.unknown_estimate='3GiB'",
+        None,
+    );
+    let mut engine = sim.open();
+    sim.host.set_snapshot(Sim::snapshot(0, GIB));
+    sim.submit_run(&mut engine, 1, 1);
+    sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 250);
+    assert_eq!(sim.spawner.running(), [1000]);
+    for _ in 0..9 {
+        sim.tick(&mut engine, 250);
+    }
+    let status = engine.status();
+    assert_eq!(status.facts.memory_rule.as_deref(), Some("hold"));
+    assert_eq!(
+        engine
+            .history_source()
+            .read(1, None)
+            .unwrap()
+            .memory_rule
+            .as_deref(),
+        Some("hold")
+    );
+    assert_eq!(status.memory_model, airspace_proto::MemoryMode::Shadow);
+    assert_eq!(status.queued.len(), 1);
+    let wait = &status.queued[0];
+    assert_eq!(wait.reason, "memory");
+    assert_eq!(
+        wait.detail,
+        "memory: needs 3 GiB, 0 B free after the 2 GiB kept"
+    );
+    let rows = sim.rows("decisions.jsonl");
+    let row = rows.last().unwrap();
+    assert_eq!(row["enforced"], true);
+    assert_eq!(row["would"], "wait");
+    assert_eq!(row["detail"], wait.detail);
+    assert_eq!(sim.spawner.running(), [1000]);
+    sim.host.set_snapshot(Sim::snapshot(0, 5 * GIB));
+    sim.tick(&mut engine, 250);
+    assert_eq!(sim.spawner.running(), [1000, 1001]);
+    assert_eq!(sim.spawner.signals(), []);
+}
+
+#[test]
+fn a_lower_profile_reports_the_excess_and_only_holds_starts() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let pid = sim.start_beside(&mut engine);
+    sim.host.set_session_usage(
+        pid,
+        SessionUsage {
+            processes: 1,
+            rss_bytes: 5 * GIB,
+            cpu_usec: 0,
+        },
+    );
+    sim_support::control(
+        &mut engine,
+        airspace_proto::Request::ProfileUse {
+            name: "gaming".into(),
+            for_ms: None,
+            until: None,
+        },
+    );
+    sim.submit_run(&mut engine, 1, 1);
+    sim.tick(&mut engine, 250);
+    assert_eq!(sim.spawner.running(), [pid]);
+    let status = engine.status();
+    assert_eq!(status.queued.len(), 1);
+    assert_eq!(status.queued[0].reason, "memory");
+    assert_eq!(
+        status.queued[0].detail,
+        "the gaming profile allows 4 GiB, 5 GiB in use, 1 GiB over"
+    );
+    for _ in 0..8 {
+        sim.tick(&mut engine, 250);
+    }
+    assert_eq!(sim.spawner.running(), [pid, 1001]);
+    assert_eq!(sim.spawner.signals(), []);
+}
+
+#[test]
+fn default_pauses_starts_under_urgent_pressure_without_stopping_the_victim() {
+    let sim = Sim::new("pressure.window='100ms'\npressure.resume_windows=1", None);
+    let mut engine = sim.open();
+    let pid = sim.start_beside(&mut engine);
+    for _ in 0..23 {
+        stalled(&sim, &mut engine, 0, 0);
+    }
+    sim.submit_run(&mut engine, 1, 1);
+    stalled(&sim, &mut engine, 3000, 3000);
+    assert_eq!(engine.status().pressure, PressureState::Paused);
+    assert_eq!(engine.queue()[0].reason, "pressure");
+    assert_eq!(sim.spawner.running(), [pid]);
+    stalled(&sim, &mut engine, 3000, 3000);
+    assert_eq!(sim.spawner.running(), [pid, 1001]);
+    assert_eq!(sim.spawner.signals(), []);
+    assert!(
+        sim.rows("decisions.jsonl")
+            .iter()
+            .all(|row| row["kind"] != "stop")
+    );
+}
+
+#[test]
 fn shadow_records_memory_wait_pause_and_stop_but_starts_and_never_signals() {
     let sim = Sim::new(&machine("shadow"), None);
     let mut engine = sim.open();

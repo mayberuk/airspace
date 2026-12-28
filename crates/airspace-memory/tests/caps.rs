@@ -105,6 +105,7 @@ fn model_cap_uses_the_active_cushion_and_reports_a_cap_decision() {
     assert_eq!(cap.decision.job, Some(job));
     assert_eq!(cap.decision.estimate, 12 * GIB);
     assert_eq!(cap.decision.cushion, 8 * GIB);
+    assert_eq!(config.memory.mode, airspace_model::MemoryMode::Hold);
     assert!(!cap.decision.enforced);
 }
 
