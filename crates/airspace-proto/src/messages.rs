@@ -1145,6 +1145,12 @@ pub struct StatusDoc {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatusFacts {
+    /// CPUs used by running jobs over the scheduler's sampling window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_used: Option<f64>,
+    /// Resident bytes counted against the active profile across all running jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_used: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_rule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1570,4 +1576,42 @@ pub struct DoctorCheck {
     pub name: String,
     pub ok: bool,
     pub detail: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StatusFacts;
+    use serde_json::json;
+
+    #[test]
+    fn measured_use_is_optional_for_older_daemons_and_clients() {
+        #[derive(serde::Deserialize)]
+        struct OlderFacts {
+            memory_rule: String,
+        }
+
+        let old = json!({"memory_rule": "hold"});
+        let mut facts: StatusFacts = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(facts.cpu_used, None);
+        assert_eq!(facts.memory_used, None);
+        assert_eq!(serde_json::to_value(&facts).unwrap(), old);
+
+        facts.cpu_used = Some(0.5);
+        facts.memory_used = Some(0);
+        let sent = serde_json::to_value(&facts).unwrap();
+        assert_eq!(
+            sent,
+            json!({"memory_rule": "hold", "cpu_used": 0.5, "memory_used": 0})
+        );
+        assert_eq!(
+            serde_json::from_value::<StatusFacts>(sent.clone()).unwrap(),
+            facts
+        );
+        assert_eq!(
+            serde_json::from_value::<OlderFacts>(sent)
+                .unwrap()
+                .memory_rule,
+            "hold"
+        );
+    }
 }

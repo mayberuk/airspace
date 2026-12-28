@@ -250,14 +250,14 @@ struct RawStep {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAmounts {
-    cpu: Option<Spanned<Cpu>>,
+    cpu: Option<Spanned<f64>>,
     memory: Option<Spanned<Size>>,
 }
 
 impl RawAmounts {
     fn stated(&self) -> Amounts {
         Amounts {
-            cpu: self.cpu.as_ref().map(|cpu| cpu.get_ref().0),
+            cpu: self.cpu.as_ref().map(|cpu| *cpu.get_ref()),
             memory: self.memory.as_ref().map(|memory| memory.get_ref().0),
         }
     }
@@ -612,30 +612,33 @@ impl RawStep {
             ));
         }
         let request = self.request();
-        if let (Some(limit), Some(request)) = (&self.limit.cpu, request.cpu)
-            && limit.get_ref().0 < request
-        {
-            return Err(source.error(
-                Some(limit.span()),
-                format!("{key}.limit.cpu"),
-                format!(
-                    "the limit of {} CPUs is below the request of {request} CPUs",
-                    limit.get_ref().0
-                ),
-            ));
+        for (name, cpu, minimum) in [
+            ("request", &self.request.cpu, None),
+            ("limit", &self.limit.cpu, request.cpu),
+        ] {
+            let Some(cpu) = cpu else { continue };
+            let value = *cpu.get_ref();
+            let problem = if let Some(minimum) = minimum.filter(|min| value < *min) {
+                format!("the limit of {value} CPUs is below the request of {minimum} CPUs")
+            } else if !value.is_finite() || value <= 0.0 {
+                "cpu must be a number of CPUs above 0".into()
+            } else {
+                continue;
+            };
+            return Err(source.error(Some(cpu.span()), format!("{key}.{name}.cpu"), problem));
         }
         let Some(limit) = &self.limit.memory else {
             return Ok(());
         };
         let bytes = limit.get_ref().0;
-        let problem = if bytes == 0 {
-            "a memory limit must be above 0".into()
-        } else if let Some(request) = request.memory.filter(|request| bytes < *request) {
+        let problem = if let Some(request) = request.memory.filter(|request| bytes < *request) {
             format!(
                 "the limit of {} is below the request of {}",
                 format_size(bytes),
                 format_size(request)
             )
+        } else if bytes == 0 {
+            "a memory limit must be above 0".into()
         } else {
             return Ok(());
         };
@@ -826,19 +829,6 @@ impl<'de> Deserialize<'de> for Size {
     }
 }
 
-struct Cpu(f64);
-
-impl<'de> Deserialize<'de> for Cpu {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let cpu = f64::deserialize(deserializer)?;
-        if cpu.is_finite() && cpu > 0.0 {
-            Ok(Self(cpu))
-        } else {
-            Err(de::Error::custom("cpu must be a number of CPUs above 0"))
-        }
-    }
-}
-
 struct Time(Duration);
 
 impl<'de> Deserialize<'de> for Time {
@@ -918,6 +908,18 @@ mod tests {
                 "limit =",
                 "limit.memory",
                 "the limit of 1GiB is below the request of 2GiB",
+            ),
+            (
+                "request = { cpu = 0.5 }\nlimit = { cpu = 0 }",
+                "limit =",
+                "limit.cpu",
+                "the limit of 0 CPUs is below the request of 0.5 CPUs",
+            ),
+            (
+                "request = { memory = \"1GiB\" }\nlimit = { memory = 0 }",
+                "limit =",
+                "limit.memory",
+                "the limit of 0 is below the request of 1GiB",
             ),
             (
                 "limit = { memory = 0 }",

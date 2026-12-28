@@ -1980,6 +1980,8 @@ impl Engine {
         {
             self.scheduler
                 .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
+            let job_id = job.spec.id.clone();
+            self.weigh_waiting(&job_id);
         }
         Ok(self.last_client)
     }
@@ -3510,6 +3512,43 @@ mod step_limits {
     }
 
     #[test]
+    fn gaming_still_holds_a_heavy_run_when_its_client_returns() {
+        let sim = sim(FREE);
+        let mut engine = sim.open();
+        let (_, first) = sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, 1);
+        let (pid, leaf) = process(&sim, 0);
+        groups(&sim).script_usage(&leaf, [holding(256 * MIB)]);
+        sim.finish(pid, 0);
+        sim.tick(&mut engine, 1);
+        assert_eq!(outcome(&first), (Outcome::Passed, 0));
+
+        sim.host.set_snapshot(Sim::snapshot(8, 16 * GIB));
+        sim.tick(&mut engine, 1);
+        let id = engine
+            .submit_run(sim.run(1, 1, true, true), sim.stdio())
+            .unwrap();
+        let events = engine.attach(id.clone(), None).unwrap();
+        sim.tick(&mut engine, 1);
+        assert_eq!(outcome(&events), (Outcome::Queued, 75));
+        sim.host.set_snapshot(Sim::snapshot(0, 16 * GIB));
+        sim.tick(&mut engine, 1);
+        assert!(engine.is_ready(&id));
+        control(
+            &mut engine,
+            Request::ProfileUse {
+                name: "gaming".into(),
+                for_ms: None,
+                until: None,
+            },
+        );
+        let _events = engine.attach(id, Some(sim.stdio())).unwrap();
+        sim.tick(&mut engine, 1);
+        assert_eq!(sim.spawner.spawns().len(), 1);
+        assert_eq!(engine.queue()[0].reason, "profile");
+    }
+
+    #[test]
     fn a_new_shard_is_charged_what_its_step_requests_and_not_its_grant() {
         // Eight threads are free and every step needs four of them to start, so another one starts
         // while eight less the charges is at least four.
@@ -3543,6 +3582,31 @@ mod step_limits {
             }
             assert!(engine.status().running.len() > started, "{request}");
         }
+    }
+
+    #[test]
+    fn a_restart_during_the_start_charge_keeps_the_requested_cpu() {
+        let sim = sim(CHARGED);
+        declare(&sim, &[("unit", "threads = 4\nrequest = { cpu = 0.5 }")]);
+        let inputs = Arc::new(KeptInputs::default());
+        let mut engine = sim.open_keeping(&inputs);
+        submit(&sim, &mut engine, &RequestOptions::default());
+        sim.tick(&mut engine, 1);
+        let charged = |engine: &Engine| {
+            engine
+                .scheduler
+                .available(&engine.snapshot, &engine.controls, &engine.sched_running())
+                .jobs_unseen
+        };
+        assert!((charged(&engine) - 0.5).abs() < f64::EPSILON);
+        drop(engine);
+        let mut engine = sim.open_keeping(&inputs);
+        sim.tick(&mut engine, 100);
+        sim.tick(&mut engine, 100);
+        assert_eq!(granted(&engine), by_step(&[("unit", 4)]));
+        assert!((charged(&engine) - 0.5).abs() < f64::EPSILON);
+        sim.tick(&mut engine, 6_000);
+        assert!(charged(&engine).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -3580,6 +3644,35 @@ mod step_limits {
 
     const BY_SECOND: &str = "[cpu]\nwindow = '1s'\nstart_charge = '0s'\nheadroom_threads = 0\n\
                          [memory]\nmode = 'shadow'\n[enforcement]\nconflicts = []\n";
+
+    #[test]
+    fn a_short_status_counts_measured_use_across_all_running_jobs() {
+        let sim = sim(CHARGED);
+        declare(&sim, &[("a", "threads = 3"), ("b", "threads = 3")]);
+        let mut engine = sim.open();
+        let (_, _events) = submit(&sim, &mut engine, &RequestOptions::default());
+        sim.tick(&mut engine, 1);
+        sim.tick(&mut engine, 1);
+        assert_eq!(engine.status().running.len(), 2);
+        for (index, cpu_ms, anon) in [(0, 250, 100 * MIB), (1, 500, 200 * MIB)] {
+            let (_, leaf) = process(&sim, index);
+            groups(&sim).script_usage(
+                &leaf,
+                [CgroupUsage {
+                    shmem: 10 * MIB,
+                    memory_current: GIB,
+                    ..reading(cpu_ms, anon)
+                }],
+            );
+        }
+        sim.tick(&mut engine, 1_000);
+        let Response::Status(doc) = engine.status_page(None, None, 1).unwrap() else {
+            panic!("expected status")
+        };
+        assert_eq!(doc.running.len(), 1);
+        assert_eq!(doc.facts.cpu_used, Some(0.75));
+        assert_eq!(doc.facts.memory_used, Some(320 * MIB));
+    }
 
     #[test]
     fn a_run_says_what_it_used() {

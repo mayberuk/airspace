@@ -49,6 +49,7 @@ impl Engine {
             .values()
             .filter_map(running_entry)
             .collect::<Vec<_>>();
+        let facts = self.status_facts(available.jobs_used, &running);
         let gates = self
             .requests
             .iter()
@@ -130,14 +131,24 @@ impl Engine {
             },
             gates,
             serial,
-            facts: StatusFacts {
-                memory_rule: Some(crate::control::memory_rule(self.deps.config.memory.mode)),
-                profile: Some(self.profile_doc(&active.name, &self.controls.profile)),
-                notes: self.notes(),
-                totals: None,
-                held: self.holders(),
-                queued_survives_restart: Some(self.restart_survival()),
-            },
+            facts,
+        }
+    }
+
+    fn status_facts(&self, cpu_used: f64, running: &[RunningEntry]) -> StatusFacts {
+        let memory_used = running
+            .iter()
+            .map(|job| job.mem_current)
+            .fold(0, u64::saturating_add);
+        StatusFacts {
+            cpu_used: Some(cpu_used),
+            memory_used: Some(memory_used),
+            memory_rule: Some(crate::control::memory_rule(self.deps.config.memory.mode)),
+            profile: Some(self.profile_doc(&self.controls.active.name, &self.controls.profile)),
+            notes: self.notes(),
+            totals: None,
+            held: self.holders(),
+            queued_survives_restart: Some(self.restart_survival()),
         }
     }
 
