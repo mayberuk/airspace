@@ -231,11 +231,11 @@ $$('[data-mode]').forEach(b => b.addEventListener('click', () => {
   mode = b.dataset.mode; crowdFails = 0; press($$('[data-mode]'), b); $('.site').dataset.run = mode;
   if (mode === 'wild') { gaming = away = false; press($$('[data-desk]'), $('[data-desk=work]')); }
   $$('[data-desk]').forEach(o => { o.disabled = mode === 'wild'; }); $('#desk').style.opacity = mode === 'wild' ? .4 : 1;
-  echo.textContent = (mode === 'wild' ? '' : 'aspc run -- ') + CREW[agents.length - 1].cmd; refresh();
+  echo.textContent = mode === 'wild' ? CREW[agents.length - 1].cmd : 'aspc gate check'; refresh();
 }));
 $('#add').addEventListener('click', e => {
   if (agents.length >= CREW.length) { agents.length = 1; jobs = jobs.filter(j => j.agent < 1); flights = []; } else join();
-  echo.textContent = (mode === 'wild' ? '' : 'aspc run -- ') + CREW[agents.length - 1].cmd;
+  echo.textContent = mode === 'wild' ? CREW[agents.length - 1].cmd : 'aspc gate check';
   e.target.textContent = agents.length >= CREW.length ? 'Back to one agent' : 'Add an agent'; refresh();
 });
 $$('[data-desk]').forEach(b => b.addEventListener('click', () => {

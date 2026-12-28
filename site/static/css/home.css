@@ -1,6 +1,6 @@
 @font-face { font-family: "B612"; font-weight: 400; font-display: swap; src: url("../fonts/b612-400-latin.woff2") format("woff2"); }
 @font-face { font-family: "B612"; font-weight: 700; font-display: swap; src: url("../fonts/b612-700-latin.woff2") format("woff2"); }
-/* The prototype's measures and the two colours that differ from the other pages. */
+/* The home page's own measures and the two colours that differ from the other pages. */
 :root {
   --well:light-dark(#E0E9DE, #0F1512); --line-2:light-dark(#AEBFAE, #37473E);
   --gutter:clamp(1.125rem, 4vw, 2.5rem); --page:76rem;
@@ -248,7 +248,7 @@ footer .narrow { display:none; }
 @media (max-width:23.9em) { nav .gh { font-size:0; gap:0; } nav .end { gap:.55rem; } .btn { white-space:normal; } .sheet .top .seg { flex-wrap:wrap; } }
 @media (prefers-reduced-motion: reduce) { *,*::before,*::after { animation:none !important; transition:none !important; } .tower .beam { display:none; } }
 
-/* The prototype is one page on its own; these cover what the built site adds to it. */
+/* What the built site adds around the page. */
 .skip { position:absolute; left:var(--gutter); top:-4rem; z-index:3; padding:.5rem .875rem; border-radius:8px; background:var(--sage); color:var(--sage-ink); }
 .skip:focus { top:.625rem; }
 main:focus { outline:0; }

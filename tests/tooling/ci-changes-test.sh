@@ -88,11 +88,11 @@ while IFS='|' read -r path flags; do
 done <<'ROWS'
 crates/x/AGENTS.md|f f t f f f
 crates/x/CLAUDE.md|f f t f f f
-crates/x/src/lib.rs|t t f f f f
-Cargo.toml|t t f f f f
-Cargo.lock|t t f f f f
-rust-toolchain.toml|t t f f f f
-rustfmt.toml|t t f f f f
+crates/x/src/lib.rs|t t f f t f
+Cargo.toml|t t f f t f
+Cargo.lock|t t f f t f
+rust-toolchain.toml|t t f f t f
+rustfmt.toml|t t f f t f
 packaging/install.sh|t t f f f f
 packaging/icons/icon.svg|t t f f t f
 packaging/icons/icon.png|t t f f t f
@@ -148,7 +148,7 @@ check 'rename out of docs/ into crates/' 't t f f t f'
 from "$base"
 git -C "$repo" rm -q crates/x/src/lib.rs
 head=$(commit)
-check 'deleted file' 't t f f f f'
+check 'deleted file' 't t f f t f'
 
 change 'docs/café.md'
 git -C "$repo" config core.quotePath false

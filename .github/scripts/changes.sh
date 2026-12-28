@@ -34,7 +34,7 @@ select_path() {
     crates/airspace-web/assets/fonts/*)
       rust=true packaging=true site=true ;;
     crates/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | rustfmt.toml)
-      rust=true packaging=true ;;
+      rust=true packaging=true site=true ;;
     # The site copies these fonts and icons.
     packaging/icons/*.svg | packaging/icons/*.png)
       rust=true packaging=true site=true ;;
