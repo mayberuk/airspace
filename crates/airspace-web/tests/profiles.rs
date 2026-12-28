@@ -288,8 +288,11 @@ fn review_the_configured_custom_profile_stays_editable_when_active() {
     assert!(row.contains("in use · until 01:00"), "{row}");
     assert!(row.contains(r#"href="/profiles/custom""#), "{row}");
     assert!(html.contains("Use custom…"));
-    assert!(!writes_to(html, "profiles.custom.cpu").is_empty());
-    assert!(!writes_to(html, "profiles.custom.new_work").is_empty());
+    assert_ne!(writes_to(html, "profiles.custom.cpu"), Vec::<&str>::new());
+    assert_ne!(
+        writes_to(html, "profiles.custom.new_work"),
+        Vec::<&str>::new()
+    );
     assert!(html.contains("[profiles.custom]"));
     assert!(html.contains(r#"data-write-feedback="menu-profile-custom""#));
 
@@ -303,7 +306,7 @@ fn review_the_configured_custom_profile_stays_editable_when_active() {
     let row = list_row(html, "custom");
     assert!(row.contains(r#"href="/profiles""#), "{row}");
     assert!(row.contains("in use · until 01:00"), "{row}");
-    assert!(writes_to(html, "profiles.custom.cpu").is_empty());
+    assert_eq!(writes_to(html, "profiles.custom.cpu"), Vec::<&str>::new());
     assert!(!html.contains(r#"data-write-feedback="menu-profile-custom""#));
 }
 
