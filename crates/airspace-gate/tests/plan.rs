@@ -886,15 +886,19 @@ fn ranges(shards: &[airspace_gate::ShardSpec]) -> Vec<ThreadRange> {
 
 #[test]
 fn a_step_is_split_for_the_usable_threads_not_the_host() {
-    for (usable, batches) in [(30, 15), (2, 3)] {
-        let shards = plan_files(UNIT_STEP, &[5; 30], usable, &no_serial());
-        assert_eq!(shards.len(), batches, "{usable}");
-    }
     let short = UNIT_STEP.replace(
         "version = 1\n",
         "version = 1\n[defaults]\nshard_target = \"5s\"\n",
     );
-    assert_eq!(plan_files(&short, &[5; 30], 30, &no_serial()).len(), 30);
+    for (case, text, seconds, usable, batches) in [
+        ("30 usable threads", UNIT_STEP, 5, 30, 15),
+        ("2 usable threads", UNIT_STEP, 5, 2, 3),
+        ("5 s target, 5 s files", &short, 5, 30, 30),
+        ("5 s target, 2 s files", &short, 2, 30, 12),
+    ] {
+        let shards = plan_files(text, &[seconds; 30], usable, &no_serial());
+        assert_eq!(shards.len(), batches, "{case}");
+    }
 }
 
 #[test]
@@ -911,51 +915,110 @@ fn the_longest_file_is_planned_in_the_first_batch() {
 
 #[test]
 fn a_batch_of_a_split_step_gets_its_share_of_the_usable_threads() {
-    // 150 s in 13 files, longest first, so each file is its own batch in this order.
-    let seconds = [40, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 7, 3];
+    let longest_first = [40, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 7, 3];
 
     // 30 threads over 150 s is one thread for every 5 s, rounded up.
-    for (threads, long, ten, seven, three) in [
+    for (case, threads, longest, long, ten, seven, three) in [
         (
+            "longest file first",
             "\"1..8\"",
+            0,
             range(1, 8),
             range(1, 2),
             range(1, 2),
             range(1, 1),
         ),
         (
+            "longest file after a 10 s file",
+            "\"1..8\"",
+            1,
+            range(1, 8),
+            range(1, 2),
+            range(1, 2),
+            range(1, 1),
+        ),
+        (
+            "minimum of four threads",
             "\"4..6\"",
+            0,
             range(4, 6),
             range(4, 4),
             range(4, 4),
             range(4, 4),
         ),
         (
+            "maximum of sixteen threads",
             "\"1..16\"",
+            0,
             range(1, 8),
             range(1, 2),
             range(1, 2),
             range(1, 1),
         ),
-        ("3", range(3, 3), range(3, 3), range(3, 3), range(3, 3)),
+        (
+            "fixed thread count",
+            "3",
+            0,
+            range(3, 3),
+            range(3, 3),
+            range(3, 3),
+            range(3, 3),
+        ),
     ] {
+        let mut seconds = longest_first;
+        seconds.swap(0, longest);
         let shards = plan_files(&threaded(threads), &seconds, 30, &no_serial());
 
         let mut expected = vec![long];
         expected.extend([ten; 10]);
         expected.extend([seven, three]);
-        assert_eq!(ranges(&shards), expected, "{threads}");
+        assert_eq!(ranges(&shards), expected, "{case}");
+
+        let mut per_file = [ten; 13];
+        per_file[longest] = long;
+        per_file[11] = seven;
+        per_file[12] = three;
+        let expected: BTreeMap<_, _> = (0..)
+            .zip(per_file)
+            .map(|(index, threads)| (format!("./u{index:02}"), threads))
+            .collect();
+        let actual: BTreeMap<_, _> = shards
+            .into_iter()
+            .map(|shard| {
+                let [unit] = shard.units.try_into().expect("one file per batch");
+                (unit, shard.threads)
+            })
+            .collect();
+        assert_eq!(actual, expected, "{case}");
     }
 
-    let shards = plan_files(UNIT_STEP, &seconds, 30, &no_serial());
+    let shards = plan_files(UNIT_STEP, &longest_first, 30, &no_serial());
     assert_eq!(ranges(&shards), [range(1, 1); 13]);
 }
 
 #[test]
 fn a_step_of_one_batch_keeps_its_declared_most_threads() {
-    let shards = plan_files(&threaded("\"1..8\""), &[4, 4], 2, &no_serial());
-
-    assert_eq!(ranges(&shards), [range(1, 8)]);
+    let no_units = r#"
+version = 1
+[defaults]
+threads = "1..16"
+[steps.unit]
+run = "true"
+threads = "1..8"
+[gates]
+unit = ["unit"]
+"#;
+    for (case, text, seconds) in [
+        (
+            "with files",
+            threaded("\"1..8\"").as_str(),
+            [4, 4].as_slice(),
+        ),
+        ("without units", no_units, &[]),
+    ] {
+        let shards = plan_files(text, seconds, 2, &no_serial());
+        assert_eq!(ranges(&shards), [range(1, 8)], "{case}");
+    }
 }
 
 #[test]
