@@ -406,8 +406,9 @@ const cores = $('#cores'), field = $('#name'), slug = n => n.toLowerCase().trim(
 let chosen = 'desk', demo = !still;
 // Set here, so that a reader without scripts is offered no slider that does nothing.
 for (const [name, value] of Object.entries({ role: 'slider', tabindex: 0, 'aria-label': cores.dataset.label, 'aria-valuemin': 1, 'aria-valuemax': 8 })) cores.setAttribute(name, value);
-// A fixed width cuts off a wide name, so the field grows to the text it holds.
-const growName = () => { field.style.width = ''; if (field.scrollWidth > field.clientWidth) field.style.width = `calc(${field.scrollWidth}px + .1em)`; };
+// A fixed width cuts off a wide name, so the field grows to the text it holds. In em, because a
+// width in pixels goes stale when the font size changes with the window.
+const growName = () => { field.style.width = ''; if (field.scrollWidth > field.clientWidth) field.style.width = `${field.scrollWidth / parseFloat(getComputedStyle(field).fontSize) + .1}em`; };
 const dial = p => {
   chosen = p;
   const [name, n, cpu, memory, says, tail, command] = p === 'own' ? [slug(own.name || field.placeholder), own.cores, own.cores, '"50%"', `<b>${own.cores} of 8 cores for your agents,</b> ${8 - own.cores ? `${8 - own.cores} for you` : 'none held back'}. Drag the bars or type a name.`, '', `aspc profile use ${slug(own.name || field.placeholder)}`] : DIAL[p];
