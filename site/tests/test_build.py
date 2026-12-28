@@ -249,6 +249,49 @@ class HomePage(unittest.TestCase):
             self.assertTrue(any(words == verb or words.startswith(f"{verb} ") for verb in verbs), words)
 
 
+def stub_tests(repo, declaration):
+    """One file behind each of a declaration's unit patterns, which `aspc check` wants to find."""
+    for step in tomllib.loads(declaration)["steps"].values():
+        for pattern in step.get("units", []):
+            if pattern.startswith("go:"):
+                package = repo / pattern.removeprefix("go:").removesuffix("/...") / "a"
+                package.mkdir(parents=True)
+                (package / "a.go").write_text("package a\n")
+                (repo / "go.mod").write_text("module example\n\ngo 1.22\n")
+            else:
+                unit = repo / pattern.replace("**/", "").replace("*", "a")
+                unit.parent.mkdir(parents=True, exist_ok=True)
+                unit.write_text("")
+
+
+class ExampleProjects(unittest.TestCase):
+    def test_every_example_airspace_toml_passes_aspc_check(self):
+        aspc = os.environ.get("AIRSPACE_ASPC", str(REPO / "target/debug/aspc"))
+        self.assertTrue(
+            os.access(aspc, os.X_OK),
+            f"no aspc at {aspc}: run `cargo build -p aspc`, or set AIRSPACE_ASPC",
+        )
+        for example in home_data()["words"]["project"]["example"]:
+            with self.subTest(example["name"]):
+                folder = temporary(self)
+                repo = folder / example["name"]
+                repo.mkdir()
+                (repo / "airspace.toml").write_text(example["file"])
+                stub_tests(repo, example["file"])
+                subprocess.run(["git", "init", "--quiet", str(repo)], check=True, timeout=30)
+                env = {
+                    **os.environ,
+                    "AIRSPACE_STATE_DIR": str(folder / "state"),
+                    "AIRSPACE_SOCKET": str(folder / "socket"),
+                    "AIRSPACE_CONFIG": str(folder / "machine.toml"),
+                }
+                result = subprocess.run(
+                    [aspc, "check", "--repo", str(repo)],
+                    capture_output=True, text=True, env=env, timeout=60,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class Links(html.parser.HTMLParser):
     def __init__(self):
         super().__init__()
