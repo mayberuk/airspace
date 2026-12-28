@@ -153,30 +153,6 @@ def check(kind, status, run):
     (run / "result.json").write_text(json.dumps({"failed": sorted(failed), "alone": alone}))
 
 
-def idle_waiting(path):
-    def hourly(label):
-        report = json.loads((path / f"history-{label}.json").read_text())
-        rows = {}
-        for row in report["hourly"]:
-            # A daemon that records no reasons still records the waits for a thread.
-            reasons = row.get("missed_starts")
-            if reasons is None and "idle_waiting_ms" in row:
-                reasons = {"cpu": row["idle_waiting_ms"]}
-            if reasons is not None:
-                rows[row["hour"]] = reasons
-        return rows
-
-    first, last = hourly("start"), hourly("end")
-    if not last:
-        return "unavailable"
-    elapsed = Counter()
-    for hour, reasons in last.items():
-        for reason, ms in reasons.items():
-            elapsed[reason] += max(0, ms - first.get(hour, {}).get(reason, 0))
-    # Kept apart by reason: one stretch can count under several, so a sum would overstate it.
-    return ", ".join(f"{reason} {ms / 1000:.3f} s" for reason, ms in sorted(elapsed.items()) if ms) or "0.000 s"
-
-
 def render(work, clones, rounds, threads, memory_kib, distribution, user, host,
            airspace, python, pytest, tag, commit, xdist, declaration, private_socket):
     runs = Path(work) / "runs"
@@ -219,8 +195,6 @@ def render(work, clones, rounds, threads, memory_kib, distribution, user, host,
         row = rows.setdefault(number, {"first": side})
         marked_load = f"{load} (high)" if Decimal(load) * 4 > int(threads) else load
         row[side] = f"{seconds(int(nanoseconds))} | {marked_load} | {count}"
-        if side == "after":
-            row[side] += f" | {idle_waiting(runs / f'round-{number}-after')}"
 
     before = statistics.median(times["before"])
     after = statistics.median(times["after"])
@@ -261,15 +235,13 @@ def render(work, clones, rounds, threads, memory_kib, distribution, user, host,
         "",
         "## Rounds",
         "",
-        "| Round | First | Before | Load | Load-only failures | After | Load | Load-only failures | Idle while waiting |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| Round | First | Before | Load | Load-only failures | After | Load | Load-only failures |",
+        "|---|---|---|---|---|---|---|---|",
         *[f"| {number} | {row['first']} | {row['before']} | {row['after']} |" for number, row in rows.items()],
-        f"| Median | | {seconds(before)} | | | {seconds(after)} | | | |",
+        f"| Median | | {seconds(before)} | | | {seconds(after)} | | |",
         "",
         "A time runs from the first start to the last end. Load is the 1-minute load average just "
-        "before the run. High means it exceeded a quarter of the machine's threads. Idle time "
-        "comes from the daemon's recorded waits, by reason, in each after batch and depends on when the "
-        "daemon writes its history.",
+        "before the run. High means it exceeded a quarter of the machine's threads.",
         "",
         "## Load-only failures",
         "",
@@ -409,11 +381,6 @@ gate_run() {
         exec "${aspc_cmd[@]}" gate --no-local --report "$2/report.json" tests >"$2/log" 2>&1
 }
 
-history() {
-    "${aspc_cmd[@]}" report --json --days 2 >"$1" 2>"$1.log" ||
-        die "$2: could not read daemon history" "$1.log"
-}
-
 # together KIND NAME LABEL CLONE... starts one run in each clone and waits for the last. It sets
 # load and elapsed, and stops the script unless every run ended with tests passed or failed.
 together() {
@@ -426,7 +393,6 @@ together() {
             mkdir -p "$work/clone-$i/repo/.junit"
         fi
     done
-    [ "$kind" != gate ] || history "$dir/history-start.json" "$label"
     read -r load _ <"$proc/loadavg"
     started=$(date +%s%N)
     for i in "$@"; do
@@ -440,7 +406,6 @@ together() {
     done
     elapsed=$(($(date +%s%N) - started))
     pids=()
-    [ "$kind" != gate ] || history "$dir/history-end.json" "$label"
     n=0
     for i in "$@"; do
         [ "$kind" != gate ] || [ ! -d "$work/clone-$i/repo/.junit" ] ||

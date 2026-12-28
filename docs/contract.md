@@ -1337,13 +1337,7 @@ Each reason in `guard_skips` is one of these:
   those names overrides its built-in values; any other name is defined by writing its table (or
   `aspc config set profiles.<name>.<dial> …`). There is no automatic switching. After a manual edit,
   run `systemctl --user restart airspace.service`.
-  The built-in figures, where a share is of the machine's RAM:
-
-  | Profile | `cpu` | `memory` | `keep_free.cpu` | `keep_free.memory` | `new_work` |
-  |---|---|---|---|---|---|
-  | `desk` | threads less 2 | RAM less `keep_free.memory` | 2 | from `memory.desktop_cushion` | `start` |
-  | `gaming` | a quarter of the threads | a quarter of the RAM | 2 | as `desk` | `hold-heavy` |
-  | `server` | every thread | RAM less `keep_free.memory` | 0 | half of `desk`'s | `start` |
+  [machine-config.md](machine-config.md) lists the built-in figures of each profile.
 
 - `cpu` (a number of CPUs, a percentage or `auto`) is the total the jobs may use together. `memory`
   (a size, a percentage or `auto`) is their memory total. `keep_free.cpu` and `keep_free.memory` are
@@ -1480,8 +1474,8 @@ refusal.
 
 Defaults that changed: `memory.mode` is `hold` (was `shadow`), `cpu.window` 2 s (was 10 s) and
 `cpu.start_charge` 4 s (was 10 s). New defaults: `cpu.max_jobs` one and a half times the threads,
-`cpu.crowded` 25%, `memory.heavy` 1.5 times `memory.default_estimate`, `disk.blocked` a quarter of
-the threads, `disk.full` 10% and `disk.heavy_gap` 10 s.
+`cpu.crowded` 25%, `memory.heavy` a 64th of RAM, `disk.blocked` a quarter of the threads and at
+least 4, `disk.full` 10% and `disk.heavy_gap` 10 s.
 
 ## MCP server
 

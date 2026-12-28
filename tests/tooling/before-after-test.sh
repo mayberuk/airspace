@@ -217,28 +217,6 @@ version)
         echo 'daemon 0.1.0 (abc12345) · pid 4242'
     fi
     echo 'repro refuses a missing environment: yes' ;;
-report)
-    [ "$*" = 'report --json --days 2' ] || exit 99
-    batch=$(cat "$DATA/batch")
-    if [ -e "$DATA/no-report" ] && [ "$batch" = "$(cat "$DATA/no-report")" ]; then
-        echo 'stub: report unavailable' >&2
-        exit 69
-    fi
-    if [ -e "$DATA/bad-history" ]; then
-        echo '{"type":"history",'
-        exit 0
-    fi
-    millis=$(sed -n "s/^${batch} //p" "$DATA/idle")
-    first=${millis%% *}
-    if [ -z "$first" ]; then
-        echo '{"type":"history","hourly":[{"hour":"2026-12-27T01:00:00Z"}]}'
-    else
-        second=${millis#* }
-        reasons=
-        # Pacing time that grows with each call, so only the difference over a batch is right.
-        if [ -e "$DATA/paced" ]; then reasons=",\"missed_starts\":{\"cpu\":$second,\"start_burst\":$((batch * 3000))}"; fi
-        printf '{"type":"history","hourly":[{"hour":"2026-12-27T01:00:00Z","idle_waiting_ms":%s},{"hour":"2026-12-27T02:00:00Z","idle_waiting_ms":%s%s}]}\n' "$first" "$second" "$reasons"
-    fi ;;
 gate)
     [ "$#:$2:$3:$5" = '5:--no-local:--report:tests' ] || { echo "unexpected: aspc $*"; exit 99; }
     report=$4
@@ -319,7 +297,6 @@ fresh() {
     : >"$data/fails"
     : >"$data/crash"
     : >"$data/guard"
-    : >"$data/idle"
     : >"$data/loads"
     expected_socket=
     echo 0 >"$data/batch"
@@ -370,7 +347,6 @@ cat >"$data/fails" <<'FAILS'
 7 2 1 failure|testing.test_b|test_path[@REPO@/x real=@REAL@ home=@HOME@/y by @USER@ on @HOST@ alias @SHORT@]
 FAILS
 printf '4 3 1\n7 1 2\n' >"$data/guard"
-printf '3 1000 2000\n4 1500 3125\n5 4700 3125\n7 4800 3500\n8 4800 4250\n' >"$data/idle"
 run 4
 same 'exit status' 0 "$status"
 expected=$(cat <<'DOCUMENT'
@@ -385,14 +361,14 @@ expected=$(cat <<'DOCUMENT'
 
 ## Rounds
 
-| Round | First | Before | Load | Load-only failures | After | Load | Load-only failures | Idle while waiting |
-|---|---|---|---|---|---|---|---|---|
-| 1 | before | 100.0 s | 2.50 | 2 | 80.0 s | 3.50 | 0 | cpu 1.625 s |
-| 2 | after | 130.0 s | 5.50 (high) | 0 | 70.0 s | 4.50 (high) | 1 | cpu 3.200 s |
-| 3 | before | 90.0 s | 6.50 (high) | 1 | 95.0 s | 7.50 (high) | 2 | cpu 0.750 s |
-| Median | | 100.0 s | | | 80.0 s | | | |
+| Round | First | Before | Load | Load-only failures | After | Load | Load-only failures |
+|---|---|---|---|---|---|---|---|
+| 1 | before | 100.0 s | 2.50 | 2 | 80.0 s | 3.50 | 0 |
+| 2 | after | 130.0 s | 5.50 (high) | 0 | 70.0 s | 4.50 (high) | 1 |
+| 3 | before | 90.0 s | 6.50 (high) | 1 | 95.0 s | 7.50 (high) | 2 |
+| Median | | 100.0 s | | | 80.0 s | | |
 
-A time runs from the first start to the last end. Load is the 1-minute load average just before the run. High means it exceeded a quarter of the machine's threads. Idle time comes from the daemon's recorded waits, by reason, in each after batch and depends on when the daemon writes its history.
+A time runs from the first start to the last end. Load is the 1-minute load average just before the run. High means it exceeded a quarter of the machine's threads.
 
 ## Load-only failures
 
@@ -483,8 +459,8 @@ while IFS=';' read -r name rounds batches verdict medians; do
         "$(grep 'bench/before-after.sh' "$data/out")"
     same 'lists with no failure' 2 "$(grep -c '^- None\.$' "$data/out")"
 done <<'ROWS'
-airspace slower, an even number of rounds;2;5 5 10 30 40 20;**`pytest -n auto` was faster.** The median round took 35.0 s with `aspc gate` and 15.0 s with `pytest -n auto`, 133% more time.;| Median | | 15.0 s | | | 35.0 s | | | |
-both sides equal;1;5 5 40 40;**Neither side was faster.** The median round took 40.0 s with `aspc gate` and 40.0 s with `pytest -n auto`.;| Median | | 40.0 s | | | 40.0 s | | | |
+airspace slower, an even number of rounds;2;5 5 10 30 40 20;**`pytest -n auto` was faster.** The median round took 35.0 s with `aspc gate` and 15.0 s with `pytest -n auto`, 133% more time.;| Median | | 15.0 s | | | 35.0 s | | |
+both sides equal;1;5 5 40 40;**Neither side was faster.** The median round took 40.0 s with `aspc gate` and 40.0 s with `pytest -n auto`.;| Median | | 40.0 s | | | 40.0 s | | |
 ROWS
 
 fresh '--keep'
@@ -550,24 +526,13 @@ plain=$(printf '%s\n' "$toml" | sed \
     -e '/^report = /d' \
     -e 's/^threads = "1\.\.8"$/threads = 1/')
 same 'plain airspace.toml' "$plain" "$(cat "$data/toml-1")"
-same 'history without idle telemetry' '| 1 | before | 50.0 s | 2.50 | 0 | 50.0 s | 3.50 | 0 | unavailable |' \
-    "$(grep '^| 1 ' "$data/out")"
 
 fresh 'load at exactly one quarter is ordinary'
 printf '0.10\n1.50\n4.00\n4.01\n' >"$data/loads"
-printf '3 1000 2000\n4 1000 2000\n' >"$data/idle"
 run 1 --clones 1 --rounds 1
 same 'exit status' 0 "$status"
-same 'load boundary and recorded zero' '| 1 | before | 50.0 s | 4.00 | 0 | 50.0 s | 4.01 (high) | 0 | 0.000 s |' \
+same 'load boundary' '| 1 | before | 50.0 s | 4.00 | 0 | 50.0 s | 4.01 (high) | 0 |' \
     "$(grep '^| 1 ' "$data/out")"
-
-fresh 'waits for other reasons are shown'
-printf '3 1000 2000\n4 1500 2000\n' >"$data/idle"
-: >"$data/paced"
-run 1 --clones 1 --rounds 1
-same 'exit status' 0 "$status"
-same 'start pacing is not dropped' 'cpu 0.500 s, start_burst 3.000 s' \
-    "$(awk -F' *[|] *' '/^\| 1 /{print $(NF-1)}' "$data/out")"
 
 # stopped NAME REASON LOG-LINE
 stopped() {
@@ -588,18 +553,6 @@ same 'message' 'before-after: aspc version failed
 stub: version unavailable' "$errors"
 same 'output' '' "$output"
 same 'calls' 'aspc||status --no-local' "$(cat "$data/calls")"
-
-for batch in 3 4; do
-    fresh "the daemon history cannot be read at batch $batch"
-    echo "$batch" >"$data/no-report"
-    run 1 --clones 1 --rounds 1
-    stopped 'round 1, after: could not read daemon history' 'stub: report unavailable'
-done
-
-fresh 'the daemon history is malformed'
-: >"$data/bad-history"
-run 1 --clones 1 --rounds 1
-stopped 'the document could not be written' 'JSONDecodeError'
 
 # name | crash line | reason | a line of the named log
 while IFS='|' read -r name crash reason logged; do
