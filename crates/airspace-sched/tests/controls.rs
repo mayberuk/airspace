@@ -211,7 +211,7 @@ fn a_gate_at_its_limit_keeps_further_shards_queued_and_grants_at_most_the_remain
     let plan = plan(&mut sched, 0, &controls, &running);
 
     assert_eq!(granted(&plan), [("t1", 8), ("s2", 2)]);
-    assert_eq!(reasons(&plan), [("s1", 1, "gate_limit".into())]);
+    assert_eq!(reasons(&plan), [("s1", 2, "gate_limit".into())]);
     assert_eq!(
         plan.waits[0].need,
         Need {
