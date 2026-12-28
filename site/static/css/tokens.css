@@ -1,30 +1,61 @@
 :root {
-  color-scheme: dark;
-  --ground: #141B17;
-  --surface: #19221D;
-  --raised: #202B25;
-  --well: #0F1512;
-  --line: #2A3730;
-  --line-2: #37473E;
-  --ink: #DDF0D8;
-  --ink-2: #A9BEAC;
-  --ink-3: #8A9F90;
-  --log-dim: #76897B;
-  --sage: #A8D5A2;
-  --sage-ink: #10190F;
-  --run: #8FD08A;
-  --pass: #B9E4B0;
-  --wait: #E9CF8A;
-  --pre: #E8B08C;
-  --fail: #E08C84;
-  --cushion: #86C3BA;
-  --idle: #2C3C33;
+  color-scheme: light dark;
+  --ground: light-dark(#EEF3EC, #141B17);
+  --surface: light-dark(#F7FAF5, #19221D);
+  --raised: light-dark(#E3EBE1, #202B25);
+  --well: light-dark(#E6EDE4, #0F1512);
+  --line: light-dark(#D3DDD1, #2A3730);
+  --line-2: light-dark(#B5C4B5, #37473E);
+  --ink: light-dark(#1E3326, #DDF0D8);
+  --ink-2: light-dark(#3F5647, #A9BEAC);
+  --ink-3: light-dark(#53695A, #8A9F90);
+  --log-dim: light-dark(#5A6E60, #76897B);
+  --sage: light-dark(#3E6B50, #A8D5A2);
+  --sage-ink: light-dark(#F7FAF5, #10190F);
+  --run: light-dark(#2C6E3A, #8FD08A);
+  --pass: light-dark(#3A6B36, #B9E4B0);
+  --wait: light-dark(#7A5600, #E9CF8A);
+  --pre: light-dark(#8A4B1C, #E8B08C);
+  --fail: light-dark(#A03A32, #E08C84);
+  --cushion: light-dark(#22655E, #86C3BA);
+  --idle: light-dark(#CFDACD, #2C3C33);
 
   /* Fills for marks only. The text greens for running and passed are too close to tell apart as areas. */
-  --mark-other: #4C7A4A;
-  --mark-pass: var(--pass);
-  --mark-pass-edge: transparent;
+  --mark-other: light-dark(#788E79, #4C7A4A);
+  --mark-pass: light-dark(#B7DDAE, var(--pass));
+  --mark-pass-edge: light-dark(var(--pass), transparent);
 
+  /* The home page's drawings: agents, sky, tower and airfield. */
+  --lane: light-dark(#E1E9DF, #19221D);
+  --a0: light-dark(#7CBF77, #8FD08A);
+  --a1: light-dark(#6DB5AA, #86C3BA);
+  --a2: light-dark(#E0BE66, #E9CF8A);
+  --a3: light-dark(#E29F78, #E8B08C);
+  --a4: light-dark(#9DB49B, #DDF0D8);
+  --on-a: #10190F;
+  --band: light-dark(#2F5A41, #A8D5A2);
+  --band-ink: light-dark(#F2F8EF, #10190F);
+  --band-2: light-dark(#CFE3CC, #2B4030);
+  --band-line: light-dark(#5C8A6C, #7FB079);
+  --sheet: light-dark(#F7FAF5, #141B17);
+  --sheet-ink: light-dark(#1E3326, #DDF0D8);
+  --scope: light-dark(#F9FBF7, #0F1512);
+  --cloud: light-dark(#FBFDFA, #1D2822);
+  --cloud-2: light-dark(#FFFFFF, #25322B);
+  --tower-a: light-dark(#E4ECE1, #1B2520);
+  --tower-b: light-dark(#D3DFD1, #27342D);
+  --glass: light-dark(#BFD9CF, #E9CF8A);
+  --glass-2: light-dark(#D9EADF, #A8D5A2);
+  --dusk: light-dark(#CFE3DB, #2A3F34);
+  --hill: light-dark(#C3D6C5, #18221C);
+  --hill-2: light-dark(#B2C9B5, #121A16);
+  --land: light-dark(#A5C0A9, #0E1411);
+  --tarmac: light-dark(#6F8878, #1A2420);
+  --paint: light-dark(#E9F1E6, #6E8276);
+  --jet: light-dark(#FFFFFF, #DDF0D8);
+  --jet-2: light-dark(#B9CABD, #8FA597);
+
+  --display: "B612", "Inter", system-ui, sans-serif;
   --sans: "Inter", system-ui, sans-serif;
   --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", monospace;
 
@@ -49,30 +80,5 @@
   --ease: cubic-bezier(.2, .8, .2, 1);
 }
 
-@media (prefers-color-scheme: light) {
-  :root {
-    color-scheme: light;
-    --ground: #EEF3EC;
-    --surface: #F7FAF5;
-    --raised: #E3EBE1;
-    --well: #E6EDE4;
-    --line: #D3DDD1;
-    --line-2: #B5C4B5;
-    --ink: #1E3326;
-    --ink-2: #3F5647;
-    --ink-3: #53695A;
-    --log-dim: #5A6E60;
-    --sage: #3E6B50;
-    --sage-ink: #F7FAF5;
-    --run: #2C6E3A;
-    --pass: #3A6B36;
-    --wait: #7A5600;
-    --pre: #8A4B1C;
-    --fail: #A03A32;
-    --cushion: #22655E;
-    --idle: #CFDACD;
-    --mark-other: #788E79;
-    --mark-pass: #B7DDAE;
-    --mark-pass-edge: var(--pass);
-  }
-}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
