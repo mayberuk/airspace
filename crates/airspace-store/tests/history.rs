@@ -29,6 +29,7 @@ fn shard(units: Vec<String>, duration_ms: u64) -> ShardResult {
         log: String::new(),
         peak_bytes: 0,
         waits: vec![],
+        used: None,
     }
 }
 
@@ -185,6 +186,7 @@ fn write_history_ledger(dir: &Path) {
                 waited_ms: 0,
                 wall_ms: 99,
                 peak_bytes: 100,
+                used: None,
             }),
         })
         .unwrap();
@@ -358,6 +360,45 @@ fn an_hour_sums_idle_waiting_and_leaves_older_rows_unknown() {
             .collect::<Vec<_>>(),
         [(Some(1_500), Some(3_500)), (None, None), (Some(0), Some(0))]
     );
+}
+
+#[test]
+fn memory_history_reports_hold_for_a_wait_that_took_effect() {
+    let state = tempdir().unwrap();
+    let wait = serde_json::json!({
+        "ts": "2026-12-10T10:00:00Z", "kind": "admit", "would": "wait",
+        "job": "j-1", "enforced": true, "memory_rule": "hold",
+    });
+    fs::write(state.path().join("decisions.jsonl"), format!("{wait}\n")).unwrap();
+
+    let report = summarise(state.path(), 1, ts("2026-12-11T00:00:00Z")).unwrap();
+    assert_eq!(report.memory.mode, MemoryMode::Shadow);
+    assert_eq!(report.memory_rule.as_deref(), Some("hold"));
+    assert_eq!(report.memory.waited_starts, 1);
+    assert_eq!(report.memory.shadow_waited_starts, Some(0));
+}
+
+#[test]
+fn memory_history_excludes_disk_transitions_from_pauses() {
+    let state = tempdir().unwrap();
+    let rows = [
+        ("2026-12-09T10:00:00Z", "pause", "pause", false),
+        ("2026-12-10T10:00:00Z", "disk", "pause", true),
+        ("2026-12-10T10:00:02Z", "disk", "resume", true),
+    ]
+    .map(|(ts, kind, would, enforced)| {
+        let row = serde_json::json!({
+            "ts": ts, "kind": kind, "would": would, "enforced": enforced, "memory_rule": "shadow",
+        });
+        format!("{row}\n")
+    });
+    fs::write(state.path().join("decisions.jsonl"), rows.concat()).unwrap();
+
+    let report = summarise(state.path(), 7, ts("2026-12-11T00:00:00Z")).unwrap();
+    assert_eq!(report.memory.paused_starts, 0);
+    assert_eq!(report.memory.shadow_paused_starts, Some(1));
+    assert_eq!(report.memory.days_recorded, 1);
+    assert_eq!(report.memory.mode, MemoryMode::Shadow);
 }
 
 #[test]

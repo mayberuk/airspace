@@ -143,7 +143,7 @@ fn worked_example_admits_the_first_and_waits_the_second_in_one_plan() {
     assert_eq!(decision.cushion, 4 * GIB);
     assert_eq!(decision.growth_sum, 3 * GIB);
     assert_eq!(decision.estimate, 6 * GIB);
-    assert!(!decision.enforced);
+    assert!(decision.enforced);
 
     let second = model.assess(
         &job("j-second"),
@@ -155,6 +155,11 @@ fn worked_example_admits_the_first_and_waits_the_second_in_one_plan() {
     );
     assert_eq!(reason(&second.verdict), Some(WaitReason::Memory));
     assert_eq!(second.decision.would, Would::Wait);
+    assert!(second.decision.enforced);
+    assert_eq!(
+        second.decision.detail,
+        "memory: needs 6 GiB, 4 GiB free after the 4 GiB kept"
+    );
     assert_eq!(second.decision.job, Some(job("j-second")));
 }
 
@@ -200,8 +205,80 @@ fn an_exact_fit_admits_and_one_byte_more_waits() {
 fn memory_below_the_cushion_waits() {
     let model = model();
     assert_eq!(
-        reason(&verdict(&model, &known(1), &host(3 * GIB), &[], &[], 0)),
+        reason(&verdict(
+            &model,
+            &known(1),
+            &host(3 * GIB),
+            &growing(0),
+            &[],
+            0
+        )),
         Some(WaitReason::Memory)
+    );
+}
+
+#[test]
+fn hold_allows_only_the_first_start_without_room() {
+    let mut model = model();
+    model.set_profile("gaming", GIB);
+    let first = large(64 * GIB);
+    let start = model.assess(&job("first"), &first, &host(0), &[], &[], 0);
+    assert_eq!(start.verdict, MemVerdict::Admit);
+    assert_eq!(
+        start.decision.detail,
+        "starting one job because none is running"
+    );
+    assert_eq!(
+        reason(&verdict(&model, &known(1), &host(PLENTY), &[], &[first], 0)),
+        Some(WaitReason::Memory)
+    );
+    model.charge(&job("first"), &first, 0);
+    assert_eq!(
+        reason(&verdict(&model, &known(1), &host(PLENTY), &[], &[], 0)),
+        Some(WaitReason::Memory)
+    );
+}
+
+#[test]
+fn profile_counts_resident_and_only_the_unseen_part_of_each_start() {
+    let mut model = model();
+    model.set_profile("gaming", 16 * GIB);
+    let running = growing(2 * GIB);
+    model.charge(&job("j-running"), &known(10 * GIB), 0);
+    model.observe(&job("j-running"), Usage::Session { rss: 7 * GIB }, 250);
+    let pending = [known(2 * GIB)];
+    let check = |bytes| {
+        verdict(
+            &model,
+            &known(bytes),
+            &host(PLENTY),
+            &running,
+            &pending,
+            250,
+        )
+    };
+    assert_eq!(check(4 * GIB), MemVerdict::Admit);
+    assert_eq!(
+        check(4 * GIB + 1),
+        MemVerdict::Wait {
+            reason: WaitReason::Memory,
+            detail: "the gaming profile allows 16 GiB, 7 GiB in use, 5 GiB reserved for starts"
+                .into(),
+        }
+    );
+    assert_eq!(
+        verdict(
+            &model,
+            &known(2 * GIB + GIB / 10),
+            &host(10 * GIB + GIB * 4 / 10),
+            &running,
+            &[],
+            250
+        ),
+        MemVerdict::Wait {
+            reason: WaitReason::Memory,
+            detail: "memory: needs 2.1 GiB, 1.4 GiB free after the 4 GiB kept".into()
+        }
     );
 }
 
@@ -500,7 +577,7 @@ fn psi(model: &mut MemoryModel) -> Psi {
 
 #[test]
 fn paused_or_stopping_pressure_holds_every_start() {
-    let mut model = model();
+    let mut model = model_from("[memory]\nmode='enforce'");
     let mut psi = psi(&mut model);
     assert_eq!(psi.window(&mut model, 600, 0), PressureState::Paused);
     assert_eq!(

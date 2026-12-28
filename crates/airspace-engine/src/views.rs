@@ -24,7 +24,9 @@ use rustix::io::Errno;
 
 use crate::control::{STARTS_TARGET, profile_source};
 use crate::engine::{count, elapsed};
-use crate::exec::{HookAction, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, TIMEOUT};
+use crate::exec::{
+    HookAction, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, TIMEOUT, read_use, request_use_path,
+};
 use crate::maintenance::UPGRADING;
 use crate::reconcile::WAIT_LOG;
 use crate::requests::{Forgotten, Gate, RequestState, bad, proto_outcome};
@@ -46,6 +48,7 @@ impl Engine {
             .values()
             .filter_map(running_entry)
             .collect::<Vec<_>>();
+        let facts = self.status_facts(available.jobs_used, &running);
         let gates = self
             .requests
             .iter()
@@ -127,14 +130,24 @@ impl Engine {
             },
             gates,
             serial,
-            facts: StatusFacts {
-                memory_rule: Some(crate::control::memory_rule(self.deps.config.memory.mode)),
-                profile: Some(self.profile_doc(&active.name, &self.controls.profile)),
-                notes: self.notes(),
-                totals: None,
-                held: self.holders(),
-                queued_survives_restart: Some(self.restart_survival()),
-            },
+            facts,
+        }
+    }
+
+    fn status_facts(&self, cpu_used: f64, running: &[RunningEntry]) -> StatusFacts {
+        let memory_used = running
+            .iter()
+            .map(|job| job.mem_current)
+            .fold(0, u64::saturating_add);
+        StatusFacts {
+            cpu_used: Some(cpu_used),
+            memory_used: Some(memory_used),
+            memory_rule: Some(crate::control::memory_rule(self.deps.config.memory.mode)),
+            profile: Some(self.profile_doc(&self.controls.active.name, &self.controls.profile)),
+            notes: self.notes(),
+            totals: None,
+            held: self.holders(),
+            queued_survives_restart: Some(self.restart_survival()),
         }
     }
 
@@ -197,6 +210,7 @@ impl Engine {
                     .and_then(|trail| trail.started)
                     .map(|ts| ts.to_string()),
                 ended_at: trail.and_then(|trail| trail.ended).map(|ts| ts.to_string()),
+                used: None,
                 shards: Vec::new(),
                 more_shards: 0,
             }
@@ -208,11 +222,13 @@ impl Engine {
                     .map(|((_, job), _)| run_dir.join(format!("{job}.log")).display().to_string());
                 let mut finish = part(job, run.outcome, Some(run.exit_code), log);
                 finish.ended_at = ended.map(|ts| ts.to_string()).or(finish.ended_at);
+                finish.used = run.used;
                 finish
             }
             RequestResult::Gate(gate) => {
                 let mut finish = gate_finish(gate, &trails, cancelled_by.as_deref(), part);
                 finish.ended_at = ended.map(|ts| ts.to_string());
+                finish.used = read_use(&request_use_path(&run_dir));
                 finish
             }
         };
@@ -247,6 +263,7 @@ impl Engine {
             run_dir: run_dir.display().to_string(),
             started_at: None,
             ended_at: Some(request.finished.to_string()),
+            used: None,
             shards: Vec::new(),
             more_shards: 0,
         }
@@ -338,6 +355,9 @@ impl Engine {
             doc.running
                 .iter_mut()
                 .for_each(|row| cut_argv(&mut row.argv));
+            doc.queued
+                .iter_mut()
+                .for_each(|row| cut_argv(&mut row.command));
             return Ok(Response::Status(Box::new(doc)));
         };
         let cursor_job = |after: &str| {
@@ -538,7 +558,7 @@ impl Engine {
             .jobs
             .values()
             .filter(|job| job.finished.is_none() && job.reservation.is_none())
-            .filter_map(|job| job.wait.clone())
+            .filter_map(waiting_entry)
             .collect::<Vec<_>>();
         entries.sort_by(|a, b| (a.position, &a.since, &a.job).cmp(&(b.position, &b.since, &b.job)));
         for (index, entry) in entries.iter_mut().enumerate() {
@@ -923,6 +943,9 @@ impl Engine {
                 .and_then(|job| job.log.as_deref())
                 .map(|path| path.display().to_string()),
             waits: job.map_or_else(Vec::new, |job| job.waits.clone()),
+            used: job
+                .filter(|job| job.finished.is_some())
+                .and_then(|job| self.job_use(job)),
         }
     }
 
@@ -1063,6 +1086,9 @@ impl Engine {
                                     .and_then(|job| job.log.as_deref())
                                     .map_or_else(String::new, |log| log.display().to_string()),
                                 waits: job.map_or_else(Vec::new, |job| job.waits.clone()),
+                                used: job
+                                    .filter(|job| job.finished.is_some())
+                                    .and_then(|job| self.job_use(job)),
                             }
                         })
                         .collect(),
@@ -1280,6 +1306,17 @@ fn running_entry(job: &Job) -> Option<RunningEntry> {
     })
 }
 
+fn waiting_entry(job: &Job) -> Option<QueueEntry> {
+    let mut entry = job.wait.clone()?;
+    let spec = &job.spec;
+    entry.threads = Some(spec.threads.min);
+    if job.shard.is_none() {
+        entry.label.clone_from(&spec.label);
+        entry.command.clone_from(&spec.argv);
+    }
+    Some(entry)
+}
+
 fn job_kind(job: &Job) -> JobKind {
     match job.spec.kind {
         airspace_model::JobKind::Run => JobKind::Run,
@@ -1369,6 +1406,8 @@ impl Engine {
         depth: u32,
         need: Option<airspace_sched::Need>,
     ) -> Result<(), EngineError> {
+        // A job the scheduler chose and the engine kept back was just queued anew.
+        let deferred = need.is_none();
         let code = reason.to_string();
         if self.jobs[id]
             .wait
@@ -1399,6 +1438,9 @@ impl Engine {
             reason: code,
             detail,
             need,
+            label: None,
+            command: Vec::new(),
+            threads: None,
         };
         if changed {
             let request_id = job.spec.request.clone();
@@ -1417,6 +1459,9 @@ impl Engine {
         let job = self.jobs.get_mut(id).unwrap();
         job.wait_since = Some(since);
         job.wait = Some(entry);
+        if deferred {
+            self.weigh_waiting(id);
+        }
         Ok(())
     }
 
@@ -1520,6 +1565,9 @@ impl Engine {
                     reason: row.reason.clone(),
                     detail: row.detail.clone(),
                     need: make_need(None, &reason, job, row.mem_available),
+                    label: None,
+                    command: Vec::new(),
+                    threads: None,
                 });
             }
             WaitEvent::Admit | WaitEvent::Leave => {
@@ -1781,6 +1829,7 @@ fn gate_finish(
             let mut finish = part(job, shard.outcome, shard.exit_code, Some(shard.log.clone()));
             finish.step = Some(step.step.clone());
             finish.shard = Some(shard.shard);
+            finish.used = shard.used;
             // A shard's memory kill or failed setup is told only in the gate result.
             if shard.outcome == Outcome::ResourceInterrupted {
                 let earlier = step.shards[..index]
@@ -1885,9 +1934,13 @@ fn cancelled_cause(by: Option<&str>) -> String {
 fn memory_cause(detail: &str) -> String {
     let detail = detail.trim();
     let over = detail == UNSTATED_LIMIT
-        || ["its limit was ", "its ceiling was "]
-            .iter()
-            .any(|limit| detail.contains(limit));
+        || [
+            "its limit was ",
+            "its ceiling was ",
+            "it reached its limit of ",
+        ]
+        .iter()
+        .any(|limit| detail.contains(limit));
     if over {
         format!("over its memory limit: {detail}")
     } else {
@@ -1976,6 +2029,7 @@ mod tests {
                 run_dir_gone: false,
                 started_at: None,
                 ended_at: None,
+                used: None,
                 shards: Vec::new(),
                 more_shards: 0,
             }

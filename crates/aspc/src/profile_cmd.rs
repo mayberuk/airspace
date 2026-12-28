@@ -1,6 +1,7 @@
 use airspace_model::{format_size, parse_duration, parse_until};
 use airspace_proto::{
-    ExitCode, NewWork, ProfileDoc, ProfileSource, ProfilesDoc, Request, Response,
+    AskedLimits, ExitCode, Message, NewWork, ProfileDoc, ProfileSource, ProfilesDoc, Request,
+    RequestOptions, Response,
 };
 use airspace_term::{Role, paint};
 use jiff::ZonedDateTime;
@@ -8,7 +9,7 @@ use std::fmt::Write as _;
 
 use crate::cli::ProfileCommand;
 use crate::control_cmd;
-use crate::{Ctx, Done, Failure, millis};
+use crate::{Ctx, Done, Failure, client, millis};
 
 pub fn profile(ctx: &Ctx, command: Option<ProfileCommand>) -> Done {
     match command.unwrap_or(ProfileCommand::List) {
@@ -38,6 +39,8 @@ pub fn profile(ctx: &Ctx, command: Option<ProfileCommand>) -> Done {
         }
         ProfileCommand::Use {
             name,
+            cpu,
+            memory,
             for_,
             until,
             reason,
@@ -64,7 +67,20 @@ pub fn profile(ctx: &Ctx, command: Option<ProfileCommand>) -> Done {
                 for_ms,
                 until,
             };
-            let response = control_cmd::request_control(ctx, request, reason)?;
+            let response = if cpu.is_some() || memory.is_some() {
+                let cpu = cpu.map(|cpu| {
+                    cpu.parse::<f64>()
+                        .ok()
+                        .and_then(serde_json::Number::from_f64)
+                        .map_or(serde_json::Value::String(cpu), serde_json::Value::Number)
+                });
+                let limits =
+                    serde_json::from_value(serde_json::json!({ "cpu": cpu, "memory": memory }))
+                        .map_err(|error| Failure::usage(error.to_string()))?;
+                use_limits(ctx, &request, limits, reason)?
+            } else {
+                control_cmd::request_control(ctx, request, reason)?
+            };
             if ctx.json {
                 ctx.print_json(&response)?;
             } else if let Response::Applied { detail, .. } = &response {
@@ -72,6 +88,45 @@ pub fn profile(ctx: &Ctx, command: Option<ProfileCommand>) -> Done {
             }
             Ok(ExitCode::Success)
         }
+    }
+}
+
+fn use_limits(
+    ctx: &Ctx,
+    request: &Request,
+    limits: AskedLimits,
+    reason: Option<String>,
+) -> Result<Response, Failure> {
+    let client::Connect::Ready(mut conn) = ctx.connect()? else {
+        return Err(ctx.unreachable("custom profile limits require a running daemon"));
+    };
+    if !conn.supports("limits") {
+        return Err(Failure::usage(
+            "the daemon does not accept custom profile limits",
+        ));
+    }
+    let reason = reason.filter(|_| {
+        if conn.supports("reason") {
+            true
+        } else {
+            eprintln!("aspc: this daemon cannot record a reason; it was not sent");
+            false
+        }
+    });
+    let options = RequestOptions {
+        limits: Some(limits),
+        reason,
+        ..RequestOptions::default()
+    };
+    conn.send_request(request, &options)
+        .map_err(|error| client::lost(&error))?;
+    match conn.recv() {
+        Ok(Some(Message::Response(response))) => client::check(response),
+        Ok(_) => Err(Failure::new(
+            ExitCode::OutcomeUnknown,
+            "the daemon did not return a reply",
+        )),
+        Err(error) => Err(client::lost(&error)),
     }
 }
 

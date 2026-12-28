@@ -46,8 +46,12 @@ fn real_advisory_runs_two_steps_and_preserves_both_logs() {
             .to_vec(),
         },
     ));
+    // A stalled disk on a shared runner would hold the second step for longer than this test waits.
     let config = MachineConfig::resolve_with_state_dir(
-        Some("[cpu]\nheadroom_threads = 0\n[enforcement]\nmode = 'advisory'\nconflicts = []\n"),
+        Some(
+            "[cpu]\nheadroom_threads = 0\n[disk]\nfull = '100%'\nblocked = 100000\n\
+             [enforcement]\nmode = 'advisory'\nconflicts = []\n",
+        ),
         &host.facts().unwrap(),
         &sim.state,
     )
@@ -93,7 +97,11 @@ fn real_advisory_runs_two_steps_and_preserves_both_logs() {
         }) {
             break result;
         }
-        assert!(Instant::now() < deadline, "gate did not finish");
+        assert!(
+            Instant::now() < deadline,
+            "gate did not finish: {:?}",
+            engine.queue()
+        );
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!((result.outcome, result.exit_code), (Outcome::Passed, 0));

@@ -16,11 +16,13 @@ use airspace_gate::{
     plan_repro,
 };
 use airspace_model::{
-    JobId, JobKind, JobSpec, MachineConfig, RequestId, RequestKind, ThreadRange, fingerprint,
+    Amounts, JobId, JobKind, JobSpec, MachineConfig, RequestId, RequestKind, ThreadRange,
+    fingerprint,
 };
 use airspace_proto::{
-    AcceptedState, GateResult, Guard, LintFinding, Message, Outcome, PARENT_JOB_OP, Request,
-    RequestOptions, ResourceInterruption, Response, RunResult, ShardState, write_line,
+    AcceptedState, Amount, AskedLimits, GateResult, Guard, LintFinding, Message, Outcome,
+    PARENT_JOB_OP, Request, RequestOptions, ResourceInterruption, Response, RunResult, ShardState,
+    write_line,
 };
 use airspace_sched::{
     Grant, Holder, ResourceBook, ResourceKey, ResourceKind, ResourceUse, thread_ceiling,
@@ -32,7 +34,7 @@ use rustix::fs::{Mode, OFlags};
 
 use crate::engine::{Time, add_ms, elapsed, millis};
 use crate::exec::relay::{Client, Follow, Output, OutputFiles, RunOf};
-use crate::exec::{Job, StopReason, atomic_write};
+use crate::exec::{Job, StopReason, atomic_write, limit_name, read_use, request_use_path, smaller};
 use crate::{CallerKind, Engine, EngineError, FollowFiles, Stdio};
 
 const MAX_PROVE_RUNS: u32 = 100;
@@ -74,8 +76,106 @@ pub(crate) struct Timing {
     pub(crate) planned_ms: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct StepAmounts {
+    pub(crate) cpu: Option<f64>,
+    pub(crate) limit: Amounts,
+}
+
+type Steps = BTreeMap<String, StepAmounts>;
+
+const LIMITS_FILE: &str = "limits.json";
+const LIMIT_FORMS: &str =
+    "a run or a gate takes exact limits, such as 4 CPUs or 2GiB, not a percentage or auto";
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RequestLimits {
+    pub(crate) amounts: Amounts,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    steps: Steps,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cpu_from: Option<JobId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_from: Option<JobId>,
+}
+
+impl RequestLimits {
+    fn asked(limits: Option<AskedLimits>) -> Result<Self, EngineError> {
+        let limits = limits.unwrap_or_default();
+        limits.validate().map_err(bad)?;
+        let number = |amount: Option<Amount>| match amount {
+            None => Ok(None),
+            Some(Amount::Exact(number)) => Ok(Some(number)),
+            Some(Amount::Auto | Amount::Percent(_)) => Err(bad(LIMIT_FORMS)),
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "validated as a whole number of bytes that a u64 holds"
+        )]
+        let memory = number(limits.memory)?.map(|bytes| bytes as u64);
+        Ok(Self {
+            amounts: Amounts {
+                cpu: number(limits.cpu)?,
+                memory,
+            },
+            ..Self::default()
+        })
+    }
+
+    fn inside(mut self, job: &JobId, allowed: Amounts) -> Self {
+        let own = self.amounts;
+        self.amounts = smaller(own, allowed);
+        if self.amounts.cpu != own.cpu {
+            self.cpu_from = Some(job.clone());
+        }
+        if self.amounts.memory != own.memory {
+            self.memory_from = Some(job.clone());
+        }
+        self
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a positive number; a cast past the range of u32 stops at its end"
+    )]
+    pub(crate) fn threads(&self) -> Option<u32> {
+        self.amounts.cpu.map(|cpu| (cpu as u32).max(1))
+    }
+
+    pub(crate) fn cpu_rule(&self) -> String {
+        let cpu = self.amounts.cpu.unwrap_or_default();
+        format!("{} allows {cpu} CPUs", setter(self.cpu_from.as_ref()))
+    }
+
+    pub(crate) fn memory_rule(&self) -> String {
+        format!("set by {}", setter(self.memory_from.as_ref()))
+    }
+
+    fn check_threads(&self, what: &str, need: u32) -> Result<(), EngineError> {
+        if self.threads().is_some_and(|most| need > most) {
+            return Err(bad(format!(
+                "{what} needs {need} threads, and {}",
+                self.cpu_rule()
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn setter(job: Option<&JobId>) -> String {
+    job.map_or_else(
+        || "the request".into(),
+        |job| format!("job {job} around it"),
+    )
+}
+
 pub(crate) struct RequestState {
     pub(crate) timing: Timing,
+    pub(crate) limits: RequestLimits,
+
+    pub(crate) use_peak: (f64, u64),
     pub(crate) pending_reports: usize,
     pub(crate) deferred_verdict: Option<(Outcome, i32)>,
     pub(crate) inputs: Inputs,
@@ -132,7 +232,11 @@ impl Fingerprints {
     fn join(&mut self, request: &Request, options: &RequestOptions) -> Result<(), EngineError> {
         let sent = request.fingerprint_with(options);
         if self.recorded != sent {
-            if self.recorded != request.submission_fingerprint() {
+            let without_env = RequestOptions {
+                caller_env: BTreeMap::new(),
+                ..options.clone()
+            };
+            if self.recorded != request.fingerprint_with(&without_env) {
                 return Err(EngineError::SubmissionConflict);
             }
             self.joined_as.extend(sent);
@@ -491,6 +595,9 @@ impl Engine {
             }
         }
         Self::check_run_threads(&self.deps.config, self.facts.threads, threads.min)?;
+        let limits = RequestLimits::asked(options.limits)?;
+        limits.check_threads("the run", threads.min)?;
+        self.refuse_unlimitable(&limits.amounts)?;
         let id = explicit.unwrap_or_else(|| self.request_id(RequestKind::Run));
         let inputs = self.keep_inputs(&request, options, None, &options.caller_env)?;
         let submission = Submission {
@@ -500,7 +607,8 @@ impl Engine {
             boot: self.boot_time(self.time.ms),
             inputs: inputs.clone(),
         };
-        self.insert_request(id.clone(), request, None, submission)
+        self.store_limits(&id, &limits)
+            .and_then(|()| self.insert_request(id.clone(), request, None, submission))
             .inspect_err(|_| self.discard_inputs(inputs.as_deref()))?;
         if let Some(stdio) = stdio {
             self.add_client(&id, None, Output::Waiting(stdio), None)?;
@@ -520,6 +628,34 @@ impl Engine {
     #[doc(hidden)]
     pub fn ledger_mut(&mut self) -> &mut Ledger {
         &mut self.ledger
+    }
+
+    fn refuse_unlimitable(&self, limits: &Amounts) -> Result<(), EngineError> {
+        let refused = limit_name(limits).zip(self.never_limits_cause());
+        refused.map_or(Ok(()), |(name, cause)| {
+            Err(bad(format!(
+                "this machine cannot enforce a {name} limit: {cause}"
+            )))
+        })
+    }
+
+    // Written before the request is recorded, so that no later daemon starts its jobs without them.
+    fn store_limits(&self, id: &RequestId, limits: &RequestLimits) -> Result<(), EngineError> {
+        if !limits.amounts.is_empty() || !limits.steps.is_empty() {
+            let path = self.run_dir(id).join(LIMITS_FILE);
+            atomic_write(&path, &airspace_store::record_bytes(limits)?)?;
+        }
+        Ok(())
+    }
+
+    fn stored_limits(&self, id: &RequestId) -> Result<RequestLimits, EngineError> {
+        match fs::read(self.run_dir(id).join(LIMITS_FILE)) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(RequestLimits::default())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn or_abandon(
@@ -695,13 +831,26 @@ impl Engine {
             _ => None,
         };
         let caller_env = original.unwrap_or(&options.caller_env).clone();
-        let (gate, timing) =
+        if options.limits.is_some() && !matches!(request, Request::SubmitGate { .. }) {
+            return Err(bad("only a run or a gate takes limits"));
+        }
+        let mut limits = RequestLimits::asked(options.limits)?;
+        let (gate, timing, steps) =
             self.prepare_gate(&id, &request, seed, self.time.wall, lint, &caller_env)?;
         let parent = options.parent_job.as_ref().map(|job| JobId(job.clone()));
         let parent = parent.filter(|job| self.unfinished_job(job).is_some());
         if let Some(parent) = &parent {
             self.refuse_nested(parent, &gate)?;
+            limits = limits.inside(parent, self.stated_limits(&self.jobs[parent]));
         }
+        self.refuse_unlimitable(&limits.amounts)?;
+        for shard in gate.plan.steps.iter().flat_map(|step| &step.shards) {
+            limits.check_threads(&format!("step {}", shard.step), shard.threads.min)?;
+        }
+        for step in steps.values() {
+            self.refuse_unlimitable(&step.limit)?;
+        }
+        limits.steps = steps;
         // Launch inputs refuse unknown fields, so an installed daemon could not read this one.
         let kept = RequestOptions {
             parent_job: None,
@@ -724,6 +873,7 @@ impl Engine {
                     &self.run_dir(&id).join("timing.json"),
                     &airspace_store::record_bytes(&timing)?,
                 )?;
+                self.store_limits(&id, &limits)?;
                 self.insert_timed_request(id.clone(), request, Some(gate), submission, timing)
             })
             .inspect_err(|_| self.discard_inputs(inputs.as_deref()))?;
@@ -942,6 +1092,7 @@ impl Engine {
             }
             _ => (false, None),
         };
+        let limits = self.stored_limits(&id)?;
         self.append(LedgerRecord::RequestSubmitted {
             ts: submitted,
             id: id.clone(),
@@ -965,6 +1116,8 @@ impl Engine {
             id,
             RequestState {
                 timing,
+                limits,
+                use_peak: (0.0, 0),
                 pending_reports: 0,
                 deferred_verdict: None,
                 fingerprints: Fingerprints {
@@ -1025,7 +1178,15 @@ impl Engine {
                 min: threads.min,
                 max: threads.max,
             },
-            mem_bytes: *mem_bytes,
+            // A limit on the whole of a run is the size it states, as `--mem` is.
+            mem_bytes: smaller(
+                self.requests[id].limits.amounts,
+                Amounts {
+                    cpu: None,
+                    memory: *mem_bytes,
+                },
+            )
+            .memory,
             preemptible: *preemptible,
             rerunnable: *preemptible,
             label: label.clone(),
@@ -1049,7 +1210,7 @@ impl Engine {
         caller_env: &BTreeMap<String, String>,
     ) -> Result<Gate, EngineError> {
         self.prepare_gate(id, request, seed, submitted, lint, caller_env)
-            .map(|(gate, _)| gate)
+            .map(|(gate, _, _)| gate)
     }
 
     fn prepare_gate(
@@ -1060,7 +1221,7 @@ impl Engine {
         submitted: Timestamp,
         lint: Option<GateLint>,
         caller_env: &BTreeMap<String, String>,
-    ) -> Result<(Gate, Timing), EngineError> {
+    ) -> Result<(Gate, Timing, Steps), EngineError> {
         let GateLocation {
             repo,
             original_manifest,
@@ -1090,6 +1251,20 @@ impl Engine {
             &key,
         )?;
         let timing = self.gate_timing(key, &source, &plan);
+        let mut steps = Steps::new();
+        for step in &plan.steps {
+            if let Some(decl) = source.decl.and_then(|repo| repo.steps.get(&step.id))
+                && (decl.request.cpu.is_some() || !decl.limit.is_empty())
+            {
+                steps.insert(
+                    step.id.clone(),
+                    StepAmounts {
+                        cpu: decl.request.cpu,
+                        limit: decl.limit,
+                    },
+                );
+            }
+        }
         let lint = match request {
             Request::SubmitGate {
                 base: Some(base), ..
@@ -1137,6 +1312,7 @@ impl Engine {
                 ran_beside: BTreeSet::new(),
             },
             timing,
+            steps,
         ))
     }
 
@@ -1616,7 +1792,15 @@ impl Engine {
         )
     }
 
-    pub(crate) fn enqueue(&mut self, job: Job) -> Result<(), EngineError> {
+    pub(crate) fn enqueue(&mut self, mut job: Job) -> Result<(), EngineError> {
+        if let Some(shard) = &job.shard {
+            job.amounts = self.requests[&job.spec.request]
+                .limits
+                .steps
+                .get(&shard.step)
+                .copied()
+                .unwrap_or_default();
+        }
         self.append(LedgerRecord::JobQueued {
             ts: job.queued,
             job: Box::new(job.spec.clone()),
@@ -1624,7 +1808,9 @@ impl Engine {
         })?;
         self.scheduler
             .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
-        self.jobs.insert(job.spec.id.clone(), job);
+        let id = job.spec.id.clone();
+        self.jobs.insert(id.clone(), job);
+        self.weigh_waiting(&id);
         Ok(())
     }
 }
@@ -1794,6 +1980,8 @@ impl Engine {
         {
             self.scheduler
                 .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
+            let job_id = job.spec.id.clone();
+            self.weigh_waiting(&job_id);
         }
         Ok(self.last_client)
     }
@@ -2237,6 +2425,7 @@ impl Engine {
             return Ok(());
         }
         let result = self.gate_result(id, outcome, code);
+        self.record_gate_use(id);
         if !self.requests[id].writes_serial() {
             self.store_proposals(id, &result)?;
         }
@@ -2348,6 +2537,7 @@ impl Engine {
             waited_ms: self.requests[id].wait_ms,
             wall_ms,
             peak_bytes,
+            used: read_use(&request_use_path(&self.run_dir(id))),
         }
     }
 }
@@ -2503,6 +2693,1200 @@ pub(crate) fn open_regular(
 pub(crate) mod sim_support;
 
 #[cfg(test)]
+mod step_limits {
+    use super::sim_support;
+    use crate::{Engine, EngineDeps, EngineError};
+    use airspace_host::fake::{FakeCgroups, FakeSpawner, fake_holder_id};
+    use airspace_host::{
+        CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Controllers, ExitRecord, GroupLimits,
+        HeldRequest, HeldShim, HolderId, HolderState, HostError, LeafId, LeafSettings,
+        MemoryLimits, Signal, SpawnRequest, Spawned, Spawner,
+    };
+    use airspace_model::RequestId;
+    use airspace_proto::{
+        Amount, AskedLimits, GateResult, Guard, Message, Outcome, Request, RequestOptions,
+        ResourceInterruption, Response, UseSummary,
+    };
+    use sim_support::{GIB, KeptInputs, Sim, control, outcome};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::os::fd::OwnedFd;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex, mpsc::Receiver};
+
+    const MIB: u64 = 1 << 20;
+    const DELEGATED: CgroupSupport = CgroupSupport {
+        controllers: Controllers {
+            cpu: true,
+            memory: true,
+            pids: true,
+        },
+        can_create_child: true,
+    };
+    const FREE: &str = "[cpu]\nwindow = '1ms'\nstart_charge = '0s'\nheadroom_threads = 0\n\
+                    [enforcement]\nconflicts = []\n";
+    const TOGETHER: &str = "[cpu]\nwindow = '1ms'\nstart_charge = '0s'\nheadroom_threads = 0\n\
+                        [memory]\nmode = 'shadow'\n[enforcement]\nconflicts = []\n";
+    const CHARGED: &str = "[cpu]\nwindow = '1ms'\nstart_charge = '4s'\nheadroom_threads = 0\n\
+                       [memory]\nmode = 'shadow'\n[enforcement]\nconflicts = []\n";
+
+    const OWN_LIMIT_KILL: (u64, u64) = (1, 1);
+    const OUTSIDE_KILL: (u64, u64) = (0, 1);
+
+    fn sim(config: &str) -> Sim {
+        Sim::new(config, Some(DELEGATED))
+    }
+
+    fn groups(sim: &Sim) -> &FakeCgroups {
+        sim.groups.as_ref().unwrap()
+    }
+
+    fn declare(sim: &Sim, steps: &[(&str, &str)]) {
+        use std::fmt::Write as _;
+        let mut text = String::from("version = 1\n");
+        let mut names = Vec::new();
+        for (name, lines) in steps {
+            write!(text, "[steps.{name}]\nrun = '{name}'\n{lines}\n").unwrap();
+            names.push(format!("'{name}'"));
+        }
+        write!(text, "[gates]\ndefault = [{}]\n", names.join(", ")).unwrap();
+        sim.declaration(&text);
+    }
+
+    fn limits(cpu: Option<f64>, memory: Option<u64>) -> RequestOptions {
+        #[expect(clippy::cast_precision_loss, reason = "round sizes")]
+        let memory = memory.map(|bytes| Amount::Exact(bytes as f64));
+        RequestOptions {
+            limits: Some(AskedLimits {
+                cpu: cpu.map(Amount::Exact),
+                memory,
+            }),
+            ..RequestOptions::default()
+        }
+    }
+
+    fn submit(
+        sim: &Sim,
+        engine: &mut Engine,
+        options: &RequestOptions,
+    ) -> (RequestId, Receiver<Message>) {
+        let id = engine
+            .submit_gate_with(sim.gate(Guard::Off), options)
+            .unwrap();
+        let events = engine.attach(id.clone(), None).unwrap();
+        (id, events)
+    }
+
+    fn submit_run(
+        sim: &Sim,
+        engine: &mut Engine,
+        threads: (u32, u32),
+        mem: Option<u64>,
+        options: &RequestOptions,
+    ) -> Result<RequestId, EngineError> {
+        let mut request = sim.run(threads.0, threads.1, false, true);
+        let Request::SubmitRun { mem_bytes, .. } = &mut request else {
+            unreachable!()
+        };
+        *mem_bytes = mem;
+        engine.submit_run_with(request, options, Some(sim.stdio()))
+    }
+
+    fn group_limits(cpus: Option<f64>, memory: Option<u64>, weight: Option<u32>) -> GroupLimits {
+        GroupLimits {
+            cpus,
+            memory: memory.map(|max_bytes| MemoryLimits {
+                max_bytes,
+                swap_max_bytes: 0,
+            }),
+            weight,
+        }
+    }
+
+    type Seen = (BTreeMap<String, GroupLimits>, BTreeMap<String, GroupLimits>);
+
+    struct AtSpawn {
+        spawner: Arc<FakeSpawner>,
+        groups: Arc<FakeCgroups>,
+        seen: Mutex<Vec<Seen>>,
+    }
+
+    impl AtSpawn {
+        fn new(sim: &Sim) -> Arc<Self> {
+            Arc::new(Self {
+                spawner: sim.spawner.clone(),
+                groups: sim.groups.clone().unwrap(),
+                seen: Mutex::default(),
+            })
+        }
+
+        fn look(&self) {
+            let now = (self.groups.leaf_limits(), self.groups.request_limits());
+            self.seen.lock().unwrap().push(now);
+        }
+
+        fn only(&self) -> (Vec<GroupLimits>, Vec<GroupLimits>) {
+            let seen = self.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "one command was started");
+            let (leaves, requests) = seen[0].clone();
+            (
+                leaves.into_values().collect(),
+                requests.into_values().collect(),
+            )
+        }
+    }
+
+    impl Spawner for AtSpawn {
+        fn spawn(&self, request: SpawnRequest) -> Result<Spawned, HostError> {
+            self.look();
+            self.spawner.spawn(request)
+        }
+
+        fn hold(&self, request: HeldRequest) -> Result<HeldShim, HostError> {
+            self.look();
+            self.spawner.hold(request)
+        }
+
+        fn hold_run(&self, request: HeldRequest, argv: &[String]) -> Result<HeldShim, HostError> {
+            self.look();
+            self.spawner.hold_run(request, argv)
+        }
+
+        fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
+            self.spawner.signal_session(sid, signal)
+        }
+
+        fn read_exit(&self, exit_file: &Path) -> Result<Option<ExitRecord>, HostError> {
+            self.spawner.read_exit(exit_file)
+        }
+    }
+
+    #[test]
+    fn what_a_step_states_is_on_its_group_before_its_command_starts() {
+        for (lines, leaf) in [
+            (
+                "limit = { cpu = 4, memory = '2GiB' }",
+                Some(group_limits(Some(4.0), Some(2 * GIB), None)),
+            ),
+            (
+                "request = { cpu = 0.5 }\nlimit = { cpu = 1.5 }",
+                Some(group_limits(Some(1.5), None, Some(50))),
+            ),
+            (
+                "request = { cpu = 2, memory = '400MiB' }",
+                Some(group_limits(None, None, Some(200))),
+            ),
+            (
+                "request = { cpu = 0.001 }",
+                Some(group_limits(None, None, Some(1))),
+            ),
+            (
+                "mem = '1GiB'\nlimit = { memory = '1GiB' }",
+                Some(group_limits(None, Some(GIB), None)),
+            ),
+            ("request = { memory = '400MiB' }", None),
+            ("", None),
+        ] {
+            let sim = sim(FREE);
+            declare(&sim, &[("unit", lines)]);
+            let at_spawn = AtSpawn::new(&sim);
+            let mut engine = sim.open_with_spawner(at_spawn.clone()).unwrap();
+            submit(&sim, &mut engine, &RequestOptions::default());
+            sim.tick(&mut engine, 1);
+            let expected = (leaf.into_iter().collect::<Vec<_>>(), Vec::new());
+            assert_eq!(at_spawn.only(), expected, "{lines}");
+        }
+    }
+
+    fn granted(engine: &Engine) -> BTreeMap<String, u32> {
+        let running = engine.status().running.into_iter();
+        running
+            .map(|entry| (entry.step.unwrap(), entry.threads))
+            .collect()
+    }
+
+    fn by_step(expected: &[(&str, u32)]) -> BTreeMap<String, u32> {
+        expected
+            .iter()
+            .map(|(step, threads)| ((*step).to_owned(), *threads))
+            .collect()
+    }
+
+    #[test]
+    fn a_cpu_limit_caps_the_threads_that_all_jobs_of_a_gate_are_granted_together() {
+        let sim = sim(TOGETHER);
+        declare(
+            &sim,
+            &[
+                ("a", "threads = 3"),
+                ("b", "threads = '1..8'"),
+                ("c", "threads = 2"),
+            ],
+        );
+        let mut engine = sim.open();
+        let (id, _events) = submit(&sim, &mut engine, &limits(Some(4.9), None));
+        for _ in 0..5 {
+            sim.tick(&mut engine, 1);
+        }
+        assert_eq!(granted(&engine), by_step(&[("a", 3), ("b", 1)]));
+        let status = engine.status();
+        let waiting: Vec<_> = status
+            .queued
+            .iter()
+            .map(|wait| (wait.step.as_deref(), wait.reason.as_str(), &*wait.detail))
+            .collect();
+        assert_eq!(
+            waiting,
+            [(
+                Some("c"),
+                "gate_limit",
+                "the request allows 4.9 CPUs, 4 granted"
+            )]
+        );
+        assert_eq!(status.gates[0].id, id.to_string());
+        assert_eq!(status.gates[0].limit, None, "`aspc limit` set none");
+
+        sim.finish(sim.spawner.spawns()[0].pid, 0);
+        for _ in 0..3 {
+            sim.tick(&mut engine, 1);
+        }
+        assert_eq!(granted(&engine), by_step(&[("b", 1), ("c", 2)]));
+    }
+
+    fn refusal(result: Result<RequestId, EngineError>) -> String {
+        match result {
+            Err(EngineError::BadRequest(message)) => message,
+            other => panic!("expected bad_request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_limit_that_can_never_be_set_is_refused_with_the_cause() {
+        let without_memory = CgroupSupport {
+            controllers: Controllers {
+                memory: false,
+                ..DELEGATED.controllers
+            },
+            ..DELEGATED
+        };
+        let advisory = "[enforcement]\nmode = 'advisory'\n";
+        let on = Some(DELEGATED);
+        for (config, support, holder, in_process, cause) in [
+            (advisory, on, None, false, "configured advisory"),
+            (
+                FREE,
+                Some(without_memory),
+                None,
+                false,
+                "missing cgroup controllers: memory",
+            ),
+            (FREE, None, None, false, "no delegated cgroup subtree"),
+            (FREE, on, None, true, "in-process engine"),
+            (FREE, on, Some(HolderState::Absent), false, "Absent"),
+        ] {
+            for (name, step, asked) in [
+                ("CPU", "limit = { cpu = 2 }", RequestOptions::default()),
+                (
+                    "memory",
+                    "limit = { memory = '1GiB' }",
+                    RequestOptions::default(),
+                ),
+                ("CPU", "", limits(Some(2.0), None)),
+                ("memory", "", limits(None, Some(GIB))),
+            ] {
+                let sim = Sim::new(config, support);
+                if let Some(holder) = holder.clone() {
+                    groups(&sim).set_holder(holder);
+                }
+                declare(&sim, &[("unit", step)]);
+                let mut engine = Engine::open(EngineDeps {
+                    in_process,
+                    ..sim.deps()
+                })
+                .unwrap();
+                let check = |message: &str| {
+                    let start = format!("this machine cannot enforce a {name} limit: ");
+                    assert!(
+                        message
+                            .strip_prefix(&start)
+                            .is_some_and(|rest| rest.contains(cause)),
+                        "{cause}: {message}"
+                    );
+                };
+                check(&refusal(
+                    engine.submit_gate_with(sim.gate(Guard::Off), &asked),
+                ));
+                if asked.limits.is_some() {
+                    let run = submit_run(&sim, &mut engine, (1, 1), None, &asked);
+                    check(&refusal(run));
+                }
+                assert_eq!(engine.status().queued.len(), 0);
+                declare(&sim, &[("unit", "request = { cpu = 1, memory = '1GiB' }")]);
+                engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+            }
+        }
+    }
+
+    struct Refusing {
+        groups: Arc<FakeCgroups>,
+        requests: Mutex<usize>,
+        leaves: Mutex<usize>,
+    }
+
+    impl Refusing {
+        fn take(left: &Mutex<usize>) -> Result<(), HostError> {
+            let mut left = left.lock().unwrap();
+            if *left == 0 {
+                return Ok(());
+            }
+            *left -= 1;
+            Err(HostError::InvalidRequest("read back \"max\"".into()))
+        }
+    }
+
+    impl Cgroups for Refusing {
+        fn support(&self) -> Result<CgroupSupport, HostError> {
+            self.groups.support()
+        }
+
+        fn prepare(&self) -> Result<(), HostError> {
+            self.groups.prepare()
+        }
+
+        fn create_leaf(
+            &self,
+            leaf: &LeafId,
+            settings: &LeafSettings,
+        ) -> Result<CgroupLeaf, HostError> {
+            self.groups.create_leaf(leaf, settings)
+        }
+
+        fn usage(&self, name: &str) -> Result<CgroupUsage, HostError> {
+            self.groups.usage(name)
+        }
+
+        fn kill(&self, name: &str) -> Result<(), HostError> {
+            self.groups.kill(name)
+        }
+
+        fn remove(&self, name: &str) -> Result<(), HostError> {
+            self.groups.remove(name)
+        }
+
+        fn holder(&self) -> HolderState {
+            self.groups.holder()
+        }
+
+        fn refresh(&self) {
+            self.groups.refresh();
+        }
+
+        fn start_holder(&self) {
+            self.groups.start_holder();
+        }
+
+        fn populated(&self) -> Option<bool> {
+            self.groups.populated()
+        }
+
+        fn leaf_populated(&self, name: &str) -> Option<bool> {
+            self.groups.leaf_populated(name)
+        }
+
+        fn adopt(&self, name: &str, group: &HolderId) -> bool {
+            self.groups.adopt(name, group)
+        }
+
+        fn sweep(&self, keep: &BTreeSet<String>) -> Result<Vec<String>, HostError> {
+            self.groups.sweep(keep)
+        }
+
+        fn shim_procs(&self) -> Option<Arc<OwnedFd>> {
+            self.groups.shim_procs()
+        }
+
+        fn leftovers(&self) -> Vec<(u32, String)> {
+            self.groups.leftovers()
+        }
+
+        fn unit_limits(&self) -> Vec<(String, String)> {
+            self.groups.unit_limits()
+        }
+
+        fn limit_jobs(&self, cpus: Option<f64>) -> Result<(), HostError> {
+            self.groups.limit_jobs(cpus)
+        }
+
+        fn limit_request(&self, request: &str, limits: &GroupLimits) -> Result<(), HostError> {
+            Self::take(&self.requests)?;
+            self.groups.limit_request(request, limits)
+        }
+
+        fn limit_leaf(&self, name: &str, limits: &GroupLimits) -> Result<(), HostError> {
+            Self::take(&self.leaves)?;
+            self.groups.limit_leaf(name, limits)
+        }
+
+        fn prefer_for_oom(&self, name: &str, adj: i32) -> Result<(), HostError> {
+            self.groups.prefer_for_oom(name, adj)
+        }
+    }
+
+    fn open_refusing(sim: &Sim, requests: usize, leaves: usize) -> Engine {
+        let refusing = Refusing {
+            groups: sim.groups.clone().unwrap(),
+            requests: Mutex::new(requests),
+            leaves: Mutex::new(leaves),
+        };
+        Engine::open(EngineDeps {
+            cgroups: Some(Arc::new(refusing)),
+            ..sim.deps()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_command_whose_limit_was_not_taken_is_not_started_until_it_is() {
+        const HOOKED: &str = "version = 1\n[resources.db]\nsetup = 'make {name}'\n[steps.unit]\n\
+                          run = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n";
+        let its = "it could not enter its group and is tried again: its limits could not be set: ";
+        let shared = "it could not enter its group and is tried again: the limits of its request \
+                  could not be set: ";
+        let step = "version = 1\n[steps.unit]\nrun = 'unit'\nlimit = { memory = '1GiB' }\n\
+                [gates]\ndefault = ['unit']\n";
+        let plain = "version = 1\n[steps.unit]\nrun = 'unit'\n[gates]\ndefault = ['unit']\n";
+        let own = RequestOptions::default();
+        for (text, asked, fails, why, first) in [
+            (step, own, (0, 2), its, "unit"),
+            (plain, limits(Some(2.0), None), (2, 0), shared, "unit"),
+            (HOOKED, limits(Some(2.0), None), (2, 0), shared, "make"),
+        ] {
+            let sim = sim(FREE);
+            sim.declaration(text);
+            let mut engine = open_refusing(&sim, fails.0, fails.1);
+            submit(&sim, &mut engine, &asked);
+            sim.tick(&mut engine, 1);
+            for wait in [100, 200] {
+                assert_eq!(sim.spawner.spawns(), [], "{why}");
+                assert!(groups(&sim).leaves().is_empty(), "nothing is left behind");
+                let status = engine.status();
+                assert_eq!(
+                    status.queued[0].detail,
+                    format!("{why}read back \"max\""),
+                    "{first}"
+                );
+                sim.tick(&mut engine, wait);
+            }
+            let commands: Vec<_> = sim.spawner.spawns();
+            assert_eq!(commands.len(), 1, "{why}");
+            assert!(commands[0].command.starts_with(first));
+            assert!(commands[0].cgroup_procs.is_some());
+        }
+    }
+
+    fn rewrite(path: &Path, change: impl FnOnce(String) -> String) {
+        let text = std::fs::read_to_string(path).unwrap();
+        std::fs::write(path, change(text)).unwrap();
+    }
+
+    #[test]
+    fn a_daemon_that_died_between_the_limit_and_the_start_starts_the_command_with_the_limit() {
+        let sim = sim(FREE);
+        declare(&sim, &[("unit", "limit = { cpu = 1, memory = '1GiB' }")]);
+        let inputs = Arc::new(KeptInputs::default());
+        let mut engine = sim.open_keeping(&inputs);
+        let (id, _events) = submit(&sim, &mut engine, &limits(Some(2.0), None));
+        sim.tick(&mut engine, 1);
+        let (pid, leaf) = process(&sim, 0);
+        drop(engine);
+        // The start is the last thing recorded; without it the command never ran.
+        rewrite(&sim.state.join("ledger.jsonl"), |text| {
+            let kept = text
+                .lines()
+                .take_while(|line| !line.contains("job_started"));
+            kept.flat_map(|line| [line, "\n"]).collect()
+        });
+        sim.host.set_start_token(pid, None);
+        groups(&sim).set_leaf_populated(&leaf, Some(false));
+        groups(&sim).remove(&leaf).unwrap();
+        let mut engine = sim.open_keeping(&inputs);
+        for _ in 0..3 {
+            sim.tick(&mut engine, 100);
+        }
+        let spawns = sim.spawner.spawns();
+        assert_eq!(spawns.len(), 2);
+        assert_eq!(groups(&sim).leaves().len(), 1);
+        assert_eq!(
+            groups(&sim).leaf_limits()[&leaf],
+            group_limits(Some(1.0), Some(GIB), None)
+        );
+        assert_eq!(
+            groups(&sim).request_limits(),
+            BTreeMap::from([(id.to_string(), group_limits(Some(2.0), None, None))])
+        );
+    }
+
+    #[test]
+    fn a_repeated_submission_with_other_limits_is_a_conflict() {
+        let sim = sim(FREE);
+        declare(&sim, &[("unit", "")]);
+        let mut engine = sim.open();
+        let mut request = sim.gate(Guard::Off);
+        let Request::SubmitGate {
+            submission_token, ..
+        } = &mut request
+        else {
+            unreachable!()
+        };
+        *submission_token = Some("t-1".into());
+        let mut again =
+            |options: &RequestOptions| engine.submit_gate_with(request.clone(), options);
+        let id = again(&RequestOptions::default()).unwrap();
+        let with_env = RequestOptions {
+            caller_env: BTreeMap::from([("HOME".into(), "/home/u".into())]),
+            ..RequestOptions::default()
+        };
+        assert_eq!(again(&with_env).unwrap(), id, "limits did not change");
+        for cpu in [2.0, 4.0] {
+            assert!(matches!(
+                again(&limits(Some(cpu), None)),
+                Err(EngineError::SubmissionConflict)
+            ));
+        }
+    }
+    #[test]
+    fn an_older_plan_without_limits_keeps_its_original_resources() {
+        let sim = sim(FREE);
+        declare(&sim, &[("unit", "mem = '400MiB'")]);
+        let inputs = Arc::new(KeptInputs::default());
+        let mut engine = sim.open_keeping(&inputs);
+        let (id, _events) = submit(&sim, &mut engine, &RequestOptions::default());
+        drop(engine);
+        assert!(
+            !sim.state
+                .join("runs")
+                .join(id.as_str())
+                .join("limits.json")
+                .exists()
+        );
+        declare(&sim, &[("unit", "limit = { cpu = 1 }")]);
+        let mut engine = sim.open_keeping(&inputs);
+        let events = engine.attach(id, None).unwrap();
+        sim.tick(&mut engine, 1);
+        assert_eq!(groups(&sim).leaf_limits(), BTreeMap::new());
+        sim.finish(sim.spawner.spawns()[0].pid, 0);
+        sim.tick(&mut engine, 1);
+        assert_eq!(outcome(&events), (Outcome::Passed, 0));
+    }
+
+    #[test]
+    fn a_gate_cannot_raise_the_limits_of_its_parent_run() {
+        let sim = sim(TOGETHER);
+        declare(&sim, &[("unit", "threads = '1..6'")]);
+        let mut engine = sim.open();
+        let parent = submit_run(
+            &sim,
+            &mut engine,
+            (1, 1),
+            None,
+            &limits(Some(2.0), Some(GIB)),
+        )
+        .unwrap();
+        sim.tick(&mut engine, 1);
+        let job = engine
+            .status()
+            .running
+            .into_iter()
+            .find(|entry| entry.id == parent.as_str())
+            .unwrap()
+            .job;
+        let mut options = limits(Some(6.0), Some(2 * GIB));
+        options.parent_job = Some(job);
+        let (id, _events) = submit(&sim, &mut engine, &options);
+        sim.tick(&mut engine, 1);
+        assert_eq!(
+            groups(&sim).request_limits()[id.as_str()],
+            group_limits(Some(2.0), Some(GIB), None)
+        );
+        assert_eq!(
+            engine
+                .status()
+                .running
+                .iter()
+                .find(|entry| entry.id == id.as_str())
+                .unwrap()
+                .threads,
+            2
+        );
+    }
+
+    fn process(sim: &Sim, index: usize) -> (u32, String) {
+        let spawn = sim.spawner.spawns().swap_remove(index);
+        let leaf = groups(sim).leaf_of(&spawn.cgroup_procs.unwrap()).unwrap();
+        (spawn.pid, leaf)
+    }
+
+    fn kill(sim: &Sim, pid: u32, leaf: &str, events: (u64, u64), peak: u64) {
+        groups(sim).script_usage(
+            leaf,
+            [CgroupUsage {
+                memory_peak: Some(peak),
+                events_oom: events.0,
+                events_oom_kill: events.1,
+                ..CgroupUsage::default()
+            }],
+        );
+        let record = ExitRecord {
+            exit_code: None,
+            signal: Some(Signal::KILL.as_raw()),
+            ended_at: sim_support::EPOCH.parse().unwrap(),
+            max_rss_kib: 128,
+            launch_error: None,
+            not_launched: false,
+            output_lost: false,
+        };
+        assert!(sim.spawner.finish(pid, record));
+        sim.host.set_start_token(pid, None);
+    }
+
+    fn gate_result(events: &Receiver<Message>) -> GateResult {
+        events
+            .try_iter()
+            .find_map(|message| match message {
+                Message::Response(Response::GateFinished { result, .. }) => Some(*result),
+                _ => None,
+            })
+            .expect("gate result")
+    }
+
+    const REACHED: &str = "memory_cap: the kernel killed this step for memory; it reached its limit \
+                       of 2 GiB, which `limit` under [steps.unit] in airspace.toml sets";
+
+    #[test]
+    fn a_step_killed_at_a_stated_memory_limit_fails_with_the_limit_and_runs_once() {
+        let shared = "memory_cap: the kernel killed this step for memory below any limit of its own; \
+                  the jobs of its request may use 1 GiB together (set by the request), and either \
+                  they reached that or the machine ran out";
+        let cut = "memory_cap: the kernel killed this step for memory; it reached its limit of 1 GiB, \
+               which its request sets; [steps.unit] allows 2 GiB";
+        let step = "limit = { memory = '2GiB' }";
+        let none = RequestOptions::default();
+        let one = limits(None, Some(GIB));
+        for (lines, asked, events, peak, expected) in [
+            (step, none, OWN_LIMIT_KILL, 2 * GIB, REACHED),
+            (step, one.clone(), OWN_LIMIT_KILL, GIB, cut),
+            ("", one, OUTSIDE_KILL, 600 * MIB, shared),
+        ] {
+            for restart in [false, true] {
+                let sim = sim(FREE);
+                declare(&sim, &[("unit", lines), ("other", "")]);
+                let inputs = Arc::new(KeptInputs::default());
+                let mut engine = sim.open_keeping(&inputs);
+                let (id, mut follower) = submit(&sim, &mut engine, &asked);
+                for _ in 0..3 {
+                    sim.tick(&mut engine, 1);
+                }
+                let started = |command: &str| {
+                    let spawns = sim.spawner.spawns();
+                    let index = spawns.iter().position(|spawn| spawn.command == command);
+                    process(&sim, index.unwrap())
+                };
+                let (pid, leaf) = started("unit");
+                if events == OUTSIDE_KILL {
+                    groups(&sim).script_usage(&started("other").1, [holding(GIB - peak)]);
+                    sim.tick(&mut engine, 1);
+                }
+                kill(&sim, pid, &leaf, events, peak);
+                for _ in 0..3 {
+                    sim.tick(&mut engine, 100);
+                }
+                if restart {
+                    drop(engine);
+                    engine = sim.open_keeping(&inputs);
+                    follower = engine.attach(id.clone(), None).unwrap();
+                }
+                sim.finish(started("other").0, 0);
+                for _ in 0..3 {
+                    sim.tick(&mut engine, 100);
+                }
+                assert_eq!(sim.spawner.spawns().len(), 2, "not run again");
+                let result = gate_result(&follower);
+                assert_eq!(
+                    (result.outcome, result.exit_code),
+                    (Outcome::ResourceInterrupted, 71)
+                );
+                assert_eq!(
+                    result.resource_interruptions,
+                    [ResourceInterruption {
+                        step: "unit".into(),
+                        shard: 1,
+                        kind: "memory_cap".into(),
+                        detail: expected.into(),
+                    }],
+                    "restart: {restart}"
+                );
+            }
+        }
+    }
+
+    fn holding(anon: u64) -> CgroupUsage {
+        CgroupUsage {
+            memory_current: anon,
+            memory_peak: Some(anon),
+            anon,
+            ..CgroupUsage::default()
+        }
+    }
+
+    #[test]
+    fn a_job_above_its_request_becomes_the_kernels_first_choice_once() {
+        let sim = sim(FREE);
+        declare(&sim, &[("unit", "request = { memory = '400MiB' }")]);
+        let mut engine = sim.open();
+        submit(&sim, &mut engine, &RequestOptions::default());
+        sim.tick(&mut engine, 1);
+        let (_, leaf) = process(&sim, 0);
+        groups(&sim).script_usage(&leaf, [holding(400 * MIB), holding(400 * MIB + 1)]);
+        sim.tick(&mut engine, 1);
+        assert_eq!(groups(&sim).oom_preferences(), [], "at its request");
+        for _ in 0..3 {
+            sim.tick(&mut engine, 1);
+            assert_eq!(groups(&sim).oom_preferences(), [(leaf.clone(), 600)]);
+        }
+        assert_eq!(groups(&sim).kills(), [] as [String; 0]);
+        assert_eq!(groups(&sim).leaf_limits(), BTreeMap::new());
+    }
+
+    fn learn(sim: &Sim, engine: &mut Engine, peak: u64) {
+        let before = sim.spawner.spawns().len();
+        let (_, events) = submit(sim, engine, &RequestOptions::default());
+        sim.tick(engine, 1);
+        let (pid, leaf) = process(sim, before);
+        groups(sim).script_usage(&leaf, [holding(peak)]);
+        sim.tick(engine, 1);
+        sim.finish(pid, 0);
+        sim.tick(engine, 1);
+        assert_eq!(outcome(&events), (Outcome::Passed, 0));
+    }
+
+    #[test]
+    fn a_job_that_states_nothing_is_measured_against_its_learned_peak() {
+        let sim = sim(FREE);
+        declare(&sim, &[("unit", "")]);
+        let mut engine = sim.open();
+        learn(&sim, &mut engine, 300 * MIB);
+        assert_eq!(groups(&sim).oom_preferences(), [], "nothing was known yet");
+        submit(&sim, &mut engine, &RequestOptions::default());
+        sim.tick(&mut engine, 1);
+        let (_, leaf) = process(&sim, 1);
+        groups(&sim).script_usage(&leaf, [holding(300 * MIB), holding(300 * MIB + 1)]);
+        sim.tick(&mut engine, 1);
+        assert_eq!(groups(&sim).oom_preferences(), []);
+        sim.tick(&mut engine, 1);
+        assert_eq!(groups(&sim).oom_preferences(), [(leaf, 600)]);
+    }
+
+    #[test]
+    fn gaming_holds_a_job_that_was_heavy_before_and_states_no_memory() {
+        // A 64th of the 16 GiB machine.
+        const HEAVY: u64 = 256 * MIB;
+        for (peak, held) in [(HEAVY, true), (HEAVY - 1, false)] {
+            let sim = sim(FREE);
+            declare(&sim, &[("unit", "")]);
+            let mut engine = sim.open();
+            learn(&sim, &mut engine, peak);
+            control(
+                &mut engine,
+                Request::ProfileUse {
+                    name: "gaming".into(),
+                    for_ms: None,
+                    until: None,
+                },
+            );
+            submit(&sim, &mut engine, &RequestOptions::default());
+            for _ in 0..3 {
+                sim.tick(&mut engine, 100);
+            }
+            let started = sim.spawner.spawns().len() - 1;
+            assert_eq!(started, usize::from(!held), "a peak of {peak}");
+            let reasons: Vec<_> = engine.queue().into_iter().map(|wait| wait.reason).collect();
+            assert_eq!(reasons, if held { vec!["profile"] } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn gaming_still_holds_a_heavy_run_when_its_client_returns() {
+        let sim = sim(FREE);
+        let mut engine = sim.open();
+        let (_, first) = sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, 1);
+        let (pid, leaf) = process(&sim, 0);
+        groups(&sim).script_usage(&leaf, [holding(256 * MIB)]);
+        sim.finish(pid, 0);
+        sim.tick(&mut engine, 1);
+        assert_eq!(outcome(&first), (Outcome::Passed, 0));
+
+        sim.host.set_snapshot(Sim::snapshot(8, 16 * GIB));
+        sim.tick(&mut engine, 1);
+        let id = engine
+            .submit_run(sim.run(1, 1, true, true), sim.stdio())
+            .unwrap();
+        let events = engine.attach(id.clone(), None).unwrap();
+        sim.tick(&mut engine, 1);
+        assert_eq!(outcome(&events), (Outcome::Queued, 75));
+        sim.host.set_snapshot(Sim::snapshot(0, 16 * GIB));
+        sim.tick(&mut engine, 1);
+        assert!(engine.is_ready(&id));
+        control(
+            &mut engine,
+            Request::ProfileUse {
+                name: "gaming".into(),
+                for_ms: None,
+                until: None,
+            },
+        );
+        let _events = engine.attach(id, Some(sim.stdio())).unwrap();
+        sim.tick(&mut engine, 1);
+        assert_eq!(sim.spawner.spawns().len(), 1);
+        assert_eq!(engine.queue()[0].reason, "profile");
+    }
+
+    #[test]
+    fn a_new_shard_is_charged_what_its_step_requests_and_not_its_grant() {
+        for (request, started) in [
+            ("", 2),
+            ("request = { cpu = 4 }", 2),
+            ("request = { cpu = 2.5 }", 2),
+            ("request = { cpu = 2 }", 3),
+            ("request = { cpu = 1 }", 5),
+            ("request = { cpu = 0.5 }", 9),
+        ] {
+            let sim = sim(CHARGED);
+            let names: Vec<_> = (0..12).map(|index| format!("s{index:02}")).collect();
+            let lines = format!("threads = 4\n{request}");
+            let steps: Vec<_> = names
+                .iter()
+                .map(|name| (name.as_str(), lines.as_str()))
+                .collect();
+            declare(&sim, &steps);
+            let mut engine = sim.open();
+            submit(&sim, &mut engine, &RequestOptions::default());
+            for _ in 0..20 {
+                sim.tick(&mut engine, 1);
+            }
+            assert_eq!(engine.status().running.len(), started, "{request}");
+            assert!(engine.status().running.iter().all(|job| job.threads == 4));
+            sim.tick(&mut engine, 6_000);
+            for _ in 0..20 {
+                sim.tick(&mut engine, 1);
+            }
+            assert!(engine.status().running.len() > started, "{request}");
+        }
+    }
+
+    #[test]
+    fn a_restart_during_the_start_charge_keeps_the_requested_cpu() {
+        let sim = sim(CHARGED);
+        declare(&sim, &[("unit", "threads = 4\nrequest = { cpu = 0.5 }")]);
+        let inputs = Arc::new(KeptInputs::default());
+        let mut engine = sim.open_keeping(&inputs);
+        submit(&sim, &mut engine, &RequestOptions::default());
+        sim.tick(&mut engine, 1);
+        let charged = |engine: &Engine| {
+            engine
+                .scheduler
+                .available(&engine.snapshot, &engine.controls, &engine.sched_running())
+                .jobs_unseen
+        };
+        assert!((charged(&engine) - 0.5).abs() < f64::EPSILON);
+        drop(engine);
+        let mut engine = sim.open_keeping(&inputs);
+        sim.tick(&mut engine, 100);
+        sim.tick(&mut engine, 100);
+        assert_eq!(granted(&engine), by_step(&[("unit", 4)]));
+        assert!((charged(&engine) - 0.5).abs() < f64::EPSILON);
+        sim.tick(&mut engine, 6_000);
+        assert!(charged(&engine).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_shard_whose_resource_is_being_set_up_is_charged_its_request_too() {
+        let sim = sim(CHARGED);
+        sim.declaration(
+            "version = 1\n[resources.db]\nsetup = 'make {name}'\n\
+         [steps.a]\nrun = 'a'\nthreads = 8\nuses = ['db']\nrequest = { cpu = 2 }\n\
+         [steps.b]\nrun = 'b'\nthreads = 6\n[gates]\ndefault = ['a', 'b']\n",
+        );
+        let mut engine = sim.open();
+        sim.tick(&mut engine, 60_000);
+        submit(&sim, &mut engine, &RequestOptions::default());
+        for _ in 0..5 {
+            sim.tick(&mut engine, 1);
+        }
+        let commands: Vec<_> = sim
+            .spawner
+            .spawns()
+            .into_iter()
+            .map(|spawn| spawn.command)
+            .collect();
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        assert!(commands[0].starts_with("make "), "{commands:?}");
+        assert_eq!(commands[1], "b");
+    }
+
+    fn reading(cpu_ms: u64, memory: u64) -> CgroupUsage {
+        CgroupUsage {
+            cpu_usage_usec: cpu_ms * 1_000,
+            ..holding(memory)
+        }
+    }
+
+    const BY_SECOND: &str = "[cpu]\nwindow = '1s'\nstart_charge = '0s'\nheadroom_threads = 0\n\
+                         [memory]\nmode = 'shadow'\n[enforcement]\nconflicts = []\n";
+
+    #[test]
+    fn a_short_status_counts_measured_use_across_all_running_jobs() {
+        let sim = sim(CHARGED);
+        declare(&sim, &[("a", "threads = 3"), ("b", "threads = 3")]);
+        let mut engine = sim.open();
+        let (_, _events) = submit(&sim, &mut engine, &RequestOptions::default());
+        sim.tick(&mut engine, 1);
+        sim.tick(&mut engine, 1);
+        assert_eq!(engine.status().running.len(), 2);
+        for (index, cpu_ms, anon) in [(0, 250, 100 * MIB), (1, 500, 200 * MIB)] {
+            let (_, leaf) = process(&sim, index);
+            groups(&sim).script_usage(
+                &leaf,
+                [CgroupUsage {
+                    shmem: 10 * MIB,
+                    memory_current: GIB,
+                    ..reading(cpu_ms, anon)
+                }],
+            );
+        }
+        sim.tick(&mut engine, 1_000);
+        let Response::Status(doc) = engine.status_page(None, None, 1).unwrap() else {
+            panic!("expected status")
+        };
+        assert_eq!(doc.running.len(), 1);
+        assert_eq!(doc.facts.cpu_used, Some(0.75));
+        assert_eq!(doc.facts.memory_used, Some(320 * MIB));
+    }
+
+    #[test]
+    fn a_run_says_what_it_used() {
+        let sim = sim(BY_SECOND);
+        let mut engine = sim.open();
+        sim.tick(&mut engine, 1);
+        let id = submit_run(&sim, &mut engine, (1, 1), None, &limits(Some(4.0), None)).unwrap();
+        let _events = engine.attach(id.clone(), None).unwrap();
+        sim.tick(&mut engine, 1);
+        let (pid, leaf) = process(&sim, 0);
+        let readings = [
+            reading(1_000, 100 * MIB),
+            reading(4_000, 700 * MIB),
+            reading(4_500, 50 * MIB),
+        ];
+        groups(&sim).script_usage(&leaf, readings);
+        for _ in 0..3 {
+            sim.tick(&mut engine, 1_000);
+        }
+        sim.finish(pid, 0);
+        groups(&sim).script_usage(&leaf, [reading(4_750, 50 * MIB)]);
+        sim.tick(&mut engine, 1_000);
+        let waited = sim.rows("waits.jsonl");
+        let waited_ms = waited
+            .iter()
+            .filter_map(|row| row["waited_ms"].as_u64())
+            .sum();
+        let used = UseSummary {
+            cpu_seconds: 4.75,
+            cpu_peak: 3.0,
+            cpu_limit: Some(4.0),
+            memory_peak: 700 * MIB,
+            waited_ms,
+        };
+        let summary = |engine: &mut Engine| {
+            let Response::WhyPage { finish, .. } = control(
+                engine,
+                Request::WhyPage {
+                    id: id.to_string(),
+                    after: None,
+                    limit: 1,
+                },
+            ) else {
+                panic!("expected why page")
+            };
+            finish.unwrap().used
+        };
+        assert_eq!(summary(&mut engine), Some(used));
+        drop(engine);
+        assert_eq!(summary(&mut sim.open()), Some(used));
+    }
+
+    #[test]
+    fn a_restarted_daemon_keeps_the_limits_of_what_still_waits() {
+        let sim = sim(FREE);
+        declare(
+            &sim,
+            &[
+                ("first", ""),
+                (
+                    "second",
+                    "needs = ['first']\nthreads = '1..8'\nrequest = { cpu = 0.5 }\n\
+                 limit = { cpu = 6, memory = '1GiB' }",
+                ),
+            ],
+        );
+        let inputs = Arc::new(KeptInputs::default());
+        let mut engine = sim.open_keeping(&inputs);
+        submit(&sim, &mut engine, &limits(Some(3.0), Some(2 * GIB)));
+        sim.tick(&mut engine, 1);
+        drop(engine);
+        let mut engine = sim.open_keeping(&inputs);
+        sim.finish(sim.spawner.spawns()[0].pid, 0);
+        for _ in 0..3 {
+            sim.tick(&mut engine, 100);
+        }
+        let second = sim
+            .spawner
+            .spawns()
+            .into_iter()
+            .find(|spawn| spawn.command == "second")
+            .expect("the second step started");
+        let leaf = groups(&sim).leaf_of(&second.cgroup_procs.unwrap()).unwrap();
+        assert_eq!(
+            groups(&sim).leaf_limits()[&leaf],
+            group_limits(Some(3.0), Some(GIB), Some(50))
+        );
+        assert_eq!(granted(&engine), by_step(&[("second", 3)]));
+    }
+
+    #[test]
+    fn a_gate_says_what_each_shard_and_all_together_used() {
+        for restart in [false, true] {
+            let sim = sim(BY_SECOND);
+            declare(&sim, &[("a", "limit = { cpu = 2 }"), ("b", "")]);
+            let inputs = Arc::new(KeptInputs::default());
+            let mut engine = sim.open_keeping(&inputs);
+            sim.tick(&mut engine, 1);
+            let (id, mut events) = submit(&sim, &mut engine, &limits(Some(6.0), None));
+            sim.tick(&mut engine, 1);
+            sim.tick(&mut engine, 1);
+            let [a, b] = [process(&sim, 0), process(&sim, 1)];
+            let of_a = [reading(2_000, 100 * MIB), reading(3_000, 200 * MIB)];
+            let of_b = [reading(500, 300 * MIB), reading(2_500, 400 * MIB)];
+            groups(&sim).script_usage(&a.1, of_a);
+            groups(&sim).script_usage(&b.1, of_b);
+            for _ in 0..2 {
+                sim.tick(&mut engine, 1_000);
+            }
+            for process in [&a, &b] {
+                sim.finish(process.0, 1);
+                sim.tick(&mut engine, 1_000);
+                if restart && process.0 == a.0 {
+                    drop(engine);
+                    engine = sim.open_keeping(&inputs);
+                    events = engine.attach(id.clone(), None).unwrap();
+                }
+            }
+            sim.tick(&mut engine, 1_000);
+            let result = gate_result(&events);
+            let detail = engine.gate_detail(&id).unwrap();
+            assert_eq!(detail.shards.len(), 2);
+            let used: Vec<_> = detail
+                .shards
+                .iter()
+                .map(|shard| (shard.used.unwrap(), shard.waits.clone()))
+                .collect();
+            let peak_of_b = if restart { 2.5 / 3.0 } else { 2.0 };
+            for ((used, waits), (cpu_seconds, cpu_peak, cpu_limit, memory_peak)) in used
+                .iter()
+                .zip([(3.0, 2.0, 2.0, 200 * MIB), (2.5, peak_of_b, 6.0, 400 * MIB)])
+            {
+                assert!((used.cpu_peak - cpu_peak).abs() < 0.01, "{used:?}");
+                assert_eq!(
+                    *used,
+                    UseSummary {
+                        cpu_seconds,
+                        cpu_peak: used.cpu_peak,
+                        cpu_limit: Some(cpu_limit),
+                        memory_peak,
+                        waited_ms: waits.iter().map(|wait| wait.ms).sum(),
+                    },
+                    "restart: {restart}"
+                );
+            }
+            let Response::WhyPage {
+                finish: Some(finish),
+                ..
+            } = control(
+                &mut engine,
+                Request::WhyPage {
+                    id: id.to_string(),
+                    after: None,
+                    limit: 1,
+                },
+            )
+            else {
+                panic!("missing gate finish")
+            };
+            let all = finish.used.expect("gate usage");
+            if restart {
+                assert!((all.cpu_seconds - 5.5).abs() < 0.01);
+                continue;
+            }
+            assert!((all.cpu_peak - 3.0).abs() < 0.01, "{all:?}");
+            assert_eq!(
+                all,
+                UseSummary {
+                    cpu_seconds: 5.5,
+                    cpu_peak: all.cpu_peak,
+                    cpu_limit: Some(6.0),
+                    memory_peak: 600 * MIB,
+                    waited_ms: result.waited_ms,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_limited_job_waits_for_the_jobs_service() {
+        let sim = sim(FREE);
+        groups(&sim).set_holder(HolderState::NotActive);
+        declare(&sim, &[("unit", "limit = { cpu = 4 }")]);
+        let mut engine = sim.open();
+        submit(&sim, &mut engine, &RequestOptions::default());
+        sim.tick(&mut engine, 1);
+        assert_eq!(sim.spawner.spawns(), []);
+        assert!(engine.queue()[0].detail.contains("NotActive"));
+        groups(&sim).set_holder(HolderState::Ready(fake_holder_id()));
+        sim.tick(&mut engine, 5_000);
+        assert_eq!(sim.spawner.spawns().len(), 1);
+    }
+
+    #[test]
+    fn eight_cpus_are_shared_across_the_gate() {
+        let sim = sim(TOGETHER);
+        declare(
+            &sim,
+            &[
+                ("a", "threads = 5"),
+                ("b", "threads = '1..8'"),
+                ("c", "threads = 1"),
+            ],
+        );
+        let mut engine = sim.open();
+        let (id, _events) = submit(&sim, &mut engine, &limits(Some(8.0), None));
+        for _ in 0..5 {
+            sim.tick(&mut engine, 1);
+        }
+        assert_eq!(groups(&sim).request_limits()[id.as_str()].cpus, Some(8.0));
+        assert_eq!(granted(&engine), by_step(&[("a", 5), ("b", 3)]));
+        assert_eq!(engine.queue()[0].reason, "gate_limit");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::sim_support::{Sim, control};
     use super::*;
@@ -2536,6 +3920,8 @@ mod tests {
         let outer = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
         sim.tick(&mut engine, 2);
         let outer_job = running(&engine, &outer).job;
+        sim.tick(&mut engine, 2_000);
+        sim.tick(&mut engine, 1);
         let inner = engine
             .submit_gate_with(sim.gate(Guard::Off), &inside(&outer_job))
             .unwrap();

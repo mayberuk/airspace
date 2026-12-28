@@ -17,7 +17,7 @@ use airspace_store::{
 use jiff::{SignedDuration, Timestamp};
 
 use crate::enforce::Enforcement;
-use crate::exec::{HookProcess, Job, RecordedExits, Running, StopReason, stated_limit_size};
+use crate::exec::{HookProcess, Job, RecordedExits, Running, StopReason};
 use crate::inputs::{InputStore, Keeping};
 use crate::maintenance::UPGRADING;
 use crate::prune::{Pruning, mark_pruned};
@@ -94,6 +94,7 @@ pub struct Engine {
     pub(crate) ledger: Ledger,
     pub(crate) waits_log: AppendLog,
     pub(crate) decisions_log: AppendLog,
+    logged_memory_waits: BTreeSet<JobId>,
     pub(crate) utilisation_log: AppendLog,
     pub(crate) estimates: Estimates,
     pub(crate) estimate_writer: EstimateWriter,
@@ -266,6 +267,7 @@ impl Engine {
         let mut engine = Self {
             waits_log: AppendLog::open(&deps.state_dir, WAIT_LOG, rotate)?,
             decisions_log: AppendLog::open(&deps.state_dir, "decisions.jsonl", rotate)?,
+            logged_memory_waits: BTreeSet::new(),
             utilisation_log: AppendLog::open(&deps.state_dir, "utilisation.jsonl", rotate)?,
             estimates: Estimates::load_with_history_runs(
                 &deps.state_dir,
@@ -316,6 +318,15 @@ impl Engine {
         engine.forget_requests();
         engine.expire_controls()?;
         engine.recheck_enforcement();
+        engine.update_admission_sample()?;
+        for job in engine.jobs.values().filter(|job| job.reservation.is_some()) {
+            if engine.disk_sensitive(job) {
+                engine
+                    .sampler
+                    .disk
+                    .record_heavy_or_unknown(job.spec.id.clone(), time.ms);
+            }
+        }
         engine.append(LedgerRecord::DaemonStarted {
             ts: time.wall,
             pid: std::process::id(),
@@ -344,6 +355,9 @@ impl Engine {
         self.dispose_orphans()?;
         self.expire_requests()?;
         self.recheck_enforcement();
+        self.update_admission_sample()?;
+        self.memory
+            .set_profile(&self.controls.active.name, self.controls.profile.memory);
         let update = self
             .memory
             .pressure_mut()
@@ -362,14 +376,7 @@ impl Engine {
     pub fn run_loop(&mut self, stop: &AtomicBool) -> Result<(), EngineError> {
         while !stop.load(Ordering::Acquire) {
             self.tick()?;
-            let interval = if self.jobs.is_empty()
-                && self.hooks.is_empty()
-                && self.recovered_setups.is_empty()
-            {
-                self.deps.config.memory.idle_sample_interval
-            } else {
-                self.deps.config.memory.sample_interval
-            };
+            let interval = self.time_to_sample();
             let sampled = Instant::now();
             while !stop.load(Ordering::Acquire) {
                 let remaining = interval.saturating_sub(sampled.elapsed());
@@ -415,7 +422,7 @@ impl Engine {
             "ts": self.time.wall, "kind": d.kind.code(), "job": d.job, "would": d.would.code(),
             "enforced": d.enforced, "mem_available": d.mem_available, "cushion": d.cushion,
             "growth_sum": d.growth_sum, "estimate": d.estimate, "psi_some": d.psi_some,
-            "psi_full": d.psi_full, "detail": d.detail,
+            "psi_full": d.psi_full, "detail": d.detail, "memory_rule": self.deps.config.memory.mode,
             "repo": job.and_then(|job| job.spec.repo.as_ref()),
             "step": job.and_then(|job| job.spec.step.as_ref()),
         }))?;
@@ -467,10 +474,13 @@ impl Engine {
         } else {
             reconciling.then_some((WaitReason::Reconciling, "waiting for restarted jobs"))
         };
+        self.logged_memory_waits
+            .retain(|id| self.jobs.get(id).is_some_and(|job| job.wait.is_some()));
         let mut deferred = BTreeMap::new();
         let mut positions = BTreeMap::new();
         let waits = loop {
             let running = self.sched_running();
+            self.controls.own_limits = self.own_limits();
             let plan = self.scheduler.plan(
                 &self.snapshot,
                 self.time.ms,
@@ -516,7 +526,13 @@ impl Engine {
                 Some((reason, detail)) => {
                     (reason.clone(), stopped.then(|| String::from(*detail)), None)
                 }
-                None => (wait.reason, wait.detail, Some(wait.need)),
+                None => match (wait.reason == WaitReason::GateLimit)
+                    .then(|| self.own_wait(&wait.job))
+                    .flatten()
+                {
+                    Some((reason, detail)) => (reason, Some(detail), None),
+                    None => (wait.reason, wait.detail, Some(wait.need)),
+                },
             };
             remaining.push((wait.job, reason, detail, need));
         }
@@ -540,6 +556,46 @@ impl Engine {
         Ok(())
     }
 
+    fn disk_sensitive(&self, job: &Job) -> bool {
+        let heavy = self.deps.config.memory.heavy;
+        if airspace_sched::is_heavy(&job.spec, heavy, self.facts.threads) {
+            return true;
+        }
+        let repo = &self.requests[&job.spec.request].timing.key;
+        let root = job
+            .spec
+            .repo
+            .as_deref()
+            .unwrap_or(&job.spec.cwd)
+            .to_string_lossy();
+        let mut class = match job.shard.as_ref().map(|shard| &shard.program) {
+            Some(airspace_gate::Program::Shell(program)) => {
+                let tool = program.split_whitespace().next().unwrap_or_default();
+                airspace_model::class_key_for(&[tool.to_owned()], repo)
+            }
+            _ => airspace_model::class_key_for(&job.spec.argv, repo),
+        };
+        let mut peaks = self.estimates.peaks(&class);
+        if peaks.is_empty() {
+            class.repo = root.to_string();
+            peaks = self.estimates.peaks(&class);
+        }
+        if let Some(peak) = peaks.iter().max() {
+            return *peak >= heavy;
+        }
+        !job.shard.as_ref().is_some_and(|shard| {
+            shard.units.iter().any(|unit| {
+                self.estimates
+                    .stored_unit(repo, &shard.step, unit)
+                    .is_some()
+                    || self
+                        .estimates
+                        .stored_unit(&root, &shard.step, unit)
+                        .is_some()
+            })
+        })
+    }
+
     fn candidate_wait(
         &mut self,
         candidate: airspace_sched::Candidate,
@@ -552,14 +608,18 @@ impl Engine {
         if let Some(wait) = self.launch_wait(id) {
             return Ok(Some(wait));
         }
-        // Before the memory assessment, which would log a decision at every tick of the wait.
-        if stated_limit_size(&self.jobs[id].spec).is_some()
-            && let Some(cause) = self.no_limit_cause()
+        if let Some(wait) = self.mem_flag_wait(&self.jobs[id]) {
+            return Ok(Some(wait));
+        }
+        let sensitive = self.disk_sensitive(&self.jobs[id]);
+        if sensitive
+            && self
+                .sampler
+                .disk
+                .holds_heavy_or_unknown(self.time.ms, millis(self.deps.config.disk.heavy_gap))
+            && let Some(detail) = self.sampler.disk_wait.clone()
         {
-            return Ok(Some((
-                WaitReason::Memory,
-                format!("no limit can be set for its --mem: {cause}"),
-            )));
+            return Ok(Some((WaitReason::Pressure, detail)));
         }
         let estimate = self.job_estimate(&self.jobs[id]);
         let assessment = self.memory.assess(
@@ -570,13 +630,27 @@ impl Engine {
             &[],
             self.time.ms,
         );
-        self.record_decision(&assessment.decision)?;
         if let MemVerdict::Wait { reason, detail } = assessment.verdict
-            && self.deps.config.memory.mode == MemoryMode::Enforce
+            && assessment.decision.enforced
         {
+            if !self.logged_memory_waits.contains(id) {
+                self.record_decision(&assessment.decision)?;
+                self.logged_memory_waits.insert(id.clone());
+            }
             return Ok(Some((reason, detail)));
         }
-        self.admit_candidate(candidate, estimate)
+        self.record_decision(&assessment.decision)?;
+        let id = id.clone();
+        let wait = self.admit_candidate(candidate, estimate)?;
+        if sensitive
+            && self
+                .jobs
+                .get(&id)
+                .is_some_and(|job| job.reservation.is_some())
+        {
+            self.sampler.disk.record_heavy_or_unknown(id, self.time.ms);
+        }
+        Ok(wait)
     }
 }
 

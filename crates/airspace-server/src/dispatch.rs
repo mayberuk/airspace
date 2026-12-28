@@ -10,7 +10,9 @@ use airspace_engine::{
     Stdio,
 };
 use airspace_model::RequestId;
-use airspace_proto::{Message, Request, RequestOptions, Response, is_write, remote_allowed};
+use airspace_proto::{
+    AskedLimits, Message, Request, RequestOptions, Response, is_write, remote_allowed,
+};
 use airspace_store::{read_or_mint_token, token_matches};
 
 use crate::ServeError;
@@ -286,6 +288,22 @@ impl EngineHandle {
         self.dispatch_before(caller, request, Instant::now() + Duration::from_secs(5))
     }
 
+    pub fn dispatch_profile_limits(
+        &self,
+        caller: Caller,
+        request: Message,
+        limits: AskedLimits,
+    ) -> Result<Receiver<Message>, ServeError> {
+        self.dispatch_options(
+            caller,
+            request,
+            RequestOptions {
+                limits: Some(limits),
+                ..RequestOptions::default()
+            },
+        )
+    }
+
     pub fn dispatch_before(
         &self,
         caller: Caller,
@@ -364,7 +382,12 @@ impl EngineHandle {
         let Message::Request(request) = request else {
             return refused("bad_request", "expected a request");
         };
-        if options.limits.is_some() && !matches!(request, Request::ProfileUse { .. }) {
+        if options.limits.is_some()
+            && !matches!(
+                request,
+                Request::ProfileUse { .. } | Request::SubmitRun { .. } | Request::SubmitGate { .. }
+            )
+        {
             return refused("bad_request", "limits are not supported here");
         }
         if let Err(message) = request.validate() {

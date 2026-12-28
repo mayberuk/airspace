@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use airspace_proto::{Message, Response};
+use airspace_proto::{AskedLimits, Message, Response};
 use airspace_server::{Caller, EngineHandle, ServeError};
 
 pub trait Backend: Send + Sync + 'static {
@@ -16,6 +16,20 @@ pub trait Backend: Send + Sync + 'static {
     }
 
     fn dispatch(&self, caller: Caller, request: Message) -> Result<Receiver<Message>, ServeError>;
+
+    fn dispatch_profile_limits(
+        &self,
+        _caller: Caller,
+        _request: Message,
+        _limits: AskedLimits,
+    ) -> Result<Receiver<Message>, ServeError> {
+        let (send, reply) = mpsc::channel();
+        let _ = send.send(Message::Response(Response::Error {
+            code: "bad_request".into(),
+            message: "This backend does not accept custom profile limits".into(),
+        }));
+        Ok(reply)
+    }
 
     fn dispatch_read(
         &self,
@@ -33,6 +47,15 @@ impl Backend for EngineHandle {
 
     fn dispatch(&self, caller: Caller, request: Message) -> Result<Receiver<Message>, ServeError> {
         EngineHandle::dispatch(self, caller, request)
+    }
+
+    fn dispatch_profile_limits(
+        &self,
+        caller: Caller,
+        request: Message,
+        limits: AskedLimits,
+    ) -> Result<Receiver<Message>, ServeError> {
+        EngineHandle::dispatch_profile_limits(self, caller, request, limits)
     }
 
     fn dispatch_read(

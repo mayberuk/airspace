@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 
 use airspace_host::{CpuTimes, Pressure};
+use airspace_memory::{DiskGuard, DiskReading, DiskState};
 use airspace_model::{HostSnapshot, WaitReason};
 
 use crate::engine::{Time, millis};
@@ -97,6 +99,12 @@ pub(crate) struct Sampler {
     jobs_used_sum: f64,
     jobs_unseen_sum: f64,
     mem_min: Option<u64>,
+    pub(crate) disk: DiskGuard,
+    pub(crate) disk_wait: Option<String>,
+    disk_trips: u32,
+    disk_clears: u32,
+    interval_start_ms: u64,
+    due_ms: Option<u64>,
     previous_sample_ms: Option<u64>,
     idle_waiting_ms: u64,
     idle_waiting_thread_ms: u64,
@@ -151,6 +159,65 @@ impl Sampler {
 }
 
 impl Engine {
+    fn sample_interval(&self) -> Duration {
+        let memory = &self.deps.config.memory;
+        if self.jobs.is_empty() && self.hooks.is_empty() && self.recovered_setups.is_empty() {
+            memory.idle_sample_interval
+        } else {
+            memory.sample_interval
+        }
+    }
+
+    pub(crate) fn time_to_sample(&self) -> Duration {
+        let due = self.sampler.due_ms.unwrap_or(self.time.ms);
+        Duration::from_millis(due.saturating_sub(self.deps.clock.now_ms()))
+    }
+
+    pub(crate) fn update_admission_sample(&mut self) -> Result<(), EngineError> {
+        let interval = millis(self.sample_interval());
+        let sampler = &mut self.sampler;
+        let new_sample = sampler.due_ms.is_none()
+            || self.time.ms.saturating_sub(sampler.interval_start_ms) >= interval;
+        if new_sample {
+            sampler.interval_start_ms = self.time.ms;
+        }
+        let due = sampler.interval_start_ms.saturating_add(interval);
+        let late_ms = sampler
+            .due_ms
+            .replace(due)
+            .map_or(0, |at| self.time.ms.saturating_sub(at));
+        let reading = DiskReading {
+            blocked_tasks: self.pressure.blocked_tasks,
+            full_pct: self.pressure.io.full.map(|line| line.avg10),
+            late_ms,
+            config: &self.deps.config.disk,
+        };
+        sampler.disk.retain_outstanding(|id| {
+            self.jobs
+                .get(id)
+                .is_some_and(|job| job.reservation.is_some())
+        });
+        let previous = sampler.disk.state();
+        let state = sampler.disk.observe(reading, self.time.ms, new_sample);
+        sampler.disk_wait = (state == DiskState::Tripped).then(|| reading.detail());
+        if previous != state {
+            let (would, detail) = if let Some(detail) = &sampler.disk_wait {
+                sampler.disk_trips += 1;
+                ("pause", detail.as_str())
+            } else {
+                sampler.disk_clears += 1;
+                ("resume", "the disk has recovered")
+            };
+            self.decisions_log.append(&serde_json::json!({
+                "ts": self.time.wall, "kind": "disk", "would": would, "enforced": true,
+                "memory_rule": self.deps.config.memory.mode,
+                "job": null, "detail": detail, "blocked_tasks": reading.blocked_tasks,
+                "io_full_avg10": reading.full_pct, "late_ms": late_ms,
+            }))?;
+        }
+        Ok(())
+    }
+
     fn record_idle_waiting(&mut self, idle: u32) {
         let gap = self
             .sampler
@@ -206,6 +273,7 @@ impl Engine {
             "psi_mem_some_avg60": self.pressure.memory.some.map(|line| line.avg60),
             "running": self.jobs.values().filter(|job| job.running.is_some()).count(),
             "queued": queued,
+            "disk_trips": sampler.disk_trips, "disk_clears": sampler.disk_clears,
             "idle_waiting_ms": sampler.idle_waiting_ms,
             "idle_waiting_thread_ms": sampler.idle_waiting_thread_ms,
             "mode": self.controls.active.name, "enforcement": self.enforcement.doc.state,
@@ -217,6 +285,8 @@ impl Engine {
         sampler.jobs_used_sum = 0.0;
         sampler.jobs_unseen_sum = 0.0;
         sampler.mem_min = None;
+        sampler.disk_trips = 0;
+        sampler.disk_clears = 0;
         sampler.idle_waiting_ms = 0;
         sampler.idle_waiting_thread_ms = 0;
         Ok(())

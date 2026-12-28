@@ -488,11 +488,14 @@ impl Request {
     pub fn fingerprint_with(&self, options: &RequestOptions) -> Option<String> {
         self.submission_token()?;
         let mut bytes = serde_json::to_vec(self).expect("submission fields serialize to JSON");
-        if !options.caller_env.is_empty() {
-            let what_runs = RequestOptions {
-                caller_env: options.caller_env.clone(),
-                ..RequestOptions::default()
-            };
+        let what_runs = RequestOptions {
+            caller_env: options.caller_env.clone(),
+            limits: options
+                .limits
+                .filter(|limits| *limits != AskedLimits::default()),
+            ..RequestOptions::default()
+        };
+        if what_runs != RequestOptions::default() {
             serde_json::to_writer(&mut bytes, &what_runs).expect("options serialize to JSON");
         }
         Some(blake3::hash(&bytes).to_hex().to_string())
@@ -967,7 +970,26 @@ pub struct RunResult {
     pub waited_ms: u64,
     pub wall_ms: u64,
     pub peak_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<UseSummary>,
 }
+
+/// What a run, a shard or a whole gate used of the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UseSummary {
+    pub cpu_seconds: f64,
+    /// The most CPUs in use over one measuring window.
+    pub cpu_peak: f64,
+    /// The CPU limit it ran under, when its step or its request stated one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_limit: Option<f64>,
+    /// In bytes.
+    pub memory_peak: u64,
+    pub waited_ms: u64,
+}
+
+/// JSON has no NaN, and the daemon divides only by spans above zero.
+impl Eq for UseSummary {}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename = "gate_result")]
@@ -1023,6 +1045,8 @@ pub struct ShardResult {
     pub log: String,
     pub peak_bytes: u64,
     pub waits: Vec<ShardWait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<UseSummary>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1126,6 +1150,12 @@ pub struct StatusDoc {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatusFacts {
+    /// CPUs used by running jobs over the scheduler's sampling window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_used: Option<f64>,
+    /// Resident bytes counted against the active profile across all running jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_used: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_rule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1190,6 +1220,9 @@ pub struct Finish {
     pub run_dir_gone: bool,
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
+    /// None when nothing ran or nothing could be measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<UseSummary>,
     /// A gate's failed shards, at most 20.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shards: Vec<Finish>,
@@ -1254,6 +1287,15 @@ pub struct QueueEntry {
     pub reason: String,
     pub detail: String,
     pub need: Need,
+    /// Of a run only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The program and arguments of a run; empty for a shard.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// The fewest threads the job starts with, whatever it waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1389,6 +1431,8 @@ pub struct ShardTimeline {
     pub exit_code: Option<i32>,
     pub log: Option<String>,
     pub waits: Vec<ShardWait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<UseSummary>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1549,4 +1593,42 @@ pub struct DoctorCheck {
     pub name: String,
     pub ok: bool,
     pub detail: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StatusFacts;
+    use serde_json::json;
+
+    #[test]
+    fn measured_use_is_optional_for_older_daemons_and_clients() {
+        #[derive(serde::Deserialize)]
+        struct OlderFacts {
+            memory_rule: String,
+        }
+
+        let old = json!({"memory_rule": "hold"});
+        let mut facts: StatusFacts = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(facts.cpu_used, None);
+        assert_eq!(facts.memory_used, None);
+        assert_eq!(serde_json::to_value(&facts).unwrap(), old);
+
+        facts.cpu_used = Some(0.5);
+        facts.memory_used = Some(0);
+        let sent = serde_json::to_value(&facts).unwrap();
+        assert_eq!(
+            sent,
+            json!({"memory_rule": "hold", "cpu_used": 0.5, "memory_used": 0})
+        );
+        assert_eq!(
+            serde_json::from_value::<StatusFacts>(sent.clone()).unwrap(),
+            facts
+        );
+        assert_eq!(
+            serde_json::from_value::<OlderFacts>(sent)
+                .unwrap()
+                .memory_rule,
+            "hold"
+        );
+    }
 }

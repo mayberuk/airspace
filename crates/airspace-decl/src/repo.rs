@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use airspace_model::{Guard, ThreadRange, parse_duration, parse_size};
+use airspace_model::{Amounts, Guard, ThreadRange, format_size, parse_duration, parse_size};
 use globset::GlobBuilder;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
@@ -59,7 +59,11 @@ pub struct StepDecl {
     pub units: Vec<UnitPattern>,
     pub uses: Vec<String>,
     pub threads: Option<ThreadRange>,
+    /// What a shard normally uses.
+    pub request: Amounts,
     pub mem: Option<u64>,
+    /// The most a shard may use.
+    pub limit: Amounts,
     pub env: BTreeMap<String, String>,
     /// Relative to the repo root.
     pub dir: PathBuf,
@@ -228,7 +232,12 @@ struct RawStep {
     #[serde(default)]
     uses: Vec<Spanned<String>>,
     threads: Option<Threads>,
-    mem: Option<Size>,
+    /// Another name for `request.memory`.
+    mem: Option<Spanned<Size>>,
+    #[serde(default)]
+    request: RawAmounts,
+    #[serde(default)]
+    limit: RawAmounts,
     #[serde(default)]
     env: BTreeMap<String, Spanned<String>>,
     dir: Option<Spanned<String>>,
@@ -236,6 +245,22 @@ struct RawStep {
     shards: Option<Shards>,
     #[serde(default)]
     rerunnable: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAmounts {
+    cpu: Option<Spanned<f64>>,
+    memory: Option<Spanned<Size>>,
+}
+
+impl RawAmounts {
+    fn stated(&self) -> Amounts {
+        Amounts {
+            cpu: self.cpu.as_ref().map(|cpu| *cpu.get_ref()),
+            memory: self.memory.as_ref().map(|memory| memory.get_ref().0),
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -541,6 +566,8 @@ impl RawStep {
             }
         }
 
+        self.validate_amounts(source, key)?;
+
         let allowed = Allowed {
             units: !self.units.is_empty(),
             ports: &ports,
@@ -567,8 +594,63 @@ impl RawStep {
         Ok(())
     }
 
+    fn request(&self) -> Amounts {
+        let stated = self.request.stated();
+        let named_mem = self.mem.as_ref().map(|mem| mem.get_ref().0);
+        Amounts {
+            memory: stated.memory.or(named_mem),
+            ..stated
+        }
+    }
+
+    fn validate_amounts(&self, source: &Source<'_>, key: &str) -> Result<(), DeclError> {
+        if let (Some(mem), Some(_)) = (&self.mem, &self.request.memory) {
+            return Err(source.error(
+                Some(mem.span()),
+                format!("{key}.mem"),
+                "mem and request.memory are the same setting; state only one of them",
+            ));
+        }
+        let request = self.request();
+        for (name, cpu, minimum) in [
+            ("request", &self.request.cpu, None),
+            ("limit", &self.limit.cpu, request.cpu),
+        ] {
+            let Some(cpu) = cpu else { continue };
+            let value = *cpu.get_ref();
+            let problem = if let Some(minimum) = minimum.filter(|min| value < *min) {
+                format!("the limit of {value} CPUs is below the request of {minimum} CPUs")
+            } else if !value.is_finite() || value <= 0.0 {
+                "cpu must be a number of CPUs above 0".into()
+            } else {
+                continue;
+            };
+            return Err(source.error(Some(cpu.span()), format!("{key}.{name}.cpu"), problem));
+        }
+        let Some(limit) = &self.limit.memory else {
+            return Ok(());
+        };
+        let bytes = limit.get_ref().0;
+        let problem = if let Some(request) = request.memory.filter(|request| bytes < *request) {
+            format!(
+                "the limit of {} is below the request of {}",
+                format_size(bytes),
+                format_size(request)
+            )
+        } else if bytes == 0 {
+            "a memory limit must be above 0".into()
+        } else {
+            return Ok(());
+        };
+        Err(source.error(Some(limit.span()), format!("{key}.limit.memory"), problem))
+    }
+
     fn into_decl(self, id: &str, source: &Source<'_>) -> StepDecl {
+        let request = self.request();
         StepDecl {
+            request,
+            mem: request.memory,
+            limit: self.limit.stated(),
             id: id.to_owned(),
             run: self.run.into_inner(),
             report: self.report.map(Spanned::into_inner),
@@ -583,7 +665,6 @@ impl RawStep {
                 .collect(),
             uses: self.uses.into_iter().map(Spanned::into_inner).collect(),
             threads: self.threads.map(|threads| threads.0),
-            mem: self.mem.map(|mem| mem.0),
             env: self
                 .env
                 .into_iter()
@@ -768,6 +849,99 @@ impl<'de> Deserialize<'de> for Shards {
                 };
                 range(parse(min)?, parse(max)?)
             }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_sizes_accept_binary_prefixes() {
+        for (unit, bytes) in [
+            ("Ki", 1_u64 << 10),
+            ("Mi", 1 << 20),
+            ("Gi", 1 << 30),
+            ("Ti", 1 << 40),
+        ] {
+            let text =
+                format!("version = 1\n[steps.a]\nrun = 'true'\nrequest.memory = '1{unit}'\n");
+            let decl = parse_repo(&text, Path::new("airspace.toml")).unwrap();
+            assert_eq!(decl.steps["a"].request.memory, Some(bytes));
+        }
+    }
+
+    #[test]
+    fn a_step_that_contradicts_itself_is_refused_with_the_line_and_both_values() {
+        for (lines, line, key, message) in [
+            (
+                "request = { memory = \"1GiB\" }\nmem = \"1GiB\"",
+                "mem = \"1GiB\"",
+                "mem",
+                "mem and request.memory are the same setting; state only one of them",
+            ),
+            (
+                "request = { cpu = 4 }\nlimit = { cpu = 3.5 }",
+                "limit =",
+                "limit.cpu",
+                "the limit of 3.5 CPUs is below the request of 4 CPUs",
+            ),
+            (
+                "request = { memory = \"2GiB\" }\nlimit = { memory = \"512MiB\" }",
+                "limit =",
+                "limit.memory",
+                "the limit of 512MiB is below the request of 2GiB",
+            ),
+            (
+                "mem = \"2GiB\"\nlimit = { memory = \"1GiB\" }",
+                "limit =",
+                "limit.memory",
+                "the limit of 1GiB is below the request of 2GiB",
+            ),
+            (
+                "request = { cpu = 0.5 }\nlimit = { cpu = 0 }",
+                "limit =",
+                "limit.cpu",
+                "the limit of 0 CPUs is below the request of 0.5 CPUs",
+            ),
+            (
+                "request = { memory = \"1GiB\" }\nlimit = { memory = 0 }",
+                "limit =",
+                "limit.memory",
+                "the limit of 0 is below the request of 1GiB",
+            ),
+            (
+                "limit = { memory = 0 }",
+                "limit =",
+                "limit.memory",
+                "a memory limit must be above 0",
+            ),
+            (
+                "request = { memory = \"400m\" }",
+                "request =",
+                "request.memory",
+                "400m means 0.4 bytes in Kubernetes; write 400MiB",
+            ),
+            (
+                "limit = { cpu = 0 }",
+                "limit =",
+                "limit.cpu",
+                "cpu must be a number of CPUs above 0",
+            ),
+            (
+                "request = { cpu = nan }",
+                "request =",
+                "request.cpu",
+                "cpu must be a number of CPUs above 0",
+            ),
+        ] {
+            let text = format!("version = 1\n[steps.a]\nrun = \"x\"\n{lines}\n");
+            let found = text.lines().position(|row| row.starts_with(line)).unwrap() + 1;
+            let error = parse_repo(&text, Path::new("airspace.toml")).unwrap_err();
+            assert_eq!(
+                (error.line, error.key.as_str(), error.message.as_str()),
+                (Some(found), format!("steps.a.{key}").as_str(), message)
+            );
         }
     }
 }

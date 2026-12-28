@@ -46,6 +46,10 @@ struct Feed {
 
 impl Feed {
     fn new() -> Self {
+        Self::with_mode(Some("memory.mode='shadow'"))
+    }
+
+    fn with_mode(raw: Option<&str>) -> Self {
         let host = HostFacts {
             name: "test".into(),
             threads: 32,
@@ -53,7 +57,7 @@ impl Feed {
             l3_cpu0: CpuList::default(),
         };
         let config =
-            MachineConfig::resolve_with_state_dir(None, &host, Path::new("/nonexistent-state"))
+            MachineConfig::resolve_with_state_dir(raw, &host, Path::new("/nonexistent-state"))
                 .expect("default machine config");
         let mut gate = PressureGate::new(&config.pressure, &config.memory);
         gate.set_cushion(CUSHION);
@@ -129,6 +133,21 @@ fn victim(
         resident,
         elapsed_ms,
     }
+}
+
+#[test]
+fn hold_pauses_even_under_urgent_pressure_and_never_picks_a_victim() {
+    let mut feed = Feed::with_mode(None);
+    let update = feed.window(0, 200, PLENTY);
+    assert_eq!(update.state, PressureState::Paused);
+    let decision = update.decision.unwrap();
+    assert_eq!(decision.would, Would::Pause);
+    assert!(decision.enforced);
+    assert_eq!(
+        feed.gate
+            .pick_victim(&[victim("a", true, true, GIB, 1)], WINDOW_MS),
+        None
+    );
 }
 
 #[test]

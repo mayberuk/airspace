@@ -787,6 +787,96 @@ fn the_page_is_served_with_its_four_regions() {
 }
 
 #[test]
+fn the_header_and_menu_show_active_limits_and_memory_excess() {
+    use airspace_web::pages::shell;
+
+    let profiles = support::limits_profiles_fixture();
+    let mut status = support::limits_status_fixture();
+    let active = status.facts.profile.as_mut().unwrap();
+    active.cpu = 32.0;
+    active.memory_bytes = 64 << 30;
+    let snapshot = Snapshot { status, profiles };
+    let header = shell::header(&snapshot, &ctx()).html.to_string();
+    assert_eq!(count(&header, "8 of 32 CPUs · 16 of 64 GiB"), 2);
+    assert!(!header.contains("over the limit"));
+
+    let mut snapshot = snapshot;
+    let active = snapshot.status.facts.profile.as_mut().unwrap();
+    active.memory_bytes = 14 << 30;
+    snapshot.status.running[0].mem_current += 107_374_182;
+    snapshot.status.facts.notes =
+        vec!["limits starts only: delegated CPU controller unavailable".into()];
+    let header = shell::header(&snapshot, &ctx()).html.to_string();
+    assert!(
+        header.contains("over the limit by 2.1 GiB; new work waits"),
+        "{header}"
+    );
+    assert!(
+        header.contains("Limits apply to new starts only · delegated CPU controller unavailable"),
+        "{header}"
+    );
+}
+
+#[test]
+fn review_the_header_warns_when_running_jobs_exceed_the_cpu_limit() {
+    use airspace_web::pages::shell;
+
+    let mut status = support::limits_status_fixture();
+    let active = status.facts.profile.as_mut().unwrap();
+    active.cpu = 8.0;
+    active.memory_bytes = 64 << 30;
+    status.facts.notes = vec!["limits starts only".into()];
+    for job in &mut status.running {
+        job.threads = 6;
+    }
+    let mut snapshot = Snapshot {
+        status,
+        profiles: support::limits_profiles_fixture(),
+    };
+    for measured in [None, Some(24.0)] {
+        snapshot.status.facts.cpu_used = measured;
+        let header = shell::header(&snapshot, &ctx()).html.to_string();
+        assert!(header.contains("24 of 8 CPUs"), "{header}");
+        assert!(header.contains("over the CPU limit; new work waits"));
+    }
+
+    snapshot.status.facts.cpu_used = Some(8.0);
+    let header = shell::header(&snapshot, &ctx()).html.to_string();
+    assert!(header.contains("8 of 8 CPUs"));
+    assert!(!header.contains("over the CPU limit"));
+}
+
+#[test]
+fn the_header_and_profile_menu_round_measured_cpu_use() {
+    use airspace_web::pages::shell;
+
+    let mut status = support::limits_status_fixture();
+    let active = status.facts.profile.as_mut().unwrap();
+    active.cpu = 32.0;
+    active.memory_bytes = 64 << 30;
+    let mut snapshot = Snapshot {
+        status,
+        profiles: support::limits_profiles_fixture(),
+    };
+
+    for (used, expected) in [(7.612_345_678_9, "7.6"), (7.96, "8")] {
+        snapshot.status.facts.cpu_used = Some(used);
+        let header = shell::header(&snapshot, &ctx()).html.to_string();
+        let reading = format!("{expected} of 32 CPUs · 16 of 64 GiB");
+        assert!(
+            header.contains(&format!(r"<span data-limit-reading>{reading}</span>")),
+            "profile menu should show {reading}"
+        );
+        assert!(
+            header.contains(&format!(
+                r#"<span title="CPU use and resident memory of running jobs">{reading}</span>"#
+            )),
+            "header should show {reading}"
+        );
+    }
+}
+
+#[test]
 fn a_failed_status_reading_answers_with_the_lost_contact_document() {
     let backend = ScriptedBackend::script([(Request::Status {}, Reply::Fail)]);
     let response = get(run(&backend), "/");

@@ -101,6 +101,7 @@ fn an_exit_is_explained_with_its_code_or_signal_and_log_and_survives_a_restart()
             run_dir_gone: false,
             started_at: Some("2026-12-11T00:00:00.001Z".into()),
             ended_at: Some("2026-12-11T00:00:02.002Z".into()),
+            used: None,
             shards: Vec::new(),
             more_shards: 0,
         };

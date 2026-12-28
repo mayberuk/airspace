@@ -1,4 +1,6 @@
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use airspace_proto::{Message, Request as DaemonRequest, Response as DaemonResponse};
 
@@ -143,7 +145,71 @@ pub(crate) fn route<'a>(
         };
     };
 
-    page_response(request, backend, ctx, &view, params, access)
+    let snapshot = if request.path.split('/').nth(1) == Some("profiles") {
+        let (send, reading) = mpsc::channel();
+        let read_backend = Arc::clone(backend);
+        let _ = thread::Builder::new()
+            .name("airspace-http-profiles".into())
+            .spawn(move || {
+                let _ = send.send(read_snapshot(&read_backend));
+            });
+        // Let quick reads keep their HTTP status and avoid flashing the loading message.
+        match reading.recv_timeout(Duration::from_millis(250)) {
+            Ok(snapshot) => snapshot,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(QueryError::Unavailable),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return stream_profiles(request, backend, ctx, params, reading, access);
+            }
+        }
+    } else {
+        read_snapshot(backend)
+    };
+    page_response(request, backend, ctx, &view, params, snapshot, access)
+}
+
+fn stream_profiles<'a>(
+    request: Request,
+    backend: &'a Arc<dyn Backend>,
+    ctx: Ctx,
+    params: Vec<String>,
+    reading: mpsc::Receiver<Result<Snapshot, QueryError>>,
+    access: auth::Access<'a>,
+) -> Response<'a> {
+    if !access.valid() {
+        return Response::html(401, shell::login(false));
+    }
+    Response::stream("text/html; charset=utf-8", move |writer| {
+        writeln!(writer, "{}", shell::profiles_loading())?;
+        writer.flush()?;
+
+        let path = request.path;
+        let body = reading
+            .recv()
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|snapshot| {
+                let page = profiles::render(&PageRequest {
+                    backend,
+                    snapshot: &snapshot,
+                    ctx: &ctx,
+                    params,
+                    query: request.query,
+                });
+                match page {
+                    Ok(page) => Some((shell::page_body(&page, &snapshot, &ctx), true)),
+                    Err(PageError::NotFound) => Some((shell::not_found_body(&path), false)),
+                    Err(_) => None,
+                }
+            });
+
+        let refresh = body.as_ref().is_some_and(|(_, refresh)| *refresh);
+        let body = if access.check(refresh) {
+            body.map_or_else(|| shell::offline_body(&ctx), |(body, _)| body)
+        } else {
+            shell::login_body(false)
+        };
+        write!(writer, "{body}</body></html>")
+    })
 }
 
 fn page_response<'a>(
@@ -152,10 +218,11 @@ fn page_response<'a>(
     ctx: Ctx,
     view: &View,
     params: Vec<String>,
+    snapshot: Result<Snapshot, QueryError>,
     access: auth::Access<'a>,
 ) -> Response<'a> {
     let path = request.path;
-    let snapshot = match read_snapshot(backend) {
+    let snapshot = match snapshot {
         Ok(snapshot) => snapshot,
         Err(error) => {
             return page_error(&error.into(), &ctx, &path)

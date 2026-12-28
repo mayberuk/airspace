@@ -11,10 +11,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use airspace_decl::GoLister;
 use airspace_engine::{CallerKind, Engine, EngineDeps};
-use airspace_host::fake::{FakeClock, FakeHost, FakePorts, FakeSpawner};
+use airspace_host::fake::{FakeCgroups, FakeClock, FakeHost, FakePorts, FakeSpawner};
 use airspace_host::{
-    Channel, Clock as _, ExitRecord, HeldRequest, HeldShim, HostError, Signal, SpawnRequest,
-    Spawned, Spawner,
+    CgroupSupport, Cgroups, Channel, Clock as _, Controllers, ExitRecord, GroupLimits, HeldRequest,
+    HeldShim, HostError, MemoryLimits, Signal, SpawnRequest, Spawned, Spawner,
 };
 use airspace_model::{CounterIds, CpuList, HostFacts, HostSnapshot, MachineConfig, PressureSample};
 use airspace_proto::RequestOptions;
@@ -105,6 +105,7 @@ struct Fixture {
     socket: PathBuf,
     clock: Arc<FakeClock>,
     jobs: Arc<Jobs>,
+    cgroups: Option<Arc<dyn Cgroups>>,
 }
 
 fn facts() -> HostFacts {
@@ -142,6 +143,7 @@ impl Fixture {
             clock: Arc::new(FakeClock::new(
                 SystemTime::try_from(EPOCH.parse::<Timestamp>().unwrap()).unwrap(),
             )),
+            cgroups: None,
             jobs: Arc::new(Jobs {
                 fake: FakeSpawner::new(),
                 host,
@@ -162,7 +164,7 @@ impl Fixture {
             config: self.machine(),
             clock: self.clock.clone(),
             host: self.jobs.host.clone(),
-            cgroups: None,
+            cgroups: self.cgroups.clone(),
             spawner: self.jobs.clone(),
             ports: Arc::new(FakePorts::new()),
             ids: Arc::new(CounterIds::default()),
@@ -210,6 +212,16 @@ impl Fixture {
             "threads": {"min": 1, "max": 1}, "mem_bytes": null, "label": null,
             "fail_fast": fail_fast, "preemptible": true, "id": null,
         })
+    }
+
+    fn unit_gate(&self) -> Value {
+        fs::write(
+            self.repo.join("airspace.toml"),
+            "version = 1\n[steps.unit]\nrun = 'true'\nthreads = '3..6'\n[gates]\ndefault = ['unit']\n",
+        )
+        .unwrap();
+        json!({"type": "submit_gate", "repo": self.repo, "gate": "default",
+            "steps": [], "base": null, "env": {}, "fail_fast": false, "guard": "off"})
     }
 
     fn running_pid(&self) -> u32 {
@@ -420,7 +432,6 @@ fn options_the_daemon_does_not_take_are_refused_by_name_and_nothing_is_accepted(
         (json!({"max_cores": 2}), "`max_cores`"),
         (json!({"follow": true, "max_cores": 2}), "`max_cores`"),
         (json!({"follow": true, "rejoin_ms": 1_800_001}), "1800000"),
-        (json!({"limits":{"cpu":1}}), "limits are not supported here"),
     ] {
         let reply =
             fixture.ask(&json!({"type": "with_options", "options": options, "request": submit}));
@@ -432,6 +443,14 @@ fn options_the_daemon_does_not_take_are_refused_by_name_and_nothing_is_accepted(
         let message = reply["message"].as_str().unwrap();
         assert!(message.contains(named), "{named}: {message}");
     }
+
+    let reply = fixture.ask(
+        &json!({"type": "with_options", "options": {"limits": {"cpu": 1}},
+        "request": {"type": "status"}}),
+    );
+    assert_eq!(reply["type"], "error");
+    assert_eq!(reply["code"], "bad_request");
+    assert_eq!(reply["message"], "limits are not supported here");
 
     let mut client = fixture.raw();
     client.send(&json!({"type": "with_options", "options": {"max_cores": 2},
@@ -629,7 +648,11 @@ fn status_and_queue_answer_their_documents_with_the_queued_request() {
     fixture.ask(&json!({"type": "hold_starts", "for_ms": null, "until": null}));
     let pipes = ClientPipes::new();
     let mut client = fixture.client();
-    client.send_with(&fixture.run_request(false), pipes.fds());
+    let mut run = fixture.run_request(false);
+    run["label"] = json!("report");
+    run["argv"] = json!(["printf", "hello"]);
+    run["threads"] = json!({"min": 2, "max": 5});
+    client.send_with(&run, pipes.fds());
     let id = client.recv_until("accepted")["id"].clone();
     let status = wait_for("a queued entry", || {
         let status = fixture.ask(&json!({"type": "status"}));
@@ -639,11 +662,96 @@ fn status_and_queue_answer_their_documents_with_the_queued_request() {
         (&status["queued"][0]["id"], &status["queued"][0]["reason"]),
         (&id, &json!("hold"))
     );
+    assert_eq!(status["queued"][0]["label"], "report");
+    assert_eq!(status["queued"][0]["command"], json!(["printf", "hello"]));
+    assert_eq!(status["queued"][0]["threads"], 2);
     let queue = fixture.ask(&json!({"type": "queue"}));
     assert_eq!(queue["entries"].as_array().unwrap().len(), 1);
     assert_eq!(
         (&queue["entries"][0]["id"], &queue["entries"][0]["reason"]),
         (&id, &json!("hold"))
+    );
+
+    let mut gate = fixture.client();
+    gate.send(&fixture.unit_gate());
+    let gate_id = gate.recv_until("accepted")["id"].clone();
+    let shard = wait_for("a queued shard", || {
+        let status = fixture.ask(&json!({"type": "status"}));
+        status["queued"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == gate_id)
+            .cloned()
+    });
+    assert_eq!(shard["step"], "unit");
+    assert_eq!(shard["threads"], 3);
+}
+
+#[test]
+fn submit_run_and_gate_apply_exact_limits_over_the_socket() {
+    let mut fixture = Fixture::new();
+    let groups = Arc::new(FakeCgroups::new(CgroupSupport {
+        controllers: Controllers {
+            cpu: true,
+            memory: true,
+            pids: true,
+        },
+        can_create_child: true,
+    }));
+    fixture.cgroups = Some(groups.clone());
+    let gate = fixture.unit_gate();
+    let _running = fixture.start();
+
+    let mut run = fixture.client();
+    let pipes = ClientPipes::new();
+    run.send_with(
+        &json!({"type": "with_options", "options": {"limits": {"cpu": 2.5, "memory": "64MiB"}},
+            "request": fixture.run_request(false)}),
+        pipes.fds(),
+    );
+    let accepted = run.recv().unwrap();
+    assert_eq!(accepted["type"], "accepted", "{accepted}");
+    let pid = fixture.running_pid();
+    let spawn = &fixture.jobs.fake.spawns()[0];
+    let leaf = groups
+        .leaf_of(spawn.cgroup_procs.as_ref().unwrap())
+        .unwrap();
+    assert_eq!(groups.leaf_limits()[&leaf].cpus, Some(2.5));
+    // A stated run size gets at least 512 MiB of headroom.
+    assert_eq!(
+        groups.leaves()[&leaf].memory,
+        Some(MemoryLimits {
+            max_bytes: (64 + 512) << 20,
+            swap_max_bytes: 0,
+        })
+    );
+    fixture.finish(pid, 0);
+    assert_eq!(run.recv_until("run_finished")["outcome"], "passed");
+
+    let mut client = fixture.client();
+    client.send(
+        &json!({"type": "with_options", "options": {"limits": {"cpu": 8, "memory": "2GiB"}},
+        "request": gate}),
+    );
+    let accepted = client.recv().unwrap();
+    assert_eq!(accepted["type"], "accepted", "{accepted}");
+    let pid = fixture.running_pid();
+    assert_eq!(
+        groups.request_limits()[accepted["id"].as_str().unwrap()],
+        GroupLimits {
+            cpus: Some(8.0),
+            memory: Some(MemoryLimits {
+                max_bytes: 2 * GIB,
+                swap_max_bytes: 0
+            }),
+            weight: None,
+        }
+    );
+    fixture.finish(pid, 0);
+    assert_eq!(
+        client.recv_until("gate_finished")["result"]["outcome"],
+        "passed"
     );
 }
 
@@ -693,6 +801,17 @@ fn submit_run_without_exactly_three_descriptors_is_refused() {
         assert_eq!(reply["code"], "bad_request", "{} descriptors", fds.len());
         assert_eq!(client.recv(), None);
     }
+    let reply = fixture.ask(
+        &json!({"type": "with_options", "options": {"limits": {"cpu": 1}},
+        "request": fixture.run_request(false)}),
+    );
+    assert_eq!(reply["type"], "error");
+    assert_eq!(reply["code"], "bad_request");
+    assert_eq!(
+        reply["message"],
+        "submit_run requires three descriptors, or none with `follow`"
+    );
+
     let follow = json!({"type": "with_options", "options": {"follow": true},
         "request": fixture.run_request(false)});
     let mut client = fixture.client();
@@ -1385,6 +1504,10 @@ fn a_status_over_one_frame_is_named_and_can_still_be_read_in_pages() {
             owner
         })
         .collect();
+    fixture.running_pid();
+    fixture
+        .clock
+        .advance(fixture.machine().memory.startup_settle);
     wait_for("both jobs", || {
         (fixture.jobs.fake.running().len() == 2).then_some(())
     });

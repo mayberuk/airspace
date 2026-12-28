@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 
 use airspace_model::{
     HostSnapshot, JobId, MemoryConfig, MemoryMode, PressureConfig, PressureLine, WaitReason,
@@ -12,6 +13,21 @@ use crate::{
 
 const RECENT_GROWTH_MS: u64 = 2_000;
 const FRESH_SAMPLES_TO_RELEASE: u32 = 2;
+
+fn size(bytes: u64) -> String {
+    for (unit, suffix) in [(1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")] {
+        if bytes >= unit {
+            let tenths = (bytes % unit * 10 + unit / 2) / unit;
+            let whole = bytes / unit + tenths / 10;
+            return if tenths.is_multiple_of(10) {
+                format!("{whole} {suffix}")
+            } else {
+                format!("{whole}.{tenths} {suffix}")
+            };
+        }
+    }
+    format!("{bytes} B")
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Usage {
@@ -66,7 +82,7 @@ impl Debit {
 pub struct MemoryModel {
     config: MemoryConfig,
     cushion: u64,
-    enforced: bool,
+    profile: Option<(String, u64)>,
     debits: BTreeMap<JobId, Debit>,
     samples: BTreeMap<JobId, VecDeque<(u64, u64)>>,
     pressure: PressureGate,
@@ -77,7 +93,7 @@ impl MemoryModel {
         Self {
             config: memory.clone(),
             cushion: memory.desktop_cushion,
-            enforced: memory.mode == MemoryMode::Enforce,
+            profile: None,
             debits: BTreeMap::new(),
             samples: BTreeMap::new(),
             pressure: PressureGate::new(pressure, memory),
@@ -88,6 +104,12 @@ impl MemoryModel {
     pub fn set_cushion(&mut self, bytes: u64) {
         self.cushion = bytes;
         self.pressure.set_cushion(bytes);
+    }
+
+    pub fn set_profile(&mut self, name: &str, total: u64) {
+        if self.config.mode != MemoryMode::Enforce {
+            self.profile = Some((name.to_owned(), total));
+        }
     }
 
     pub fn cushion(&self) -> u64 {
@@ -104,7 +126,10 @@ impl MemoryModel {
 
     /// Start debits not yet released, after subtracting what each start has been seen to hold.
     pub fn debits(&self) -> u64 {
-        self.debits.values().map(Debit::outstanding).sum()
+        self.debits
+            .values()
+            .map(Debit::outstanding)
+            .fold(0, u64::saturating_add)
     }
 
     /// `pending` holds the estimates admitted earlier in the same plan and not yet charged.
@@ -120,33 +145,69 @@ impl MemoryModel {
         let growth_sum: u64 = running
             .iter()
             .map(|growth| growth.learned.max(self.recent_growth(&growth.job, now_ms)))
-            .sum();
-        let debits = self
-            .debits()
-            .saturating_add(pending.iter().map(|e| e.bytes).sum());
-        let room = host
+            .fold(0, u64::saturating_add);
+        let debits = pending
+            .iter()
+            .map(|e| e.bytes)
+            .fold(self.debits(), u64::saturating_add);
+        let resident = running
+            .iter()
+            .filter_map(|growth| self.samples.get(&growth.job)?.back())
+            .map(|&(_, bytes)| bytes)
+            .fold(0, u64::saturating_add);
+        let host_room = host
             .mem_available
             .saturating_sub(self.cushion)
             .saturating_sub(growth_sum)
             .saturating_sub(debits);
 
-        let verdict = if let Some(detail) = self.pressure_hold(pending) {
+        let total = self.profile.as_ref().map_or(u64::MAX, |(_, total)| *total);
+        let profile_room = total.saturating_sub(resident).saturating_sub(debits);
+        let room = host_room.min(profile_room);
+        let first = self.config.mode == MemoryMode::Hold
+            && running.is_empty()
+            && self.debits.is_empty()
+            && pending.is_empty();
+        let verdict = if first {
+            MemVerdict::Admit
+        } else if let Some(detail) = self.pressure_hold(pending) {
             MemVerdict::Wait {
                 reason: WaitReason::Pressure,
                 detail,
             }
-        } else if let Some(other) = self.unobserved_burst(pending).filter(|_| estimate.bursty()) {
+        } else if estimate.bursty()
+            && (self.config.mode == MemoryMode::Enforce || estimate.bytes <= room)
+            && let Some(other) = self.unobserved_burst(pending)
+        {
             MemVerdict::Wait {
                 reason: WaitReason::StartBurst,
                 detail: format!("start_burst: {other} is still unobserved"),
+            }
+        } else if let Some((name, total)) = &self.profile
+            && (resident > *total || (profile_room <= host_room && estimate.bytes > profile_room))
+        {
+            let mut detail = format!(
+                "the {name} profile allows {}, {} in use",
+                size(*total),
+                size(resident)
+            );
+            if resident > *total {
+                let _ = write!(detail, ", {} over", size(resident - total));
+            } else if debits > 0 {
+                let _ = write!(detail, ", {} reserved for starts", size(debits));
+            }
+            MemVerdict::Wait {
+                reason: WaitReason::Memory,
+                detail,
             }
         } else if estimate.bytes > room {
             MemVerdict::Wait {
                 reason: WaitReason::Memory,
                 detail: format!(
-                    "memory: needs {}, {} free after cushion, growth and start debits",
-                    format_size(estimate.bytes),
-                    format_size(room)
+                    "memory: needs {}, {} free after the {} kept",
+                    size(estimate.bytes),
+                    size(room),
+                    size(self.cushion)
                 ),
             }
         } else {
@@ -154,6 +215,10 @@ impl MemoryModel {
         };
 
         let (would, detail) = match &verdict {
+            MemVerdict::Admit if first && estimate.bytes > room => (
+                Would::Admit,
+                "starting one job because none is running".into(),
+            ),
             MemVerdict::Admit => (Would::Admit, format!("fits in {}", format_size(room))),
             MemVerdict::Wait { detail, .. } => (Would::Wait, detail.clone()),
         };
@@ -165,7 +230,7 @@ impl MemoryModel {
                 kind: DecisionKind::Admit,
                 job: Some(job.clone()),
                 would,
-                enforced: self.enforced,
+                enforced: self.config.mode != MemoryMode::Shadow,
                 mem_available: host.mem_available,
                 cushion: self.cushion,
                 growth_sum,
@@ -223,6 +288,7 @@ impl MemoryModel {
     pub fn release(&mut self, job: &JobId) {
         self.debits.remove(job);
         self.samples.remove(job);
+
         self.pressure.start_observed(job);
         self.pressure.victim_exited(job);
     }
@@ -266,7 +332,7 @@ impl MemoryModel {
                 kind: DecisionKind::Cap,
                 job: Some(job.clone()),
                 would: Would::Admit,
-                enforced: self.enforced,
+                enforced: self.config.mode == MemoryMode::Enforce,
                 mem_available: 0,
                 cushion: self.cushion,
                 growth_sum: 0,

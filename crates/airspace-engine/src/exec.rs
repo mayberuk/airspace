@@ -15,19 +15,23 @@ use std::time::Duration;
 use airspace_decl::{Substitution, render, shell_quote};
 use airspace_gate::{InterruptKind, Program, ShardEnv, ShardOutcome, ShardSpec};
 use airspace_host::{
-    Capture, CgroupLeaf, CgroupUsage, Cgroups, ExitRecord, HeldRequest, HeldShim, HolderId,
-    HolderState, HostError, JobStdio, LeafId, LeafSettings, MemoryLimits, NOT_LAUNCHED, Signal,
-    SpawnRequest, Spawned, Spawner, StartToken,
+    Capture, CgroupLeaf, CgroupUsage, Cgroups, ExitRecord, GroupLimits, HeldRequest, HeldShim,
+    HolderId, HolderState, HostError, JobStdio, LeafId, LeafSettings, MemoryLimits, NOT_LAUNCHED,
+    Signal, SpawnRequest, Spawned, Spawner, StartToken,
 };
 use airspace_memory::{
     CapVerdict, Decision, Estimate, Growth, Usage, cap_for, estimate, retry_allowed, retry_estimate,
 };
 use airspace_model::{
-    JobId, JobKind, JobSpec, MemoryMode, RequestId, class_key_for, fingerprint, format_size,
+    Amounts, EnforcementMode, JobId, JobKind, JobSpec, MemoryMode, RequestId, WaitReason,
+    class_key_for, fingerprint, format_size,
 };
-use airspace_proto::{EnforcementState, Outcome, ShardState};
+use airspace_proto::{EnforcementState, Outcome, ShardState, UseSummary};
 use airspace_provision::{Acquire, Hook};
-use airspace_sched::{Candidate, Grant, Holder, Lease, ResourceKey, ResourceKind, ResourceUse};
+use airspace_sched::OwnLimits;
+use airspace_sched::{
+    Candidate, Grant, Holder, Lease, ResourceKey, ResourceKind, ResourceUse, RunningJob, unseen,
+};
 use airspace_store::ledger::JobGroup;
 use airspace_store::{JobStartToken, LedgerRecord, RequestResult};
 use jiff::Timestamp;
@@ -73,6 +77,11 @@ const OUTPUT_CHECK: Duration = Duration::from_millis(20);
 /// Swap for a job under the ceiling. With none, its memory cannot be swapped out and the pressure
 /// lands on everything else.
 const CEILING_SWAP: u64 = 8 << 30;
+// `cpu.weight` for each CPU a step requests; the kernel's own default is 100.
+const WEIGHT_PER_CPU: f64 = 100.0;
+// Between a job's `airspace_host::JOB_OOM_SCORE` and 1000, so that when memory runs out the kernel
+// takes a job that outgrew what it asked for before one that did not.
+const OUTGROWN_OOM_SCORE: i32 = 600;
 
 pub(crate) struct Job {
     pub(crate) spec: JobSpec,
@@ -85,13 +94,18 @@ pub(crate) struct Job {
     pub(crate) wait_since: Option<Timestamp>,
     pub(crate) waits: Vec<airspace_proto::ShardWait>,
     pub(crate) reservation: Option<Candidate>,
-    /// When `reservation` was made, on the engine's clock.
+    // A gate cap counts the grant, so only the host budget sees a larger start charge.
+    host_charge: Option<u32>,
+    // Provisioning reports an adjusted age to charge the requested CPU share.
     pub(crate) reserved_ms: u64,
+    pub(crate) amounts: crate::requests::StepAmounts,
+    provisioned_from: u64,
     pub(crate) running: Option<Running>,
     pub(crate) started: Option<Timestamp>,
     /// The start a requeue cleared, which a status page cursor may still stand on.
     pub(crate) requeued_start: Option<Timestamp>,
     pub(crate) finished: Option<Finished>,
+    pub(crate) used: Option<UseSummary>,
     pub(crate) estimate_ms: Option<u64>,
     pub(crate) granted_threads: Option<u32>,
     pub(crate) log: Option<PathBuf>,
@@ -109,6 +123,20 @@ pub(crate) struct Job {
 }
 
 impl Job {
+    fn start_charge(&self, full_ms: u64) -> Option<StartCharge> {
+        Some(StartCharge::new(
+            self.granted_threads?,
+            self.amounts.cpu?,
+            full_ms,
+        ))
+    }
+
+    fn set_start_threads(&mut self, threads: u32, gate_limited: bool) {
+        let granted = self.granted_threads.unwrap();
+        self.host_charge = (gate_limited && threads > granted).then_some(threads);
+        self.reservation.as_mut().unwrap().threads = if gate_limited { granted } else { threads };
+    }
+
     pub(crate) fn restore_instances(&mut self, instances: Vec<String>) {
         self.instances = instances;
     }
@@ -135,11 +163,15 @@ impl Job {
             wait_since: None,
             waits: Vec::new(),
             reservation: None,
+            host_charge: None,
             reserved_ms: 0,
+            amounts: crate::requests::StepAmounts::default(),
+            provisioned_from: 0,
             running: None,
             started: None,
             requeued_start: None,
             finished: None,
+            used: None,
             estimate_ms: None,
             granted_threads: None,
             log: None,
@@ -205,15 +237,120 @@ pub(crate) struct Watch {
     pub(crate) shim_lost: bool,
     /// Nothing of the command can be left: its group was seen empty, or the machine restarted.
     pub(crate) emptied: bool,
-    pub(crate) cpu: CpuUse,
+    pub(crate) cpu: JobCpu,
+    memory_before_kill: u64,
+    rank: OomRank,
+}
+
+#[derive(Default, PartialEq)]
+enum OomRank {
+    #[default]
+    AsAnyJob,
+    BeforeOtherJobs,
 }
 
 impl Watch {
-    fn launched(cpu: CpuUse) -> Self {
+    fn launched(seen: CpuUse, charge: Option<StartCharge>) -> Self {
         Self {
-            cpu,
+            cpu: JobCpu {
+                seen,
+                charge,
+                ..JobCpu::default()
+            },
             ..Self::default()
         }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct JobCpu {
+    seen: CpuUse,
+    charge: Option<StartCharge>,
+    counter: Option<u64>,
+    total_usec: u64,
+    peak: f64,
+}
+
+impl JobCpu {
+    fn read(&mut self, now_ms: u64, window_ms: u64, counter: Option<u64>, age_ms: u64) {
+        self.count(counter);
+        self.seen.read(now_ms, window_ms, counter, age_ms);
+        if let (Some(used), _) = self.seen.at(now_ms) {
+            self.peak = self.peak.max(used);
+        }
+    }
+
+    // The counter of a session steps back when one of its processes ends.
+    fn count(&mut self, counter: Option<u64>) {
+        let Some(counter) = counter else { return };
+        let before = self.counter.replace(counter).unwrap_or(0);
+        self.total_usec += counter.saturating_sub(before);
+    }
+
+    pub(crate) fn at(&self, now_ms: u64) -> (Option<f64>, u64) {
+        let (used, age_ms) = self.seen.at(now_ms);
+        self.charge
+            .as_ref()
+            .map_or((used, age_ms), |charge| charge.told(used, age_ms))
+    }
+}
+
+// Match the scheduler's fading charge without changing measured use or the actual thread grant.
+struct StartCharge {
+    reserved: u32,
+    requested: f64,
+    full_ms: u64,
+}
+
+impl StartCharge {
+    fn new(granted: u32, requested: f64, full_ms: u64) -> Self {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "positive CPU requests round up to whole scheduler threads"
+        )]
+        let reserved = granted.max(requested.ceil() as u32);
+        Self {
+            reserved,
+            requested,
+            full_ms,
+        }
+    }
+
+    fn charged(&self, threads: u32, used: Option<f64>, age_ms: u64) -> f64 {
+        let job = RunningJob {
+            job: JobId(String::new()),
+            request: RequestId(String::new()),
+            threads,
+            used,
+            age_ms,
+        };
+        unseen(&job, self.full_ms)
+    }
+
+    fn told(&self, used: Option<f64>, age_ms: u64) -> (Option<f64>, u64) {
+        match used {
+            Some(used) => (Some(used), self.age(used, age_ms)),
+            None if self.charged(1, None, age_ms) > 0.0 => (Some(0.0), self.age(0.0, age_ms)),
+            None => (None, age_ms),
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        reason = "a share of a start charge measured in milliseconds"
+    )]
+    fn age(&self, used: f64, age_ms: u64) -> u64 {
+        let missing = f64::from(self.reserved) - used;
+        let fade = self.charged(1, Some(0.0), age_ms);
+        let share = fade * (self.requested - used).max(0.0) / missing;
+        if missing <= 0.0 || share >= 1.0 {
+            return age_ms;
+        }
+        let faded_ms = self.full_ms as f64 / 2.0 * (1.0 - share);
+        self.full_ms + (faded_ms.ceil() as u64).max(1)
     }
 }
 
@@ -224,8 +361,21 @@ impl Running {
         captured.then(|| self.exit.with_extension(INPUT))
     }
 
-    fn count_ooms(&mut self, usage: &CgroupUsage) {
-        self.oom_kills = self.oom_kills.max(usage.events_oom_kill);
+    fn record_memory(&mut self, usage: &CgroupUsage) {
+        let peak = usage.memory_peak.unwrap_or(usage.memory_current);
+        if usage.events_oom_kill > self.oom_kills {
+            // The dying job may already have freed its memory. Only a new peak dates to this sample.
+            let recent = if peak > self.peak {
+                peak
+            } else {
+                usage.memory_current
+            };
+            self.watch.memory_before_kill = self.watch.memory_before_kill.max(recent);
+            self.oom_kills = usage.events_oom_kill;
+        } else if self.oom_kills == 0 {
+            self.watch.memory_before_kill = usage.memory_current;
+        }
+        self.peak = self.peak.max(peak);
         self.limit_ooms = self.limit_ooms.max(usage.events_oom);
     }
 }
@@ -359,7 +509,47 @@ fn ceiling_limit(job: &Job) -> Option<(u64, u64)> {
 }
 
 fn limited(job: &Job) -> bool {
-    stated_limit(job).is_some() || ceiling_limit(job).is_some()
+    stated_limit(job).is_some() || step_limit(job).is_some() || ceiling_limit(job).is_some()
+}
+
+fn step_limit(job: &Job) -> Option<(u64, u64)> {
+    job.amounts.limit.memory.zip(job.cap)
+}
+
+pub(crate) fn smaller(one: Amounts, other: Amounts) -> Amounts {
+    let cpu = match (one.cpu, other.cpu) {
+        (Some(one), Some(other)) => Some(one.min(other)),
+        (one, other) => one.or(other),
+    };
+    let memory = match (one.memory, other.memory) {
+        (Some(one), Some(other)) => Some(one.min(other)),
+        (one, other) => one.or(other),
+    };
+    Amounts { cpu, memory }
+}
+
+pub(crate) fn limit_name(limits: &Amounts) -> Option<&'static str> {
+    if limits.cpu.is_some() {
+        Some("CPU")
+    } else {
+        limits.memory.map(|_| "memory")
+    }
+}
+
+fn memory_limits(max_bytes: Option<u64>) -> Option<MemoryLimits> {
+    max_bytes.map(|max_bytes| MemoryLimits {
+        max_bytes,
+        swap_max_bytes: 0,
+    })
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a positive number, rounded; a cast past the range of u32 stops at its end"
+)]
+fn weight(cpu: f64) -> u32 {
+    (cpu * WEIGHT_PER_CPU).round().max(1.0) as u32
 }
 
 fn job_noun(job: &Job) -> &'static str {
@@ -409,6 +599,25 @@ fn estimate_kill_reason(job: &Job) -> String {
     })
 }
 
+fn step_kill_reason(job: &Job, stated: u64, cap: u64) -> String {
+    let limit = spaced_size(cap);
+    short_of_limit(job, cap, &format!("limit of {limit}")).unwrap_or_else(|| {
+        let step = job.shard.as_ref().map_or("", |shard| shard.step.as_str());
+        let set_by = if cap < stated {
+            format!(
+                "which its request sets; [steps.{step}] allows {}",
+                spaced_size(stated)
+            )
+        } else {
+            format!("which `limit` under [steps.{step}] in airspace.toml sets")
+        };
+        format!(
+            "{LIMIT_REASON} the kernel killed this step for memory; it reached its limit of \
+             {limit}, {set_by}"
+        )
+    })
+}
+
 /// `format_size` prints raw bytes for a size that is not round.
 fn readable_size(bytes: u64) -> String {
     const MIB: u64 = 1 << 20;
@@ -419,8 +628,48 @@ fn readable_size(bytes: u64) -> String {
     })
 }
 
+fn spaced_size(bytes: u64) -> String {
+    let size = readable_size(bytes);
+    match size.find(|c: char| c.is_ascii_alphabetic()) {
+        Some(unit) => format!("{} {}", &size[..unit], &size[unit..]),
+        None => format!("{size} bytes"),
+    }
+}
+
+pub(crate) fn use_path(run_dir: &Path, job: &JobId) -> PathBuf {
+    run_dir.join(format!("{job}.used.json"))
+}
+
+pub(crate) fn request_use_path(run_dir: &Path) -> PathBuf {
+    run_dir.join("used.json")
+}
+
+pub(crate) fn read_use(path: &Path) -> Option<UseSummary> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn write_use(path: &Path, used: &UseSummary) {
+    let written = airspace_store::record_bytes(used)
+        .map_err(EngineError::from)
+        .and_then(|bytes| Ok(atomic_write(path, &bytes)?));
+    if let Err(error) = written {
+        eprintln!("airspace: warning: what a job used was not recorded: {error}");
+    }
+}
+
+// A run's memory limit goes through memory_verdict so it gets the same margin as --mem.
+fn leaf_limits(job: &Job, stated: Amounts) -> GroupLimits {
+    let cpu_is_shared = job.shard.is_some() && job.amounts.limit.cpu.is_none();
+    let memory_is_own = job.amounts.limit.memory.is_some();
+    GroupLimits {
+        cpus: stated.cpu.filter(|_| !cpu_is_shared),
+        memory: memory_limits(stated.memory.filter(|_| memory_is_own)),
+        weight: job.amounts.cpu.map(weight),
+    }
+}
+
 impl Engine {
-    pub(crate) fn job_estimate(&self, job: &Job) -> Estimate {
+    fn recorded_peaks(&self, job: &Job) -> &[u64] {
         let (mut class, _) = estimate_key(job, &self.requests[&job.spec.request].timing.key);
         let mut peaks = self.estimates.peaks(&class);
         if peaks.is_empty() {
@@ -428,11 +677,98 @@ impl Engine {
             class.repo = checkout.to_string_lossy().into_owned();
             peaks = self.estimates.peaks(&class);
         }
+        peaks
+    }
+
+    pub(crate) fn job_estimate(&self, job: &Job) -> Estimate {
         estimate(
-            peaks,
+            self.recorded_peaks(job),
             job.retry_prior.or(job.spec.mem_bytes),
             &self.deps.config.memory,
         )
+    }
+
+    pub(crate) fn weigh_waiting(&mut self, id: &JobId) {
+        let Some(job) = self.jobs.get(id) else { return };
+        let recorded = self.recorded_peaks(job).iter().max().copied();
+        if let Some(bytes) = recorded.max(job.spec.mem_bytes) {
+            self.scheduler.set_memory(id, bytes);
+        }
+    }
+
+    pub(crate) fn stated_limits(&self, job: &Job) -> Amounts {
+        let request = self.requests[&job.spec.request].limits.amounts;
+        smaller(request, job.amounts.limit)
+    }
+
+    fn threads_left(&self, job: &Job) -> Option<(u32, u32)> {
+        let most = self.requests[&job.spec.request].limits.threads()?;
+        let granted = self
+            .jobs
+            .values()
+            .filter(|other| other.spec.request == job.spec.request)
+            .filter(|other| other.reservation.is_some())
+            .filter_map(|other| other.granted_threads)
+            .fold(0, u32::saturating_add);
+        Some((most.saturating_sub(granted), granted))
+    }
+
+    fn refresh_start_charges(&mut self) {
+        let full_ms = millis(self.deps.config.cpu.start_charge);
+        for job in self.jobs.values_mut() {
+            if job.reservation.is_none() {
+                continue;
+            }
+            let (Some(granted), Some(requested)) = (job.granted_threads, job.amounts.cpu) else {
+                continue;
+            };
+            let charge = StartCharge::new(granted, requested, full_ms);
+            let (used, age) = if let Some(running) = &job.running {
+                running.watch.cpu.at(self.time.ms)
+            } else {
+                let age = self.time.ms.saturating_sub(job.provisioned_from);
+                let adjusted = charge.age(0.0, age);
+                job.reserved_ms = self.time.ms.saturating_sub(adjusted);
+                (Some(0.0), adjusted)
+            };
+            let threads = if charge.charged(charge.reserved, used, age) > 0.0 {
+                charge.reserved
+            } else {
+                granted
+            };
+            job.set_start_threads(
+                threads,
+                self.controls.gate_limits.contains_key(&job.spec.request),
+            );
+        }
+    }
+
+    fn note_use(&self, job: &Job, peak: u64, duration_ms: u64) -> Option<UseSummary> {
+        let cpu = &job.running.as_ref()?.watch.cpu;
+        cpu.counter?;
+        let cpu_seconds = Duration::from_micros(cpu.total_usec).as_secs_f64();
+        // No window was measured in a short job, nor the busiest one before a restart. The highest
+        // use is never below the average.
+        let average = cpu_seconds / Duration::from_millis(duration_ms.max(1)).as_secs_f64();
+        let used = UseSummary {
+            cpu_seconds,
+            cpu_peak: cpu.peak.max(average),
+            cpu_limit: self.stated_limits(job).cpu,
+            memory_peak: peak,
+            waited_ms: job.waits.iter().map(|wait| wait.ms).sum(),
+        };
+        let run_dir = self.run_dir(&job.spec.request);
+        if job.shard.is_some() {
+            write_use(&use_path(&run_dir, &job.spec.id), &used);
+        } else {
+            write_use(&request_use_path(&run_dir), &used);
+        }
+        Some(used)
+    }
+
+    pub(crate) fn job_use(&self, job: &Job) -> Option<UseSummary> {
+        job.used
+            .or_else(|| read_use(&use_path(&self.run_dir(&job.spec.request), &job.spec.id)))
     }
 
     pub(crate) fn memory_growth(&self) -> Vec<Growth> {
@@ -448,9 +784,9 @@ impl Engine {
 
     pub(crate) fn admit_candidate(
         &mut self,
-        candidate: Candidate,
+        mut candidate: Candidate,
         estimate: Estimate,
-    ) -> Result<Option<(airspace_model::WaitReason, String)>, EngineError> {
+    ) -> Result<Option<(WaitReason, String)>, EngineError> {
         let id = candidate.job.clone();
         let job = &self.jobs[&id];
         let request = &self.requests[&job.spec.request];
@@ -469,15 +805,46 @@ impl Engine {
                 self.jobs.get_mut(&id).unwrap().ready_at = Some(self.time.wall);
             }
             return Ok(Some((
-                airspace_model::WaitReason::NotAttached,
+                WaitReason::NotAttached,
                 "waiting for an attached client".into(),
             )));
         }
         if let Some((resource, detail)) = self.pool_wait(&self.jobs[&id]) {
-            return Ok(Some((
-                airspace_model::WaitReason::Resource(resource),
-                detail,
-            )));
+            return Ok(Some((WaitReason::Resource(resource), detail)));
+        }
+        // Planned grants can miss larger charges from capped gates or earlier starts in this batch.
+        if self.jobs.values().any(|other| {
+            other.reservation.as_ref().is_some_and(|reservation| {
+                other.host_charge.is_some()
+                    || (other.provisioned_from == self.time.ms
+                        && Some(reservation.threads) > other.granted_threads)
+            })
+        }) {
+            let mut running = self.sched_running();
+            for entry in &mut running {
+                if let Some(threads) = self.jobs[&entry.job].host_charge {
+                    entry.threads = threads;
+                }
+            }
+            let available = self
+                .scheduler
+                .available(&self.snapshot, &self.controls, &running);
+            if available.threads < f64::from(job.spec.threads.min) {
+                return Ok(Some((
+                    WaitReason::Cpu,
+                    "waiting for starting jobs to release CPUs".into(),
+                )));
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "the available budget covers the minimum, and grants are whole threads"
+            )]
+            let remaining = available.threads as u32;
+            candidate.threads = candidate.threads.min(remaining);
+        }
+        if let Some((left, _)) = self.threads_left(job) {
+            candidate.threads = candidate.threads.min(left);
         }
         self.scheduler
             .on_started(&id, candidate.threads, self.time.ms);
@@ -486,20 +853,91 @@ impl Engine {
         job.granted_threads = Some(candidate.threads);
         job.reservation = Some(candidate);
         job.reserved_ms = self.time.ms;
+        job.provisioned_from = self.time.ms;
+        self.refresh_start_charges();
         self.provision(&id)?;
         Ok(self.launch_wait(&id))
     }
 
-    /// Why a job that did not enter its group is not started right now.
-    pub(crate) fn launch_wait(&self, id: &JobId) -> Option<(airspace_model::WaitReason, String)> {
-        let relaunch = self.jobs.get(id)?.relaunch.as_ref()?;
-        (self.time.ms < relaunch.at).then(|| {
+    pub(crate) fn launch_wait(&self, id: &JobId) -> Option<(WaitReason, String)> {
+        let job = self.jobs.get(id)?;
+        if let Some(relaunch) = &job.relaunch
+            && self.time.ms < relaunch.at
+        {
             let detail = format!(
                 "it could not enter its group and is tried again: {}",
                 relaunch.why
             );
-            (airspace_model::WaitReason::Reconciling, detail)
+            return Some((WaitReason::Reconciling, detail));
+        }
+        if job.reservation.is_some() {
+            return None;
+        }
+        self.own_limit_wait(job)
+    }
+
+    fn own_limit_wait(&self, job: &Job) -> Option<(WaitReason, String)> {
+        let limits = self.stated_limits(job);
+        if let Some(name) = limit_name(&limits)
+            && let Some(cause) = self.no_limit_cause()
+        {
+            let reason = if limits.cpu.is_some() {
+                WaitReason::Cpu
+            } else {
+                WaitReason::Memory
+            };
+            return Some((reason, format!("no {name} limit can be set: {cause}")));
+        }
+        let (left, granted) = self.threads_left(job)?;
+        (left < job.spec.threads.min).then(|| {
+            let allowed = self.requests[&job.spec.request].limits.cpu_rule();
+            let detail = format!("{allowed}, {granted} granted");
+            (WaitReason::GateLimit, detail)
         })
+    }
+
+    pub(crate) fn mem_flag_wait(&self, job: &Job) -> Option<(WaitReason, String)> {
+        stated_limit_size(&job.spec)?;
+        let cause = self.no_limit_cause()?;
+        let detail = format!("no limit can be set for its --mem: {cause}");
+        Some((WaitReason::Memory, detail))
+    }
+
+    /// Why a queued job's own limits keep it from starting.
+    pub(crate) fn own_wait(&self, id: &JobId) -> Option<(WaitReason, String)> {
+        let job = self.jobs.get(id)?;
+        self.own_limit_wait(job).or_else(|| self.mem_flag_wait(job))
+    }
+
+    pub(crate) fn own_limits(&self) -> OwnLimits {
+        let settable = self.no_limit_cause().is_none();
+        let mut own = OwnLimits::default();
+        for (id, job) in &self.jobs {
+            if job.reservation.is_some() {
+                continue;
+            }
+            if let Some((left, _)) = self.threads_left(job) {
+                own.threads_left.insert(job.spec.request.clone(), left);
+            }
+            if !settable
+                && (limit_name(&self.stated_limits(job)).is_some()
+                    || stated_limit_size(&job.spec).is_some())
+            {
+                own.unsettable.insert(id.clone());
+            }
+        }
+        own
+    }
+
+    pub(crate) fn never_limits_cause(&self) -> Option<String> {
+        let cause = self.no_limit_cause()?;
+        let never = self.deps.in_process
+            || self.deps.config.enforcement.mode == EnforcementMode::Advisory
+            || self.deps.cgroups.as_ref().is_none_or(|groups| {
+                groups.holder() == HolderState::Absent
+                    || groups.support().is_ok_and(|support| !support.enforceable())
+            });
+        never.then_some(cause)
     }
 
     /// Why no memory limit can be set on a job started now, or `None` when one can.
@@ -546,7 +984,31 @@ impl Engine {
             .any(|instance| instance.repo == repo && instance.resource == resource)
     }
 
+    fn try_request_limits(&mut self, id: &JobId) -> Result<(), HostError> {
+        let job = &self.jobs[id];
+        let request = &self.requests[&job.spec.request];
+        let hooked = request.gate.as_ref().is_some_and(|gate| {
+            let mut resources = job.uses.iter().map(|used| gate.resources.get(&used.name));
+            resources.any(|decl| decl.and_then(Hook::from_decl).is_some())
+        });
+        if !hooked || request.limits.amounts.is_empty() {
+            return Ok(());
+        }
+        let settings = LeafSettings {
+            threads: 1,
+            memory: None,
+        };
+        let placement = self.place(job.spec.request.as_str(), id, &settings)?;
+        self.discard_leaf(placement.leaf.name);
+        Ok(())
+    }
+
     fn provision(&mut self, id: &JobId) -> Result<(), EngineError> {
+        if self.jobs[id].next_resource == 0
+            && let Err(error) = self.try_request_limits(id)
+        {
+            return self.requeue_launch(id, error.to_string());
+        }
         loop {
             let job = &self.jobs[id];
             let Some(resource) = job.uses.get(job.next_resource) else {
@@ -679,6 +1141,7 @@ impl Engine {
             affinity,
         });
         job.reserved_ms = self.time.ms;
+        job.provisioned_from = self.time.ms;
         job.instances = instances;
     }
 
@@ -781,6 +1244,7 @@ impl Engine {
         self.scheduler
             .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
         let request = job.spec.request.clone();
+        self.weigh_waiting(id);
         let started = self
             .jobs
             .values()
@@ -793,9 +1257,23 @@ impl Engine {
         }
     }
 
+    fn launch_limits(
+        &self,
+        job: &Job,
+        no_limit: Option<String>,
+    ) -> Result<GroupLimits, LaunchError> {
+        let stated = self.stated_limits(job);
+        let any = stated_limit_size(&job.spec).is_some() || !stated.is_empty();
+        match no_limit.filter(|_| any) {
+            Some(cause) => Err(LaunchError::NotLaunched(cause)),
+            None => Ok(leaf_limits(job, stated)),
+        }
+    }
+
     fn prepare_launch(&mut self, id: &JobId) -> Result<Launch, LaunchError> {
         let job = &self.jobs[id];
-        let candidate = job.reservation.as_ref().unwrap();
+        let mut candidate = job.reservation.clone().unwrap();
+        candidate.threads = job.granted_threads.unwrap();
         let dir = self.run_dir(&job.spec.request);
         private_dir(&dir)?;
         let tmpdir = create_job_tmpdir(&std::env::temp_dir(), random_tmp_name)?;
@@ -810,7 +1288,7 @@ impl Engine {
             job,
             &tmpdir,
             gatedir.as_deref(),
-            candidate,
+            &candidate,
             &request.caller_env,
             &mut env,
         )?;
@@ -824,14 +1302,11 @@ impl Engine {
         let holder_ready = self.ready_holder().is_some();
         let no_limit = self.no_limit_cause_with(holder_ready);
         let advisory = no_limit.is_some();
-        if stated_limit_size(&job.spec).is_some()
-            && let Some(cause) = no_limit
-        {
-            return Err(LaunchError::NotLaunched(cause));
-        }
+        let limits = self.launch_limits(job, no_limit)?;
         let leaf_settings = if !holder_ready {
             None
-        } else if advisory {
+        } else if advisory || limits.memory.is_some() {
+            cap = limits.memory.map(|memory| memory.max_bytes);
             Some((candidate.threads, None))
         } else {
             let (verdict, bound_by) = self.memory_verdict(id);
@@ -892,8 +1367,30 @@ impl Engine {
         unrecorded.0 = None;
         if let Some((threads, memory)) = leaf_settings {
             self.place_leaf(&mut launch, &request, id, threads, memory)?;
+            self.limit_leaf(&mut launch, limits)?;
         }
         Ok(launch)
+    }
+
+    fn limit_leaf(&mut self, launch: &mut Launch, limits: GroupLimits) -> Result<(), LaunchError> {
+        let Some((leaf, groups)) = launch.leaf.as_ref().zip(self.deps.cgroups.as_ref()) else {
+            return Ok(());
+        };
+        if limits == GroupLimits::default() {
+            return Ok(());
+        }
+        let Err(error) = groups.limit_leaf(leaf, &limits) else {
+            return Ok(());
+        };
+        if limits.cpus.is_none() && limits.memory.is_none() {
+            eprintln!("airspace: warning: the CPU share of a job stays as it was: {error}");
+            return Ok(());
+        }
+        if let Some(leaf) = launch.leaf.take() {
+            self.discard_leaf(leaf);
+        }
+        let why = format!("its limits could not be set: {error}");
+        Err(LaunchError::NotLaunched(why))
     }
 
     fn place_leaf(
@@ -955,6 +1452,14 @@ impl Engine {
             job: job.to_string(),
         };
         let leaf = groups.create_leaf(&id, settings)?;
+        if let Some(limits) = self.shared_limits(request)
+            && let Err(error) = groups.limit_request(request, &limits)
+        {
+            let _ = groups.remove(&leaf.name);
+            return Err(HostError::InvalidRequest(format!(
+                "the limits of its request could not be set: {error}"
+            )));
+        }
         let shims = groups.shim_procs();
         // Without the tie, a later holder's group of the same name would answer for this one.
         let Some(shims) = shims.filter(|_| groups.adopt(&leaf.name, &holder)) else {
@@ -971,6 +1476,17 @@ impl Engine {
                 invocation: holder.invocation,
             },
             shims,
+        })
+    }
+
+    // The request group disappears with its last job, so each launch must restore the limits.
+    fn shared_limits(&self, request: &str) -> Option<GroupLimits> {
+        let state = self.requests.get(&RequestId(request.into()))?;
+        let limits = &state.limits.amounts;
+        (state.gate.is_some() && !limits.is_empty()).then(|| GroupLimits {
+            cpus: limits.cpu,
+            memory: memory_limits(limits.memory),
+            weight: None,
         })
     }
 
@@ -1076,14 +1592,7 @@ impl Engine {
         let exit = spawn.exit_file.clone();
         create_log(&record.log)?;
         let capture = if self.jobs[id].shard.is_none() {
-            let index = index_path(&record.log);
-            create_log(&index)?;
-            Some(Capture {
-                log: record.log.clone(),
-                index,
-                input: exit.with_extension(INPUT),
-                max_bytes: self.deps.config.logs.max_bytes,
-            })
+            Some(self.capture(&record.log, &exit)?)
         } else {
             None
         };
@@ -1124,6 +1633,13 @@ impl Engine {
         })
         .map_err(LaunchError::Unrecorded)?;
         let job = self.jobs.get_mut(id).unwrap();
+        let charge = job.start_charge(millis(self.deps.config.cpu.start_charge));
+        if let Some(charge) = &charge {
+            job.set_start_threads(
+                charge.reserved,
+                self.controls.gate_limits.contains_key(&request_id),
+            );
+        }
         job.running = Some(Running {
             pid,
             token: start_token,
@@ -1138,7 +1654,7 @@ impl Engine {
             adopted: false,
             oom_kills: 0,
             limit_ooms: 0,
-            watch: Watch::launched(self.sampler.launched_now(self.time.ms)),
+            watch: Watch::launched(self.sampler.launched_now(self.time.ms), charge),
         });
         job.started = Some(self.time.wall);
         job.estimate_ms = record.estimate_ms;
@@ -1167,6 +1683,17 @@ impl Engine {
         self.start_clients(&request_id);
         self.shard_event(id, ShardState::Running, None, None, None);
         Ok(())
+    }
+
+    fn capture(&self, log: &Path, exit: &Path) -> Result<Capture, LaunchError> {
+        let index = index_path(log);
+        create_log(&index)?;
+        Ok(Capture {
+            log: log.to_owned(),
+            index,
+            input: exit.with_extension(INPUT),
+            max_bytes: self.deps.config.logs.max_bytes,
+        })
     }
 
     /// Marks the job that has just started, and all it started beside.
@@ -1869,7 +2396,44 @@ impl Engine {
         for id in ids {
             self.poll_job(&id)?;
         }
+        self.refresh_start_charges();
+        self.note_request_use();
         Ok(())
+    }
+
+    fn note_request_use(&mut self) {
+        let mut together = BTreeMap::<&RequestId, (f64, u64)>::new();
+        for job in self.jobs.values() {
+            if let Some(running) = &job.running {
+                let (cpu, memory) = together.entry(&job.spec.request).or_default();
+                *cpu += running.watch.cpu.seen.at(self.time.ms).0.unwrap_or(0.0);
+                *memory = memory.saturating_add(running.resident);
+            }
+        }
+        for (id, (cpu, memory)) in together {
+            let peak = &mut self.requests.get_mut(id).unwrap().use_peak;
+            *peak = (peak.0.max(cpu), peak.1.max(memory));
+        }
+    }
+
+    pub(crate) fn record_gate_use(&self, id: &RequestId) {
+        let request = &self.requests[id];
+        let jobs = self.jobs.values().filter(|job| job.spec.request == *id);
+        let used: Vec<_> = jobs.filter_map(|job| self.job_use(job)).collect();
+        if used.is_empty() {
+            return;
+        }
+        let (cpu_peak, memory_peak) = used.iter().fold(request.use_peak, |peak, job| {
+            (peak.0.max(job.cpu_peak), peak.1.max(job.memory_peak))
+        });
+        let summary = UseSummary {
+            cpu_seconds: used.iter().map(|job| job.cpu_seconds).sum(),
+            cpu_peak,
+            cpu_limit: request.limits.amounts.cpu,
+            memory_peak,
+            waited_ms: request.wait_ms,
+        };
+        write_use(&request_use_path(&self.run_dir(id)), &summary);
     }
 
     pub(crate) fn poll_completed_jobs(
@@ -1959,9 +2523,13 @@ impl Engine {
         id: &JobId,
         running: &mut Running,
     ) -> Result<ProcessState, EngineError> {
-        if let Some((usage, sample)) = self.observe_process(running)? {
+        if running.adopted && running.watch.cpu.counter.is_none() {
+            running.watch.cpu.charge =
+                self.jobs[id].start_charge(millis(self.deps.config.cpu.start_charge));
+        }
+        if let Some(sample) = self.observe_process(running)? {
             self.memory.observe(id, sample, self.time.ms);
-            running.count_ooms(&usage);
+            self.prefer_outgrown(id, running);
         }
         let state = self.process_state(running)?;
         if matches!(state, ProcessState::Finished(_)) {
@@ -1979,12 +2547,27 @@ impl Engine {
         Ok(ProcessState::Running)
     }
 
+    fn prefer_outgrown(&self, id: &JobId, running: &mut Running) {
+        if running.watch.rank == OomRank::BeforeOtherJobs {
+            return;
+        }
+        let Some((leaf, groups)) = running.leaf.as_ref().zip(self.deps.cgroups.as_ref()) else {
+            return;
+        };
+        let job = &self.jobs[id];
+        let learned = || self.recorded_peaks(job).iter().max().copied();
+        let Some(expected) = job.spec.mem_bytes.or_else(learned) else {
+            return;
+        };
+        if running.resident > expected && groups.prefer_for_oom(leaf, OUTGROWN_OOM_SCORE).is_ok() {
+            running.watch.rank = OomRank::BeforeOtherJobs;
+        }
+    }
+
     /// The kernel can count the kill that ended a command after the reading before its exit record.
     fn recount_ooms(&self, running: &mut Running) -> Result<(), EngineError> {
-        if running.leaf.is_some()
-            && let Some((usage, _)) = self.observe_process(running)?
-        {
-            running.count_ooms(&usage);
+        if running.leaf.is_some() {
+            self.observe_process(running)?;
         }
         Ok(())
     }
@@ -1999,18 +2582,16 @@ impl Engine {
             .zip(self.deps.cgroups.as_ref())
             .and_then(|(leaf, groups)| groups.usage(leaf).ok());
         if let Some(usage) = usage {
-            running.count_ooms(&usage);
-            running.peak = running
-                .peak
-                .max(usage.memory_peak.unwrap_or(usage.memory_current));
+            running.record_memory(&usage);
+            running.watch.cpu.count(Some(usage.cpu_usage_usec));
             return None;
         }
         let job = &self.jobs[id];
         let limit = if let Some((stated, cap)) = stated_limit(job) {
             format!(
-                "its memory limit was {} (stated --mem {})",
+                "its memory limit was {} ({})",
                 readable_size(cap),
-                readable_size(stated)
+                self.stated_as(job, stated)
             )
         } else {
             let (_, cap) = ceiling_limit(job)?;
@@ -2030,8 +2611,44 @@ impl Engine {
         Some((Outcome::Error, 70, detail))
     }
 
+    fn stated_as(&self, job: &Job, stated: u64) -> String {
+        let by_limit = self.requests[&job.spec.request].limits.amounts.memory == Some(stated);
+        let option = if by_limit { "limit" } else { "--mem" };
+        format!("stated {option} {}", readable_size(stated))
+    }
+
+    fn hit_shared_limit(&self, job: &Job) -> Option<u64> {
+        let shared = self.requests[&job.spec.request].limits.amounts.memory?;
+        let running = job.running.as_ref()?;
+        if job.shard.is_none() || running.oom_kills == 0 || running.limit_ooms != 0 {
+            return None;
+        }
+        // A leaf counts machine-wide kills too. Only charge a shared limit near the same
+        // kernel charge-batch margin used by short_of_limit.
+        let together = self
+            .jobs
+            .values()
+            .filter(|other| other.spec.request == job.spec.request && other.spec.id != job.spec.id)
+            .filter_map(|other| other.running.as_ref())
+            .filter(|other| !other.watch.stale)
+            .fold(running.watch.memory_before_kill, |sum, other| {
+                sum.saturating_add(other.watch.memory_before_kill)
+            });
+        (together >= shared - shared / 64).then_some(shared)
+    }
+
     fn kill_reason(&self, job: &Job) -> String {
-        if let Some((stated, cap)) = stated_limit(job) {
+        if let Some(shared) = self.hit_shared_limit(job) {
+            format!(
+                "{LIMIT_REASON} the kernel killed this step for memory below any limit of its own; \
+                 the jobs of its request may use {} together ({}), and either they reached that or \
+                 the machine ran out",
+                spaced_size(shared),
+                self.requests[&job.spec.request].limits.memory_rule()
+            )
+        } else if let Some((stated, cap)) = step_limit(job) {
+            step_kill_reason(job, stated, cap)
+        } else if let Some((stated, cap)) = stated_limit(job) {
             self.stated_kill_reason(job, stated, cap)
         } else if let Some((configured, cap)) = ceiling_limit(job) {
             self.ceiling_kill_reason(job, configured, cap)
@@ -2088,11 +2705,7 @@ impl Engine {
     }
 
     fn stated_kill_reason(&self, job: &Job, stated: u64, cap: u64) -> String {
-        let sizes = format!(
-            "{} (stated --mem {})",
-            readable_size(cap),
-            readable_size(stated)
-        );
+        let sizes = format!("{} ({})", readable_size(cap), self.stated_as(job, stated));
         if let Some(reason) = short_of_limit(job, cap, &format!("limit of {sizes}")) {
             return reason;
         }
@@ -2149,21 +2762,17 @@ impl Engine {
             });
     }
 
-    fn observe_process(
-        &self,
-        running: &mut Running,
-    ) -> Result<Option<(CgroupUsage, Usage)>, EngineError> {
+    fn observe_process(&self, running: &mut Running) -> Result<Option<Usage>, EngineError> {
         let reading = if let Some(leaf) = &running.leaf {
             let groups = self.deps.cgroups.as_ref();
             groups
                 .and_then(|groups| groups.usage(leaf).ok())
                 .map(|usage| {
-                    let peak = usage.memory_peak.unwrap_or(usage.memory_current);
                     let sample = Usage::Leaf {
                         anon: usage.anon,
                         shmem: usage.shmem,
                     };
-                    (usage, sample, peak)
+                    (usage, sample)
                 })
         } else if self.same_process(running)? {
             let usage = self.deps.host.session_usage(running.pid).ok();
@@ -2171,9 +2780,10 @@ impl Engine {
                 let rss = usage.rss_bytes;
                 let group = CgroupUsage {
                     cpu_usage_usec: usage.cpu_usec,
+                    memory_current: rss,
                     ..CgroupUsage::default()
                 };
-                (group, Usage::Session { rss }, rss)
+                (group, Usage::Session { rss })
             })
         } else {
             None
@@ -2185,12 +2795,12 @@ impl Engine {
             reading.as_ref().map(|(group, ..)| group.cpu_usage_usec),
             elapsed(running.started, self.time.wall),
         );
-        let Some((group, usage, peak)) = reading else {
+        let Some((group, usage)) = reading else {
             return Ok(None);
         };
-        running.peak = running.peak.max(peak);
+        running.record_memory(&group);
         running.resident = usage.resident();
-        Ok(Some((group, usage)))
+        Ok(Some(usage))
     }
 
     pub(crate) fn same_process(&self, running: &Running) -> Result<bool, EngineError> {
@@ -2219,14 +2829,7 @@ impl Engine {
             }
             let (outcome, code) = stop_outcome(reason);
             if reason == StopReason::NotAttached {
-                self.record_wait(
-                    id,
-                    &airspace_model::WaitReason::NotAttached,
-                    None,
-                    1,
-                    1,
-                    None,
-                )?;
+                self.record_wait(id, &WaitReason::NotAttached, None, 1, 1, None)?;
             }
             self.finish_process(id, None, Some((outcome, code, stop_detail(reason).into())))?;
         }
@@ -2330,6 +2933,7 @@ impl Engine {
         if let Some(exit) = exit.filter(|_| leaf.is_none()) {
             peak = peak.max(exit.max_rss_kib.saturating_mul(1024));
         }
+        let used = self.note_use(job, peak, duration);
         let (outcome, code, shard_outcome, reason) = self.classify_job(job, stop, exit, failure);
         let told = lost_mark(&shard_outcome)
             .filter(|_| job.shard.is_some())
@@ -2388,6 +2992,7 @@ impl Engine {
         self.release_instances(&mut job)?;
         job.running = None;
         job.reservation = None;
+        job.used = used;
         job.finished = Some(Finished {
             reason: told,
             at: finished_at,
@@ -2426,14 +3031,16 @@ impl Engine {
         else {
             return;
         };
-        job.retry_prior = Some(retry_estimate(
+        let stated = step_limit(job).map(|(_, cap)| cap);
+        let raised = retry_estimate(
             // Raising from the ceiling would reserve more than any job under it can use.
             job.cap
                 .filter(|_| job.ceiling.is_none())
                 .unwrap_or_default(),
             job.finished.as_ref().map_or(0, |finished| finished.peak),
             &self.deps.config.memory,
-        ));
+        );
+        job.retry_prior = Some(stated.map_or(raised, |limit| raised.min(limit)));
     }
 
     fn release_instances(&mut self, job: &mut Job) -> Result<(), EngineError> {
@@ -2492,6 +3099,7 @@ impl Engine {
             }
             let mut result = self.run_result(request_id, outcome, code, duration, peak);
             result.reason.clone_from(&finished.reason);
+
             self.finish_request(request_id, RequestResult::Run(result))?;
         }
         Ok(())
@@ -2539,10 +3147,12 @@ impl Engine {
             };
             return (outcome, code, shard, Some(detail));
         }
-        // A group without a cap counts kills the job did not ask for. A stated limit or a ceiling
+        // A group without a limit counts kills the job did not ask for. A stated limit or a ceiling
         // kills the whole group with SIGKILL, so a command that ended otherwise outlived that kill.
+        let by_request = self.hit_shared_limit(job).is_some();
         let ended_itself = exit.is_some_and(|exit| {
-            job.cap.is_none() || limited(job) && exit.signal != Some(Signal::KILL.as_raw())
+            job.cap.is_none() && !by_request
+                || (limited(job) || by_request) && exit.signal != Some(Signal::KILL.as_raw())
         });
         if let Some(running) = job
             .running
@@ -2554,7 +3164,8 @@ impl Engine {
                 u32::from(job.shard.as_ref().is_some_and(|shard| shard.raise_memory)),
                 &self.deps.config.memory,
             );
-            let kind = if ceiling_limit(job).is_some() && running.limit_ooms > 0 {
+            let kept = ceiling_limit(job).is_some() || step_limit(job).is_some();
+            let kind = if by_request || kept && running.limit_ooms > 0 {
                 InterruptKind::MemoryCeiling
             } else if retry || job.shard.as_ref().is_some_and(|shard| shard.raise_memory) {
                 InterruptKind::MemoryCap
@@ -2683,12 +3294,30 @@ impl Engine {
         let job = &self.jobs[id];
         let repo = &self.requests[&job.spec.request].timing.key;
         let finished = job.finished.as_ref().unwrap();
-        if finished.peak > 0 {
+        let measured = finished.peak > 0;
+        if measured {
             let (class, fingerprint) = estimate_key(job, repo);
             self.estimates
                 .record_peak(&class, fingerprint, finished.peak);
             self.estimate_writer.dirty = true;
         }
+        self.learn_durations(id, times);
+        if measured {
+            let waiting: Vec<_> = self
+                .scheduler
+                .queued()
+                .map(|spec| spec.id.clone())
+                .collect();
+            for waiting in waiting {
+                self.weigh_waiting(&waiting);
+            }
+        }
+    }
+
+    fn learn_durations(&mut self, id: &JobId, times: &ReportTimes) {
+        let job = &self.jobs[id];
+        let repo = &self.requests[&job.spec.request].timing.key;
+        let finished = job.finished.as_ref().unwrap();
         let Some(shard) = &job.shard else { return };
         if shard.units.is_empty() {
             return;

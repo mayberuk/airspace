@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use airspace_model::{
-    ActiveProfile, Holds, MachineConfig, Profile, ProfileSource, RequestId, StartsHold, ThreadsHold,
+    ActiveProfile, Holds, JobId, MachineConfig, Profile, ProfileSource, RequestId, StartsHold,
+    ThreadsHold,
 };
 
 /// The steering inputs the scheduler reads beside the host snapshot: the active profile with its
@@ -13,10 +14,21 @@ pub struct Controls {
     pub profile: Profile,
     pub holds: Holds,
     pub gate_limits: BTreeMap<RequestId, u32>,
+    pub own_limits: OwnLimits,
     default_name: String,
     default_profile: Profile,
     enforced: bool,
     limits_in_force: bool,
+}
+
+/// Limits a request or step stated for itself. A job they block claims nothing under the age
+/// limit, because free threads would not start it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OwnLimits {
+    /// Threads each request with a CPU limit may still be granted.
+    pub threads_left: BTreeMap<RequestId, u32>,
+    /// Jobs whose limit cannot be set now.
+    pub unsettable: BTreeSet<JobId>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -55,6 +67,7 @@ impl Controls {
             profile: default_profile.clone(),
             holds: Holds::default(),
             gate_limits: BTreeMap::new(),
+            own_limits: OwnLimits::default(),
             default_name,
             default_profile,
             enforced: false,

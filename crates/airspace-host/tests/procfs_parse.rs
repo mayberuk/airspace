@@ -372,3 +372,25 @@ fn session_usage_sums_only_processes_of_that_session() {
         SessionUsage::default()
     );
 }
+
+fn set_waited_for(line: &str, user: u64, kernel: u64) -> String {
+    let fields = " 0 0 20 0 1 0 ";
+    assert!(line.contains(fields));
+    line.replace(fields, &format!(" {user} {kernel} 20 0 1 0 "))
+}
+
+#[test]
+fn session_usage_does_not_fall_when_a_waited_for_child_leaves() {
+    let tree = Tree::new();
+    let parent = stat_line(100, "sh", 100, 100, 3, 4);
+    let child = stat_line(101, "cc", 100, 100, 50, 20);
+    tree.proc("100/stat", &parent);
+    tree.proc("101/stat", &set_waited_for(&child, 6, 2));
+    let cpu_usec = || tree.host().session_usage(100).unwrap().cpu_usec;
+    // The child's own 70 ticks and the 8 of a grandchild it waited for, plus the parent's 7.
+    assert_eq!(cpu_usec(), 85 * 10_000);
+
+    fs::remove_dir_all(tree.proc_root.join("101")).unwrap();
+    tree.proc("100/stat", &set_waited_for(&parent, 56, 22));
+    assert_eq!(cpu_usec(), 85 * 10_000);
+}

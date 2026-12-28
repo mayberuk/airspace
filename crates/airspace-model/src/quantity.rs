@@ -8,11 +8,15 @@ use jiff::{Timestamp, ZonedDateTime, civil::Time, fmt::friendly::SpanParser, tz:
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 // The first PRINTED_UNITS entries are the ones sizes are printed with, largest first.
-const SIZE_UNITS: [(&str, u64); 8] = [
+const SIZE_UNITS: [(&str, u64); 12] = [
     ("GiB", 1 << 30),
     ("MiB", 1 << 20),
     ("KiB", 1 << 10),
     ("TiB", 1 << 40),
+    ("Ti", 1 << 40),
+    ("Gi", 1 << 30),
+    ("Mi", 1 << 20),
+    ("Ki", 1 << 10),
     ("T", 1 << 40),
     ("G", 1 << 30),
     ("M", 1 << 20),
@@ -22,11 +26,35 @@ const PRINTED_UNITS: usize = 3;
 const DECIMAL_UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct QuantityError(&'static str);
+pub struct QuantityError(Problem);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Problem {
+    Invalid(&'static str),
+    /// A size such as `400m`, which holds this number before its unit.
+    Thousandths(u64),
+}
+
+impl QuantityError {
+    const fn new(message: &'static str) -> Self {
+        Self(Problem::Invalid(message))
+    }
+}
 
 impl fmt::Display for QuantityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        match self.0 {
+            Problem::Invalid(message) => f.write_str(message),
+            Problem::Thousandths(number) => {
+                let fraction = format!("{:03}", number % 1000);
+                let bytes = format!("{}.{fraction}", number / 1000);
+                let bytes = bytes.trim_end_matches('0').trim_end_matches('.');
+                write!(
+                    f,
+                    "{number}m means {bytes} bytes in Kubernetes; write {number}MiB"
+                )
+            }
+        }
     }
 }
 
@@ -35,9 +63,12 @@ impl std::error::Error for QuantityError {}
 pub fn parse_size(text: &str) -> Result<u64, QuantityError> {
     let text = text.trim();
     if DECIMAL_UNITS.iter().any(|unit| text.ends_with(unit)) {
-        return Err(QuantityError(
+        return Err(QuantityError::new(
             "KB, MB, GB and TB are powers of ten elsewhere; use GiB or G",
         ));
+    }
+    if let Some(number) = text.strip_suffix('m').and_then(parse_unsigned) {
+        return Err(QuantityError(Problem::Thousandths(number)));
     }
     let (number, unit) = SIZE_UNITS
         .iter()
@@ -47,7 +78,7 @@ pub fn parse_size(text: &str) -> Result<u64, QuantityError> {
         })
         .unwrap_or((text, 1));
     let invalid =
-        QuantityError("expected a byte count or a size with K, M, G, T, KiB, MiB, GiB or TiB");
+        QuantityError::new("expected a byte count or a size with K, M, G, T, KiB, MiB, GiB or TiB");
     let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
     if !digits(whole) || (number.contains('.') && (unit == 1 || !digits(fraction))) {
         return Err(invalid);
@@ -64,7 +95,7 @@ pub fn parse_size(text: &str) -> Result<u64, QuantityError> {
         .ok()
         .and_then(|whole| whole.checked_mul(unit))
         .and_then(|bytes| bytes.checked_add(carry))
-        .ok_or(QuantityError("size exceeds the maximum byte count"))
+        .ok_or(QuantityError::new("size exceeds the maximum byte count"))
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -86,7 +117,7 @@ pub fn format_size(bytes: u64) -> String {
 }
 
 pub fn parse_percent(text: &str) -> Result<f64, QuantityError> {
-    let invalid = QuantityError("expected a percentage from 0% through 100%");
+    let invalid = QuantityError::new("expected a percentage from 0% through 100%");
     let percent = text.trim().strip_suffix('%').ok_or(invalid)?;
     let value: f64 = percent.trim_end().parse().map_err(|_| invalid)?;
     if (0.0..=100.0).contains(&value) {
@@ -98,7 +129,7 @@ pub fn parse_percent(text: &str) -> Result<f64, QuantityError> {
 
 pub fn parse_duration(text: &str) -> Result<Duration, QuantityError> {
     const PARSER: SpanParser = SpanParser::new();
-    let invalid = QuantityError("expected a nonnegative duration with units up to hours");
+    let invalid = QuantityError::new("expected a nonnegative duration with units up to hours");
     let duration = PARSER.parse_duration(text.trim()).map_err(|_| invalid)?;
     Duration::try_from(duration).map_err(|_| invalid)
 }
@@ -109,8 +140,8 @@ pub fn parse_until(
 ) -> Result<ZonedDateTime, QuantityError> {
     let now = now.borrow();
     let text = text.trim();
-    let invalid = QuantityError("expected HH:MM or an RFC 3339 timestamp");
-    let past = QuantityError("end time is before now");
+    let invalid = QuantityError::new("expected HH:MM or an RFC 3339 timestamp");
+    let past = QuantityError::new("end time is before now");
     let until = if let [h1, h2, b':', m1, m2] = text.as_bytes() {
         let hour = digit_pair(*h1, *h2).ok_or(invalid)?;
         let minute = digit_pair(*m1, *m2).ok_or(invalid)?;
@@ -212,7 +243,7 @@ pub struct ThreadRange {
 impl ThreadRange {
     pub fn new(min: u32, max: u32) -> Result<Self, QuantityError> {
         if min == 0 || min > max {
-            return Err(QuantityError("thread range requires 1 <= min <= max"));
+            return Err(QuantityError::new("thread range requires 1 <= min <= max"));
         }
         Ok(Self { min, max })
     }
@@ -238,7 +269,7 @@ impl FromStr for ThreadRange {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let text = text.trim();
         let (min, max) = text.split_once("..").unwrap_or((text, text));
-        let invalid = QuantityError("expected a thread count N or a range A..B");
+        let invalid = QuantityError::new("expected a thread count N or a range A..B");
         Self::new(
             parse_unsigned(min).ok_or(invalid)?,
             parse_unsigned(max).ok_or(invalid)?,
@@ -279,7 +310,8 @@ impl FromStr for CpuList {
         if text.is_empty() {
             return Ok(Self::default());
         }
-        let invalid = QuantityError("expected a comma-separated list of CPU numbers or ranges");
+        let invalid =
+            QuantityError::new("expected a comma-separated list of CPU numbers or ranges");
         let mut parts: Vec<(u32, u32)> = Vec::new();
         for part in text.split(',') {
             let (start, end) = part.split_once('-').unwrap_or((part, part));

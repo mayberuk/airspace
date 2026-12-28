@@ -6,20 +6,26 @@ use std::fs::{self, File};
 use std::io::Write as _;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixListener;
+use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc::Receiver};
 use std::time::{Duration, Instant};
 
 use airspace_engine::{Engine, EngineDeps};
-use airspace_host::fake::{FakeCgroups, fake_holder_id};
+use airspace_host::fake::{FakeCgroups, FakeHost, fake_holder_id};
 use airspace_host::{
-    CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Controllers, ExitRecord, HolderId,
-    HolderState, HostError, LeafId, LeafSettings, LinuxHost, MemoryLimits, NOT_LAUNCHED,
-    ShimProgram, Signal, SystemClock,
+    CgroupLeaf, CgroupSupport, CgroupUsage, Cgroups, Controllers, CpuTimes, ExitRecord,
+    GroupLimits, HeldRequest, HeldShim, HolderId, HolderState, HostError, HostProbe, LeafId,
+    LeafSettings, LinuxHost, MemInfo, MemoryLimits, NOT_LAUNCHED, Pressure, SessionUsage,
+    ShimProgram, Signal, SpawnRequest, Spawned, Spawner, StartToken, SystemClock,
 };
-use airspace_model::RequestId;
-use airspace_proto::{EnforcementState, Guard, Message, Outcome, Request, Response};
+use airspace_model::{HostFacts, RequestId};
+use airspace_proto::{
+    Amount, AskedLimits, EnforcementState, Guard, Message, Outcome, Request, RequestOptions,
+    Response,
+};
+use rustix::process::{Pid, WaitOptions, kill_process, waitpid};
 use serde_json::json;
-use sim_support::{Sim, outcome};
+use sim_support::{GIB, Sim, outcome};
 
 const DELEGATED: CgroupSupport = CgroupSupport {
     controllers: Controllers {
@@ -236,6 +242,106 @@ fn a_run_with_a_stated_size_waits_for_a_limit_and_names_what_prevents_it() {
             }),
             "{cause}"
         );
+    }
+}
+
+#[test]
+fn a_job_with_a_processor_limit_waits_while_none_can_be_set() {
+    for (state, cause) in [
+        (HolderState::NotActive, "NotActive"),
+        (refused(), "another daemon already uses it"),
+        (HolderState::Unknown, "Unknown"),
+    ] {
+        for stated_by_step in [true, false] {
+            let (sim, groups) = sim_in(state.clone());
+            let limit = if stated_by_step {
+                "limit = { cpu = 1.5 }"
+            } else {
+                ""
+            };
+            sim.declaration(&format!(
+                "version = 1\n[steps.unit]\nrun = 'unit'\n{limit}\n[gates]\ndefault = ['unit']\n"
+            ));
+            let mut engine = sim.open();
+            let options = RequestOptions {
+                limits: (!stated_by_step).then_some(AskedLimits {
+                    cpu: Some(Amount::Exact(1.5)),
+                    memory: None,
+                }),
+                ..RequestOptions::default()
+            };
+            let id = engine
+                .submit_gate_with(sim.gate(Guard::Off), &options)
+                .unwrap();
+            for _ in 0..3 {
+                sim.tick(&mut engine, RECHECK);
+            }
+            assert_eq!(sim.spawner.spawns(), [], "{cause}");
+            let wait = &engine.queue()[0];
+            assert_eq!(wait.reason, "cpu");
+            assert!(
+                wait.detail.starts_with("no CPU limit can be set: ") && wait.detail.contains(cause),
+                "{}",
+                wait.detail
+            );
+
+            groups.set_holder(ready(4242));
+            sim.tick(&mut engine, RECHECK);
+            assert_eq!(sim.spawner.spawns().len(), 1, "{cause}");
+            let limits = if stated_by_step {
+                groups.leaf_limits()
+            } else {
+                assert_eq!(
+                    groups.request_limits().into_keys().collect::<Vec<_>>(),
+                    [id.to_string()]
+                );
+                groups.request_limits()
+            };
+            assert_eq!(
+                limits.into_values().collect::<Vec<_>>(),
+                [GroupLimits {
+                    cpus: Some(1.5),
+                    ..GroupLimits::default()
+                }],
+                "{cause}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_job_waiting_for_a_limit_that_cannot_be_set_holds_no_threads() {
+    for by_request in [true, false] {
+        let (sim, _groups) = sim_in(HolderState::NotActive);
+        sim.host.set_snapshot(Sim::snapshot(4, 16 * GIB));
+        let mut engine = sim.open();
+        let mut wide = sim.run(6, 6, false, true);
+        let Request::SubmitRun { mem_bytes, .. } = &mut wide else {
+            unreachable!()
+        };
+        if by_request {
+            let options = RequestOptions {
+                limits: Some(AskedLimits {
+                    cpu: Some(Amount::Exact(6.0)),
+                    memory: None,
+                }),
+                ..RequestOptions::default()
+            };
+            let id = engine
+                .submit_run_with(wide, &options, Some(sim.stdio()))
+                .unwrap();
+            engine.attach(id, None).unwrap();
+        } else {
+            *mem_bytes = Some(64 << 20);
+            submit(&sim, &mut engine, wide);
+        }
+        for _ in 0..40 {
+            sim.tick(&mut engine, 60_000);
+        }
+        sim.submit_run(&mut engine, 1, 1);
+        sim.tick(&mut engine, RECHECK);
+        assert_eq!(sim.spawner.spawns().len(), 1, "{:?}", engine.queue());
+        assert_eq!(engine.queue().len(), 1);
     }
 }
 
@@ -932,6 +1038,90 @@ fn shim_entry() {
     }
 }
 
+struct RealRun {
+    resources: Arc<FakeHost>,
+    linux: LinuxHost,
+    shims: Mutex<Vec<Spawned>>,
+}
+
+impl HostProbe for RealRun {
+    fn facts(&self) -> Result<HostFacts, HostError> {
+        self.resources.facts()
+    }
+
+    fn cpu_times(&self) -> Result<BTreeMap<u32, CpuTimes>, HostError> {
+        self.resources.cpu_times()
+    }
+
+    fn meminfo(&self) -> Result<MemInfo, HostError> {
+        self.resources.meminfo()
+    }
+
+    fn pressure(&self) -> Result<Pressure, HostError> {
+        self.resources.pressure()
+    }
+
+    fn start_token(&self, pid: u32) -> Result<Option<StartToken>, HostError> {
+        self.linux.start_token(pid)
+    }
+
+    fn boot_id(&self) -> Result<String, HostError> {
+        self.linux.boot_id()
+    }
+
+    fn session_usage(&self, sid: u32) -> Result<SessionUsage, HostError> {
+        self.linux.session_usage(sid)
+    }
+}
+
+impl Spawner for RealRun {
+    fn spawn(&self, _: SpawnRequest) -> Result<Spawned, HostError> {
+        panic!("a run must be held before launch")
+    }
+
+    fn hold_run(&self, request: HeldRequest, argv: &[String]) -> Result<HeldShim, HostError> {
+        let held = self.linux.hold_run(request, argv)?;
+        self.shims.lock().unwrap().push(held.spawned.clone());
+        Ok(held)
+    }
+
+    fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError> {
+        self.linux.signal_session(sid, signal)
+    }
+
+    fn read_exit(&self, path: &Path) -> Result<Option<ExitRecord>, HostError> {
+        self.linux.read_exit(path)
+    }
+}
+
+impl Drop for RealRun {
+    fn drop(&mut self) {
+        let shims = self
+            .shims
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for shim in shims {
+            let Some(pid) = i32::try_from(shim.pid).ok().and_then(Pid::from_raw) else {
+                continue;
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while self.linux.start_token(shim.pid).ok().flatten().as_ref()
+                == Some(&shim.start_token)
+                && matches!(waitpid(Some(pid), WaitOptions::NOHANG), Ok(None))
+            {
+                // The command may still be starting. Its session leader stays to reap it.
+                let _ = self.linux.signal_session(shim.pid, Signal::KILL);
+                if Instant::now() >= deadline {
+                    let _ = kill_process(pid, Signal::KILL);
+                    let _ = waitpid(Some(pid), WaitOptions::empty());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 #[test]
 fn a_real_command_refused_twice_runs_once_and_reads_all_of_its_input() {
     let sim = Sim::new(CONFIG, None);
@@ -949,14 +1139,18 @@ fn a_real_command_refused_twice_runs_once_and_reads_all_of_its_input() {
         "--",
         "__shim",
     ];
-    let host = Arc::new(LinuxHost::with_roots(
-        "/proc",
-        "/sys",
-        ShimProgram {
-            program: std::env::current_exe().unwrap(),
-            args: entry.map(OsString::from).to_vec(),
-        },
-    ));
+    let host = Arc::new(RealRun {
+        resources: sim.host.clone(),
+        linux: LinuxHost::with_roots(
+            "/proc",
+            "/sys",
+            ShimProgram {
+                program: std::env::current_exe().unwrap(),
+                args: entry.map(OsString::from).to_vec(),
+            },
+        ),
+        shims: Mutex::default(),
+    });
     let mut engine = Engine::open(EngineDeps {
         cgroups: Some(groups),
         spawner: host.clone(),
@@ -970,7 +1164,7 @@ fn a_real_command_refused_twice_runs_once_and_reads_all_of_its_input() {
         unreachable!()
     };
     let ran = sim.dir.path().join("ran");
-    let script = format!("echo ran >> '{}'; cat", ran.display());
+    let script = format!("echo ran >> '{}'; exec cat", ran.display());
     *argv = vec!["/bin/sh".into(), "-c".into(), script];
     env.insert("PATH".into(), "/usr/bin:/bin".into());
     for (key, path) in [
@@ -1002,7 +1196,12 @@ fn a_real_command_refused_twice_runs_once_and_reads_all_of_its_input() {
         if let Some(result) = result {
             break result;
         }
-        assert!(Instant::now() < deadline, "the run did not finish");
+        assert!(
+            Instant::now() < deadline,
+            "the run did not finish, queue = {:?}, running = {:?}",
+            engine.queue(),
+            engine.status().running
+        );
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(result, (Outcome::Passed, 0));

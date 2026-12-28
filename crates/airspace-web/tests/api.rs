@@ -426,6 +426,228 @@ fn a_write_without_a_bearer_token_dispatches_no_token_and_answers_401() {
     ]);
 }
 
+const OTHER_LIMITS: &str =
+    r#"{"name":"desk","for_ms":3600000,"limits":{"cpu":2.5,"memory":"16GiB"}}"#;
+
+#[test]
+fn custom_profile_limits_use_the_same_remote_token_rule() {
+    let required = "remote writes require the dashboard token";
+    let backend = LimitBackend::default();
+    let addr = serve(config(), backend.clone()).unwrap().bound[0];
+    let headers = ("Content-Type", "application/json");
+    for authorization in [None, Some("Bearer expired")] {
+        let mut request_headers = vec![headers];
+        if let Some(authorization) = authorization {
+            request_headers.push(("Authorization", authorization));
+        }
+        let response = send(addr, "profile_use", &request_headers, OTHER_LIMITS);
+        assert_eq!(response.status, 401);
+        assert_eq!(
+            body(&response),
+            json!({"code": "token_required", "message": required})
+        );
+    }
+    let response = write(addr, "profile_use", OTHER_LIMITS);
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        body(&response),
+        json!({"op":"profile_use","detail":"using custom"})
+    );
+    assert_eq!(
+        *backend.0.lock().unwrap(),
+        [None, Some("expired".into()), token()]
+    );
+}
+
+#[test]
+fn an_empty_machine_config_and_a_config_without_profiles_expose_the_built_ins() {
+    for machine in ["", "[enforcement]\nconflicts = []\n"] {
+        let daemon = support::ProfileDaemon::start(machine);
+        let Response::Profiles(profiles) = daemon.query(Request::ProfileList {}) else {
+            panic!("expected profiles after starting with {machine:?}");
+        };
+        assert_eq!(profiles.active.name, "desk");
+        assert_eq!(profiles.default, "desk");
+        let actual: Vec<_> = profiles
+            .profiles
+            .into_iter()
+            .map(|profile| {
+                (
+                    profile.name,
+                    profile.cpu,
+                    profile.memory_bytes,
+                    profile.built_in,
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("desk".into(), 30.0, 93 << 30, true),
+                ("gaming".into(), 8.0, 25 << 30, true),
+                ("server".into(), 32.0, 193 << 29, true),
+            ]
+        );
+        let response = daemon.page();
+        assert_eq!(response.status, 200);
+        assert!(response.text().contains("desk<em>in use · default</em>"));
+        for totals in ["30 CPUs · 93 GiB", "8 CPUs · 25 GiB", "32 CPUs · 96.5 GiB"] {
+            assert!(response.text().contains(totals), "{totals}");
+        }
+    }
+}
+
+#[test]
+fn real_engine_refuses_invalid_tokens_and_reads_the_timed_custom_profile() {
+    let daemon = support::ProfileDaemon::start("");
+    let required = daemon.write_limits(None, OTHER_LIMITS);
+    assert_refused(&required, 401, "token_required");
+    let wrong = if daemon.token.starts_with('0') {
+        "1"
+    } else {
+        "0"
+    }
+    .repeat(64);
+    let refused = daemon.write_limits(Some(&wrong), OTHER_LIMITS);
+    assert_refused(&refused, 403, "forbidden");
+    assert!(
+        daemon
+            .page()
+            .text()
+            .contains("desk<em>in use · default</em>")
+    );
+
+    let applied = daemon.write_limits(Some(&daemon.token), OTHER_LIMITS);
+    assert_eq!(applied.status, 200, "{}", applied.text());
+    assert_eq!(
+        body(&applied),
+        json!({"op":"profile_use","detail":"using custom"})
+    );
+    let page = daemon.page();
+    assert_eq!(page.status, 200);
+    assert!(page.text().contains("custom<em>in use · until 01:00</em>"));
+    assert!(page.text().contains("2.5 CPUs · 16 GiB"));
+
+    let Response::Profiles(profiles) = daemon.query(Request::ProfileList {}) else {
+        panic!("expected profiles after applying limits");
+    };
+    assert_eq!(profiles.active.name, "custom");
+    assert_eq!(
+        profiles.active.until.as_deref(),
+        Some("2026-12-11T01:00:00Z")
+    );
+}
+
+#[test]
+fn custom_profile_limits_reject_bad_amounts_and_other_operations() {
+    let backend = LimitBackend::default();
+    let addr = serve(config(), backend.clone()).unwrap().bound[0];
+    for (op, payload) in [
+        (
+            "profile_use",
+            r#"{"name":"desk","limits":{"cpu":0,"memory":"16GiB"}}"#,
+        ),
+        (
+            "profile_use",
+            r#"{"name":"desk","limits":{"cpu":2.5,"memory":"16 elephants"}}"#,
+        ),
+        (
+            "profile_use",
+            r#"{"name":"desk","limits":{"cpu":2.5,"priority":"high"}}"#,
+        ),
+        ("profile_use", r#"{"name":"desk","limits":[]}"#),
+        ("profile_use", r#"{"name":"desk","limits":{}}"#),
+        ("profile_use", r#"{"name":"desk","limits":null}"#),
+        (
+            "profile_use",
+            r#"{"name":"desk","for_ms":3600000,"until":"15:00","limits":{"cpu":2.5}}"#,
+        ),
+        ("hold_starts", r#"{"limits":{"cpu":2.5}}"#),
+    ] {
+        let response = write(addr, op, payload);
+        assert_refused(&response, 400, "bad_request");
+    }
+    assert!(backend.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn review_invalid_limits_explain_the_accepted_amounts() {
+    let backend = LimitBackend::default();
+    let addr = serve(config(), backend.clone()).unwrap().bound[0];
+    for (cpu, memory, expected) in [
+        (
+            json!(2.5),
+            json!("16GB"),
+            "memory must be a positive size, a percentage above 0% through 100% or auto",
+        ),
+        (
+            json!(2.5),
+            json!(0),
+            "memory must be a positive size, a percentage above 0% through 100% or auto",
+        ),
+        (
+            json!(0),
+            json!("16GiB"),
+            "cpu must be a positive number, a percentage above 0% through 100% or auto",
+        ),
+    ] {
+        let payload = json!({"name":"desk","limits":{"cpu":cpu,"memory":memory}});
+        let response = write(addr, "profile_use", &payload.to_string());
+        assert_refused(&response, 400, "bad_request");
+        assert_eq!(body(&response)["message"], expected);
+    }
+    assert!(backend.0.lock().unwrap().is_empty());
+}
+
+#[derive(Clone, Default)]
+struct LimitBackend(Arc<Mutex<Vec<Token>>>);
+
+impl Backend for LimitBackend {
+    fn dispatch(&self, _: Caller, _: Message) -> Result<Receiver<Message>, ServeError> {
+        panic!("limits must reach the dedicated dispatch method")
+    }
+
+    fn dispatch_profile_limits(
+        &self,
+        caller: Caller,
+        request: Message,
+        limits: airspace_proto::AskedLimits,
+    ) -> Result<Receiver<Message>, ServeError> {
+        use airspace_proto::Amount;
+
+        let Caller::Remote { token } = caller else {
+            panic!("dashboard caller must be remote");
+        };
+        assert_eq!(
+            request,
+            Message::Request(Request::ProfileUse {
+                name: "desk".into(),
+                for_ms: Some(3_600_000),
+                until: None,
+            })
+        );
+        assert_eq!(
+            limits,
+            airspace_proto::AskedLimits {
+                cpu: Some(Amount::Exact(2.5)),
+                memory: Some(Amount::Exact(17_179_869_184.0)),
+            }
+        );
+        self.0.lock().unwrap().push(token.clone());
+        Ok(single(if token.as_deref() == Some(TOKEN) {
+            Message::Response(Response::Applied {
+                op: "profile_use".into(),
+                detail: "using custom".into(),
+            })
+        } else {
+            error(
+                "token_required",
+                "remote writes require the dashboard token",
+            )
+        }))
+    }
+}
+
 #[test]
 fn daemon_refusals_map_to_their_http_statuses_with_the_code_and_message() {
     let cases = [

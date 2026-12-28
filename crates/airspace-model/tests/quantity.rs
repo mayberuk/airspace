@@ -30,6 +30,11 @@ fn size_parsing_uses_binary_units_and_checks_overflow() {
         ("2T", 2_199_023_255_552),
         ("2TiB", 2_199_023_255_552),
         ("16777215T", 18_446_742_974_197_923_840),
+        ("2Ki", 2_048),
+        ("400Mi", 419_430_400),
+        ("8Gi", 8_589_934_592),
+        ("1.5 Gi", 1_610_612_736),
+        ("2Ti", 2_199_023_255_552),
     ] {
         assert_eq!(parse_size(text).unwrap(), expected, "{text}");
     }
@@ -41,7 +46,10 @@ fn size_parsing_uses_binary_units_and_checks_overflow() {
         "8g",
         "8k",
         "8gib",
-        "8Gi",
+        "8gi",
+        "Gi",
+        "m",
+        "0.5m",
         "1.2",
         "1.2.3KiB",
         "1e3KiB",
@@ -58,6 +66,19 @@ fn size_parsing_uses_binary_units_and_checks_overflow() {
         assert_eq!(
             parse_size(text).unwrap_err().to_string(),
             "size exceeds the maximum byte count",
+            "{text}"
+        );
+    }
+    for (text, bytes, size) in [
+        ("400m", "0.4", "400MiB"),
+        ("1500m", "1.5", "1500MiB"),
+        ("5 m", "0.005", "5MiB"),
+        ("2000m", "2", "2000MiB"),
+    ] {
+        let number = size.trim_end_matches("MiB");
+        assert_eq!(
+            parse_size(text).unwrap_err().to_string(),
+            format!("{number}m means {bytes} bytes in Kubernetes; write {size}"),
             "{text}"
         );
     }

@@ -97,9 +97,9 @@ const RUNNING_KEYS: [&str; 13] = [
     "threads",
 ];
 
-const QUEUED_KEYS: [&str; 12] = [
+const QUEUED_KEYS: [&str; 13] = [
     "detail", "gate", "id", "job", "kind", "need", "position", "reason", "repo", "shard", "since",
-    "step",
+    "step", "threads",
 ];
 
 const NEED_KEYS: [&str; 7] = ["eta_ms", "free", "holder", "kind", "name", "need", "total"];

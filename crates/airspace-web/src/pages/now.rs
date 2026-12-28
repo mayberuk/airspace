@@ -32,6 +32,61 @@ const MAX_PIPS: u64 = 32;
 
 const SERIAL_REASON: &str = "fails when run beside other shards; passes alone";
 
+pub(super) fn cpu_count(cpus: f64) -> String {
+    let count = format!("{cpus:.1}");
+    count.strip_suffix(".0").unwrap_or(&count).to_owned()
+}
+
+pub(super) fn limits_reading(status: &airspace_proto::StatusDoc) -> Option<(String, String)> {
+    let profile = status.facts.profile.as_ref().filter(|profile| {
+        super::profiles::has_limits(profile) && profile.name == status.profile.name
+    })?;
+    let cpu_used = status.facts.cpu_used.unwrap_or_else(|| {
+        status
+            .running
+            .iter()
+            .map(|job| f64::from(job.threads))
+            .sum()
+    });
+    let memory = status.facts.memory_used.unwrap_or_else(|| {
+        status
+            .running
+            .iter()
+            .map(|job| job.mem_current)
+            .fold(0, u64::saturating_add)
+    });
+    let (memory_used, memory_limit) = (fmt::size(memory), fmt::size(profile.memory_bytes));
+    let memory_used = memory_used
+        .rsplit_once(' ')
+        .zip(memory_limit.rsplit_once(' '))
+        .filter(|((_, used_unit), (_, limit_unit))| used_unit == limit_unit)
+        .map_or(memory_used.as_str(), |((amount, _), _)| amount);
+    let summary = format!(
+        "{} of {} CPUs · {memory_used} of {memory_limit}",
+        cpu_count(cpu_used),
+        cpu_count(profile.cpu),
+    );
+    let mut notes = Vec::new();
+    if cpu_used > profile.cpu {
+        notes.push("over the CPU limit; new work waits".into());
+    }
+    if memory > profile.memory_bytes {
+        notes.push(format!(
+            "over the limit by {}; new work waits",
+            fmt::size(memory - profile.memory_bytes)
+        ));
+    }
+    if let Some(note) = status.facts.notes.iter().find(|note| {
+        note.as_str() == "limits starts only" || note.starts_with("limits starts only: ")
+    }) {
+        let reason = note
+            .strip_prefix("limits starts only: ")
+            .unwrap_or(&status.enforcement.reason);
+        notes.push(format!("Limits apply to new starts only · {reason}"));
+    }
+    Some((summary, notes.join(" · ")))
+}
+
 pub fn render(request: &PageRequest<'_>) -> Result<Page, PageError> {
     let snapshot = request.snapshot;
     let ctx = request.ctx;
@@ -641,5 +696,31 @@ fn shell_word(value: &str) -> String {
         value.into()
     } else {
         format!("'{}'", value.replace('\'', "'\"'\"'"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use airspace_proto::StatusDoc;
+
+    use super::limits_reading;
+
+    #[test]
+    fn measured_usage_drives_the_profile_reading_and_memory_warning() {
+        let mut status: StatusDoc =
+            serde_json::from_str(include_str!("../../tests/fixtures/status.json")).unwrap();
+        status.facts.cpu_used = Some(0.75);
+        status.facts.memory_used = Some(56 << 30);
+
+        let (summary, note) = limits_reading(&status).unwrap();
+        assert_eq!(summary, "0.8 of 30 CPUs · 56 of 55 GiB");
+        assert_eq!(note, "over the limit by 1 GiB; new work waits");
+
+        status.facts.cpu_used = Some(0.0);
+        status.facts.memory_used = Some(0);
+
+        let (summary, note) = limits_reading(&status).unwrap();
+        assert_eq!(summary, "0 of 30 CPUs · 0 B of 55 GiB");
+        assert_eq!(note, "");
     }
 }

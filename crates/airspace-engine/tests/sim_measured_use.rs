@@ -67,8 +67,9 @@ impl World {
         let mut sim = Sim::new("", Some(support()));
         sim.host = Arc::new(FakeHost::new(facts.clone(), snapshot(&facts, 0.0, 0.0)));
         let text = format!("{EVERY_SAMPLE}{config}");
-        let config =
+        let mut config =
             MachineConfig::resolve_with_state_dir(Some(&text), &facts, &sim.state).unwrap();
+        config.memory.mode = airspace_model::MemoryMode::Shadow;
         let clock = Arc::new(SetClock {
             clock: sim.clock.clone(),
             offset_ms: AtomicI64::new(0),
