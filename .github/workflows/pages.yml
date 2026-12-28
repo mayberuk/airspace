@@ -22,6 +22,9 @@ jobs:
         with:
           persist-credentials: false
 
+      # site/check.sh runs `aspc check` on every example airspace.toml the home page shows.
+      - run: cargo build --locked -p aspc
+
       - run: sh site/build.sh "$RUNNER_TEMP/site"
 
       - run: sh site/check.sh "$RUNNER_TEMP/site"
