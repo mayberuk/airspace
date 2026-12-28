@@ -66,11 +66,13 @@ fn no_file_resolves_every_published_default() {
     assert_eq!(c.queue.max_requeues, 3);
 
     assert_eq!(c.profile.default, "desk");
-    assert_eq!(c.profiles.len(), 1);
-    assert_eq!(c.profile("gaming"), None);
+    assert_eq!(
+        c.profiles.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["desk", "gaming", "server"]
+    );
     let desk = c.profile("desk").unwrap();
     assert_eq!(desk.keep_cpus.to_string(), "");
-    assert_eq!(desk.max_threads, 30);
+    assert!((desk.cpu - 30.0).abs() < f64::EPSILON);
     assert_eq!(desk.margin, 4_509_715_660);
     assert_eq!(desk.new_work, NewWork::Start);
     assert_eq!(desk.priority, BTreeMap::new());
@@ -109,9 +111,149 @@ fn no_file_resolves_every_published_default() {
     assert!((c.pressure.resume_full - 0.01).abs() < f64::EPSILON);
 }
 
+#[test]
+fn built_in_totals_scale_with_the_host() {
+    const GIB: u64 = 1 << 30;
+    for (threads, ram, free, desk, gaming, server) in [
+        (8, 16, 1, (7.0, 14 * GIB), (2.0, 4 * GIB), (8.0, 15 * GIB)),
+        (
+            32,
+            64,
+            2,
+            (30.0, 63_909_113_365),
+            (8.0, 16 * GIB),
+            (32.0, 66_314_295_051),
+        ),
+        (
+            128,
+            512,
+            8,
+            (120.0, 511_272_906_916),
+            (32.0, 128 * GIB),
+            (128.0, 530_514_360_402),
+        ),
+        (1, 2, 0, (1.0, 1792 << 20), (1.0, GIB), (1.0, 1920 << 20)),
+    ] {
+        let config = MachineConfig::resolve(None, host(threads, ram * GIB)).unwrap();
+        for (name, totals, stated, kept, policy) in [
+            ("desk", desk, false, free, NewWork::Start),
+            ("gaming", gaming, true, free, NewWork::HoldHeavy),
+            ("server", server, true, 0, NewWork::Start),
+        ] {
+            let p = &config.profiles[name];
+            assert_eq!(
+                (p.cpu, p.memory, p.cpu_stated, p.keep_free_cpu, p.new_work),
+                (totals.0, totals.1, stated, kept, policy),
+                "{name}, {threads} threads"
+            );
+        }
+        assert_eq!(config.memory.heavy, ram * GIB / 64);
+    }
+}
+
+#[test]
+fn old_keys_and_overrides_resolve_per_profile() {
+    let raw = "[cpu]\nheadroom_threads = 3\n[profiles.gaming]\nmax_threads = 7.5\nmargin = '2GiB'\nnew_work = 'start'\n[profiles.server]\nmemory = '12GiB'\ncpu = 'auto'\n[profiles.work]\nkeep_free = {cpu=5, memory='1GiB'}\n";
+    let c = MachineConfig::resolve(Some(raw), host(32, 64 << 30)).unwrap();
+    let gaming = &c.profiles["gaming"];
+    assert_eq!(
+        (gaming.cpu, gaming.memory, gaming.margin, gaming.new_work),
+        (7.5, 16 << 30, 2 << 30, NewWork::Start)
+    );
+    for name in ["desk", "gaming", "server"] {
+        assert_eq!(c.profiles[name].keep_free_cpu, 3);
+    }
+    let server = &c.profiles["server"];
+    assert_eq!(
+        (server.cpu, server.memory, server.cpu_stated),
+        (29.0, 12 << 30, false)
+    );
+    let work = &c.profiles["work"];
+    assert_eq!((work.cpu, work.memory), (27.0, 63 << 30));
+    let printed = c.to_toml();
+    for key in ["max_threads", "headroom_threads", "\nmargin ="] {
+        assert!(!printed.contains(key), "{printed}");
+    }
+    let table: toml::Value = toml::from_str(&printed).unwrap();
+    let p = &table["profiles"]["gaming"];
+    assert_eq!(p["cpu"].as_float(), Some(7.5));
+    assert_eq!(p["memory"].as_str(), Some("16GiB"));
+    assert_eq!(p["keep_free"]["cpu"].as_integer(), Some(3));
+    assert_eq!(p["keep_free"]["memory"].as_str(), Some("2GiB"));
+}
+
+#[test]
+fn old_keys_alone_and_percentage_floors_work_for_defined_profiles() {
+    let old = "[cpu]\nheadroom_threads=3\n[profiles.server]\nmax_threads=12\nmargin='4GiB'\n";
+    let c = MachineConfig::resolve(Some(old), host(32, 64 << 30)).unwrap();
+    let p = &c.profiles["server"];
+    assert_eq!(
+        (p.cpu, p.cpu_stated, p.memory, p.keep_free_cpu, p.margin),
+        (12.0, true, 60 << 30, 3, 4 << 30)
+    );
+    let legacy_auto =
+        MachineConfig::resolve(Some("[cpu]\nheadroom_threads='auto'"), host(32, 64 << 30)).unwrap();
+    assert_eq!(legacy_auto.profiles["server"].keep_free_cpu, 2);
+    for (value, cpu, memory) in [
+        ("0.5%", 1.0, 1 << 30),
+        ("12.5%", 4.0, 8 << 30),
+        ("100%", 32.0, 64 << 30),
+    ] {
+        let raw = format!("[profiles.work]\ncpu='{value}'\nmemory='{value}'");
+        let c = MachineConfig::resolve(Some(&raw), host(32, 64 << 30)).unwrap();
+        let p = &c.profiles["work"];
+        assert_eq!((p.cpu, p.memory, p.cpu_stated), (cpu, memory, true));
+    }
+}
+
+#[test]
+fn conflicting_profile_keys_name_both_and_the_second_line() {
+    for (first, second, a, b) in [
+        ("max_threads = 3", "cpu = 4", "max_threads", "cpu"),
+        ("cpu = 4", "max_threads = 3", "max_threads", "cpu"),
+        (
+            "margin = 5",
+            "keep_free = {memory = 6}",
+            "margin",
+            "keep_free.memory",
+        ),
+        (
+            "keep_free.memory = 6",
+            "margin = 5",
+            "margin",
+            "keep_free.memory",
+        ),
+    ] {
+        let err = MachineConfig::resolve(
+            Some(&format!("[profiles.desk]\n{first}\n{second}")),
+            host(8, 16 << 30),
+        )
+        .unwrap_err();
+        assert_eq!(err.line(), 3, "{err}");
+        for key in [a, b] {
+            assert!(err.to_string().contains(key), "{err}");
+        }
+    }
+}
+
+#[test]
+fn invalid_totals_explain_the_forms() {
+    for (key, form) in [("cpu", "number"), ("memory", "size")] {
+        for bad in [
+            "0", "-1", "'0%'", "'-5%'", "'101%'", "'lots'", "nan", "inf", "true",
+        ] {
+            let raw = format!("[profiles.desk]\n{key} = {bad}");
+            let err = MachineConfig::resolve(Some(&raw), host(32, 64 << 30)).unwrap_err();
+            assert_eq!(err.line(), 2, "{raw} {err}");
+            for word in [key, form, "100%", "auto"] {
+                assert!(err.to_string().contains(word), "{err}");
+            }
+        }
+    }
+}
+
 const PUBLISHED_DEFAULTS: &str = r#"
 [cpu]
-headroom_threads = "auto"
 window = "2s"
 start_charge = "4s"
 max_jobs = "auto"
@@ -159,8 +301,9 @@ default = "desk"
 
 [profiles.desk]
 keep_cpus = ""
-max_threads = "auto"
-margin = "auto"
+cpu = "auto"
+memory = "auto"
+keep_free = { cpu = "auto", memory = "auto" }
 new_work = "start"
 priority = {}
 
@@ -276,7 +419,13 @@ fn default_config_round_trips_through_toml() {
         Path::new("/state/other"),
     )
     .unwrap();
-    assert_eq!(reparsed, defaults);
+    assert_eq!(reparsed.to_toml(), rendered);
+    assert!(!defaults.profiles["desk"].cpu_stated);
+    assert!(reparsed.profiles["desk"].cpu_stated);
+    let mut expected = defaults;
+    expected.cpu.headroom_threads = 1;
+    expected.profiles.get_mut("desk").unwrap().cpu_stated = true;
+    assert_eq!(reparsed, expected);
 }
 
 #[test]
@@ -415,7 +564,10 @@ heavy = ["cargo test", "cargo build"]
     let rendered = config.to_toml();
     let reparsed =
         MachineConfig::resolve_with_state_dir(Some(&rendered), &facts, state_dir).unwrap();
-    assert_eq!(reparsed, config);
+    assert_eq!(reparsed.to_toml(), rendered);
+    let mut expected = config;
+    expected.cpu.headroom_threads = 2;
+    assert_eq!(reparsed, expected);
 }
 
 #[test]
@@ -449,7 +601,10 @@ max_bytes = "80MiB"
     );
     assert_eq!(config.logs.max_bytes, Some(80 << 20));
     let reparsed = MachineConfig::resolve(Some(&config.to_toml()), &facts).unwrap();
-    assert_eq!(reparsed, config);
+    assert_eq!(reparsed.to_toml(), config.to_toml());
+    let mut expected = config;
+    expected.profiles.get_mut("desk").unwrap().cpu_stated = true;
+    assert_eq!(reparsed, expected);
 }
 
 #[test]
@@ -505,7 +660,7 @@ fn automatically_computed_defaults_follow_host_capacity() {
         assert_eq!(defaults.memory.unstated_ceiling, Some(ceiling));
         assert_eq!(defaults.gate.max_shards, shards);
         let desk = defaults.profile("desk").unwrap();
-        assert_eq!(desk.max_threads, threads - headroom);
+        assert!((desk.cpu - f64::from(threads - headroom)).abs() < f64::EPSILON);
         assert_eq!(desk.margin, cushion);
     }
 }
@@ -537,7 +692,7 @@ fn few_threads_keep_one_usable_and_zero_threads_do_not_underflow() {
     ] {
         let config = MachineConfig::resolve(None, host(threads, 16 << 30)).unwrap();
         assert_eq!(config.cpu.headroom_threads, headroom, "{threads} threads");
-        assert_eq!(config.profile("desk").unwrap().max_threads, usable);
+        assert!((config.profile("desk").unwrap().cpu - f64::from(usable)).abs() < f64::EPSILON);
     }
 }
 
@@ -590,13 +745,35 @@ fn gaming_resolves_with_only_one_dial_and_inherits_resolved_desk() {
 [profiles.gaming]
 max_threads = 12
 [profiles.desk]
+keep_free.cpu = 4
+margin = "3GiB"
+"#;
+    for (input, keep_free_cpu, margin) in [
+        ("[profiles.gaming]\nmax_threads = 12", 2, 4_509_715_660),
+        (before_desk, 4, 3 << 30),
+    ] {
+        let config = MachineConfig::resolve(Some(input), host(32, 60 << 30)).unwrap();
+        let gaming = config.profile("gaming").unwrap();
+        assert!((gaming.cpu - 12.0).abs() < f64::EPSILON);
+        assert_eq!(gaming.keep_free_cpu, keep_free_cpu);
+        assert_eq!(gaming.margin, margin);
+        assert_eq!(gaming.new_work, NewWork::HoldHeavy);
+    }
+}
+
+#[test]
+fn quiet_resolves_with_only_one_dial_and_inherits_resolved_desk() {
+    let before_desk = r#"
+[profiles.quiet]
+max_threads = 12
+[profiles.desk]
 keep_cpus = "0-1"
 margin = "3GiB"
 new_work = "hold-all"
 priority = { dp = "high" }
 "#;
     let defaults = MachineConfig::resolve(
-        Some("[profiles.gaming]\nmax_threads = 12"),
+        Some("[profiles.quiet]\nmax_threads = 12"),
         host(32, 64_424_509_440),
     )
     .unwrap();
@@ -611,12 +788,12 @@ priority = { dp = "high" }
             BTreeMap::from([("dp".to_owned(), Priority::High)]),
         ),
     ] {
-        let gaming = config.profile("gaming").unwrap();
-        assert_eq!(gaming.max_threads, 12);
-        assert_eq!(gaming.keep_cpus.to_string(), cpus);
-        assert_eq!(gaming.margin, margin);
-        assert_eq!(gaming.new_work, new_work);
-        assert_eq!(gaming.priority, priority);
+        let quiet = config.profile("quiet").unwrap();
+        assert!((quiet.cpu - 12.0).abs() < f64::EPSILON);
+        assert_eq!(quiet.keep_cpus.to_string(), cpus);
+        assert_eq!(quiet.margin, margin);
+        assert_eq!(quiet.new_work, new_work);
+        assert_eq!(quiet.priority, priority);
     }
 }
 
@@ -635,9 +812,9 @@ margin = "8GiB"
     let gaming = c.profile("gaming").unwrap();
     assert_eq!(gaming.keep_cpus.to_string(), "0-7,16-23");
     assert_eq!(gaming.keep_cpus.count(), 16);
-    assert_eq!(gaming.max_threads, 12);
+    assert!((gaming.cpu - 12.0).abs() < f64::EPSILON);
     assert_eq!(gaming.margin, 8_589_934_592);
-    assert_eq!(gaming.new_work, NewWork::Start);
+    assert_eq!(gaming.new_work, NewWork::HoldHeavy);
     assert_eq!(gaming.priority, BTreeMap::new());
 
     let configured = MachineConfig::resolve(
@@ -662,16 +839,16 @@ fn profile_without_a_thread_dial_inherits_desk_and_empty_priority_clears_it() {
 max_threads = 21
 priority = { dp = "high" }
 
-[profiles.gaming]
+[profiles.quiet]
 priority = {}
 "#;
     let config = MachineConfig::resolve(Some(input), host(32, 64_424_509_440)).unwrap();
     let desk = config.profile("desk").unwrap();
-    let gaming = config.profile("gaming").unwrap();
-    assert_eq!(desk.max_threads, 21);
+    let quiet = config.profile("quiet").unwrap();
+    assert!((desk.cpu - 21.0).abs() < f64::EPSILON);
     assert_eq!(desk.priority["dp"], Priority::High);
-    assert_eq!(gaming.max_threads, 21);
-    assert_eq!(gaming.priority, BTreeMap::new());
+    assert!((quiet.cpu - 21.0).abs() < f64::EPSILON);
+    assert_eq!(quiet.priority, BTreeMap::new());
 }
 
 #[test]
@@ -696,7 +873,7 @@ margin = "auto"
 priority = {}
 "#;
     let c = MachineConfig::resolve(Some(input), host(32, 64_424_509_440)).unwrap();
-    assert_eq!(c.profile("other").unwrap().max_threads, 29);
+    assert!((c.profile("other").unwrap().cpu - 29.0).abs() < f64::EPSILON);
     assert_eq!(c.profile("other").unwrap().margin, 3_221_225_472);
     assert!(!c.dashboard.enabled);
     assert_eq!(

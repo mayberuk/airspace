@@ -202,18 +202,19 @@ fn a_job_the_host_cannot_fit_even_without_the_profile_waits_with_cpu() {
 #[test]
 fn hold_heavy_holds_a_quarter_of_the_host_and_starts_less() {
     let (mut sched, controls) = scheduler(GAMING, "gaming");
-    sched.enqueue(job("heavy", 1, 8), vec![], 0);
-    sched.enqueue(job("light", 1, 7), vec![], 1);
+    sched.enqueue(job("heavy", 8, 8), vec![], 0);
+    sched.enqueue(job("light", 7, 32), vec![], 1);
 
     let plan = plan(&mut sched, idle, &controls, &[]);
 
-    assert_eq!(granted(&plan), [("light", 7)]);
+    assert_eq!(granted(&plan), [("light", 12)]);
     assert_eq!(reasons(&plan), [("heavy", "profile".into())]);
 }
 
 #[test]
 fn hold_heavy_holds_a_memory_prior_at_the_large_cutoff_and_starts_one_byte_less() {
-    let (mut sched, controls) = scheduler(GAMING, "gaming");
+    let (mut sched, controls) =
+        scheduler("[memory]\nheavy = '4GiB'\nlarge_cutoff = '4GiB'", "gaming");
     let cutoff = sched.config().memory.large_cutoff;
     let mut at_cutoff = job("at", 1, 1);
     at_cutoff.mem_bytes = Some(cutoff);
@@ -226,6 +227,75 @@ fn hold_heavy_holds_a_memory_prior_at_the_large_cutoff_and_starts_one_byte_less(
 
     assert_eq!(granted(&plan), [("below", 1)]);
     assert_eq!(reasons(&plan), [("at", "profile".into())]);
+}
+
+#[test]
+fn hold_heavy_holds_at_one_sixty_fourth_and_starts_one_byte_less() {
+    let (mut sched, controls) = scheduler("", "gaming");
+    let cutoff = 960 << 20;
+    let mut at_cutoff = job("at", 1, 1);
+    at_cutoff.mem_bytes = Some(cutoff);
+    let mut below = job("below", 1, 1);
+    below.mem_bytes = Some(cutoff - 1);
+    sched.enqueue(at_cutoff, vec![], 0);
+    sched.enqueue(below, vec![], 1);
+
+    sched.enqueue(job("peak", 1, 1), vec![], 2);
+    sched.set_memory(&JobId("peak".into()), cutoff);
+    sched.set_memory(&JobId("at".into()), cutoff - 1);
+    assert_eq!(
+        sched.queued().map(|j| j.mem_bytes).collect::<Vec<_>>(),
+        [Some(cutoff), Some(cutoff - 1), None]
+    );
+
+    let plan = plan(&mut sched, idle, &controls, &[]);
+
+    assert_eq!(granted(&plan), [("below", 1)]);
+    assert_eq!(
+        reasons(&plan),
+        [("at", "profile".into()), ("peak", "profile".into())]
+    );
+}
+
+#[test]
+fn the_first_profile_that_can_fit_the_minimum_is_named() {
+    for (raw, fits) in [
+        ("[profiles.abc]\ncpu = 20", "desk"),
+        (
+            "[profiles.desk]\ncpu = 10\n[profiles.abc]\ncpu = 20",
+            "server",
+        ),
+        (
+            "[profiles.desk]\ncpu = 10\n[profiles.server]\ncpu = 11\n[profiles.abc]\ncpu = 12",
+            "abc",
+        ),
+    ] {
+        let (mut sched, controls) = scheduler(raw, "gaming");
+        sched.enqueue(job("big", 12, 12), vec![], 0);
+        let p = plan(&mut sched, idle, &controls, &[]);
+        assert_eq!(reasons(&p), [("big", "profile".into())]);
+        assert_eq!(
+            p.waits[0].detail,
+            Some(format!(
+                "needs 12 CPUs; the gaming profile allows 8; fits in {fits}"
+            ))
+        );
+        assert!(p.waits[0].never_fits);
+    }
+}
+
+#[test]
+fn memory_heavy_changes_the_threshold_independently_of_large_cutoff() {
+    let (mut sched, controls) =
+        scheduler("[memory]\nheavy = '2GiB'\nlarge_cutoff = '3GiB'", "gaming");
+    for (id, bytes) in [("small", (2 << 30) - 1), ("large", 2 << 30)] {
+        let mut spec = job(id, 1, 1);
+        spec.mem_bytes = Some(bytes);
+        sched.enqueue(spec, vec![], 0);
+    }
+    let p = plan(&mut sched, idle, &controls, &[]);
+    assert_eq!(granted(&p), [("small", 1)]);
+    assert_eq!(reasons(&p), [("large", "profile".into())]);
 }
 
 #[test]
