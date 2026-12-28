@@ -2,7 +2,7 @@
 
 [hero]
 title = "The test scheduler for agentic devs."
-lede = "Four sessions open, all of them waiting on tests, and half your cores doing nothing. airspace is air traffic control for your Linux machine: the next build or test starts as soon as a core is free, and some room stays free for you."
+lede = "Four sessions open, all of them waiting on tests, and half your cores doing nothing. airspace is air traffic control for your Linux machine: the next build or test starts as soon as airspace measures room for it, and some room stays free for you."
 action = """
 @if-available(install)
 @cmd(install)
@@ -14,7 +14,7 @@ action = """
 [[section]]
 id = "busy"
 title = "“Only use two workers.”"
-body = "You tell your agents that so the machine doesn’t choke. Then most of it sits idle. airspace splits a test gate into batches and puts one on every free core. When a second agent starts, they share. When one finishes, the other takes over its cores."
+body = "You tell your agents that so the machine doesn’t choke. Then most of it sits idle. airspace splits a test gate into batches and puts them on the cores it measures as free. When a second agent starts, they share. When one finishes, the other can take over its cores."
 
 [[section]]
 id = "project"
@@ -34,7 +34,7 @@ body = "Starting a game or a call? Switch preset. Running tests finish, and new 
 [[section]]
 id = "measured"
 title = "Your test run asked for eight cores. It’s using one."
-body = "Tests often sit waiting on timers, disks and each other. airspace watches what a run really uses and gives the spare cores to whoever is next."
+body = "Tests often sit waiting on timers, disks and each other. airspace watches what a run really uses and can give the spare cores to whoever is next."
 
 [[section]]
 id = "bare"
@@ -66,7 +66,7 @@ key = "Each row is a core. Each block is a test file, coloured by the agent that
 
 [words.sim]
 figure = "Simulation of an 8-core machine"
-picture = "Simulation of an 8-core machine. Each row is a core and each block is a test file in Go, TypeScript, Python, Kotlin or Rust. Tests from several agents fill every free core, and one core stays free for you."
+picture = "Simulation of an 8-core machine. Each row is a core and each block is a test file in Go, TypeScript, Python, Kotlin or Rust. Tests from several agents share the idle cores, and one core stays free for you."
 controls = "Simulation controls"
 pause = "Pause the animation"
 deciders = "Who decides what runs"
@@ -84,9 +84,9 @@ yours = "kept for you, typing away"
 two = "Two workers each."
 all = "With airspace."
 two_picture = "Three test runs with two workers each. Most of the eight cores stay empty the whole time."
-all_picture = "The same three test runs with airspace. All eight cores stay full until the work is done."
+all_picture = "The same three test runs with airspace, sharing the eight cores."
 two_still = "125 squares left empty."
-all_still = "5 squares left empty."
+all_still = "21 squares left empty."
 key = "Each square is one core for a few seconds. Both strips hold the same three test runs. This is a drawing, not a benchmark."
 ask = "Got a machine just for this? Use every core you paid for:"
 command = "aspc profile use server"
@@ -258,7 +258,7 @@ flags = ""
 scenes = [
   "<b>One test run asks for 8 cores.</b> For a few seconds airspace takes its word for it.",
   "<b>It’s using 1.</b> Reserved the old way, the other 7 would sit locked until it ends.",
-  "<b>airspace gives the 7 away.</b> If the first job wakes up, the kernel shares the cores fairly.",
+  "<b>airspace can give the 7 away.</b> If the first job wakes up, the kernel shares the cores fairly.",
 ]
 
 [words.bare]

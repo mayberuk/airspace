@@ -250,21 +250,24 @@ $$('[data-pause]').forEach(b => {
   });
 });
 
-/* the same three runs, twice: a fixed worker count, then every free core */
+/* the same three runs, twice: a fixed worker count, then whatever cores are free */
 {
 const RUNS = [{ what: 'orders-api', lang: 'go', at: 0, work: 128 }, { what: 'storefront', lang: 'ts', at: 12, work: 112 }, { what: 'billing', lang: 'py', at: 28, work: 86 }], WIDE = 80;
 $('#starts').innerHTML = RUNS.map((q, i) => `<span style="--x:${q.at / WIDE};--c:var(--a${i})">${glyph(q.lang)}<em>${q.what}<i style="font-style:normal"> starts</i></em></span>`).join('');
+// Cores waiting for their next batch, by narrow-screen column, bottom row 0, so the shared strip has honest gaps.
+const WAITS = { 3: [2], 5: [5, 6], 8: [1], 10: [4], 11: [4, 7], 14: [0, 3], 16: [6], 18: [2, 5], 20: [1], 21: [1, 4, 6], 22: [0, 1, 6], 23: [0, 1, 3, 6, 7], 24: [0, 1, 3, 4, 6, 7] };
 function fill(cap, half) {
   const k = half ? 2 : 1, left = RUNS.map(q => q.work / k), cols = [];
   for (let c = 0; left.some(n => n > 0); c++) {
-    const got = RUNS.map(() => 0);
-    for (let free = CORES; free > 0; free--) {
+    const got = RUNS.map(() => 0), waits = cap === CORES ? WAITS[half ? c : c >> 1] ?? [] : [];
+    for (let free = CORES - waits.length; free > 0; free--) {
       const next = RUNS.map((q, i) => i).filter(i => RUNS[i].at / k <= c && left[i] > 0 && got[i] < cap).sort((a, b) => got[a] - got[b])[0];
       if (next === undefined) break; got[next]++; left[next]--;
     }
-    cols.push(got.flatMap((n, i) => Array(n).fill(i)));
+    const ran = got.flatMap((n, i) => Array(n).fill(i));
+    cols.push(Array.from({ length: CORES }, (_, y) => waits.includes(y) ? undefined : ran.shift()));
   }
-  return { cols, idle: cols.reduce((n, c) => n + CORES - c.length, 0) };
+  return { cols, idle: cols.flat().length - cols.flat().filter(run => run !== undefined).length };
 }
 const SWEEP = 9, HOLD = 8, strips = [['two', 2, 'bad'], ['all', CORES, 'good']].map(([id, cap, tone]) => ({ canvas: $('#' + id), words: $('#say-' + id), cap, tone }));
 let clock = still ? SWEEP + 1 : 0, stripsSeen = false, stripW = 0;
@@ -288,13 +291,15 @@ function lay() {
       if (run === undefined) { c.roundRect(px + .75, py + .75, size - 1.5, size - 1.5, size * .22); c.globalAlpha *= .55; c.strokeStyle = C['ink-3']; c.lineWidth = 1.25; c.stroke(); }
       else { c.roundRect(px, py - (1 - e) * 22, size, size, size * .24); c.fillStyle = C['a' + run]; c.fill(); }
     }
-    c.globalAlpha = 1; const done = at >= cols.length, live = cols[Math.floor(at)]?.length ?? 0;
+    c.globalAlpha = 1; const done = at >= cols.length, live = cols[Math.floor(at)]?.filter(run => run !== undefined).length ?? 0;
     if (!done) { c.globalAlpha = .7; c.fillStyle = C.sage; c.beginPath(); c.roundRect(at * pitch - 1, 0, 2, tall, 1); c.fill(); c.globalAlpha = 1; }
     const calm = Math.min(1, (at - cols.length) * each - .45);
     if (calm > 0 && n - cols.length > n * .3) {
       c.globalAlpha = calm * fade;
       const x = (cols.length + 1) * pitch, label = 'done, free for the next run'; c.font = `500 ${n < WIDE ? 12 : 14}px Inter, system-ui, sans-serif`; c.textBaseline = 'middle';
-      const w = c.measureText(label).width; c.fillStyle = C.ground; c.fillRect(x - 4, tall / 2 - pitch * .98, w + 8, pitch * 1.96); c.fillStyle = C['ink-2']; c.fillText(label, x, tall / 2 + .5); c.globalAlpha = 1;
+      const lines = x + c.measureText(label).width > stripW ? ['done, free for', 'the next run'] : [label];
+      const w = Math.max(...lines.map(l => c.measureText(l).width)), h = Math.max(pitch * 1.96, lines.length * 15);
+      c.fillStyle = C.ground; c.fillRect(x - 4, tall / 2 - h / 2, w + 8, h); c.fillStyle = C['ink-2']; lines.forEach((l, i) => c.fillText(l, x, tall / 2 + .5 + (i - (lines.length - 1) / 2) * 15)); c.globalAlpha = 1;
     }
     const html = done ? `<span class="${tone}">${idle} squares left empty.</span>` : `<span class="${live < CORES ? 'bad' : 'good'}">${live} of ${CORES} cores working.</span>`;
     if (words.innerHTML !== html) words.innerHTML = html;
