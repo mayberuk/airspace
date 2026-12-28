@@ -341,7 +341,10 @@ struct Outage {
 
 impl Outage {
     fn new() -> (Self, Engine) {
-        let sim = Sim::new(ONE_AT_A_TIME, None);
+        let sim = Sim::new(
+            &format!("{ONE_AT_A_TIME}max_jobs = 1\n[queue]\nbackfill_age_limit = '5ms'\n"),
+            None,
+        );
         sim.declaration(EVERY_KIND);
         for unit in ["a.first", "b.first", "a.second", "b.second", "one.case"] {
             fs::write(sim.repo.join(unit), "").unwrap();
@@ -565,7 +568,7 @@ fn exit_code_of(name: &str) -> i32 {
     }
 }
 
-/// Requests take turns, and within a turn the one that has waited longest goes first.
+// Each completion advances the clock past the age limit, so older queued jobs go first.
 const UNDISTURBED: [&str; 8] = [
     "first a.first",
     "first b.first",
@@ -582,6 +585,7 @@ fn a_restart_after_any_row_changes_neither_what_runs_nor_how_it_ends() {
     let (mut world, mut engine) = Outage::new();
     let first = world.rows();
     world.drive(&mut engine, usize::MAX);
+    drop(engine);
     world.check("undisturbed");
     let rows = world.sim.rows("ledger.jsonl");
     let next = AtomicUsize::new(first);
@@ -616,6 +620,7 @@ fn restart_after(first: usize, cut: usize, kind: &str, released: bool) {
     // Dies again before anybody is back.
     let mut engine = restart(&world.sim, &world.store, engine, 1);
     world.drive(&mut engine, usize::MAX);
+    drop(engine);
     world.check(&case);
 }
 
@@ -677,6 +682,7 @@ fn inputs_that_do_not_match_are_released_and_the_request_says_which_check_failed
         idle(&sim, &mut engine);
         assert_eq!(sim.spawner.spawns().len(), 1, "{check}: only the other one");
         assert_eq!(engine.status().running[0].id, other.as_str());
+        drop(engine);
         assert!(!files_hold(&sim.state, SECRET));
     }
 }
