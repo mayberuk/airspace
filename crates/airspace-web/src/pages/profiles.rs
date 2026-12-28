@@ -212,12 +212,16 @@ fn editor(
 fn other_limits(profile: &ProfileDoc, base: &str) -> String {
     let args = attr(&json!({ "name": base }).to_string());
     let command = attr(&format!("aspc profile use {}", shell_word(base)));
-    let cpu = (profile.cpu > 0.0)
-        .then(|| profile.cpu.to_string())
-        .unwrap_or_default();
-    let memory = (profile.memory_bytes > 0)
-        .then(|| gib(profile.memory_bytes))
-        .unwrap_or_default();
+    let cpu = if profile.cpu > 0.0 {
+        profile.cpu.to_string()
+    } else {
+        String::new()
+    };
+    let memory = if profile.memory_bytes > 0 {
+        gib(profile.memory_bytes)
+    } else {
+        String::new()
+    };
     format!(
         r#"<div class="dials" data-write-feedback="other-limits"><h3>Use other limits now</h3>
 <form class="hold-form" data-profile-limits data-op="profile_use" data-args="{args}" data-cmd="{command}" data-write data-duration-source="{DURATION_ID}">
@@ -241,7 +245,7 @@ fn profile_dials(profile: &ProfileDoc, threads: u32, mem_total: u64) -> String {
     if has_limits(profile) {
         let current = profile.cpu;
         let below = ((current * 2.0).ceil() - 1.0) / 2.0;
-        let above = ((current * 2.0).floor() + 1.0) / 2.0;
+        let above = (current * 2.0).floor().midpoint(1.0);
         add(
             "CPU limit",
             &stepper(
