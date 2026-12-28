@@ -60,6 +60,7 @@ impl Fixture {
             format!(
                 "[cpu]\nheadroom_threads = 0\nstart_charge = '0s'\n\
                  [profiles.desk]\nmax_threads = 1024\n\
+                 [memory]\nmode = 'shadow'\n[disk]\nfull = '100%'\nblocked = 100000\n\
                  [enforcement]\nmode = 'advisory'\nconflicts = []\n\
                  [dashboard]\nenabled = false\n[queue]\n{queue}\n"
             ),

@@ -44,14 +44,15 @@ reason for every wait. Agents and people use the same commands.
 ## Capabilities and Constraints
 
 - Linux on x86-64 or ARM64, with systemd 254 or later and cgroup v2. No macOS or Windows.
-- Profiles replace fixed modes: a profile is a named set of dials (CPUs to keep free, a cap on
-  airspace's threads, the memory safety margin, whether new work may start, per-repo priority).
-  The built-in default is `desk`; a user writes any others. Switched by hand
+- Profiles replace fixed modes: a profile is a named set of dials (a CPU total, a memory total,
+  what to keep free of each, CPUs to keep free by number, whether new work may start, per-repo
+  priority). `desk`, `gaming` and `server` are built in and `desk` is the default; a user writes any
+  others. Switched by hand
   (`aspc profile use <name> [--for <duration>]`) or from the dashboard; a timed switch returns to the
   default profile. No automatic switching, no game or idle detection.
-- Memory decisions start in shadow mode: airspace records what it would pause or stop and acts on
-  none of that. Under cgroup enforcement it does apply the size a run states with `aspc run --mem`,
-  and a ceiling on each job that states no size.
+- Memory decisions start in hold mode: airspace holds new jobs while memory is short and never
+  stops running work for it. Under cgroup enforcement it also applies the sizes and limits a run or
+  a step states, and a ceiling on each job that states no size.
 - The dashboard is served on localhost, and can be reached through an SSH tunnel, `tailscale serve`,
   a reverse proxy or a LAN address. Viewing and every change need a token.
 - Every dashboard control sends a request that `aspc` also sends.

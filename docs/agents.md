@@ -23,7 +23,10 @@ below do the same by hand.
 | `cancel` | Cancels a submission | submitting |
 
 `aspc mcp` offers the read-only tools. `aspc mcp --allow-submit` adds the three submitting tools.
-The [contract](contract.md#mcp-server) has their arguments and results.
+A run or a gate can carry a CPU and a memory limit. A client that supports MCP tasks gets a task
+for it. No tool switches a profile, holds starts or changes machine settings. Replies are kept
+short, and a cut one says how to read the rest. The [contract](contract.md#mcp-server) has their
+arguments and results.
 
 ## Before you allow submitting
 

@@ -1,3 +1,4 @@
 - [Commands, exit codes and files](page:contract) for the command line and `airspace.toml`.
 - [Machine settings](page:machine-config) for the keys and defaults in `machine.toml`.
+- [Machine limits](page:limits) for profiles, per-run limits and per-step limits.
 - [Dashboard](page:dashboard) for browser access on the host or from another device.

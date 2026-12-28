@@ -6,21 +6,21 @@
 
 Heavy processes that are missing from that list started outside the queue.
 
-**Cause.** Each heavy tool sizes itself as if it had the machine to itself. By default, airspace only records when memory should have held a job back.
+**Cause.** Each heavy tool sizes itself as if it had the machine to itself. By default, airspace holds new jobs when memory is short. It does not stop running work, and it does not see work that started outside it.
 
-**Fix.** [Connect every agent](page:agents) to the queue. Reserve more for the desktop with a [profile](page:machine-config), and set [memory sizes](page:memory). airspace cannot guarantee a responsive machine.
+**Fix.** [Connect every agent](page:agents) to the queue. Lower what airspace may take with a [machine limit](page:limits), and set [memory sizes](page:memory). airspace cannot guarantee a responsive machine.
 
 ## Out of memory: a job was killed, exit 71
 
 **Confirm.** The exit code is 71 and the reason begins `memory_cap:`, followed by text such as "the kernel killed this run for memory" and the limit that applied.
 
-**Cause.** The kernel killed the job for memory. The reason says whether it hit its stated limit, the ceiling for jobs with no stated size or an estimate-based limit in enforce mode. It can also say the job was killed before it reached its limit.
+**Cause.** The kernel killed the job for memory. The reason says whether it hit its stated limit, a `limit` set in `airspace.toml` or by the request, the ceiling for jobs with no stated size or an estimate-based limit in enforce mode. It can also say the job was killed before it reached its limit.
 
 **Fix.** If a command hit its own limit and can safely use more memory, state a larger size:
 
 @cmd(run-mem)
 
-For a gate, [set the step's memory estimate](page:memory#a-size-on-a-gate-step). If the machine ran out of memory, run less at once.
+For a gate, [change the step's memory request or limit](page:memory#a-size-on-a-gate-step). If the machine ran out of memory, run less at once.
 
 ## Flaky under load: tests fail in a gate and pass alone
 
@@ -46,19 +46,32 @@ For a gate, [set the step's memory estimate](page:memory#a-size-on-a-gate-step).
 
 | Reason | What it means | What to do |
 | --- | --- | --- |
-| `cpu` | Fewer threads are idle than the job needs at least. | Wait, or ask for fewer threads. |
-| `memory` | The job does not fit in enforce mode, or airspace cannot set the requested `--mem` limit. | Wait for memory, or run the doctor command to find out why limits are unavailable. |
+| `cpu` | Fewer threads are idle than the job needs at least. Also: jobs start one at a time, or the most jobs at once are running. | Wait, or ask for fewer threads. |
+| `memory` | Not enough memory is free, the profile's memory limit is reached, or airspace cannot set the requested `--memory` limit. | Wait for memory, raise the [limit](page:limits), or run the doctor command to find out why limits are unavailable. |
 | `resource:<name>` | A shared resource, or its block of ports, is full. | Wait, or adjust the [resource configuration](page:gates#with-a-database-and-ports). |
-| `profile` | The active profile's kept processors, thread limit or new-work rule holds it. | @cmd(profile-use) |
+| `profile` | The active profile's CPU limit, kept processors or new-work rule holds it. | @cmd(profile-use) |
 | `hold` | New starts are held. | @cmd(release-starts) |
 | `held` | It would fit without threads held for a named purpose. | Wait, or release it with @cmd(release-hold). |
-| `gate_limit` | Its gate reached the thread limit set for it. | Wait, or raise the limit with @cmd(limit-gate). |
-| `pressure` | Starts are paused for memory pressure; only in enforce mode. | Wait. |
+| `gate_limit` | It reached its gate's thread limit, or the limit given to its run or gate. | Wait, or raise the thread limit with @cmd(limit-gate). |
+| `pressure` | The disk is stalled, or memory is under pressure. | Wait. |
 | `start_burst` | A large or unfamiliar job just started and is not yet measured. | Wait. |
-| `age_limit` | An older job has waited long and goes first. | Wait. |
+| `age_limit` | An older job has waited long and gets the free threads, ports or resource first. A narrower job can wait here while threads are idle. | Wait. |
 | `reconciling` | The daemon restarted and is taking stock. | Wait. |
 | `engine_busy` | With no daemon, another command holds the scheduler. | Start the daemon. |
 | `not_attached` | No caller attached to an admitted job. | Attach, or submit again. |
+
+Each record also carries one line that says what is short and which level set the limit. These are the shapes to look for. `P` is the profile, and `J` is a job.
+
+| The line says | Meaning |
+| --- | --- |
+| `needs 4 CPUs; the P profile allows 2` | The job's lowest thread count is over the profile's CPU limit. It may name a profile it fits in. |
+| `the P profile allows 8GiB, 7GiB in use` | The profile's memory limit leaves too little for this job. |
+| `processor pressure is 31.0%, over the 25% that counts as crowded` | Jobs start one at a time until pressure falls. |
+| `the processor use of job J cannot be read` | Jobs start one at a time until it can. |
+| `4 jobs is the most at once here` | `cpu.max_jobs` is reached. |
+| `the disk is stalled` | A second job that is heavy or of unknown size waits while one is still running. Such starts are at least 10 s apart. |
+
+The figures above are examples of the wording, not measurements.
 
 ## The command ran without a queue
 
@@ -86,6 +99,14 @@ To refuse to run without the queue:
 
 **Fix.** Check the [cases the hook leaves alone](page:agents), or put airspace in front yourself. A `heavy` list in [machine settings](page:machine-config) replaces the built-in one.
 
+## A test's container ignores the limits
+
+**Confirm.** A test starts a container through a Docker daemon, and the machine uses more than your [limits](page:limits) allow.
+
+**Cause.** The container runs under the Docker daemon, not under the job that asked for it. No airspace limit reaches it.
+
+**Fix.** Give the container its own limits where the test starts it, for example with Docker's `--cpus` and `--memory` options.
+
 ## Upgrade refuses to start
 
 **Confirm.** Run it and read the exit code:
@@ -112,7 +133,7 @@ See [the dashboard](page:dashboard) for access from other devices.
 
 ## Timeout: a command stops before it finishes
 
-**Confirm.** Exit code 124 means a gate's deadline passed. Gate parts and your agent's tool have separate time limits.
+**Confirm.** Exit code 124 means a gate's deadline passed. The deadline counts the time in which a job of the gate is running, not time spent waiting. Gate parts and your agent's tool have separate time limits.
 
 **Fix.** For a gate deadline, allow more time on your next run:
 

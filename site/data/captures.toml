@@ -2,25 +2,22 @@
 id = "guard"
 kind = "terminal"
 file = "captures/guard"
-excerpt = "guard checks/unit/invoice-numbers.sh alone → passed (serial proposal)"
-caption = "Demo data. The invoice-numbers unit failed beside another shard, then passed when run alone."
+caption = "Demo data. Look for the unit that failed beside another shard and then passed when run alone."
 alt = "Terminal output of the orders-api check gate. checks/unit/invoice-numbers.sh fails in parallel, passes alone and becomes a serial proposal; the gate passes with 2 of 2 steps."
 
 [[capture]]
 id = "status"
 kind = "terminal"
 file = "captures/status"
-excerpt = "wait resource:database: database: need 1, 0 free"
-caption = "Demo data. The second orders-api integration shard is waiting for the database."
-alt = "Output of aspc status on a 32-thread host named workstation: 3 shards running, 4 threads held for video-call, 19 threads idle, and 1 orders-api integration shard waiting for the database."
+caption = "Demo data. Look at the queued line, which names the waiting shard and the resource it needs."
+alt = "Output of aspc status on a 32-thread host named workstation: 3 shards running, 4 threads held for video-call, and 1 orders-api integration shard waiting for the database."
 
 [[capture]]
 id = "why"
 kind = "terminal"
 file = "captures/why"
-excerpt = "database: need 1, 0 free"
-caption = "Demo data. The orders-api gate waited because the database was in use."
-alt = "Output of aspc why for the orders-api gate: 1 wait record naming the database resource, with queue position, busy threads and available memory."
+caption = "Demo data. Each wait record says when the gate waited and why."
+alt = "Output of aspc why for the orders-api gate: 7 wait records with each reason, with queue position, busy threads and available memory."
 
 [[capture]]
 id = "now"
@@ -29,7 +26,7 @@ file = "img/now.webp"
 width = 2560
 height = 1600
 caption = "Dashboard with demo data."
-alt = "The dashboard's Now page: the orders-api and storefront gates running, one orders-api shard waiting for the database, 19 of 32 threads free and 4 held for video-call."
+alt = "The dashboard's Now page: the orders-api and storefront gates running, one orders-api shard waiting for the database, 6 of 32 threads free and 4 held for video-call."
 
 [[capture]]
 id = "now-phone"
@@ -38,4 +35,4 @@ file = "img/now-phone.webp"
 width = 780
 height = 1688
 caption = "Dashboard with demo data."
-alt = "The dashboard's Now page at phone width: the orders-api and storefront gates running, one orders-api shard waiting for the database, 19 of 32 threads free and 4 held for video-call."
+alt = "The dashboard's Now page at phone width: the orders-api and storefront gates running, one orders-api shard waiting for the database, 7 of 32 threads free and 4 held for video-call."

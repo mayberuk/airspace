@@ -98,11 +98,34 @@ gate = "report"
   shard that leases the instance. Keys starting with `AIRSPACE_` are refused. Name everything the
   hook creates from `{name}`. Make teardown safe to run twice and after a crash. Pooled instances
   are reused by later shards, so a setup must leave a clean instance, not depend on a fresh host.
-- Put repo-specific values only in `airspace.toml`. Thread counts and memory limits for this host
-  belong to the machine config, not the repo.
+- Put repo-specific values only in `airspace.toml`. How much of this host airspace may use belongs
+  to the machine config, not the repo. What a step needs belongs here (below).
 
 Then run `aspc check --repo .`. It validates both declaration files and prints the resolved gates,
 steps, units and shard plan. Fix every error it names (file, line and key) before moving on.
+
+### Test times, requests and limits
+
+Three optional step keys. Propose them with the figures behind them; add them when the person agrees.
+
+- `report`: a JUnit XML file each shard writes inside the repo, named with `{shard}`. airspace reads
+  each test file's time from it and shares files between shards by that time. For pytest:
+
+  ```toml
+  [steps.unit]
+  run    = "pytest --junitxml=reports/unit-{shard}.xml {units}"
+  units  = ["tests/**/test_*.py"]
+  report = "reports/unit-{shard}.xml"
+  ```
+
+  Ignore the report folder in git. Other runners need their own JUnit XML option.
+- `request` (what a shard normally uses) and `limit` (the most it may use), each with `cpu` and
+  `memory`. Take them from history: `aspc report --json` has `suggested_values`, one entry per
+  repo and step. An entry with `lines` gives the values to copy. An entry with `missing` needs that
+  many more runs; leave the step without them. Without an entry, propose none. Do not guess a figure.
+- A `limit` is enforced: a shard that passes its memory limit is killed. Say so when you propose one.
+
+`mem` is the older name of `request.memory`; state only one.
 
 ## 4. Prove the gate
 

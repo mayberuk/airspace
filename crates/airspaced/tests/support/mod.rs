@@ -20,7 +20,13 @@ use rustix::event::{PollFd, PollFlags, poll};
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
 use rustix::process::{Pid, Signal, getsid, kill_process};
 
-const MACHINE: &str = "[cpu]
+// The daemon reads this machine, whose memory and disk pressure would hold the test's jobs.
+const MACHINE: &str = "[memory]
+mode = 'shadow'
+[disk]
+full = '100%'
+blocked = 100000
+[cpu]
 headroom_threads = 0
 [dashboard]
 enabled = false

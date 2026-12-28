@@ -43,19 +43,21 @@ client's option to run the tool in the background when available.
 
 | Reason | Meaning |
 |---|---|
-| `cpu` | Measured idle threads are below the job's minimum |
-| `memory` | The memory model, in enforce mode only, would not admit the job |
+| `cpu` | Fewer CPUs are free than the job's minimum, the profile's CPU limit is in use, processor pressure counts as crowded so jobs start one at a time, or the most jobs allowed at once already run |
+| `memory` | The memory rule (`hold`, the default, or `enforce`) or the profile's memory limit has no room for the job, or a stated memory limit cannot be set |
 | `resource:<name>` | A pool, a capacity or a port block is full |
-| `profile` | The active profile's kept CPUs, thread cap or `new_work` policy holds it |
+| `profile` | The active profile's CPU limit, kept CPUs or `new_work` policy holds it |
 | `hold` | New starts are held |
 | `held` | It would fit without the threads held for a named purpose |
-| `gate_limit` | Its gate's thread limit is reached |
-| `pressure` | A memory pressure pause, enforce mode only |
+| `gate_limit` | A limit of its gate or request is reached: `aspc limit`, or the `--cpus` or `--memory` it was submitted with |
+| `pressure` | Memory pressure paused new starts, or the disk is stalled. Running work goes on |
 | `start_burst` | A large or unknown start is still unobserved, so the next start waits for its measured use |
-| `age_limit` | Held so an older entry past the backfill age limit gets first claim |
+| `age_limit` | An older entry past the backfill age limit gets first claim, so narrower jobs wait too |
 | `reconciling` | The daemon is restarting and re-adopting work |
 | `engine_busy` | Another in-process engine holds the state directory lock |
 | `not_attached` | A `run` job was admitted and no caller supplied its stdio in time |
+
+The wait's `detail` line names the figures and the level that set them, such as the profile. Quote it.
 
 A step waiting for the steps it `needs` is not queued and has no wait record.
 
@@ -68,8 +70,8 @@ what is short, by how much, and who holds it.
 Name these whenever you explain a wait; they are the usual cause of a wait with idle CPU.
 
 - Profile: `profile.name` in `aspc status --json` (`mode` carries the same name), or the
-  `· <profile>` segment of `status --line`. `aspc profile show` lists its dials: `keep_cpus`,
-  `max_threads`, `margin`, `new_work` and `priority`. `source` is `default` or `set`; a set profile
+  `· <profile>` segment of `status --line`. `aspc profile show` lists its settings: `cpu`,
+  `memory`, `keep_free`, `keep_cpus`, `new_work` and `priority`. `source` is `default` or `set`; a set profile
   with an `until` returns to the default at that time. `desk` is built in and is the default.
 - Holds: `holds.starts` (every new start waits until released or its `until`) and `holds.threads`
   (each has a `purpose`, a thread count and an `until`; those threads are kept out of use). Running
@@ -78,6 +80,9 @@ Name these whenever you explain a wait; they are the usual cause of a wait with 
   together, null when none. Shards over the limit wait with `gate_limit`.
 
 Say who set it when you know it, and when it ends.
+
+None of these limits reaches a container that a job starts through a Docker daemon. Say so when a
+test's container uses more than the limit.
 
 ## Explain
 

@@ -14,7 +14,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MACHINE: &str = "[cpu]
+const MACHINE: &str = "[memory]
+mode = 'shadow'
+[disk]
+full = '100%'
+blocked = 100000
+[cpu]
 headroom_threads = 0
 [dashboard]
 enabled = false

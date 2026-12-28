@@ -81,7 +81,7 @@ aspc why ID
 Put a job's or gate's ID in place of `ID`. This shows each time it waited, with the reason, and for a
 finished one how it ended.
 
-A profile sets how much of the machine airspace may use. Define your own under `[profiles.NAME]` in
+A profile sets how many CPUs and how much memory airspace may use. Define your own under `[profiles.NAME]` in
 [`machine.toml`](docs/machine-config.md) and switch with `aspc profile use NAME`, or for a set time
 with `aspc profile use NAME --for 2h`. [Profiles](docs/contract.md#profiles) has the settings.
 
@@ -108,9 +108,10 @@ off.
 
 ## Limits
 
-- By default airspace records when it would hold, pause or stop work for memory, and does not act on
-  that. Under cgroup enforcement a memory cap per job still applies: the `--mem` size plus a margin
+- By default airspace holds new jobs while memory is short, and never stops running work for it.
+  Under cgroup enforcement a memory cap per job still applies: the `--memory` size plus a margin
   (by default a quarter of it, at least 512 MiB), or a ceiling for a job that states none.
+- A container that a job starts through a Docker daemon is outside every airspace limit.
 - It schedules one machine.
 - This is a first version.
 

@@ -290,8 +290,6 @@ def free_on_page(capture):
     return int(re.search(rf"{threads} threads: [^\"]*?(\d+) free\.", page)[1])
 
 
-# Read from the text shown: a later status query can report a different count.
-idle = int(re.search(r"(\d+) idle ", "\n".join(lines("status")))[1])
 guard_summary = re.search(r"(\d+)/(\d+) steps passed", "\n".join(lines("guard")))
 waits = int(re.match(r"(\d+) wait records?", lines("why")[0])[1])
 captures = [
@@ -303,12 +301,12 @@ captures = [
     ("status", "terminal",
      "Demo data. Look at the queued line, which names the waiting shard and the resource it needs.",
      f"Output of aspc status on a {threads}-thread host named workstation: {running} shards "
-     f"running, {held} threads held for video-call, {idle} threads idle, and "
+     f"running, {held} threads held for video-call, and "
      "1 orders-api integration shard waiting for the database."),
     ("why", "terminal",
-     "Demo data. Each wait record says when the gate waited and names the database as the reason.",
+     "Demo data. Each wait record says when the gate waited and why.",
      f"Output of aspc why for the orders-api gate: {waits} wait record{'s' * (waits != 1)} "
-     "naming the database resource, with queue position, busy threads and available memory."),
+     "with each reason, queue position, busy threads and available memory."),
     ("now", "image",
      "Dashboard with demo data.",
      "The dashboard's Now page: the orders-api and storefront gates running, one orders-api shard "
