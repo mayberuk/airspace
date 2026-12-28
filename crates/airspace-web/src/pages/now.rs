@@ -45,7 +45,13 @@ pub(super) fn limits_reading(status: &airspace_proto::StatusDoc) -> Option<(Stri
                 .fold(0, u64::saturating_add)
                 .to_string()
         },
-        |used| used.to_string(),
+        |used| {
+            let mut rounded = format!("{used:.1}");
+            if rounded.ends_with(".0") {
+                rounded.truncate(rounded.len() - 2);
+            }
+            rounded
+        },
     );
     let memory = status.facts.memory_used.unwrap_or_else(|| {
         status
@@ -708,7 +714,7 @@ mod tests {
         status.facts.memory_used = Some(56 << 30);
 
         let (summary, note) = limits_reading(&status).unwrap();
-        assert_eq!(summary, "0.75 of 30 CPUs · 56 of 55 GiB");
+        assert_eq!(summary, "0.8 of 30 CPUs · 56 of 55 GiB");
         assert_eq!(note, "over the limit by 1 GiB; new work waits");
 
         status.facts.cpu_used = Some(0.0);
