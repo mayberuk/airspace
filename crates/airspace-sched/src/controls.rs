@@ -15,6 +15,7 @@ pub struct Controls {
     pub gate_limits: BTreeMap<RequestId, u32>,
     default_name: String,
     default_profile: Profile,
+    enforced: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -55,7 +56,16 @@ impl Controls {
             gate_limits: BTreeMap::new(),
             default_name,
             default_profile,
+            enforced: false,
         }
+    }
+
+    pub fn set_enforced(&mut self, on: bool) {
+        self.enforced = on;
+    }
+
+    pub fn enforced(&self) -> bool {
+        self.enforced
     }
 
     pub fn use_profile(
@@ -75,6 +85,9 @@ impl Controls {
     /// default becomes active and the replaced profile is returned.
     pub fn reconfigure(&mut self, config: &MachineConfig) -> Option<ActiveProfile> {
         (self.default_name, self.default_profile) = default_of(config);
+        if self.active.name == "custom" {
+            return None;
+        }
         if let Some(profile) = config.profile(&self.active.name) {
             self.profile = profile.clone();
             return None;
@@ -143,7 +156,10 @@ fn default_of(config: &MachineConfig) -> (String, Profile) {
         .cloned()
         .unwrap_or_else(|| Profile {
             keep_cpus: airspace_model::CpuList::default(),
-            max_threads: u32::MAX,
+            cpu: f64::from(u32::MAX),
+            cpu_stated: false,
+            memory: u64::MAX,
+            keep_free_cpu: config.cpu.headroom_threads,
             margin: 0,
             new_work: airspace_model::NewWork::Start,
             priority: BTreeMap::new(),

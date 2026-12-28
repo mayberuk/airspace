@@ -84,6 +84,7 @@ pub struct SchedPlan {
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
     pub(crate) spec: JobSpec,
+    pub(crate) peak: Option<u64>,
     pub(crate) uses: Vec<ResourceUse>,
     pub(crate) enqueued_ms: u64,
     pub(crate) seq: u64,
@@ -123,11 +124,18 @@ impl Scheduler {
         self.next_seq += 1;
         self.queue.push(Entry {
             spec,
+            peak: None,
             uses,
             enqueued_ms: now_ms,
             seq: self.next_seq,
         });
         true
+    }
+
+    pub fn set_memory(&mut self, job: &JobId, bytes: u64) {
+        if let Some(entry) = self.queue.iter_mut().find(|entry| &entry.spec.id == job) {
+            entry.peak = Some(bytes);
+        }
     }
 
     pub fn remove(&mut self, job: &JobId) -> Option<JobSpec> {

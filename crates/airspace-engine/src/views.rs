@@ -77,9 +77,10 @@ impl Engine {
             proto: airspace_proto::PROTOCOL,
             mode: active.name.clone(),
             enforcement: self.enforcement.doc.clone(),
-            memory_model: match self.deps.config.memory.mode {
-                airspace_model::MemoryMode::Shadow => MemoryMode::Shadow,
-                airspace_model::MemoryMode::Enforce => MemoryMode::Enforce,
+            memory_model: if self.deps.config.memory.mode == airspace_model::MemoryMode::Enforce {
+                MemoryMode::Enforce
+            } else {
+                MemoryMode::Shadow
             },
             pressure: match self.memory.pressure().state() {
                 airspace_memory::PressureState::Open => PressureState::Open,
@@ -127,6 +128,8 @@ impl Engine {
             gates,
             serial,
             facts: StatusFacts {
+                memory_rule: Some(crate::control::memory_rule(self.deps.config.memory.mode)),
+                profile: Some(self.profile_doc(&active.name, &self.controls.profile)),
                 notes: self.notes(),
                 totals: None,
                 held: self.holders(),
@@ -515,9 +518,17 @@ impl Engine {
                 None
             }
         });
+        let limit = match &self.enforcement.limit_error {
+            Some(error) => Some(format!("limits starts only: {error}")),
+            None if self.controls.profile.cpu_stated && !self.controls.enforced() => {
+                Some("limits starts only".to_owned())
+            }
+            None => None,
+        };
         self.maintenance_note()
             .into_iter()
             .chain(self.holder_note())
+            .chain(limit)
             .chain(lost)
             .collect()
     }

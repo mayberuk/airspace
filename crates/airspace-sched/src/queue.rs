@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use airspace_model::{
-    CpuList, HostFacts, HostSnapshot, JobId, MachineConfig, RequestId, WaitReason,
+    CpuList, HostFacts, HostSnapshot, JobId, MachineConfig, NewWork, Profile, RequestId, WaitReason,
 };
 
 use crate::cpu::{covers, unaccounted, whole};
@@ -11,6 +11,14 @@ use crate::{
     Refusal, ResourceBook, ResourceKey, ResourceKind, RunningJob, SchedPlan, Wait, affinity,
     available_threads, millis, new_work_holds, priority_of, thread_ceiling,
 };
+
+impl Entry {
+    fn held_by(&self, profile: &Profile, heavy: u64, threads: u32) -> bool {
+        new_work_holds(profile, &self.spec, heavy, threads)
+            || (profile.new_work == NewWork::HoldHeavy
+                && self.peak.is_some_and(|bytes| bytes >= heavy))
+    }
+}
 
 pub(crate) struct Inputs<'a> {
     pub(crate) config: &'a MachineConfig,
@@ -253,9 +261,56 @@ impl Pass<'_> {
         });
     }
 
-    /// Blockers that outrank resources, in precedence order (hold, job ceiling, profile, gate
-    /// limit), and the
-    /// most threads the gate limit leaves this entry.
+    fn profile_wait(&self, entry: &Entry, budget: Available) -> Blocked {
+        let Inputs {
+            config,
+            host,
+            controls,
+            ..
+        } = *self.inputs;
+        let min = entry.spec.threads.min;
+        let active = &controls.active.name;
+        let allowed = if controls.profile.whole_cpus() == self.ceiling {
+            controls.profile.cpu
+        } else {
+            f64::from(self.ceiling)
+        };
+        let fits = config
+            .profiles
+            .iter()
+            .filter(|(_, p)| {
+                min <= thread_ceiling(p, host.threads, config.cpu.headroom_threads)
+                    && !entry.held_by(p, config.memory.heavy, host.threads)
+            })
+            .min_by_key(|(name, _)| match name.as_str() {
+                "desk" => 0,
+                "gaming" => 1,
+                "server" => 2,
+                _ => 3,
+            });
+        let (reason, need) =
+            if controls.profile.cpu_stated || controls.profile.keep_cpus.count() > 0 {
+                (
+                    WaitReason::Profile,
+                    self.threads_need(NeedKind::Profile, Some(active.clone()), min, budget),
+                )
+            } else {
+                (
+                    WaitReason::Cpu,
+                    self.threads_need(NeedKind::Threads, None, min, budget),
+                )
+            };
+        let detail = format!("needs {min} CPUs; the {active} profile allows {allowed}");
+        let detail = match fits {
+            Some((name, _)) => format!("{detail}; fits in {name}"),
+            None => detail,
+        };
+        Blocked {
+            detail: Some(detail),
+            ..Blocked::new(reason, need, true, false)
+        }
+    }
+
     fn control_blockers(&self, entry: &Entry, budget: Available) -> (Vec<Blocked>, u32) {
         let Inputs {
             config,
@@ -271,12 +326,9 @@ impl Pass<'_> {
             let need = self.threads_need(NeedKind::Hold, None, min, budget);
             blocked.push(Blocked::new(WaitReason::Hold, need, false, false));
         }
-        if new_work_holds(
-            &controls.profile,
-            spec,
-            config.memory.large_cutoff,
-            host.threads,
-        ) {
+        if min > self.ceiling {
+            blocked.push(self.profile_wait(entry, budget));
+        } else if entry.held_by(&controls.profile, config.memory.heavy, host.threads) {
             let need = self.threads_need(NeedKind::Profile, profile_name.clone(), min, budget);
             blocked.push(Blocked::new(WaitReason::Profile, need, false, false));
         }
@@ -288,10 +340,12 @@ impl Pass<'_> {
                 ..Blocked::new(WaitReason::Cpu, need, false, true)
             });
         }
-        if !covers(budget.threads, min) && cpu_reason(budget, min) == WaitReason::Profile {
+        if min <= self.ceiling
+            && !covers(budget.threads, min)
+            && cpu_reason(budget, min) == WaitReason::Profile
+        {
             let need = self.threads_need(NeedKind::Profile, profile_name, min, budget);
-            let never_fits = min > self.ceiling;
-            blocked.push(Blocked::new(WaitReason::Profile, need, never_fits, true));
+            blocked.push(Blocked::new(WaitReason::Profile, need, false, true));
         }
 
         let mut grant_cap = spec.threads.max;

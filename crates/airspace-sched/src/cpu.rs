@@ -107,10 +107,10 @@ pub fn available_threads(
             capped += f64::from(job.threads);
         }
     }
-    let headroom = f64::from(cpu.headroom_threads);
+    let headroom = f64::from(controls.profile.keep_free_cpu);
     let held_threads = controls.held_threads();
     let held = f64::from(held_threads);
-    let most = f64::from(controls.profile.max_threads);
+    let most = controls.profile.cpu;
     let cap = most - capped;
     let net = |idle: f64, held: f64| idle - headroom - held;
 

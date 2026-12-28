@@ -364,9 +364,10 @@ impl Engine {
                 name,
                 source,
                 until,
+                custom,
             } => {
-                if self.deps.config.profile(&name).is_some() {
-                    self.set_profile(name, source, until, ts)?;
+                if custom.is_some() || self.deps.config.profile(&name).is_some() {
+                    self.set_profile(name, source, until, ts, custom)?;
                 }
             }
             LedgerRecord::HoldSet {

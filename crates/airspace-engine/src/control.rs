@@ -10,11 +10,13 @@ use airspace_decl::{SerialFile, set_machine_key};
 use airspace_host::Clock;
 use airspace_memory::MemoryModel;
 use airspace_model::{
-    ActiveProfile, MachineConfig, ProfileSource, RequestId, StartsHold, ThreadsHold, parse_until,
+    ActiveProfile, MachineConfig, Profile, ProfileSource, RequestId, StartsHold, ThreadsHold,
+    cpu_share, memory_share, parse_until,
 };
 use airspace_proto::{
-    ActiveProfileDoc, HistoryDoc, MaintenanceAction, Message, PendingProposal, ProfileDoc,
-    ProfilesDoc, Request, Response, SerialDoc, SerialProposal, check_reason,
+    ActiveProfileDoc, Amount, AskedLimits, HistoryDoc, MaintenanceAction, Message, PendingProposal,
+    ProfileDoc, ProfilesDoc, Request, RequestOptions, Response, SerialDoc, SerialProposal,
+    check_reason,
 };
 use airspace_store::history::summarise_before;
 use airspace_store::ledger::{APPLIED, CallerInfo};
@@ -33,15 +35,21 @@ pub(crate) const STARTS_TARGET: &str = "starts";
 pub struct HistorySource {
     state_dir: PathBuf,
     clock: Arc<dyn Clock>,
+    rule: Arc<std::sync::RwLock<airspace_model::MemoryMode>>,
 }
 
 impl HistorySource {
     pub fn read(&self, days: u32, deadline: Option<Instant>) -> Result<HistoryDoc, EngineError> {
+        let mode = *self
+            .rule
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         read_history(
             &self.state_dir,
             days,
             crate::engine::timestamp(self.clock.wall()),
             deadline,
+            mode,
         )
     }
 }
@@ -51,12 +59,14 @@ fn read_history(
     days: u32,
     wall: Timestamp,
     deadline: Option<Instant>,
+    mode: airspace_model::MemoryMode,
 ) -> Result<HistoryDoc, EngineError> {
     let end = wall
         .checked_add(jiff::SignedDuration::from_nanos(1))
         .unwrap_or(wall);
     let mut history = summarise_before(state_dir, days, end, deadline)?;
     history.to = wall.to_string();
+    history.memory_rule = Some(memory_rule(mode));
     Ok(history)
 }
 
@@ -65,6 +75,7 @@ impl Engine {
         HistorySource {
             state_dir: self.deps.state_dir.clone(),
             clock: self.deps.clock.clone(),
+            rule: Arc::clone(&self.enforcement.memory_rule),
         }
     }
 
@@ -88,19 +99,32 @@ impl Engine {
         caller: CallerKind,
         info: CallerInfo,
     ) -> Result<Message, EngineError> {
+        self.control_with(message, caller, info, &RequestOptions::default())
+    }
+
+    pub fn control_with(
+        &mut self,
+        message: Message,
+        caller: CallerKind,
+        info: CallerInfo,
+        options: &RequestOptions,
+    ) -> Result<Message, EngineError> {
         self.refresh_time();
         let Message::Request(request) = message else {
             return Err(bad("expected a request"));
         };
+        if options.limits.is_some() && !matches!(request, Request::ProfileUse { .. }) {
+            return Err(bad("limits are not supported here"));
+        }
         let Some((op, target)) = control_of(&request) else {
-            return self.answer(request, caller);
+            return self.answer(request, caller, None);
         };
         self.ledger.requester = Some(info.clone());
         let reply = info
             .reason
             .as_deref()
             .map_or(Ok(()), |reason| check_reason(reason).map_err(bad))
-            .and_then(|()| self.answer(request, caller));
+            .and_then(|()| self.answer(request, caller, options.limits));
         self.ledger.requester = None;
         self.record_control(op, target, caller, info, reply.as_ref().err())?;
         reply
@@ -173,7 +197,12 @@ impl Engine {
         })
     }
 
-    fn answer(&mut self, request: Request, caller: CallerKind) -> Result<Message, EngineError> {
+    fn answer(
+        &mut self,
+        request: Request,
+        caller: CallerKind,
+        limits: Option<AskedLimits>,
+    ) -> Result<Message, EngineError> {
         request.validate().map_err(bad)?;
         if caller == CallerKind::Remote
             && !airspace_proto::remote_allowed(&Message::Request(request.clone()))
@@ -204,6 +233,7 @@ impl Engine {
                 days,
                 self.time.wall,
                 None,
+                self.deps.config.memory.mode,
             )?)),
             Request::Status {} => Response::Status(Box::new(self.status())),
             Request::Queue {} => Response::Queue {
@@ -249,12 +279,16 @@ impl Engine {
                 self.cancel_as(&RequestId(id), caller)?;
                 applied("cancel", "request cancelled")
             }
-            request => self.write_control(request)?,
+            request => self.write_control(request, limits)?,
         };
         Ok(Message::Response(response))
     }
 
-    fn write_control(&mut self, request: Request) -> Result<Response, EngineError> {
+    fn write_control(
+        &mut self,
+        request: Request,
+        limits: Option<AskedLimits>,
+    ) -> Result<Response, EngineError> {
         let now = self.time.wall;
         let (op, detail) = match request {
             Request::ProfileUse {
@@ -262,11 +296,7 @@ impl Engine {
                 for_ms,
                 until,
             } => {
-                if self.deps.config.profile(&name).is_none() {
-                    return Err(EngineError::UnknownProfile(name));
-                }
-                let until = self.end_time(for_ms, until.as_deref())?;
-                self.set_profile(name.clone(), ProfileSource::Set, until, now)?;
+                let name = self.switch_profile(name, for_ms, until.as_deref(), limits)?;
                 ("profile_use", format!("using {name}"))
             }
             Request::HoldStarts { for_ms, until } => {
@@ -441,40 +471,132 @@ impl Engine {
             .transpose()
     }
 
+    fn switch_profile(
+        &mut self,
+        name: String,
+        for_ms: Option<u64>,
+        until: Option<&str>,
+        limits: Option<AskedLimits>,
+    ) -> Result<String, EngineError> {
+        let base = self
+            .deps
+            .config
+            .profile(&name)
+            .ok_or_else(|| EngineError::UnknownProfile(name.clone()))?;
+        let until = self.end_time(for_ms, until)?;
+        let custom = limits
+            .map(|limits| self.custom_profile(base.clone(), limits))
+            .transpose()?;
+        let name = if custom.is_some() {
+            "custom".to_owned()
+        } else {
+            name
+        };
+        self.set_profile(
+            name.clone(),
+            ProfileSource::Set,
+            until,
+            self.time.wall,
+            custom,
+        )?;
+        Ok(name)
+    }
+
+    fn custom_profile(
+        &self,
+        mut profile: Profile,
+        limits: AskedLimits,
+    ) -> Result<Profile, EngineError> {
+        limits.validate().map_err(bad)?;
+        if let Some(cpu) = limits.cpu {
+            profile.cpu_stated = cpu != Amount::Auto;
+            profile.cpu = match cpu {
+                Amount::Auto => f64::from(self.facts.threads.saturating_sub(profile.keep_free_cpu)),
+                Amount::Percent(n) => cpu_share(self.facts.threads, n),
+                Amount::Exact(n) => n,
+            };
+        }
+        if let Some(memory) = limits.memory {
+            profile.memory = match memory {
+                Amount::Auto => self.facts.mem_total.saturating_sub(profile.margin),
+                Amount::Percent(n) => memory_share(self.facts.mem_total, n),
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                Amount::Exact(n) => n as u64,
+            };
+        }
+        Ok(profile)
+    }
+
     pub(crate) fn set_profile(
         &mut self,
         name: String,
         source: ProfileSource,
         until: Option<Timestamp>,
         at: Timestamp,
+        custom: Option<Profile>,
     ) -> Result<(), EngineError> {
-        let record = LedgerRecord::ProfileSet {
+        if custom.is_some() {
+            // Older readers skip an unknown profile and keep the preceding selection.
+            self.append(LedgerRecord::ProfileSet {
+                ts: at,
+                name: self.deps.config.profile.default.clone(),
+                source: ProfileSource::Default,
+                until: None,
+                custom: None,
+            })?;
+        }
+        self.append(LedgerRecord::ProfileSet {
             ts: at,
             name: name.clone(),
             source,
             until,
+            custom: custom.clone(),
+        })?;
+        let active = ActiveProfile {
+            name,
+            source,
+            until,
         };
-        self.controls
-            .use_profile(
-                &self.deps.config,
-                ActiveProfile {
-                    name,
-                    source,
-                    until,
-                },
-            )
-            .map_err(|error| EngineError::UnknownProfile(error.0))?;
-        self.append(record)?;
+        if let Some(profile) = custom {
+            self.controls.active = active;
+            self.controls.profile = profile;
+        } else {
+            self.controls
+                .use_profile(&self.deps.config, active)
+                .map_err(|error| EngineError::UnknownProfile(error.0))?;
+        }
         self.profile_set_at = Some(at);
-        self.memory.set_cushion(self.controls.profile.margin);
+        self.apply_profile();
         Ok(())
+    }
+
+    pub(crate) fn apply_profile(&mut self) {
+        let profile = &self.controls.profile;
+        self.memory.set_cushion(profile.margin);
+        if self.replaying || self.enforcement.doc.reason.is_empty() {
+            return;
+        }
+        let enforced = self.enforcement.doc.state == airspace_proto::EnforcementState::Cgroup;
+        let limit = (enforced && profile.cpu_stated).then_some(profile.cpu);
+        self.enforcement.limit_error = self
+            .deps
+            .cgroups
+            .as_ref()
+            .filter(|groups| {
+                !self.deps.in_process
+                    && (enforced || matches!(groups.holder(), airspace_host::HolderState::Ready(_)))
+            })
+            .and_then(|groups| groups.limit_jobs(limit).err())
+            .map(|error| error.to_string());
+        self.controls
+            .set_enforced(enforced && self.enforcement.limit_error.is_none());
     }
 
     pub(crate) fn expire_controls(&mut self) -> Result<(), EngineError> {
         let expired = self.controls.expire(self.time.wall.as_millisecond());
         if expired.profile.is_some() {
             let name = self.controls.active.name.clone();
-            self.set_profile(name, ProfileSource::Default, None, self.time.wall)?;
+            self.set_profile(name, ProfileSource::Default, None, self.time.wall, None)?;
         }
         if expired.starts.is_some() {
             self.release(STARTS)?;
@@ -535,7 +657,7 @@ impl Engine {
         self.deps.config = config;
         if reset_profile || replaced {
             let name = self.deps.config.profile.default.clone();
-            self.set_profile(name, ProfileSource::Default, None, self.time.wall)?;
+            self.set_profile(name, ProfileSource::Default, None, self.time.wall, None)?;
         }
         if memory_changed {
             self.memory = MemoryModel::new(&self.deps.config.memory, &self.deps.config.pressure);
@@ -544,8 +666,8 @@ impl Engine {
                     .charge(&job.spec.id, &self.job_estimate(job), self.time.ms);
             }
         }
-        self.memory.set_cushion(self.controls.profile.margin);
         self.enforcement.next_check = 0;
+        self.recheck_enforcement();
         Ok(())
     }
 
@@ -564,35 +686,43 @@ impl Engine {
                 .config
                 .profiles
                 .iter()
-                .map(|(name, profile)| ProfileDoc {
-                    name: name.clone(),
-                    builtin: name == "desk",
-                    keep_cpus: profile.keep_cpus.to_string(),
-                    max_threads: profile.max_threads,
-                    margin_bytes: profile.margin,
-                    new_work: match profile.new_work {
-                        airspace_model::NewWork::Start => airspace_proto::NewWork::Start,
-                        airspace_model::NewWork::HoldHeavy => airspace_proto::NewWork::HoldHeavy,
-                        airspace_model::NewWork::HoldAll => airspace_proto::NewWork::HoldAll,
-                    },
-                    priority: profile
-                        .priority
-                        .iter()
-                        .map(|(client, priority)| {
-                            (
-                                client.clone(),
-                                match priority {
-                                    airspace_model::Priority::Low => airspace_proto::Priority::Low,
-                                    airspace_model::Priority::Normal => {
-                                        airspace_proto::Priority::Normal
-                                    }
-                                    airspace_model::Priority::High => {
-                                        airspace_proto::Priority::High
-                                    }
-                                },
-                            )
-                        })
-                        .collect(),
+                .filter(|(name, _)| active.name != "custom" || name.as_str() != "custom")
+                .chain((active.name == "custom").then_some((&active.name, &self.controls.profile)))
+                .map(|(name, profile)| self.profile_doc(name, profile))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn profile_doc(&self, name: &str, profile: &Profile) -> ProfileDoc {
+        let built_in = matches!(name, "desk" | "gaming" | "server");
+        ProfileDoc {
+            name: name.into(),
+            built_in,
+            builtin: built_in,
+            cpu: profile.cpu,
+            memory_bytes: profile.memory,
+            keep_free_cpu: profile.keep_free_cpu,
+            enforced: name == self.controls.active.name && self.controls.enforced(),
+            keep_cpus: profile.keep_cpus.to_string(),
+            max_threads: profile.whole_cpus(),
+            margin_bytes: profile.margin,
+            new_work: match profile.new_work {
+                airspace_model::NewWork::Start => airspace_proto::NewWork::Start,
+                airspace_model::NewWork::HoldHeavy => airspace_proto::NewWork::HoldHeavy,
+                airspace_model::NewWork::HoldAll => airspace_proto::NewWork::HoldAll,
+            },
+            priority: profile
+                .priority
+                .iter()
+                .map(|(client, priority)| {
+                    (
+                        client.clone(),
+                        match priority {
+                            airspace_model::Priority::Low => airspace_proto::Priority::Low,
+                            airspace_model::Priority::Normal => airspace_proto::Priority::Normal,
+                            airspace_model::Priority::High => airspace_proto::Priority::High,
+                        },
+                    )
                 })
                 .collect(),
         }
@@ -761,6 +891,14 @@ impl Engine {
             .date()
             .to_string()
     }
+}
+
+pub(crate) fn memory_rule(mode: airspace_model::MemoryMode) -> String {
+    serde_json::to_value(mode)
+        .expect("memory mode serializes")
+        .as_str()
+        .expect("memory mode is a string")
+        .to_owned()
 }
 
 pub(crate) const fn profile_source(source: ProfileSource) -> airspace_proto::ProfileSource {

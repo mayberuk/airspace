@@ -23,8 +23,14 @@ const HANGUP_CHECK: Duration = Duration::from_millis(50);
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 // A client sends an option only when `hello` lists it, so a name belongs here once the daemon
 // acts on that option.
-pub(crate) const SUPPORTED_OPTIONS: &[&str] =
-    &["caller_env", "reason", "follow", "rejoin_ms", "parent_job"];
+pub(crate) const SUPPORTED_OPTIONS: &[&str] = &[
+    "caller_env",
+    "reason",
+    "follow",
+    "rejoin_ms",
+    "parent_job",
+    "limits",
+];
 
 struct Conn {
     stream: UnixStream,
@@ -62,6 +68,13 @@ pub(crate) fn serve(
         let _ = conn.send(&error_message("bad_request", "expected hello"));
         return;
     };
+    if hello.options.limits.is_some() {
+        let _ = conn.send(&error_message(
+            "bad_request",
+            "limits are not supported here",
+        ));
+        return;
+    }
     let reply = server_hello_with(proto, SERVER_VERSION, std::process::id(), facts.clone());
     let skew = matches!(reply, Message::Response(Response::Error { .. }));
     if conn.send(&reply).is_err() || skew {

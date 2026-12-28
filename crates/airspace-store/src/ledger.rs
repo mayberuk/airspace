@@ -67,7 +67,7 @@ pub struct JobGroup {
     pub invocation: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LedgerRecord {
     DaemonStarted {
@@ -131,6 +131,8 @@ pub enum LedgerRecord {
         name: String,
         source: ProfileSource,
         until: Option<Timestamp>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom: Option<airspace_model::Profile>,
     },
     HoldSet {
         ts: Timestamp,
