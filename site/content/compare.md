@@ -1,4 +1,4 @@
-Choose airspace when several agents share one Linux machine and you want their builds and tests to start as capacity frees up, with a reason recorded for each wait.
+Choose airspace when several agents share one Linux machine and you want their builds and tests to share its measured free capacity, with a reason recorded for each wait.
 
 - **One heavy command at a time is enough.** Use `flock`. If one runner's worker cap keeps the machine usable, keep that setting.
 - **You need macOS, Windows or more machines.** Look at a cross-platform or distributed queue below.
@@ -31,7 +31,7 @@ Choose airspace when several agents share one Linux machine and you want their b
 
 [Docker](https://docs.docker.com/engine/containers/resource_constraints/) can cap the CPUs and memory of a container. By default a container has no such cap. [Kubernetes](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/) takes a request and a limit for each container: it uses the request to choose a machine, and the limit is enforced on that machine.
 
-Use them when each job needs its own image, file system or network, or when work must be placed across several machines. airspace does none of that. It runs ordinary commands as your user on one machine, starts them as capacity frees up, and limits them with the [machine limits](page:limits) you set.
+Use them when each job needs its own image, file system or network, or when work must be placed across several machines. airspace does none of that. It runs ordinary commands as your user on one machine, starts them on the capacity it measures as free, and limits them with the [machine limits](page:limits) you set.
 
 The words are close: `cpu`, `memory`, `request` and `limit`. Sizes such as `8GiB` and `8Gi` are both accepted. The `m` suffix for a thousandth of a CPU is not: write `0.4`.
 

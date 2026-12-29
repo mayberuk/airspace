@@ -13,7 +13,7 @@ PLATFORM_LIMITS = (
     "Linux only.",
     "The two services run as systemd user units and need systemd 254 or later.",
     "Where control group (cgroup) enforcement is not available, enforcement is advisory.",
-    "By default memory decisions are recorded, not acted on.",
+    "By default new jobs wait while memory is short; running work is never stopped for it.",
 )
 COMMAND = re.compile(r'(<div class="command"><pre[^>]*><code[^>]*>)(.*?)(</code>)', re.DOTALL)
 # The highlighter splits an option such as --enable across two spans of one class.

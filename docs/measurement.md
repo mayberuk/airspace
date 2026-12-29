@@ -3,7 +3,7 @@
 Measured on 29 December 2026 with airspace at commit f685006. Two goals were not met:
 
 - **Speed.** airspace was to be no slower than `pytest -n auto`. It was 6% slower: a median of 57.6 s against 54.5 s.
-- **Missed starts.** Under 5% was the limit. It was 20.1% in the rounds below and 19.7% in a separate run. Processors did sit idle while work waited.
+- **Missed starts.** Under 5% was the limit. It was 20.1% in the rounds below and 18.5% in a separate run. Processors did sit idle while work waited.
 
 4 agents test one project at once on one machine. The project is pytest 9.2.0 (commit ae1d0ff57b8bd4252da9ade7353523ac0ac73281), cloned 4 times, each clone with its own virtual environment.
 
@@ -46,12 +46,14 @@ Test files that airspace ran again on their own, over all clones and rounds: 0.
 
 ## Missed starts
 
-The missed share is the processor time that airspace could have used but that sat idle while work waited for a processor, out of all the processor time it could have used during that waiting. The limit was under 5%.
+The missed share is the processor time that airspace could have used but that sat idle while work waited for a processor, out of all the processor time it could have used during that waiting, counted over all 32 threads. The limit was under 5%.
 
 | Run | Missed share |
 |---|---|
 | The benchmark rounds above | 20.1% |
-| A separate run | 19.7% |
+| A separate run | 18.5% |
+
+The separate run was set up differently: it used kernel limits, `start_charge = "2s"` (the default is 4 s), single-threaded shards in half of its rounds, and left two tests out.
 
 ## Daemon memory
 
@@ -80,4 +82,4 @@ The daemon of the earlier build fc65cef and of this one each loaded the same his
 - One machine and one project. Another machine or project can give another result.
 - The clones are new to airspace, so it has no timing history for them when the first round starts.
 - Other work on the machine slows both sides. The load columns show how busy it was.
-- airspace ran with this machine's own settings.
+- airspace ran as a private daemon with default settings, in advisory mode (no kernel limits) and with the dashboard off.
