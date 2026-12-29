@@ -292,10 +292,10 @@ fn waits_for_thread(entry: &QueueEntry) -> bool {
         // A limit that cannot be set carries this reason too.
         return !entry.detail.starts_with("no CPU limit");
     }
-    // The other waits for a profile are for a job wider than it allows, whose detail says "needs", or
-    // for new work it holds, which more free threads do not start.
+    // A job wider than the profile allows and new work it holds have other details, and more free
+    // threads start neither.
     entry.reason == WaitReason::Profile.code()
-        && !entry.detail.starts_with("needs ")
+        && entry.detail.contains(": need ")
         && entry.need.free < entry.need.need
 }
 

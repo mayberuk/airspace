@@ -444,15 +444,19 @@ fn a_new_profile_does_not_change_what_was_idle_before_it() {
 
 #[test]
 fn a_wait_that_free_threads_do_not_end_is_not_a_missed_start() {
-    for (profile, threads, detail) in [
+    for (profile, threads, other, detail) in [
         (
             "max_threads = 8",
             9,
+            0.0,
             "needs 9 CPUs; the desk profile allows 8",
         ),
-        ("new_work = 'hold-all'", 1, "desk: need 1, 30 free"),
+        ("new_work = 'hold-all'", 1, 0.0, "desk holds new work"),
+        // 2 threads are free, fewer than it needs.
+        ("new_work = 'hold-all'", 4, 28.0, "desk holds new work"),
     ] {
         let mut world = World::new(32, &format!("[profiles.desk]\n{profile}\n"));
+        world.other = other;
         world.submit(1, threads, threads);
         world.run_for(3);
         let (reason, told) = world.waits().remove(0);

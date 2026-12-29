@@ -341,7 +341,10 @@ impl Pass<'_> {
             blocked.push(self.profile_wait(entry, budget));
         } else if entry.held_by(&controls.profile, config.memory.heavy, host.threads) {
             let need = self.threads_need(NeedKind::Profile, profile_name.clone(), min, budget);
-            blocked.push(Blocked::new(WaitReason::Profile, need, false, false));
+            blocked.push(Blocked {
+                detail: Some(format!("{} holds new work", controls.active.name)),
+                ..Blocked::new(WaitReason::Profile, need, false, false)
+            });
         }
         let most = config.cpu.max_jobs;
         if self.inputs.running.len() + self.plan.candidates.len() >= most as usize {
