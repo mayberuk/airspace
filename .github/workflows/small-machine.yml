@@ -112,6 +112,9 @@ jobs:
           test -S "$AIRSPACE_SOCKET"
 
       - name: Run one benchmark round
+        # The whole suite takes over 5 minutes a run on one CPU, and the runner stops the job at 15.
+        env:
+          BENCH_TESTS: testing/python
         run: bash bench/before-after.sh --clones 2 --rounds 1 --socket "$AIRSPACE_SOCKET"
 
       - name: Run aspc doctor
