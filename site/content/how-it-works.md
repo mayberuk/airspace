@@ -10,8 +10,8 @@ airspace decides at the moment a job could start, from what the machine is doing
 
 ## What airspace measures
 
-- **Idle threads.** How many hardware threads are busy, averaged over 2 seconds. What a job used stops counting once the job has ended. A few threads are kept free for your desktop.
-- **What each job really uses.** A new job is charged the threads it was granted and does not use yet, in full for 4 seconds, falling to nothing at 6. After that only its measured use counts. A job that sleeps does not keep threads reserved.
+- **Idle threads.** How many hardware threads are busy, averaged over 2 seconds. What a job used stops counting once the job has ended and none of its processes is left. A few threads are kept free for your desktop.
+- **What each job really uses.** A new job is charged the threads it was granted and does not use yet, in full for 4 seconds, falling to nothing at 6. After that only its measured use counts. A shard of a [test gate](page:gates) whose test files have all been measured before can be charged what they used then. A job that sleeps does not keep threads reserved.
 - **Free memory.** How much memory is still available, less the memory kept free for the desktop.
 - **Memory pressure.** The Linux measure of how long processes stall while waiting for memory, called pressure stall information.
 - **A stalled disk.** Tasks blocked on the disk, time spent waiting for it, and late memory samples.
@@ -51,7 +51,7 @@ The queue is ordered by taking turns between requests. airspace does not divide 
 
 ## Idle threads while work waits
 
-Few threads should be idle while a job waits for one. The aim is less than 5% of the machine's thread time. The runs measured on 29 December 2026 did not reach it:
+Few threads should be idle while a job waits for one. The aim is less than 5% of the machine's thread time. By airspace's own counts, the runs measured on 29 December 2026 did not reach it:
 
 | Run | Old count | Corrected count |
 | --- | --- | --- |

@@ -71,8 +71,8 @@ beside it.
 ## The counts inside airspace
 
 Both counts are in `utilisation.jsonl` and in `aspc report`. At each sample, both add the time since
-the sample before, multiplied by a number of whole idle threads. Both are divided by the same waiting
-time as above.
+the sample before, multiplied by a number of whole idle threads, and are kept as thread-milliseconds.
+`idle_threads.py` divides each by the same waiting time as above to give its share.
 
 | | Idle threads | Counted when |
 |---|---|---|

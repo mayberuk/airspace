@@ -34,11 +34,12 @@ Changed:
 - `cpu.start_charge` defaults to 4 s, not 10 s. The charge fades to nothing at 6 s.
 - A job is counted by the CPUs it uses, not by the threads it was granted, once its start charge has
   faded.
-- The shards of a gate step start longest first. Files that are to be timed on their own still get a
-  shard each, and no longer start before longer ones.
-- A gate shard whose units have all been measured before is charged what they used when it starts, not
-  its whole grant. A step that has only ever used one CPU is still charged in full, until its first
-  job that used 1.5 CPUs or more ends.
+- The shards of a gate step start longest first, with those for serial files last. A file that is to
+  be timed on its own still gets its own shard when the shard limit leaves room for one, and no longer
+  starts before longer ones.
+- A gate shard whose units have all been measured before is charged what they used when it starts, at
+  most its grant, unless its step states `request.cpu`. A step that has only ever used one CPU is
+  still charged in full, until its first job that used 1.5 CPUs or more ends.
 - The CPUs of a job that has ended are free as soon as none of its processes is left, not once
   `cpu.window` has passed.
 
