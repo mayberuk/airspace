@@ -1783,3 +1783,141 @@ fn a_limit_that_cannot_be_set_is_no_missed_start() {
         assert_eq!(row["missed_starts"], serde_json::json!({}));
     }
 }
+
+#[test]
+fn an_older_plan_without_limits_keeps_its_original_resources() {
+    let sim = sim(FREE);
+    declare(&sim, &[("unit", "mem = '400MiB'")]);
+    let inputs = Arc::new(KeptInputs::default());
+    let mut engine = sim.open_keeping(&inputs);
+    let (id, _events) = submit(&sim, &mut engine, &RequestOptions::default());
+    drop(engine);
+    assert!(
+        !sim.state
+            .join("runs")
+            .join(id.as_str())
+            .join("limits.json")
+            .exists()
+    );
+    declare(&sim, &[("unit", "limit = { cpu = 1 }")]);
+    let mut engine = sim.open_keeping(&inputs);
+    let events = engine.attach(id, None).unwrap();
+    sim.tick(&mut engine, 1);
+    assert_eq!(groups(&sim).leaf_limits(), BTreeMap::new());
+    sim.finish(sim.spawner.spawns()[0].pid, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Passed, 0));
+}
+
+#[test]
+fn a_gate_cannot_raise_the_limits_of_its_parent_run() {
+    let sim = sim(TOGETHER);
+    declare(&sim, &[("unit", "threads = '1..6'")]);
+    let mut engine = sim.open();
+    let parent = submit_run(
+        &sim,
+        &mut engine,
+        (1, 1),
+        None,
+        &limits(Some(2.0), Some(GIB)),
+    )
+    .unwrap();
+    sim.tick(&mut engine, 1);
+    let job = engine
+        .status()
+        .running
+        .into_iter()
+        .find(|entry| entry.id == parent.as_str())
+        .unwrap()
+        .job;
+    let mut options = limits(Some(6.0), Some(2 * GIB));
+    options.parent_job = Some(job);
+    let (id, _events) = submit(&sim, &mut engine, &options);
+    sim.tick(&mut engine, 1);
+    assert_eq!(
+        groups(&sim).request_limits()[id.as_str()],
+        group_limits(Some(2.0), Some(GIB), None)
+    );
+    assert_eq!(
+        engine
+            .status()
+            .running
+            .iter()
+            .find(|entry| entry.id == id.as_str())
+            .unwrap()
+            .threads,
+        2
+    );
+}
+
+#[test]
+fn a_short_status_counts_measured_use_across_all_running_jobs() {
+    let sim = sim(CHARGED);
+    declare(&sim, &[("a", "threads = 3"), ("b", "threads = 3")]);
+    let mut engine = sim.open();
+    let (_, _events) = submit(&sim, &mut engine, &RequestOptions::default());
+    sim.tick(&mut engine, 1);
+    sim.tick(&mut engine, 1);
+    assert_eq!(engine.status().running.len(), 2);
+    for (index, cpu_ms, anon) in [(0, 250, 100 * MIB), (1, 500, 200 * MIB)] {
+        let (_, leaf) = process(&sim, index);
+        groups(&sim).script_usage(
+            &leaf,
+            [CgroupUsage {
+                shmem: 10 * MIB,
+                memory_current: GIB,
+                ..reading(cpu_ms, anon)
+            }],
+        );
+    }
+    sim.tick(&mut engine, 1_000);
+    let Response::Status(doc) = control(
+        &mut engine,
+        Request::StatusPage {
+            section: None,
+            after: None,
+            limit: 1,
+        },
+    ) else {
+        panic!("expected status")
+    };
+    assert_eq!(doc.running.len(), 1);
+    assert_eq!(doc.facts.cpu_used, Some(0.75));
+    assert_eq!(doc.facts.memory_used, Some(320 * MIB));
+}
+
+#[test]
+fn a_limited_job_waits_for_the_jobs_service() {
+    let sim = sim(FREE);
+    groups(&sim).set_holder(HolderState::NotActive);
+    declare(&sim, &[("unit", "limit = { cpu = 4 }")]);
+    let mut engine = sim.open();
+    submit(&sim, &mut engine, &RequestOptions::default());
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.spawns(), []);
+    assert!(engine.queue()[0].detail.contains("NotActive"));
+    groups(&sim).set_holder(HolderState::Ready(fake_holder_id()));
+    sim.tick(&mut engine, 5_000);
+    assert_eq!(sim.spawner.spawns().len(), 1);
+}
+
+#[test]
+fn eight_cpus_are_shared_across_the_gate() {
+    let sim = sim(TOGETHER);
+    declare(
+        &sim,
+        &[
+            ("a", "threads = 5"),
+            ("b", "threads = '1..8'"),
+            ("c", "threads = 1"),
+        ],
+    );
+    let mut engine = sim.open();
+    let (id, _events) = submit(&sim, &mut engine, &limits(Some(8.0), None));
+    for _ in 0..5 {
+        sim.tick(&mut engine, 1);
+    }
+    assert_eq!(groups(&sim).request_limits()[id.as_str()].cpus, Some(8.0));
+    assert_eq!(granted(&engine), by_step(&[("a", 5), ("b", 3)]));
+    assert_eq!(engine.queue()[0].reason, "gate_limit");
+}

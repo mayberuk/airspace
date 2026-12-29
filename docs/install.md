@@ -13,8 +13,13 @@ waits. It runs as your own user, as two systemd user units.
 - cgroup v2, with the `cpu` and `memory` controllers given to your user.
 - `curl` or `wget`, and `sha256sum`, `tar` and `gzip`.
 
-Ubuntu 24.04, Debian 13 and Fedora 40 have a new enough systemd and glibc, as do their later
-releases.
+There is no fixed CPU or memory minimum in airspace; the machine must have enough resources for
+airspace and the jobs you run. A single-CPU machine can run jobs. Ubuntu 24.04, Debian 13 and
+Fedora 40 have a new enough systemd and glibc, as do their later releases.
+
+Without cgroup v2 delegation, `aspc doctor` reports the missing support and the normal systemd setup
+requirements are not met. The daemon can still run jobs in advisory mode, without cgroup enforcement;
+jobs that require CPU or memory limits cannot run until those limits can be enforced.
 
 ## Install
 

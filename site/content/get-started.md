@@ -6,6 +6,8 @@
 - `~/.local/bin` on your `PATH`.
 - For a source build, Git, Rust 1.88 or newer with Cargo, and a C compiler and linker (the `build-essential` package on Debian and Ubuntu, `gcc` on Fedora).
 
+There is no fixed CPU or memory minimum in airspace; the machine must have enough resources for airspace and its jobs. A single-CPU machine can run jobs. Without cgroup delegation, doctor reports the missing support; the daemon can still run jobs in advisory mode, but cannot run jobs that require enforced CPU or memory limits.
+
 macOS and Windows are not supported.
 
 These commands only read. The first prints your processor type, `x86_64` or `aarch64`, and the second your systemd version, which must be 254 or later:

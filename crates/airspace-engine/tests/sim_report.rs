@@ -137,6 +137,32 @@ fn a_request_waiting_on_memory_pressure_is_a_missed_start() {
 }
 
 #[test]
+fn a_request_waiting_for_start_pace_counts_the_sample_interval() {
+    let (sim, mut engine) = open(
+        &format!("{EVERY_SAMPLE}[memory]\nmode = 'enforce'\n"),
+        0,
+        16 * GIB,
+    );
+    for _ in 0..2 {
+        sim.submit_run(&mut engine, 1, 1);
+    }
+    sim.tick(&mut engine, 1);
+    sim.tick(&mut engine, 2_000);
+    assert_eq!(
+        engine.queue()[0].reason,
+        "start_burst",
+        "{:?}",
+        engine.queue()
+    );
+    assert!(engine.status().free_threads > 0);
+    assert_eq!(
+        sim.rows("utilisation.jsonl").last().unwrap()["missed_starts"],
+        serde_json::json!({"start_burst": 2000})
+    );
+    assert_eq!(total(&idle_waiting(&sim, 0)), (0, 0));
+}
+
+#[test]
 fn a_request_waiting_for_a_lock_adds_nothing() {
     let (sim, mut engine) = open(EVERY_SAMPLE, 0, 16 * GIB);
     sim.declaration(
