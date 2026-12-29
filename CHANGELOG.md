@@ -34,6 +34,8 @@ Changed:
 - `cpu.start_charge` defaults to 4 s, not 10 s. The charge fades to nothing at 6 s.
 - A job is counted by the CPUs it uses, not by the threads it was granted, once its start charge has
   faded.
+- The shards of a gate step start longest first. Files that are to be timed on their own still get a
+  shard each, and no longer start before longer ones.
 - The CPUs of a job that has ended are free as soon as none of its processes is left, not once
   `cpu.window` has passed.
 

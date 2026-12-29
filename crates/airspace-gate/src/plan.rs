@@ -481,6 +481,9 @@ impl<'a> Planner<'a> {
                 max - taken,
                 shuffle.is_none(),
             ));
+            if shuffle.is_none() {
+                batches.sort_by_key(|batch| std::cmp::Reverse(planned(batch)));
+            }
             let shared = batches.len() > 1 && total > 0;
             for group in batches {
                 let threads = if shared {
