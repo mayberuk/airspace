@@ -656,12 +656,21 @@ fn a_shard_gets_a_short_passable_unlistable_temp_folder_whatever_the_job_and_sta
     sim.finish(pid, 0);
     sim.tick(&mut engine, 1);
     assert_eq!(outcome(&events), (Outcome::Passed, 0));
-    assert!(!tmpdir.exists());
+    assert_removed(&tmpdir);
 
     let (_, pid, env) = start_shard(&sim, &mut engine);
     assert_ne!(PathBuf::from(&env["TMPDIR"]), tmpdir);
     sim.finish(pid, 0);
     sim.tick(&mut engine, 1);
+}
+
+/// A finished job's folder goes on the deletion thread, after the tick that ends the job.
+fn assert_removed(dir: &Path) {
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while dir.exists() && std::time::Instant::now() < limit {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!dir.exists(), "{}", dir.display());
 }
 
 #[test]
@@ -712,7 +721,7 @@ fn a_step_env_tmpdir_gives_way_to_the_job_folder() {
     assert_eq!(env["AIRSPACE_TMPDIR"], env["TMPDIR"]);
     sim.finish(pid, 0);
     sim.tick(&mut engine, 1);
-    assert!(!tmpdir.exists());
+    assert_removed(&tmpdir);
 }
 
 #[test]
@@ -738,7 +747,7 @@ fn shard_tmpdir_holding_read_only_directories_is_removed_without_following_links
     sim.finish(spawn.pid, 0);
     sim.tick(&mut engine, 1);
     assert_eq!(outcome(&events), (Outcome::Passed, 0));
-    assert!(!tmpdir.exists());
+    assert_removed(&tmpdir);
     let mode = fs::metadata(outside.path()).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o500, "a linked directory is not changed");
 }
@@ -755,7 +764,7 @@ fn a_job_folder_is_removed_after_the_engine_restarts() {
     let mut engine = sim.open();
     sim.finish(pid, 0);
     sim.tick(&mut engine, 1);
-    assert!(!tmpdir.exists());
+    assert_removed(&tmpdir);
 }
 
 #[test]
