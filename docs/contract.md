@@ -699,7 +699,7 @@ queue wait and is not recorded.
 - `utilisation.jsonl`, one object per `history_interval` (60 s):
   `{"ts","threads","busy_avg","busy_max","mem_total","mem_available_min","psi_mem_some_avg60","running","queued","mode","enforcement","idle_waiting_ms","idle_waiting_thread_ms","missed_starts","disk_trips","disk_clears","jobs_used_avg","jobs_unseen_avg","jobs_ended_avg","corrected"}`.
   `idle_waiting_ms` is the time a thread was idle and allowed while a request waited only for a
-  thread; `idle_waiting_thread_ms` is the same in thread-time. `jobs_ended_avg` is the threads counted
+  thread (reason `cpu`, or `profile` with fewer threads free than it needs); `idle_waiting_thread_ms` is the same in thread-time. `jobs_ended_avg` is the threads counted
   as idle because the jobs that used them have ended, though the measured busy time, an average over
   `cpu.window`, still holds that use. `idle_waiting_ms`, `idle_waiting_thread_ms` and `missed_starts`
   take idle threads from that average. `corrected` holds the same three figures for the time since the

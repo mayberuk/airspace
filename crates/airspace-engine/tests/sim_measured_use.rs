@@ -398,6 +398,44 @@ fn idle_time_before_a_start_counts_and_the_start_itself_does_not() {
 }
 
 #[test]
+fn a_wait_for_threads_under_the_profile_limit_counts_as_a_missed_start() {
+    let mut world = World::new(32, "[profiles.desk]\nmax_threads = 8\n");
+    world.run_for(2);
+    world.submit(3, 4, 4);
+    world.step();
+    assert_eq!(world.running(), 2);
+    assert_eq!(
+        world.waits(),
+        [("profile".into(), "desk: need 4, 0 free".into())]
+    );
+
+    let from = world.sim.rows("utilisation.jsonl").len();
+    world.run_for(3);
+    // Of the 8 threads allowed, the two jobs use one each.
+    assert_eq!(missed(&world.sim, from).1, 6 * 3_000);
+}
+
+#[test]
+fn a_wait_that_free_threads_do_not_end_is_not_a_missed_start() {
+    for (profile, threads, detail) in [
+        (
+            "max_threads = 8",
+            9,
+            "needs 9 CPUs; the desk profile allows 8",
+        ),
+        ("new_work = 'hold-all'", 1, "desk: need 1, 30 free"),
+    ] {
+        let mut world = World::new(32, &format!("[profiles.desk]\n{profile}\n"));
+        world.submit(1, threads, threads);
+        world.run_for(3);
+        let (reason, told) = world.waits().remove(0);
+        assert_eq!(reason, "profile");
+        assert!(told.starts_with(detail), "{told}");
+        assert_eq!(missed(&world.sim, 0), (0, 0));
+    }
+}
+
+#[test]
 fn a_shard_with_a_record_is_charged_what_it_used_before() {
     let mut world = World::new(32, "");
     world.learn_gate(2.0);
@@ -430,6 +468,12 @@ fn a_step_that_only_ever_used_one_thread_is_charged_in_full_when_it_widens() {
         assert_eq!(world.running(), 7);
     }
     world.assert_figures(28.0, 0.0, "settled");
+
+    // The queued ones are then charged the new average, 1.75, so two take the place of one.
+    world.end(1);
+    world.step();
+    world.step();
+    assert_eq!(world.running(), 8);
 }
 
 #[test]

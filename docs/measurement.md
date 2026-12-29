@@ -51,7 +51,7 @@ The missed share is the processor time that airspace could have used but that sa
 | Run | Old count | Corrected count |
 |---|---|---|
 | The benchmark rounds above | 20.1% | cannot be worked out: its records were deleted |
-| A separate run | 18.5% | about 14 to 18%, rebuilt from saved records |
+| A separate run | 18.5% | about 14 to 19%, rebuilt from saved records |
 
 The count changed because the old one, an average over 2 seconds, shows a job that has just started as idle threads and a job that has just ended as busy ones. [How it is measured](measurement-missed-starts.md).
 

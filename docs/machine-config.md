@@ -204,9 +204,11 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
   its whole grant for 2 s. A shard whose units have all been measured before is charged the threads
   they used on average, not the whole grant, unless its step states `request.cpu`. A step keeps the
   full charge while none of its jobs has used 1.5 CPUs or more over one `window`, so one that used
-  about one CPU and then uses two or more is charged in full on that run, but a step (a build too)
-  that has used two CPUs and then uses more is charged its old average until the measured busy time,
-  an average over 2 s by default, shows the rest. Steps without `units` always keep the full charge.
+  about one CPU and then uses two or more is charged in full at first. That lasts until its first job
+  that used 1.5 CPUs or more ends. From then on its jobs, those already queued too, are charged the
+  average of their units, which still holds the earlier, lower use. A step (a build too) that has used
+  two CPUs and then uses more is likewise charged its old average until the measured busy time, an
+  average over 2 s by default, shows the rest. Steps without `units` always keep the full charge.
 - `max_jobs`: most jobs running at once; `auto` is `max(4, threads * 1.5)`.
 - `crowded`: a percentage of processor pressure (the share of the last 10 s in which some task
   waited for a CPU). Above it, at most one job starts per sample. The same applies while a running

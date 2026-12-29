@@ -4,6 +4,7 @@ use std::time::Duration;
 use airspace_host::{CpuTimes, Pressure};
 use airspace_memory::{DiskGuard, DiskReading, DiskState};
 use airspace_model::{HostSnapshot, WaitReason};
+use airspace_proto::QueueEntry;
 use airspace_sched::Lag;
 
 use crate::engine::{Time, millis};
@@ -276,6 +277,19 @@ impl Sampler {
     }
 }
 
+/// Whether the job would start if more threads were free.
+fn waits_for_thread(entry: &QueueEntry) -> bool {
+    if entry.reason == WaitReason::Cpu.code() {
+        // A limit that cannot be set carries this reason too.
+        return !entry.detail.starts_with("no CPU limit");
+    }
+    // The other waits for a profile are for a job wider than it allows, whose detail says "needs", or
+    // for new work it holds, which more free threads do not start.
+    entry.reason == WaitReason::Profile.code()
+        && !entry.detail.starts_with("needs ")
+        && entry.need.free < entry.need.need
+}
+
 impl Engine {
     pub(crate) fn note_emptied_jobs(&mut self) {
         for job in &mut self.sampler.ended {
@@ -360,11 +374,7 @@ impl Engine {
         let pace = WaitReason::StartBurst.code();
         let pressure = WaitReason::Pressure.code();
         let queued = self.queue();
-        // A wait for a limit that cannot be set carries the CPU code and waits for no thread.
-        if queued
-            .iter()
-            .any(|entry| entry.reason == cpu && !entry.detail.starts_with("no CPU limit"))
-        {
+        if queued.iter().any(waits_for_thread) {
             return Some(cpu.into_owned());
         }
         queued.into_iter().find_map(|entry| {

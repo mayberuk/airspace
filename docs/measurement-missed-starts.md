@@ -12,20 +12,24 @@ from the kernel's counters decides.
 | Run on 29 December 2026, build f685006 | Old count | Corrected count | Outside airspace |
 |---|---|---|---|
 | Benchmark, 8 rounds | 20.06% | cannot be worked out: its records were deleted | not measured |
-| Separate run, 8 rounds | 18.5% | about 14 to 18%, rebuilt from saved records | not measured |
+| Separate run, 8 rounds | 18.5% | about 14 to 19%, rebuilt from saved records | not measured |
 
 The shares are of all 32 threads. Both runs fail the limit by either count known. The separate run
 used control groups and a start charge of 2 s, not the default 4 s, and its figures leave out its
-warm-up rounds.
+warm-up rounds. Both old counts were recorded by a build that counted only waits with the reason
+`cpu`, not those for a thread under the profile's CPU limit (see Waiting below).
 
 The count changed because the old one took free threads from an average over 2 seconds, which shows a
 job that has just started as idle threads and a job that has just ended as busy ones.
 
 The rebuilt figure is approximate. The saved records hold the averaged free threads as whole numbers
 about four times a second, stamped to the second, and each job's start, end and total processor time.
-The recount takes a job's use as constant over its life. Worked out that way the old count is 17.2%,
-not the recorded 18.5%. The corrected one is 13.8% from the averaged free threads, and 17.2% from the
-jobs' own use with 2.3 threads of other work, its average in that run.
+The recount takes a job's use as constant over its life. A job waited for a thread for 198 s of the
+rounds. For 32.5 s of that (16%) there are no records of free threads, because the daemon gave no
+answer for 1.8 to 16 s at a time. In the same moments it took its own samples late and started almost
+nothing. Without that time the old count is 16.9%, not the recorded 18.5%, and the corrected one is
+14.0%. With it, worked out from the jobs' own use and 2.0 threads of other work, the average of those
+rounds, the corrected one is 18.9%.
 
 ## What is measured
 
@@ -40,9 +44,14 @@ are taken off. What is left counts in whole threads, rounded down and never belo
 needs at least one whole thread.
 
 **Waiting.** A step counts only for the time in which at least one job waited for a thread. That comes
-from airspace's own wait log, `waits.jsonl`: from a job's `wait` row with the reason `cpu` until its
-next `admit` or `leave` row or a `wait` row with another reason. A job held because its CPU limit
-cannot be set also has that reason. It is left out, because it waits for no thread.
+from airspace's own wait log, `waits.jsonl`: from a job's `wait` row for a thread until its next
+`admit` or `leave` row or a `wait` row for something else. Two kinds of row are for a thread:
+
+- The reason is `cpu`. A job held because its CPU limit cannot be set also has that reason. It is left
+  out, because it waits for no thread.
+- The reason is `profile` and the detail is `NAME: need N, M free`, with M below N: the job would start
+  if more of the threads that the profile allows were free. Other `profile` waits are left out. They
+  are for a job wider than the profile allows, or for new work that the profile holds.
 
 **Span.** From the first sample, taken before the daemon starts, to the last row of
 `utilisation.jsonl`. Warm-up rounds are included. Waits after that row are in none of the counts.
@@ -69,6 +78,9 @@ time as above.
 |---|---|---|
 | Old: `idle_waiting_thread_ms` | From the machine's busy time, averaged over the last 2 s | A job still waits for a thread after the starts at this sample |
 | Corrected: `corrected.idle_waiting_thread_ms` | From the machine's busy time since the sample before | A job waited for a thread after the starts at the sample before |
+
+Both counts add at most 5 s per sample, so that a suspended machine cannot add hours. When the daemon
+takes a sample later than that, they leave out the rest of the time, and the sampler above does not.
 
 The corrected count reads the same kernel counters as the sampler above, at its own moments. It also
 leaves out threads that airspace may not use: those above the profile's CPU limit, those of CPUs it

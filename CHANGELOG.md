@@ -37,7 +37,8 @@ Changed:
 - The shards of a gate step start longest first. Files that are to be timed on their own still get a
   shard each, and no longer start before longer ones.
 - A gate shard whose units have all been measured before is charged what they used when it starts, not
-  its whole grant. A step that has only ever used one CPU is still charged in full.
+  its whole grant. A step that has only ever used one CPU is still charged in full, until its first
+  job that used 1.5 CPUs or more ends.
 - The CPUs of a job that has ended are free as soon as none of its processes is left, not once
   `cpu.window` has passed.
 
@@ -52,6 +53,7 @@ New:
 - `aspc report` shows a second, corrected count of idle time and missed starts beside the first. The
   first counts the CPUs of jobs that have just started as idle for up to `cpu.window`. The second
   counts what was idle between two samples, for the wait that was on at the first of them.
+  Both also count waits for a thread under the profile's CPU limit, as `cpu`.
 
 Old names still work: `--mem` (`--memory`), a step's `mem` (`request.memory`), `max_threads`
 (`cpu`), `margin` (`keep_free.memory`) and `cpu.headroom_threads` (`keep_free.cpu`).
