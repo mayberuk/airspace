@@ -347,6 +347,27 @@ fn granted_threads_that_a_job_does_not_use_are_counted_as_idle() {
 }
 
 #[test]
+fn idle_time_before_a_start_counts_and_the_start_itself_does_not() {
+    let mut world = World::new(32, "");
+    world.submit(35, 1, 1);
+    world.run_for(10);
+    assert_eq!(world.running(), 30);
+
+    let from = world.sim.rows("utilisation.jsonl").len();
+    world.end(10);
+    let mut idle = 0;
+    for _ in 0..3 * STEPS_PER_S {
+        if !world.waits().is_empty() {
+            idle += STEP_MS * u64::try_from(30 - world.running()).unwrap();
+        }
+        world.step();
+    }
+    assert_eq!(world.running(), 25);
+    assert!(idle >= 10 * STEP_MS, "{idle}");
+    assert_eq!(missed(&world.sim, from).1, idle);
+}
+
+#[test]
 fn ended_jobs_give_back_only_what_they_used_themselves() {
     let mut world = World::new(32, "");
     world.other = 6.0;

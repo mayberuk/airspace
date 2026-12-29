@@ -1581,12 +1581,12 @@ pub struct HourlyUse {
     pub idle_waiting_thread_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missed_starts: Option<BTreeMap<String, u64>>,
-    /// The three figures above, counted from the threads idle at each sample.
+    /// The three figures above, counted from the threads idle between two samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corrected: Option<IdleWaiting>,
 }
 
-/// Idle time while requests waited, counted from the threads idle at each sample. The figures
+/// Idle time while requests waited, counted from the threads idle between two samples. The figures
 /// beside it are counted from an average over the last window, in which a job that has ended still
 /// counts and one that has just started hardly does.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

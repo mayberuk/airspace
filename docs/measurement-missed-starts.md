@@ -12,7 +12,7 @@ from the kernel's counters decides.
 | Run on 29 December 2026, build f685006 | Old count | Corrected count | Outside airspace |
 |---|---|---|---|
 | Benchmark, 8 rounds | 20.06% | cannot be worked out: its records were deleted | not measured |
-| Separate run, 8 rounds | 18.5% | about 14 to 15%, rebuilt from saved records | not measured |
+| Separate run, 8 rounds | 18.5% | about 14 to 18%, rebuilt from saved records | not measured |
 
 The shares are of all 32 threads. Both runs fail the limit by either count known. The separate run
 used control groups and a start charge of 2 s, not the default 4 s, and its figures leave out its
@@ -23,8 +23,9 @@ job that has just started as idle threads and a job that has just ended as busy 
 
 The rebuilt figure is approximate. The saved records hold the averaged free threads as whole numbers
 about four times a second, stamped to the second, and each job's start, end and total processor time.
-The recount takes a job's use as constant over its life. Worked out that way the old count is 17.1%,
-not the recorded 18.5%, and the corrected one is 13.8%. The same step down from 18.5% gives about 15%.
+The recount takes a job's use as constant over its life. Worked out that way the old count is 17.2%,
+not the recorded 18.5%. The corrected one is 13.8% from the averaged free threads, and 17.2% from the
+jobs' own use with 2.3 threads of other work, its average in that run.
 
 ## What is measured
 
@@ -60,13 +61,18 @@ beside it.
 
 ## The counts inside airspace
 
-Both counts are in `utilisation.jsonl` and in `aspc report`. Both add up whole idle threads at each
-sample in which a job waited for a thread, and both are divided by the same waiting time as above.
+Both counts are in `utilisation.jsonl` and in `aspc report`. At each sample, both add the time since
+the sample before, multiplied by a number of whole idle threads. Both are divided by the same waiting
+time as above.
 
-| | Where free threads come from |
-|---|---|
-| Old: `idle_waiting_thread_ms` | The machine's busy time, averaged over the last 2 s |
-| Corrected: `corrected.idle_waiting_thread_ms` | The same average, plus what it still holds of jobs that have ended, less what it does not yet hold of jobs younger than 2 s |
+| | Idle threads | Counted when |
+|---|---|---|
+| Old: `idle_waiting_thread_ms` | From the machine's busy time, averaged over the last 2 s | A job still waits for a thread after the starts at this sample |
+| Corrected: `corrected.idle_waiting_thread_ms` | From the machine's busy time since the sample before | A job waited for a thread after the starts at the sample before |
+
+The corrected count reads the same kernel counters as the sampler above, at its own moments. It also
+leaves out threads that airspace may not use: those above the profile's CPU limit, those of CPUs it
+keeps free and those held for a purpose. The benchmark sets none of these.
 
 Threads that a job was granted and does not use count as idle in all three figures.
 

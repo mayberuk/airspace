@@ -4,6 +4,7 @@ use std::time::Duration;
 use airspace_host::{CpuTimes, Pressure};
 use airspace_memory::{DiskGuard, DiskReading, DiskState};
 use airspace_model::{HostSnapshot, WaitReason};
+use airspace_sched::Lag;
 
 use crate::engine::{Time, millis};
 use crate::{Engine, EngineDeps, EngineError};
@@ -76,24 +77,22 @@ impl CpuUse {
         (span_us > 0).then_some(used)
     }
 
-    /// Threads a job younger than the window has used over its own life, beyond its use as averaged
-    /// over the whole window.
-    fn not_averaged(&self, now_ms: u64) -> f64 {
-        let (Some(used), Some((start, _)), Some((since, _))) =
-            (self.used, self.followed, self.grown.0.front())
-        else {
-            return 0.0;
-        };
-        let life_us = now_ms.saturating_sub(start) * 1_000;
-        if *since >= start || life_us == 0 {
-            return 0.0;
+    /// Threads kept busy since the previous sample, or `None` when that cannot be read. A job first
+    /// followed at this sample has run for no part of that time.
+    pub(crate) fn since_last(&self, now_ms: u64) -> Option<f64> {
+        if self.followed.is_none_or(|(at, _)| at >= now_ms) {
+            return Some(0.0);
         }
+        self.used?;
+        let mut readings = self.grown.0.iter().rev();
+        let ((now, total), (before, earlier)) = (readings.next()?, readings.next()?);
+        let span_us = now.saturating_sub(*before) * 1_000;
         #[expect(
             clippy::cast_precision_loss,
-            reason = "processor time within a window stays far below 2^52 microseconds"
+            reason = "processor time between two samples stays far below 2^52 microseconds"
         )]
-        let own = self.total as f64 / life_us as f64;
-        (own - used).max(0.0)
+        let used = (total - earlier) as f64 / span_us as f64;
+        (span_us > 0).then_some(used)
     }
 
     /// The measured use with the job's age or, without one, how long it has been unknown.
@@ -146,6 +145,16 @@ struct IdleCount {
 }
 
 impl IdleCount {
+    fn add(&mut self, reason: Option<&str>, gap_ms: u64, idle: u32) {
+        let Some(reason) = reason.filter(|_| gap_ms > 0 && idle > 0) else {
+            return;
+        };
+        *self.ms_by_reason.entry(reason.into()).or_default() += gap_ms;
+        if reason == WaitReason::Cpu.code() {
+            self.thread_ms += gap_ms * u64::from(idle);
+        }
+    }
+
     fn cpu_ms(&self) -> u64 {
         let cpu = WaitReason::Cpu.code();
         self.ms_by_reason
@@ -158,6 +167,7 @@ impl IdleCount {
 #[derive(Default)]
 pub(crate) struct Sampler {
     cpu: Window<BTreeMap<u32, CpuTimes>>,
+    busy_since_last: BTreeMap<u32, f64>,
     ended: Vec<EndedJob>,
     elapsed: u64,
     samples: u32,
@@ -174,8 +184,10 @@ pub(crate) struct Sampler {
     interval_start_ms: u64,
     due_ms: Option<u64>,
     previous_sample_ms: Option<u64>,
+    /// The wait at the previous sample that idle threads count against.
+    waited_for: Option<String>,
     idle_averaged: IdleCount,
-    idle_now: IdleCount,
+    idle_measured: IdleCount,
 }
 
 impl Sampler {
@@ -223,6 +235,18 @@ impl Sampler {
         let mem = deps.host.meminfo()?;
         // Unreadable pressure counts as missing, so the gate restarts its calm count.
         let pressure = deps.host.pressure().unwrap_or_default();
+        let last = self.cpu.0.back();
+        self.busy_since_last = counters
+            .iter()
+            .map(|(&cpu, times)| {
+                let earlier = last.and_then(|(_, last)| last.get(&cpu));
+                // A CPU that is not known to have been idle counts as busy.
+                let busy = earlier
+                    .filter(|earlier| times.total() > earlier.total())
+                    .map_or(1.0, |earlier| times.busy_fraction_since(earlier));
+                (cpu, busy)
+            })
+            .collect();
         let prior = self.cpu.base(time.ms, millis(deps.config.cpu.window));
         let cpu_busy = counters
             .iter()
@@ -326,16 +350,10 @@ impl Engine {
         Ok(())
     }
 
-    fn record_idle_waiting(&mut self, averaged: u32, now: u32) {
-        let gap = self
-            .sampler
-            .previous_sample_ms
-            .replace(self.time.ms)
-            .map_or(0, |previous| {
-                self.time.ms.saturating_sub(previous).min(MAX_SAMPLE_GAP_MS)
-            });
-        if averaged.max(now) == 0 || gap == 0 || self.controls.holds.starts.is_some() {
-            return;
+    /// The wait that idle threads count against now, if any: one reason, and the processor first.
+    fn idle_wait(&self) -> Option<String> {
+        if self.controls.holds.starts.is_some() {
+            return None;
         }
         let cpu = WaitReason::Cpu.code();
         let memory = WaitReason::Memory.code();
@@ -343,36 +361,55 @@ impl Engine {
         let pressure = WaitReason::Pressure.code();
         let queued = self.queue();
         // A wait for a limit that cannot be set carries the CPU code and waits for no thread.
-        let cpu_waiting = queued
+        if queued
             .iter()
-            .any(|entry| entry.reason == cpu && !entry.detail.starts_with("no CPU limit"));
-        // Give each sample to one reason, preserving the legacy CPU time when reasons overlap.
-        let reason = if cpu_waiting {
-            Some(cpu.as_ref())
-        } else {
-            queued.iter().find_map(|entry| {
-                let reason = entry.reason.as_str();
-                let eligible = reason == pace
-                    || reason == memory && entry.detail.starts_with("memory:")
-                    || reason == pressure
-                        && self.sampler.disk_wait.as_deref() != Some(entry.detail.as_str());
-                eligible.then_some(reason)
-            })
+            .any(|entry| entry.reason == cpu && !entry.detail.starts_with("no CPU limit"))
+        {
+            return Some(cpu.into_owned());
+        }
+        queued.into_iter().find_map(|entry| {
+            let reason = entry.reason.as_str();
+            let eligible = reason == pace
+                || reason == memory && entry.detail.starts_with("memory:")
+                || reason == pressure
+                    && self.sampler.disk_wait.as_deref() != Some(entry.detail.as_str());
+            eligible.then_some(entry.reason)
+        })
+    }
+
+    /// Whole threads that were idle and allowed since the previous sample.
+    fn idle_since_last(&self) -> u32 {
+        let snapshot = HostSnapshot {
+            cpu_busy: self.sampler.busy_since_last.clone(),
+            ..self.snapshot.clone()
         };
-        let Some(reason) = reason else { return };
-        let sampler = &mut self.sampler;
-        for (count, idle) in [
-            (&mut sampler.idle_averaged, averaged),
-            (&mut sampler.idle_now, now),
-        ] {
-            if idle == 0 {
-                continue;
-            }
-            *count.ms_by_reason.entry(reason.into()).or_default() += gap;
-            if cpu_waiting {
-                count.thread_ms += gap * u64::from(idle);
+        let mut running = self.sched_running();
+        for entry in &mut running {
+            if let Some(process) = &self.jobs[&entry.job].running {
+                entry.used = process.watch.cpu.since_last(self.time.ms);
             }
         }
+        self.scheduler
+            .available(&snapshot, &self.controls, &running, Lag::default())
+            .free_threads
+    }
+
+    fn record_idle_waiting(&mut self, averaged: u32) {
+        let gap = self
+            .sampler
+            .previous_sample_ms
+            .replace(self.time.ms)
+            .map_or(0, |previous| {
+                self.time.ms.saturating_sub(previous).min(MAX_SAMPLE_GAP_MS)
+            });
+        let idle = self.idle_since_last();
+        let wait = self.idle_wait();
+        let sampler = &mut self.sampler;
+        sampler.idle_averaged.add(wait.as_deref(), gap, averaged);
+        // The time since the previous sample belongs to the wait that was on then: the starts at
+        // this sample used none of it.
+        let earlier = std::mem::replace(&mut sampler.waited_for, wait);
+        sampler.idle_measured.add(earlier.as_deref(), gap, idle);
     }
 
     pub(crate) fn record_utilisation(&mut self) -> Result<(), EngineError> {
@@ -382,7 +419,7 @@ impl Engine {
             &self.sched_running(),
             self.lag(),
         );
-        self.record_idle_waiting(threads.free_threads, threads.free_now);
+        self.record_idle_waiting(threads.free_threads);
         let sampler = &mut self.sampler;
         sampler.jobs_used_sum += threads.jobs_used;
         sampler.jobs_unseen_sum += threads.jobs_unseen;
@@ -420,9 +457,9 @@ impl Engine {
             "missed_starts": sampler.idle_averaged.ms_by_reason,
             "idle_waiting_thread_ms": sampler.idle_averaged.thread_ms,
             "corrected": {
-                "idle_waiting_ms": sampler.idle_now.cpu_ms(),
-                "missed_starts": sampler.idle_now.ms_by_reason,
-                "idle_waiting_thread_ms": sampler.idle_now.thread_ms,
+                "idle_waiting_ms": sampler.idle_measured.cpu_ms(),
+                "missed_starts": sampler.idle_measured.ms_by_reason,
+                "idle_waiting_thread_ms": sampler.idle_measured.thread_ms,
             },
             "mode": self.controls.active.name, "enforcement": self.enforcement.doc.state,
         }))?;
@@ -437,7 +474,7 @@ impl Engine {
         sampler.disk_trips = 0;
         sampler.disk_clears = 0;
         sampler.idle_averaged = IdleCount::default();
-        sampler.idle_now = IdleCount::default();
+        sampler.idle_measured = IdleCount::default();
         Ok(())
     }
 }

@@ -56,7 +56,7 @@ Few threads should be idle while a job waits for one. The aim is less than 5% of
 | Run | Old count | Corrected count |
 | --- | --- | --- |
 | Benchmark | 20.06% | cannot be worked out: its records were deleted |
-| Separate run | 18.5% | about 14 to 15%, rebuilt from saved records |
+| Separate run | 18.5% | about 14 to 18%, rebuilt from saved records |
 
 The count changed because the old one, an average over 2 seconds, shows a job that has just started as idle threads and a job that has just ended as busy ones. [How it is measured](https://github.com/mayberuk/airspace/blob/main/docs/measurement-missed-starts.md).
 

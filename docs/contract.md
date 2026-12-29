@@ -665,7 +665,7 @@ reply, and with `result_truncated` when that reply would be over 1 MiB.
   that hour recorded them, which is not the same as zero. `missed_starts` (milliseconds by wait
   reason) is left out in the same way. `corrected`
   (`{"idle_waiting_ms","idle_waiting_thread_ms","missed_starts"}`) holds the same three figures
-  counted from the threads idle at each sample. It sums only the rows that recorded it, and is absent
+  counted from the threads idle since the sample before. It sums only the rows that recorded it, and is absent
   when none did. `aspc report` prints both counts, the second as `(corrected …)`.
 
 ## Wait reasons
@@ -701,9 +701,10 @@ queue wait and is not recorded.
   thread; `idle_waiting_thread_ms` is the same in thread-time. `jobs_ended_avg` is the threads counted
   as idle because the jobs that used them have ended, though the measured busy time, an average over
   `cpu.window`, still holds that use. `idle_waiting_ms`, `idle_waiting_thread_ms` and `missed_starts`
-  take idle threads from that average. `corrected` holds the same three figures without its lag: a job
-  that has ended no longer counts, and one younger than the window counts with its use over its own
-  life. Threads granted to a job that it does not use are idle in both.
+  take idle threads from that average. `corrected` holds the same three figures for the time since the
+  sample before: its idle threads are those of that time alone, and its reason is the one a job waited
+  for once the starts at that sample were made. Threads granted to a job that it does not use are idle
+  in both.
 - `decisions.jsonl` (memory decisions):
   `{"ts","kind":"admit|pause|resume|stop|cap","job","would":"admit|wait|pause|resume|stop","enforced":false,"mem_available","cushion","growth_sum","estimate","psi_some","psi_full","detail"}`.
   `enforced` repeats `memory.mode`; the `cap` row of a `run` with `--memory`, and a row whose `detail` begins

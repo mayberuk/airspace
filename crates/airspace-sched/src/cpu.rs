@@ -14,8 +14,6 @@ const UNMEASURED_CHARGE_MS: u64 = 2_000;
 pub struct Lag {
     /// Used by jobs that have ended, and still in the average.
     pub ended: f64,
-    /// Used by jobs that have just started, and not yet in the average.
-    pub started: f64,
 }
 
 /// Threads airspace may use, each budget net of headroom and of what running jobs have not shown.
@@ -25,8 +23,6 @@ pub struct Available {
     pub threads: f64,
     /// The status `free_threads`: every control applied, unseen use not subtracted.
     pub free_threads: u32,
-    /// `free_threads` without the lag of the host's busy time.
-    pub free_now: u32,
     pub kept_threads: u32,
     pub held_threads: u32,
     /// Budget with the profile's kept CPUs and thread cap lifted.
@@ -140,7 +136,6 @@ pub fn available_threads(
     Available {
         threads: net(left_allowed, held + charged).min(cap).max(0.0),
         free_threads: whole(net(idle_allowed, held).min(most - capped_used)),
-        free_now: whole(net(left_allowed, held).min(most - capped_used) - lag.started),
         kept_threads: kept,
         held_threads,
         without_profile: net(left_all, held + charged).max(0.0),
