@@ -21,8 +21,8 @@ heavy commands.
 
 ## Product Purpose
 
-Run test gates and heavy commands on the machine's idle capacity so nothing waits while a core sits
-idle, keep the machine usable while they run, and say in plain words why anything is waiting.
+Run test gates and heavy commands on the machine's idle capacity, aiming for little to wait while a
+core sits idle, keep the machine usable while they run, and say in plain words why anything is waiting.
 Success means parallel work runs side by side without freezing the machine or breaking tests that
 pass alone.
 
@@ -61,8 +61,8 @@ reason for every wait. Agents and people use the same commands.
 
 ## Brand Commitments
 
-- Names: airspace (product), `aspc` (CLI), `airspaced` (daemon). Tagline: "Nothing waits while a
-  core sits idle."
+- Names: airspace (product), `aspc` (CLI), `airspaced` (daemon). No tagline until the principle
+  below on idle cores is met.
 - Visual identity: the radar-scope direction, softened. Deep green-grey ground, pastel sage
   accents, a sans wordmark, no hacker-terminal look (no pure black, no neon, no glow). The icon is
   drawn per size and simplifies as it shrinks. See `DESIGN.md` and `docs/identity.md`.
@@ -70,14 +70,14 @@ reason for every wait. Agents and people use the same commands.
 ## Evidence on Hand
 
 - `docs/measurement.md`: one measurement on one machine and one project. airspace was slower than
-  `pytest -n auto` (a median of 72.1 s against 55.0 s) and had no load-only failures, against 3 in
-  12 clone runs for `pytest -n auto`.
+  `pytest -n auto` (a median of 57.6 s against 54.5 s) and had no load-only failures, against 6 in
+  32 clone runs for `pytest -n auto`. Missed starts were 20.1%, against a limit of under 5%.
 - `docs/checklist.md`: each design rule mapped to the module and test that hold it.
 - Figures in design samples are illustrative.
 
 ## Product Principles
 
-1. Nothing waits while a core sits idle.
+1. Aim: no work waits while a core sits idle (not met yet).
 2. Every wait has a reason a person can read.
 3. One control path: a dashboard control does nothing that `aspc` cannot do.
 4. airspace only signals or limits work it started.
