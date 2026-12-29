@@ -57,6 +57,19 @@ The count changed because the old one, an average over 2 seconds, shows a job th
 
 The separate run was set up differently: it used kernel limits, `start_charge = "2s"` (the default is 4 s), single-threaded shards in half of its rounds, and left two tests out.
 
+## Missed starts after two changes
+
+Two changes were then made to reduce missed starts. In [#54](https://github.com/mayberuk/airspace/pull/54), thread counts and charges follow what jobs use. In [#55](https://github.com/mayberuk/airspace/pull/55), finished jobs' temp folders are deleted off the scheduling thread. Later on 29 December 2026 the build before them and the build after them each ran once, one straight after the other, set up as the separate run above.
+
+The figure that decides is taken outside airspace, from the kernel's processor counters ([How it is measured](measurement-missed-starts.md)). The limit was under 5%.
+
+| Build | Outside measurement | Corrected count | Old count |
+|---|---|---|---|
+| Before the changes, f685006 | 14.5% | not recorded by this build | 15.6% |
+| After them, 434bfdd | 20.8% | 20.4% | 22.7% |
+
+The limit was not met, and these runs show no improvement. With one run for each build they cannot show that the changes made it worse.
+
 ## Daemon memory
 
 The daemon of the earlier build fc65cef and of this one each loaded the same history of 169,977 records. This one used less memory.
