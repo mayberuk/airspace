@@ -245,7 +245,14 @@ fn idle_waiting_rows(history: &HistoryDoc, level: Level) -> Vec<String> {
             &format!("{indent}corrected  {}", idle_amounts(count)),
         )
     };
-    rows.extend(corrected.map(|count| corrected_row("  ", count)));
+    let covered = sampled.iter().filter(|hour| hour.2.is_some()).count();
+    rows.extend(corrected.map(|count| {
+        let row = corrected_row("  ", count);
+        if covered == sampled.len() {
+            return row;
+        }
+        format!("{row} · data for {covered} of those hours")
+    }));
     for (hour, averaged, corrected) in sampled {
         if averaged.0 > 0 || corrected.is_some_and(|corrected| corrected.0 > 0) {
             rows.push(text_row(
