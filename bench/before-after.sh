@@ -221,6 +221,9 @@ def render(work, clones, rounds, threads, memory_kib, distribution, user, host,
         repeat += " --declaration plain"
     if private_socket:
         repeat += ' --socket "$AIRSPACE_SOCKET"'
+    # The document must not pass off a part of the tests as the whole set.
+    if os.environ.get("BENCH_TESTS"):
+        repeat = f"BENCH_TESTS={os.environ['BENCH_TESTS']} {repeat}"
     out = [
         "# `pytest -n auto` against `aspc gate`",
         "",
@@ -328,7 +331,7 @@ done
 
 # What `pytest -n auto` collects at the pinned tag: its python_files and doctest files, outside its
 # norecursedirs. `testing/**/test_*.py` would drop some of these and add the example scripts.
-units=$(cd "$work/clone-1/repo" && find testing \
+units=$(cd "$work/clone-1/repo" && find "${BENCH_TESTS:-testing}" \
     \( -path testing/example_scripts -o -path testing/plugins_integration -o -name '.*' \
     -o -name build -o -name dist \) -prune -o \
     -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name 'test*.txt' -o -path 'testing/python/*.py' \) \
