@@ -76,6 +76,26 @@ impl CpuUse {
         (span_us > 0).then_some(used)
     }
 
+    /// Threads a job younger than the window has used over its own life, beyond its use as averaged
+    /// over the whole window.
+    fn not_averaged(&self, now_ms: u64) -> f64 {
+        let (Some(used), Some((start, _)), Some((since, _))) =
+            (self.used, self.followed, self.grown.0.front())
+        else {
+            return 0.0;
+        };
+        let life_us = now_ms.saturating_sub(start) * 1_000;
+        if *since >= start || life_us == 0 {
+            return 0.0;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "processor time within a window stays far below 2^52 microseconds"
+        )]
+        let own = self.total as f64 / life_us as f64;
+        (own - used).max(0.0)
+    }
+
     /// The measured use with the job's age or, without one, how long it has been unknown.
     pub(crate) fn at(&self, now_ms: u64) -> (Option<f64>, u64) {
         let age = if self.used.is_some() {
@@ -118,6 +138,23 @@ impl EndedJob {
     }
 }
 
+/// Idle time while requests waited, in the current history row.
+#[derive(Default)]
+struct IdleCount {
+    thread_ms: u64,
+    ms_by_reason: BTreeMap<String, u64>,
+}
+
+impl IdleCount {
+    fn cpu_ms(&self) -> u64 {
+        let cpu = WaitReason::Cpu.code();
+        self.ms_by_reason
+            .get(cpu.as_ref())
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Sampler {
     cpu: Window<BTreeMap<u32, CpuTimes>>,
@@ -137,8 +174,8 @@ pub(crate) struct Sampler {
     interval_start_ms: u64,
     due_ms: Option<u64>,
     previous_sample_ms: Option<u64>,
-    missed_starts: BTreeMap<String, u64>,
-    idle_waiting_thread_ms: u64,
+    idle_averaged: IdleCount,
+    idle_now: IdleCount,
 }
 
 impl Sampler {
@@ -289,7 +326,7 @@ impl Engine {
         Ok(())
     }
 
-    fn record_idle_waiting(&mut self, idle: u32) {
+    fn record_idle_waiting(&mut self, averaged: u32, now: u32) {
         let gap = self
             .sampler
             .previous_sample_ms
@@ -297,7 +334,7 @@ impl Engine {
             .map_or(0, |previous| {
                 self.time.ms.saturating_sub(previous).min(MAX_SAMPLE_GAP_MS)
             });
-        if idle == 0 || gap == 0 || self.controls.holds.starts.is_some() {
+        if averaged.max(now) == 0 || gap == 0 || self.controls.holds.starts.is_some() {
             return;
         }
         let cpu = WaitReason::Cpu.code();
@@ -309,9 +346,6 @@ impl Engine {
         let cpu_waiting = queued
             .iter()
             .any(|entry| entry.reason == cpu && !entry.detail.starts_with("no CPU limit"));
-        if cpu_waiting {
-            self.sampler.idle_waiting_thread_ms += gap * u64::from(idle);
-        }
         // Give each sample to one reason, preserving the legacy CPU time when reasons overlap.
         let reason = if cpu_waiting {
             Some(cpu.as_ref())
@@ -325,8 +359,19 @@ impl Engine {
                 eligible.then_some(reason)
             })
         };
-        if let Some(reason) = reason {
-            *self.sampler.missed_starts.entry(reason.into()).or_default() += gap;
+        let Some(reason) = reason else { return };
+        let sampler = &mut self.sampler;
+        for (count, idle) in [
+            (&mut sampler.idle_averaged, averaged),
+            (&mut sampler.idle_now, now),
+        ] {
+            if idle == 0 {
+                continue;
+            }
+            *count.ms_by_reason.entry(reason.into()).or_default() += gap;
+            if cpu_waiting {
+                count.thread_ms += gap * u64::from(idle);
+            }
         }
     }
 
@@ -337,7 +382,7 @@ impl Engine {
             &self.sched_running(),
             self.lag(),
         );
-        self.record_idle_waiting(threads.free_threads);
+        self.record_idle_waiting(threads.free_threads, threads.free_now);
         let sampler = &mut self.sampler;
         sampler.jobs_used_sum += threads.jobs_used;
         sampler.jobs_unseen_sum += threads.jobs_unseen;
@@ -371,9 +416,14 @@ impl Engine {
             "running": self.jobs.values().filter(|job| job.running.is_some()).count(),
             "queued": queued,
             "disk_trips": sampler.disk_trips, "disk_clears": sampler.disk_clears,
-            "idle_waiting_ms": sampler.missed_starts.get(WaitReason::Cpu.code().as_ref()).copied().unwrap_or_default(),
-            "missed_starts": sampler.missed_starts,
-            "idle_waiting_thread_ms": sampler.idle_waiting_thread_ms,
+            "idle_waiting_ms": sampler.idle_averaged.cpu_ms(),
+            "missed_starts": sampler.idle_averaged.ms_by_reason,
+            "idle_waiting_thread_ms": sampler.idle_averaged.thread_ms,
+            "corrected": {
+                "idle_waiting_ms": sampler.idle_now.cpu_ms(),
+                "missed_starts": sampler.idle_now.ms_by_reason,
+                "idle_waiting_thread_ms": sampler.idle_now.thread_ms,
+            },
             "mode": self.controls.active.name, "enforcement": self.enforcement.doc.state,
         }))?;
         sampler.elapsed = self.time.ms;
@@ -386,8 +436,8 @@ impl Engine {
         sampler.mem_min = None;
         sampler.disk_trips = 0;
         sampler.disk_clears = 0;
-        sampler.missed_starts.clear();
-        sampler.idle_waiting_thread_ms = 0;
+        sampler.idle_averaged = IdleCount::default();
+        sampler.idle_now = IdleCount::default();
         Ok(())
     }
 }

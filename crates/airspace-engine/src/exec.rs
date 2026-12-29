@@ -306,6 +306,10 @@ impl JobCpu {
         self.total_usec += counter.saturating_sub(before);
     }
 
+    pub(crate) fn not_averaged(&self, now_ms: u64) -> f64 {
+        self.seen.not_averaged(now_ms)
+    }
+
     pub(crate) fn at(&self, now_ms: u64) -> (Option<f64>, u64) {
         let (used, age_ms) = self.seen.at(now_ms);
         self.charge

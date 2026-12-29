@@ -663,7 +663,10 @@ reply, and with `result_truncated` when that reply would be over 1 MiB.
   needed, and no lines. An `hourly` entry also holds
   `idle_waiting_ms` and `idle_waiting_thread_ms` (see Durable logs); both are absent when no row of
   that hour recorded them, which is not the same as zero. `missed_starts` (milliseconds by wait
-  reason) is left out in the same way.
+  reason) is left out in the same way. `corrected`
+  (`{"idle_waiting_ms","idle_waiting_thread_ms","missed_starts"}`) holds the same three figures
+  counted from the threads idle at each sample. It sums only the rows that recorded it, and is absent
+  when none did. `aspc report` prints both counts, the second as `(corrected …)`.
 
 ## Wait reasons
 | Reason | A job waits because |
@@ -693,11 +696,14 @@ queue wait and is not recorded.
   `{"ts":"…","event":"wait|admit|leave","id","job","kind","repo","gate","step","shard","reason","detail","position","queue_depth","busy_threads","threads","mem_available","mode","waited_ms"}`.
   `waited_ms` is set on `admit` and `leave`. Appended and flushed per line, never rewritten.
 - `utilisation.jsonl`, one object per `history_interval` (60 s):
-  `{"ts","threads","busy_avg","busy_max","mem_total","mem_available_min","psi_mem_some_avg60","running","queued","mode","enforcement","idle_waiting_ms","idle_waiting_thread_ms","missed_starts","disk_trips","disk_clears","jobs_used_avg","jobs_unseen_avg","jobs_ended_avg"}`.
+  `{"ts","threads","busy_avg","busy_max","mem_total","mem_available_min","psi_mem_some_avg60","running","queued","mode","enforcement","idle_waiting_ms","idle_waiting_thread_ms","missed_starts","disk_trips","disk_clears","jobs_used_avg","jobs_unseen_avg","jobs_ended_avg","corrected"}`.
   `idle_waiting_ms` is the time a thread was idle and allowed while a request waited only for a
   thread; `idle_waiting_thread_ms` is the same in thread-time. `jobs_ended_avg` is the threads counted
   as idle because the jobs that used them have ended, though the measured busy time, an average over
-  `cpu.window`, still holds that use.
+  `cpu.window`, still holds that use. `idle_waiting_ms`, `idle_waiting_thread_ms` and `missed_starts`
+  take idle threads from that average. `corrected` holds the same three figures without its lag: a job
+  that has ended no longer counts, and one younger than the window counts with its use over its own
+  life. Threads granted to a job that it does not use are idle in both.
 - `decisions.jsonl` (memory decisions):
   `{"ts","kind":"admit|pause|resume|stop|cap","job","would":"admit|wait|pause|resume|stop","enforced":false,"mem_available","cushion","growth_sum","estimate","psi_some","psi_full","detail"}`.
   `enforced` repeats `memory.mode`; the `cap` row of a `run` with `--memory`, and a row whose `detail` begins

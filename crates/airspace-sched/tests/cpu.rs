@@ -356,11 +356,17 @@ fn ended_jobs_give_back_at_most_what_running_jobs_leave_of_the_busy_time() {
     // 32 CPUs - 2 headroom - 20 busy, of which the running job uses 6.
     for (ended, back) in [(0.0, 0.0), (4.5, 4.5), (14.0, 14.0), (17.0, 14.0)] {
         let busy = snapshot(&spread(32, 20.0));
-        let available = available_threads(&busy, &config.cpu, &controls, &jobs, Lag { ended });
+        let lag = Lag {
+            ended,
+            started: 2.0,
+        };
+        let available = available_threads(&busy, &config.cpu, &controls, &jobs, lag);
 
         assert!((available.jobs_ended - back).abs() < 1e-9, "{ended}");
         assert!((available.threads - (10.0 + back)).abs() < 1e-9, "{ended}");
         assert_eq!(available.free_threads, 10, "{ended}");
+        let now = f64::from(available.free_now);
+        assert!((now - (8.0 + back).floor()).abs() < 1e-9, "{ended}");
     }
 }
 
@@ -525,7 +531,8 @@ proptest! {
         let busy = other + used;
 
         let sample = snapshot(&spread(threads, busy));
-        let plan = sched.plan(&sample, 0, &controls, &jobs, Lag { ended }, &all_free);
+        let lag = Lag { ended, ..Lag::default() };
+        let plan = sched.plan(&sample, 0, &controls, &jobs, lag, &all_free);
 
         let shown = plan.available.jobs_used + plan.available.jobs_unseen;
         let usable = f64::from(threads - sched.config().cpu.headroom_threads) - f64::from(held);

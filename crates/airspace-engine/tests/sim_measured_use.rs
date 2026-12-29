@@ -306,6 +306,46 @@ fn waiting_jobs_take_the_threads_of_ended_ones_within_half_a_second() {
     }
 }
 
+/// Thread-milliseconds idle while jobs waited, as averaged and as corrected, from that row on.
+fn missed(sim: &Sim, from: usize) -> (u64, u64) {
+    let rows = sim.rows("utilisation.jsonl");
+    rows[from..].iter().fold((0, 0), |total, row| {
+        let figure = |row: &serde_json::Value| row["idle_waiting_thread_ms"].as_u64().unwrap();
+        (total.0 + figure(row), total.1 + figure(&row["corrected"]))
+    })
+}
+
+#[test]
+fn threads_that_new_jobs_keep_busy_are_not_counted_as_idle() {
+    let mut world = World::new(32, "");
+    world.run_for(2);
+    world.submit(35, 1, 1);
+    world.step();
+    assert_eq!(world.running(), 30);
+
+    let from = world.sim.rows("utilisation.jsonl").len();
+    world.run_for(3);
+    assert_eq!(world.engine.queue().len(), 5);
+    let (averaged, corrected) = missed(&world.sim, from);
+    assert_eq!(corrected, 0);
+    assert!(averaged > 20_000, "{averaged}");
+}
+
+#[test]
+fn granted_threads_that_a_job_does_not_use_are_counted_as_idle() {
+    let mut world = World::new(32, "");
+    world.run_for(2);
+    world.submit(8, 4, 4);
+    world.step();
+    assert_eq!(world.running(), 7);
+
+    let from = world.sim.rows("utilisation.jsonl").len();
+    world.run_for(3);
+    assert_eq!(world.running(), 7);
+    // 3 of the 4 threads of each job, and 2 that are too few for the job that waits.
+    assert_eq!(missed(&world.sim, from).1, (7 * 3 + 2) * 3_000);
+}
+
 #[test]
 fn ended_jobs_give_back_only_what_they_used_themselves() {
     let mut world = World::new(32, "");

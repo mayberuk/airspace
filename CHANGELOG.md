@@ -45,6 +45,8 @@ New:
 - `--cpus` and `--memory` on `aspc run` and `aspc gate`.
 - `request`, `limit` and `report` on a step in `airspace.toml`.
 - Tasks and size limits on replies in `aspc mcp`.
+- `aspc report` shows a second, corrected count of idle time and missed starts beside the first. The
+  first counts the CPUs of jobs that have just started as idle for up to `cpu.window`.
 
 Old names still work: `--mem` (`--memory`), a step's `mem` (`request.memory`), `max_threads`
 (`cpu`), `margin` (`keep_free.memory`) and `cpu.headroom_threads` (`keep_free.cpu`).

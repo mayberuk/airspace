@@ -644,8 +644,12 @@ impl Engine {
     }
 
     pub(crate) fn lag(&self) -> Lag {
+        let running = self.jobs.values().filter_map(|job| job.running.as_ref());
         Lag {
             ended: self.sampler.ended_use(self.time.ms),
+            started: running
+                .map(|running| running.watch.cpu.not_averaged(self.time.ms))
+                .sum(),
         }
     }
 

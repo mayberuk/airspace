@@ -796,6 +796,9 @@ fn history_preserves_summary_and_series() {
     counted["memory"]["shadow_waited_starts"] = json!(0);
     counted["memory"]["shadow_stops"] = json!(3);
     counted["hourly"][0]["missed_starts"] = json!({"cpu":1000,"memory":2000,"start_burst":500});
+    counted["hourly"][0]["corrected"] = json!({
+        "idle_waiting_ms":900,"idle_waiting_thread_ms":1800,"missed_starts":{"cpu":900}
+    });
     counted["refused_calls"] = json!([{
         "op":"limit","target":"g-1","client":"aspc","result":"limit is in force","count":5819,
         "first":"2026-12-10T12:00:00Z","last":"2026-12-10T13:00:00Z"
@@ -805,7 +808,10 @@ fn history_preserves_summary_and_series() {
         "lines":["request.cpu = 0.4","request.memory = \"1GiB\"","limit.memory = \"2GiB\""]
     }]);
     counted["memory_rule"] = json!("hold");
-    assert_extensions(&counted, &["", "/hourly/0", "/memory"]);
+    assert_extensions(
+        &counted,
+        &["", "/hourly/0", "/hourly/0/corrected", "/memory"],
+    );
     for (document, hour, shadow) in [
         (&history, [None, None], [None, None, None]),
         (

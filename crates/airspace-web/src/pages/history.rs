@@ -461,9 +461,13 @@ fn missed_starts(doc: &HistoryDoc, ctx: &Ctx) -> String {
             continue;
         };
         let when = local_time(&hour.hour, ctx);
+        let corrected = hour
+            .corrected
+            .as_ref()
+            .map_or_else(|| "—".to_owned(), |count| fmt::elapsed(count.missed_ms()));
         let _ = write!(
             rows,
-            "<tr><th scope=\"row\">{}</th><td>{}</td><td>{}</td></tr>",
+            "<tr><th scope=\"row\">{}</th><td>{}</td><td>{corrected}</td><td>{}</td></tr>",
             Html::text(&when),
             fmt::elapsed(ms),
             Html::text(reason.unwrap_or("—"))
@@ -473,7 +477,7 @@ fn missed_starts(doc: &HistoryDoc, ctx: &Ctx) -> String {
         return rows;
     }
     format!(
-        r#"<div class="history-records"><h3>Missed starts</h3><table class="slow"><thead><tr><th>Hour</th><th>Time</th><th>Top reason</th></tr></thead><tbody>{rows}</tbody></table></div>"#
+        r#"<div class="history-records"><h3>Missed starts</h3><table class="slow"><thead><tr><th>Hour</th><th>Time</th><th>Corrected</th><th>Top reason</th></tr></thead><tbody>{rows}</tbody></table></div>"#
     )
 }
 
