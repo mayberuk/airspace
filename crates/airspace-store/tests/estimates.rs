@@ -53,6 +53,64 @@ fn newest_peaks_are_bounded_independently_by_class_and_fingerprint() {
 }
 
 #[test]
+fn the_use_of_a_shard_is_the_mean_of_its_units_and_every_unit_needs_a_record() {
+    let state = tempdir().unwrap();
+    let units = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut estimates = Estimates::load(state.path()).unwrap();
+    estimates.record_use("/repo", "test", &units(&["a", "b"]), 1.0, 2.5);
+    estimates.record_use("/repo", "test", &units(&["c"]), 4.0, 4.0);
+    // Three parts of what was known and one of what is new.
+    estimates.record_use("/repo", "test", &units(&["a"]), 3.0, 3.0);
+    for nothing in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        estimates.record_use("/repo", "test", &units(&["d"]), nothing, 2.0);
+    }
+    estimates.save().unwrap();
+
+    let estimates = Estimates::load(state.path()).unwrap();
+    for (names, expected) in [
+        (&["a"][..], Some(1.5)),
+        (&["a", "c"], Some(2.75)),
+        (&["a", "b", "c"], Some(6.5 / 3.0)),
+        (&["a", "new"], None),
+        (&["d"], None),
+        (&[], None),
+    ] {
+        assert_eq!(
+            estimates.expected_use("/repo", "test", &units(names)),
+            expected,
+            "{names:?}"
+        );
+    }
+    assert_eq!(
+        estimates.expected_use("/repo", "lint", &units(&["a"])),
+        None
+    );
+    assert_eq!(
+        estimates.expected_use("/other", "test", &units(&["a"])),
+        None
+    );
+}
+
+#[test]
+fn a_step_that_has_used_only_one_thread_has_no_expected_use() {
+    let state = tempdir().unwrap();
+    let mut estimates = Estimates::load(state.path()).unwrap();
+    let (built, tested) = (vec!["a".to_owned()], vec!["b".to_owned()]);
+    for _ in 0..5 {
+        estimates.record_use("/repo", "build", &built, 0.9, 1.0);
+    }
+    assert_eq!(estimates.expected_use("/repo", "build", &built), None);
+
+    estimates.record_use("/repo", "build", &tested, 3.0, 4.0);
+    assert_eq!(estimates.expected_use("/repo", "build", &built), Some(0.9));
+}
+
+#[test]
 fn zero_limit_keeps_no_peaks() {
     let state = tempdir().unwrap();
     let mut estimates = Estimates::load_with_history_runs(state.path(), 0).unwrap();
@@ -121,6 +179,7 @@ fn a_file_from_the_previous_release_loads_every_time_in_it() {
         );
     }
     assert_eq!(estimates.stored_unit("/repo", "test", "c"), None);
+    assert_eq!(estimates.expected_use("/repo", "test", &["a".into()]), None);
 }
 
 #[test]

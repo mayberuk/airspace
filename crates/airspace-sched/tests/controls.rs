@@ -6,7 +6,7 @@ use airspace_model::{
     PressureSample, ProfileSource, RequestId, StartsHold, ThreadRange, ThreadsHold,
 };
 use airspace_sched::{
-    Controls, Need, NeedKind, ResourceKind, ResourceUse, RunningJob, SchedPlan, Scheduler,
+    Controls, Lag, Need, NeedKind, ResourceKind, ResourceUse, RunningJob, SchedPlan, Scheduler,
     UnknownProfile,
 };
 
@@ -79,7 +79,14 @@ fn plan(
     controls: &Controls,
     running: &[RunningJob],
 ) -> SchedPlan {
-    sched.plan(&snapshot(busy), 0, controls, running, &all_free)
+    sched.plan(
+        &snapshot(busy),
+        0,
+        controls,
+        running,
+        Lag::default(),
+        &all_free,
+    )
 }
 
 fn granted(plan: &SchedPlan) -> Vec<(&str, u32)> {
@@ -347,7 +354,14 @@ fn an_entry_short_of_threads_behind_an_aged_one_reports_cpu_not_age_limit() {
     sched.enqueue(job("big", "gbig", 16, 16), vec![], 0);
     sched.enqueue(job("mid", "gmid", 12, 12), vec![], 1);
 
-    let plan = sched.plan(&snapshot(20), 600_001, &controls, &[], &all_free);
+    let plan = sched.plan(
+        &snapshot(20),
+        600_001,
+        &controls,
+        &[],
+        Lag::default(),
+        &all_free,
+    );
 
     assert_eq!(
         reasons(&plan),

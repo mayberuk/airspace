@@ -24,10 +24,13 @@ pub fn render_report(history: &HistoryDoc, level: Level) -> String {
     for hour in &history.hourly {
         if let Some((ms, top)) = hour.missed_start_totals() {
             let top = top.map_or_else(String::new, |reason| format!(" · top reason {reason}"));
+            let corrected = hour.corrected.as_ref().map_or_else(String::new, |count| {
+                format!(" (corrected {})", duration(count.missed_ms()))
+            });
             rows.push(labelled(
                 level,
                 "missed starts",
-                &format!("{}  {}{top}", hour.hour, duration(ms)),
+                &format!("{}  {}{corrected}{top}", hour.hour, duration(ms)),
             ));
         }
     }
@@ -199,49 +202,70 @@ fn counted(count: u64, noun: &str) -> String {
     format!("{count} {noun}{plural}")
 }
 
+/// Milliseconds and thread-milliseconds.
+type Idle = (u64, u64);
+
 fn idle_waiting_rows(history: &HistoryDoc, level: Level) -> Vec<String> {
-    let sampled: Vec<(&str, u64, u64)> = history
+    let sampled: Vec<(&str, Idle, Option<Idle>)> = history
         .hourly
         .iter()
         .filter_map(|hour| {
+            let corrected = hour.corrected.as_ref();
             Some((
                 hour.hour.as_str(),
-                hour.idle_waiting_ms?,
-                hour.idle_waiting_thread_ms?,
+                (hour.idle_waiting_ms?, hour.idle_waiting_thread_ms?),
+                corrected.map(|count| (count.idle_waiting_ms, count.idle_waiting_thread_ms)),
             ))
         })
         .collect();
     if sampled.is_empty() {
         return vec![labelled(level, "idle while waiting", "no samples")];
     }
-    let (ms, thread_ms) = sampled.iter().fold((0_u64, 0_u64), |total, hour| {
+    let sum = |total: Idle, hour: Idle| {
         (
-            total.0.saturating_add(hour.1),
-            total.1.saturating_add(hour.2),
+            total.0.saturating_add(hour.0),
+            total.1.saturating_add(hour.1),
         )
-    });
+    };
+    let averaged = sampled.iter().map(|hour| hour.1).fold((0, 0), sum);
+    let corrected = sampled.iter().filter_map(|hour| hour.2).reduce(sum);
     let mut rows = vec![labelled(
         level,
         "idle while waiting",
         &format!(
             "{} · data for {} of {}",
-            idle_amounts(ms, thread_ms),
+            idle_amounts(averaged),
             counted(sampled.len() as u64, "hour"),
             counted(history.days.into(), "day"),
         ),
     )];
-    rows.extend(
-        sampled
-            .iter()
-            .filter(|(_, ms, _)| *ms > 0)
-            .map(|&(hour, ms, thread_ms)| {
-                text_row(level, &format!("  {hour}  {}", idle_amounts(ms, thread_ms)))
-            }),
-    );
+    let corrected_row = |indent: &str, count| {
+        text_row(
+            level,
+            &format!("{indent}corrected  {}", idle_amounts(count)),
+        )
+    };
+    let covered = sampled.iter().filter(|hour| hour.2.is_some()).count();
+    rows.extend(corrected.map(|count| {
+        let row = corrected_row("  ", count);
+        if covered == sampled.len() {
+            return row;
+        }
+        format!("{row} · data for {covered} of those hours")
+    }));
+    for (hour, averaged, corrected) in sampled {
+        if averaged.0 > 0 || corrected.is_some_and(|corrected| corrected.0 > 0) {
+            rows.push(text_row(
+                level,
+                &format!("  {hour}  {}", idle_amounts(averaged)),
+            ));
+            rows.extend(corrected.map(|count| corrected_row("    ", count)));
+        }
+    }
     rows
 }
 
-fn idle_amounts(ms: u64, thread_ms: u64) -> String {
+fn idle_amounts((ms, thread_ms): Idle) -> String {
     format!("{} h · {} thread-hours", hours(ms), hours(thread_ms))
 }
 

@@ -107,7 +107,7 @@ fn build(
 }
 
 #[test]
-fn marked_files_take_the_first_slots_slowest_first_and_leave_room_for_the_rest() {
+fn shards_go_longest_first_and_marked_files_run_alone_with_room_left_for_the_rest() {
     let serial = serial(
         "version = 1\n[[serial]]\nstep = 'unit'\nunit = './u04'\nreason = 'r'\nsince = 2026-12-10\n",
     );
@@ -130,11 +130,11 @@ fn marked_files_take_the_first_slots_slowest_first_and_leave_room_for_the_rest()
         (1, vec![vec!["./u00", "./u01", "./u02", "./u03"]]),
         (
             3,
-            vec![vec!["./u02"], vec!["./u01"], vec!["./u00", "./u03"]],
+            vec![vec!["./u00", "./u03"], vec!["./u02"], vec!["./u01"]],
         ),
         (
             4,
-            vec![vec!["./u02"], vec!["./u01"], vec!["./u00"], vec!["./u03"]],
+            vec![vec!["./u03"], vec!["./u02"], vec!["./u01"], vec!["./u00"]],
         ),
     ] {
         let plan = build(

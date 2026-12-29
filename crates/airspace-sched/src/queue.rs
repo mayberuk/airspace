@@ -7,7 +7,7 @@ use airspace_model::{
 
 use crate::cpu::{covers, unaccounted, whole};
 use crate::{
-    Available, Candidate, Controls, Entry, Grant, Holder, Lease, Need, NeedKind, PortProbe,
+    Available, Candidate, Controls, Entry, Grant, Holder, Lag, Lease, Need, NeedKind, PortProbe,
     Refusal, ResourceBook, ResourceKey, ResourceKind, RunningJob, SchedPlan, Wait, affinity,
     available_threads, millis, new_work_holds, priority_of, thread_ceiling,
 };
@@ -29,6 +29,7 @@ pub(crate) struct Inputs<'a> {
     pub(crate) now_ms: u64,
     pub(crate) controls: &'a Controls,
     pub(crate) running: &'a [RunningJob],
+    pub(crate) lag: Lag,
     /// Whether a job has already started on this sample.
     pub(crate) started: bool,
     pub(crate) probe: &'a dyn PortProbe,
@@ -106,7 +107,8 @@ struct Pass<'a> {
     /// Threads this plan has admitted, per request.
     own_used: BTreeMap<RequestId, u32>,
     book: ResourceBook,
-    consumed: u32,
+    /// Threads the jobs this plan has admitted are charged.
+    consumed: f64,
     /// Why only one job may start on this sample.
     one_start: Option<String>,
     thread_claim: Option<RequestId>,
@@ -124,7 +126,13 @@ pub(crate) fn plan(inputs: &Inputs<'_>) -> (SchedPlan, Proposed) {
         ..
     } = *inputs;
     let profile = &controls.profile;
-    let available = available_threads(inputs.snapshot, &config.cpu, controls, inputs.running);
+    let available = available_threads(
+        inputs.snapshot,
+        &config.cpu,
+        controls,
+        inputs.running,
+        inputs.lag,
+    );
     let mut gate_used: BTreeMap<RequestId, u32> = BTreeMap::new();
     for job in inputs.running {
         let used = gate_used.entry(job.request.clone()).or_default();
@@ -143,7 +151,7 @@ pub(crate) fn plan(inputs: &Inputs<'_>) -> (SchedPlan, Proposed) {
         gate_used,
         own_used: BTreeMap::new(),
         book: inputs.book.clone(),
-        consumed: 0,
+        consumed: 0.0,
         one_start: one_start(inputs),
         thread_claim: None,
         port_claim: None,
@@ -333,7 +341,10 @@ impl Pass<'_> {
             blocked.push(self.profile_wait(entry, budget));
         } else if entry.held_by(&controls.profile, config.memory.heavy, host.threads) {
             let need = self.threads_need(NeedKind::Profile, profile_name.clone(), min, budget);
-            blocked.push(Blocked::new(WaitReason::Profile, need, false, false));
+            blocked.push(Blocked {
+                detail: Some(format!("{} holds new work", controls.active.name)),
+                ..Blocked::new(WaitReason::Profile, need, false, false)
+            });
         }
         let most = config.cpu.max_jobs;
         if self.inputs.running.len() + self.plan.candidates.len() >= most as usize {
@@ -450,7 +461,8 @@ impl Pass<'_> {
 
     fn admit(&mut self, entry: &Entry, trial: Trial, threads: u32) {
         let spec = &entry.spec;
-        self.consumed = self.consumed.saturating_add(threads);
+        let granted = f64::from(threads);
+        self.consumed += entry.expected_use.map_or(granted, |used| used.min(granted));
         let used = self.gate_used.entry(spec.request.clone()).or_default();
         *used = used.saturating_add(threads);
         let own = self.own_used.entry(spec.request.clone()).or_default();

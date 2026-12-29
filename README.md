@@ -98,7 +98,10 @@ build's `aspc upgrade --when-safe`. Run it as printed; on a machine that runs no
 In [one measurement](docs/measurement.md), with 4 clones of one project testing at once, airspace
 was 6% slower than `pytest -n auto` (a median of 57.6 s against 54.5 s; the goal was no slower) and
 had no load-only failures, against 6 in 32 clone runs for `pytest -n auto`. Processors also sat idle
-while work waited: the missed-start share was 20.1%, against a limit of under 5%.
+while work waited: the missed-start share was 20.1%, against a limit of under 5%. In
+[a separate run](docs/measurement-missed-starts.md) it was 18.5% by that count and about 14 to 19% by
+a corrected one. The count changed because the old one, an average over 2 seconds, shows a job that
+has just started as idle threads and a job that has just ended as busy ones.
 
 ## Connect your agents
 

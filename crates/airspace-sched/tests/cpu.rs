@@ -6,7 +6,8 @@ use airspace_model::{
     RequestId, StartsHold, ThreadRange, ThreadsHold, WaitReason,
 };
 use airspace_sched::{
-    Controls, Need, NeedKind, RunningJob, SchedPlan, Scheduler, Wait, available_threads, unseen,
+    Controls, Lag, Need, NeedKind, RunningJob, SchedPlan, Scheduler, Wait, available_threads,
+    unseen,
 };
 use proptest::prelude::*;
 
@@ -82,7 +83,14 @@ fn plan_at(
     controls: &Controls,
     running: &[RunningJob],
 ) -> SchedPlan {
-    sched.plan(&snapshot(busy), now_ms, controls, running, &all_free)
+    sched.plan(
+        &snapshot(busy),
+        now_ms,
+        controls,
+        running,
+        Lag::default(),
+        &all_free,
+    )
 }
 
 fn running(id: &str, threads: u32, used: Option<f64>, age_ms: u64) -> RunningJob {
@@ -313,7 +321,13 @@ fn available_threads_reports_free_threads_without_start_charges() {
         running("never read", 3, None, 9_000),
     ];
 
-    let available = available_threads(&snapshot(&spread(32, 2.5)), &config.cpu, &controls, &jobs);
+    let available = available_threads(
+        &snapshot(&spread(32, 2.5)),
+        &config.cpu,
+        &controls,
+        &jobs,
+        Lag::default(),
+    );
 
     // 32 CPUs, 4 kept, 2.5 busy on CPUs 0-2 (all kept): 28 idle - 2 headroom - 5 held. The jobs
     // use 1.5 + 1, and 5 for the two that cannot be read, of the 30 threads the profile allows.
@@ -330,6 +344,42 @@ fn available_threads_reports_free_threads_without_start_charges() {
         ("unrestricted", available.unrestricted, 21.0),
     ] {
         assert!((figure - expected).abs() < 1e-9, "{name}: {figure}");
+    }
+}
+
+#[test]
+fn ended_jobs_give_back_at_most_what_running_jobs_leave_of_the_busy_time() {
+    let host = host(32);
+    let config = config(&host, "");
+    let controls = Controls::new(&config);
+    let jobs = [running("old", 8, Some(6.0), 60_000)];
+    // 32 CPUs - 2 headroom - 20 busy, of which the running job uses 6.
+    for (ended, back) in [(0.0, 0.0), (4.5, 4.5), (14.0, 14.0), (17.0, 14.0)] {
+        let busy = snapshot(&spread(32, 20.0));
+        let lag = Lag { ended };
+        let available = available_threads(&busy, &config.cpu, &controls, &jobs, lag);
+
+        assert!((available.jobs_ended - back).abs() < 1e-9, "{ended}");
+        assert!((available.threads - (10.0 + back)).abs() < 1e-9, "{ended}");
+        assert_eq!(available.free_threads, 10, "{ended}");
+    }
+}
+
+#[test]
+fn a_plan_charges_each_start_what_the_job_is_known_to_use_and_never_more_than_its_grant() {
+    // 30 threads free, and each job is granted 4. The last one starts with at least 4 left.
+    for (expected, started) in [(None, 7), (Some(1.5), 18), (Some(9.0), 7)] {
+        let (mut sched, controls) = scheduler(32, "");
+        for index in 0..40 {
+            let id = format!("j{index}");
+            sched.enqueue(job(&id, &id, 4, 4), vec![], 0);
+            sched.set_expected_use(&JobId(id), expected);
+        }
+
+        let plan = plan_at(&mut sched, &spread(32, 0.0), 0, &controls, &[]);
+
+        assert_eq!(plan.candidates.len(), started, "{expected:?}");
+        assert!(plan.candidates.iter().all(|start| start.threads == 4));
     }
 }
 
@@ -423,7 +473,7 @@ fn one_job_starts_per_sample_while_the_figures_cannot_be_trusted() {
         let mut sample = snapshot(&spread(32, 0.0));
         sample.psi_cpu.some = pressure.map(|avg10| PressureLine { avg10, total_us: 0 });
         let plan = |sched: &mut Scheduler, now_ms| {
-            let plan = sched.plan(&sample, now_ms, &controls, &jobs, &all_free);
+            let plan = sched.plan(&sample, now_ms, &controls, &jobs, Lag::default(), &all_free);
             let details = plan.waits.iter().map(|wait| {
                 assert_eq!(wait.reason, WaitReason::Cpu);
                 wait.detail.clone().unwrap()
@@ -450,14 +500,16 @@ fn one_job_starts_per_sample_while_the_figures_cannot_be_trusted() {
     }
 }
 
-/// The busy threads of other work, held threads, and each running job's grant, the share of it in
-/// use (`None` when unread) and age, for a host with the given threads.
-type Load = (u32, f64, u32, Vec<(u32, Option<f64>, u64)>);
+/// The busy threads of other work, those counted for ended jobs, held threads, and each running
+/// job's grant, the share of it in use (`None` when unread) and age, for a host with the given
+/// threads.
+type Load = (u32, f64, f64, u32, Vec<(u32, Option<f64>, u64)>);
 
 fn arbitrary_load() -> impl Strategy<Value = Load> {
     let share = prop::option::weighted(0.9, 0.0_f64..=1.0);
     (
         1_u32..=48,
+        0.0_f64..=8.0,
         0.0_f64..=8.0,
         0_u32..=8,
         prop::collection::vec((1_u32..=8, share, 0_u64..=8_000), 0..=12),
@@ -467,7 +519,7 @@ fn arbitrary_load() -> impl Strategy<Value = Load> {
 proptest! {
     #[test]
     fn room_with_what_jobs_use_and_have_not_shown_stays_within_the_usable_threads(
-        (threads, other, held, jobs) in arbitrary_load()
+        (threads, other, ended, held, jobs) in arbitrary_load()
     ) {
         let (mut sched, mut controls) = scheduler(threads, "[cpu]\nmax_jobs = 1000\n");
         if held > 0 {
@@ -491,7 +543,9 @@ proptest! {
         let used: f64 = jobs.iter().filter_map(|job| job.used).sum();
         let busy = other + used;
 
-        let plan = plan_at(&mut sched, &spread(threads, busy), 0, &controls, &jobs);
+        let sample = snapshot(&spread(threads, busy));
+        let lag = Lag { ended };
+        let plan = sched.plan(&sample, 0, &controls, &jobs, lag, &all_free);
 
         let shown = plan.available.jobs_used + plan.available.jobs_unseen;
         let usable = f64::from(threads - sched.config().cpu.headroom_threads) - f64::from(held);

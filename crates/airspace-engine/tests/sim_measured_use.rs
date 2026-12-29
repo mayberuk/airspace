@@ -10,8 +10,8 @@ use airspace_engine::{Engine, EngineDeps};
 use airspace_host::fake::{FAKE_FIRST_PID, FakeClock, FakeHost};
 use airspace_host::{CgroupSupport, CgroupUsage, Clock, Controllers, SessionUsage};
 use airspace_model::{CpuList, HostFacts, HostSnapshot, MachineConfig, PressureLine};
-use airspace_proto::{Guard, Message};
-use sim_support::{GIB, Sim};
+use airspace_proto::{Guard, Message, Request, Response};
+use sim_support::{GIB, Sim, control};
 
 const EVERY_SAMPLE: &str = "[sampler]\nhistory_interval = '1ms'\n";
 const STEP_MS: u64 = 250;
@@ -96,6 +96,42 @@ impl World {
         }
     }
 
+    /// Submits gates of one shard that runs one test file and is granted 4 threads.
+    fn submit_gates(&mut self, count: usize) {
+        self.sim.declaration(
+            "version = 1\n[steps.unit]\nrun = 'test {units}'\nunits = ['*.case']\nthreads = 4\n\
+             [gates]\ndefault = ['unit']\n",
+        );
+        std::fs::write(self.sim.repo.join("a.case"), "").unwrap();
+        for _ in 0..count {
+            let gate = self.sim.gate(Guard::Off);
+            let id = self.engine.submit_gate(gate).unwrap();
+            self.events.push(self.engine.attach(id, None).unwrap());
+        }
+    }
+
+    /// Runs one such gate for 3 s with that many threads busy, and lets the busy time forget it.
+    fn learn_gate(&mut self, rate: f64) {
+        self.rate = rate;
+        self.submit_gates(1);
+        self.step();
+        assert_eq!(self.running(), 1);
+        self.run_for(3);
+        self.end(1);
+        self.run_for(3);
+        assert_eq!(self.running(), 0);
+    }
+
+    fn use_profile(&mut self, name: &str) {
+        let request = Request::ProfileUse {
+            name: name.into(),
+            for_ms: None,
+            until: None,
+        };
+        let response = control(&mut self.engine, request);
+        assert!(!matches!(response, Response::Error { .. }), "{response:?}");
+    }
+
     /// Starts a job as the first of this world, with the readings that its counter gives.
     fn start_reading(&mut self, threads: u32, rate: f64, counters: impl IntoIterator<Item = u64>) {
         self.rates.insert(FAKE_FIRST_PID, rate);
@@ -122,6 +158,18 @@ impl World {
             clock,
             engine,
             ..self
+        }
+    }
+
+    /// Ends a job with everything it used already read, since the busy time holds no more of it.
+    fn end_job(&self, pid: u32) {
+        self.groups().lose_leaf(&self.leaf(pid));
+        self.sim.finish(pid, 0);
+    }
+
+    fn end(&self, count: usize) {
+        for pid in self.sim.spawner.running().into_iter().take(count) {
+            self.end_job(pid);
         }
     }
 
@@ -192,11 +240,22 @@ impl World {
     }
 }
 
-fn last_figures(sim: &Sim) -> (f64, f64) {
+fn last_figure(sim: &Sim, name: &str) -> f64 {
     let log = std::fs::read_to_string(sim.state.join("utilisation.jsonl")).unwrap();
     let row: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
-    let figure = |name: &str| row[name].as_f64().unwrap();
-    (figure("jobs_used_avg"), figure("jobs_unseen_avg"))
+    row[name].as_f64().unwrap()
+}
+
+fn last_figures(sim: &Sim) -> (f64, f64) {
+    (
+        last_figure(sim, "jobs_used_avg"),
+        last_figure(sim, "jobs_unseen_avg"),
+    )
+}
+
+/// Threads counted as idle at the last sample because the jobs that used them have ended.
+fn given_back(sim: &Sim) -> f64 {
+    last_figure(sim, "jobs_ended_avg")
 }
 
 fn support() -> CgroupSupport {
@@ -265,6 +324,251 @@ fn a_machine_fills_with_one_thread_jobs_in_seconds_and_never_past_its_free_threa
         ]
     );
     world.assert_figures(30.0, 0.0, "settled");
+}
+
+#[test]
+fn waiting_jobs_take_the_threads_of_ended_ones_within_half_a_second() {
+    let mut world = World::new(32, "");
+    world.submit(30, 1, 1);
+    world.run_for(10);
+    assert_eq!(world.running(), 30);
+
+    world.submit(10, 1, 1);
+    world.end(10);
+    world.step();
+    world.step();
+    assert_eq!(world.running(), 30, "500 ms after ten ended");
+
+    world.submit(2, 1, 1);
+    for _ in 0..10 * STEPS_PER_S {
+        world.step();
+        assert_eq!(world.running(), 30);
+    }
+}
+
+/// Thread-milliseconds idle while jobs waited, as averaged and as corrected, from that row on.
+fn missed(sim: &Sim, from: usize) -> (u64, u64) {
+    let rows = sim.rows("utilisation.jsonl");
+    rows[from..].iter().fold((0, 0), |total, row| {
+        let figure = |row: &serde_json::Value| row["idle_waiting_thread_ms"].as_u64().unwrap();
+        (total.0 + figure(row), total.1 + figure(&row["corrected"]))
+    })
+}
+
+#[test]
+fn threads_that_new_jobs_keep_busy_are_not_counted_as_idle() {
+    let mut world = World::new(32, "");
+    world.run_for(2);
+    world.submit(35, 1, 1);
+    world.step();
+    assert_eq!(world.running(), 30);
+
+    let from = world.sim.rows("utilisation.jsonl").len();
+    world.run_for(3);
+    assert_eq!(world.engine.queue().len(), 5);
+    let (averaged, corrected) = missed(&world.sim, from);
+    assert_eq!(corrected, 0);
+    assert!(averaged > 20_000, "{averaged}");
+}
+
+#[test]
+fn granted_threads_that_a_job_does_not_use_are_counted_as_idle() {
+    let mut world = World::new(32, "");
+    world.run_for(2);
+    world.submit(8, 4, 4);
+    world.step();
+    assert_eq!(world.running(), 7);
+
+    let from = world.sim.rows("utilisation.jsonl").len();
+    world.run_for(3);
+    assert_eq!(world.running(), 7);
+    // 3 of the 4 threads of each job, and 2 that are too few for the job that waits.
+    assert_eq!(missed(&world.sim, from).1, (7 * 3 + 2) * 3_000);
+}
+
+#[test]
+fn idle_time_before_a_start_counts_and_the_start_itself_does_not() {
+    let mut world = World::new(32, "");
+    world.submit(35, 1, 1);
+    world.run_for(10);
+    assert_eq!(world.running(), 30);
+
+    let from = world.sim.rows("utilisation.jsonl").len();
+    world.end(10);
+    let mut idle = 0;
+    for _ in 0..3 * STEPS_PER_S {
+        if !world.waits().is_empty() {
+            idle += STEP_MS * u64::try_from(30 - world.running()).unwrap();
+        }
+        world.step();
+    }
+    assert_eq!(world.running(), 25);
+    assert!(idle >= 10 * STEP_MS, "{idle}");
+    assert_eq!(missed(&world.sim, from).1, idle);
+}
+
+#[test]
+fn a_wait_for_threads_under_the_profile_limit_counts_as_a_missed_start() {
+    let mut world = World::new(32, "[profiles.desk]\nmax_threads = 8\n");
+    world.run_for(2);
+    world.submit(3, 4, 4);
+    world.step();
+    assert_eq!(world.running(), 2);
+    assert_eq!(
+        world.waits(),
+        [("profile".into(), "desk: need 4, 0 free".into())]
+    );
+
+    let from = world.sim.rows("utilisation.jsonl").len();
+    world.run_for(3);
+    // Of the 8 threads allowed, the two jobs use one each.
+    assert_eq!(missed(&world.sim, from).1, 6 * 3_000);
+}
+
+#[test]
+fn a_new_profile_does_not_change_what_was_idle_before_it() {
+    let mut world = World::new(32, "[profiles.night]\nmax_threads = 8\n");
+    world.rate = 0.0;
+    world.run_for(2);
+    world.submit(8, 4, 4);
+    world.step();
+    assert_eq!(world.running(), 7);
+
+    let from = world.sim.rows("utilisation.jsonl").len();
+    world.use_profile("night");
+    world.step();
+    assert_eq!(missed(&world.sim, from).1, 30 * STEP_MS);
+    world.step();
+    assert_eq!(missed(&world.sim, from).1, (30 + 8) * STEP_MS);
+}
+
+#[test]
+fn a_wait_that_free_threads_do_not_end_is_not_a_missed_start() {
+    for (profile, threads, other, detail) in [
+        (
+            "max_threads = 8",
+            9,
+            0.0,
+            "needs 9 CPUs; the desk profile allows 8",
+        ),
+        ("new_work = 'hold-all'", 1, 0.0, "desk holds new work"),
+        // 2 threads are free, fewer than it needs.
+        ("new_work = 'hold-all'", 4, 28.0, "desk holds new work"),
+    ] {
+        let mut world = World::new(32, &format!("[profiles.desk]\n{profile}\n"));
+        world.other = other;
+        world.submit(1, threads, threads);
+        world.run_for(3);
+        let (reason, told) = world.waits().remove(0);
+        assert_eq!(reason, "profile");
+        assert!(told.starts_with(detail), "{told}");
+        assert_eq!(missed(&world.sim, 0), (0, 0));
+    }
+}
+
+#[test]
+fn a_shard_with_a_record_is_charged_what_it_used_before() {
+    let mut world = World::new(32, "");
+    world.learn_gate(2.0);
+
+    world.submit_gates(20);
+    world.step();
+    // 30 threads at 2 each, as long as the 4 of the next grant are free.
+    assert_eq!(world.running(), 14);
+    world.assert_figures(0.0, 28.0, "at the start");
+    for _ in 0..8 * STEPS_PER_S {
+        world.step();
+        assert_eq!(world.running(), 14);
+    }
+    world.assert_figures(28.0, 0.0, "settled");
+}
+
+#[test]
+fn a_step_that_only_ever_used_one_thread_is_charged_in_full_when_it_widens() {
+    let mut world = World::new(32, "");
+    world.learn_gate(1.0);
+    world.learn_gate(1.0);
+
+    world.rate = 4.0;
+    world.submit_gates(20);
+    world.step();
+    assert_eq!(world.running(), 7);
+    world.assert_figures(0.0, 28.0, "at the start");
+    for _ in 0..8 * STEPS_PER_S {
+        world.step();
+        assert_eq!(world.running(), 7);
+    }
+    world.assert_figures(28.0, 0.0, "settled");
+
+    // The queued ones are then charged the new average, 1.75, so two take the place of one.
+    world.end(1);
+    world.step();
+    world.step();
+    assert_eq!(world.running(), 8);
+}
+
+#[test]
+fn ended_jobs_give_back_only_what_they_used_themselves() {
+    let mut world = World::new(32, "");
+    world.other = 6.0;
+    world.rate = 0.5;
+    world.run_for(2);
+    world.submit(12, 1, 1);
+    world.run_for(10);
+    world.assert_figures(6.0, 0.0, "settled");
+
+    // 32 threads less 2 kept free, 6 of other work and 1 for the two jobs still running.
+    world.rate = 1.0;
+    world.submit(40, 1, 1);
+    world.end(10);
+    world.step();
+    assert_eq!(world.running(), 25);
+    for _ in 0..5 * STEPS_PER_S {
+        world.step();
+        assert_eq!(world.running(), 25);
+    }
+}
+
+#[test]
+fn jobs_started_before_the_kept_cpus_changed_give_nothing_back() {
+    for (profile, expected) in [("desk", 8.0), ("night", 0.0)] {
+        let mut world = World::new(32, "[profiles.night]\nkeep_cpus = '0-7'\n");
+        world.other = 16.0;
+        world.submit(8, 1, 1);
+        world.run_for(10);
+        assert_eq!(world.running(), 8);
+
+        world.use_profile(profile);
+        world.end(8);
+        world.step();
+        let back = given_back(&world.sim);
+        // The window's 8 steps hold 7 of the jobs' own.
+        assert!((back - expected * 7.0 / 8.0).abs() < 1e-6, "{back}");
+    }
+}
+
+#[test]
+fn a_job_gives_nothing_back_while_processes_of_it_are_left() {
+    let mut world = World::new(32, "");
+    world.submit(30, 1, 1);
+    world.run_for(10);
+    let pid = world.sim.spawner.running()[0];
+    let leaf = world.leaf(pid);
+    world.groups().set_leaf_populated(&leaf, Some(true));
+    world.sim.finish(pid, 0);
+    world.other = 1.0;
+    world.submit(1, 1, 1);
+    for _ in 0..2 {
+        world.step();
+        assert_eq!(world.running(), 29);
+        assert!(given_back(&world.sim).abs() < 1e-6);
+    }
+
+    world.other = 0.0;
+    world.groups().set_leaf_populated(&leaf, Some(false));
+    world.step();
+    let back = given_back(&world.sim);
+    assert!((0.5..=1.0).contains(&back), "{back}");
 }
 
 #[test]
@@ -384,6 +688,21 @@ fn an_adopted_job_counts_with_its_grant_until_its_second_reading() {
         world.step();
         world.assert_figures(2.0, unseen, "at the second reading");
     }
+}
+
+#[test]
+fn an_adopted_shard_is_charged_its_grant_although_its_use_is_recorded() {
+    let mut world = World::new(32, "");
+    world.learn_gate(2.0);
+    // Long enough for the record to be on disk.
+    world.run_for(10);
+    world.submit_gates(1);
+    world.step();
+    world.assert_figures(0.0, 2.0, "at the start");
+
+    let mut world = world.restart(0);
+    world.step();
+    world.assert_figures(0.0, 4.0, "at the first reading");
 }
 
 #[test]
@@ -507,6 +826,7 @@ fn nothing_starts_past_the_most_jobs_at_once() {
 fn a_job_without_a_group_is_measured_by_its_session() {
     let sim = Sim::new(EVERY_SAMPLE, None);
     let mut engine = sim.open();
+    sim.host.set_snapshot(Sim::snapshot(1, 16 * GIB));
     sim.submit_run(&mut engine, 2, 2);
     sim.tick(&mut engine, STEP_MS);
     let pid = sim.spawner.running()[0];
@@ -524,6 +844,19 @@ fn a_job_without_a_group_is_measured_by_its_session() {
     let (used, unseen) = last_figures(&sim);
     assert!((used - 0.5).abs() < 1e-6, "{used}");
     assert!((unseen - 1.5).abs() < 1e-6, "{unseen}");
+
+    let session = |processes| SessionUsage {
+        processes,
+        ..SessionUsage::default()
+    };
+    sim.finish(pid, 0);
+    // The job's last 6 of the 8 quarter seconds, once its last process has gone.
+    for (processes, expected) in [(1, 0.0), (0, 0.375)] {
+        sim.host.set_session_usage(pid, session(processes));
+        sim.tick(&mut engine, STEP_MS);
+        let back = given_back(&sim);
+        assert!((back - expected).abs() < 1e-6, "{back}");
+    }
 }
 
 #[test]
@@ -582,7 +915,7 @@ fn seeded_jobs_never_overcommit_the_machine_and_never_wait_beside_a_free_thread(
             world.rate = f64::from(random(11)) / 10.0;
             for pid in world.sim.spawner.running() {
                 if random(24) == 0 {
-                    world.sim.finish(pid, 0);
+                    world.end_job(pid);
                 }
             }
             world.step();
@@ -595,7 +928,7 @@ fn seeded_jobs_never_overcommit_the_machine_and_never_wait_beside_a_free_thread(
                 "{used} used, {unseen} unseen and {room} free of {usable}"
             );
             assert!(
-                room < 1.0,
+                room < 1.0 || world.engine.queue().is_empty(),
                 "{} jobs wait beside {room} free threads",
                 world.engine.queue().len()
             );

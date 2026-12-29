@@ -5,7 +5,7 @@ use airspace_model::{
     ActiveProfile, CpuList, HostFacts, HostSnapshot, JobId, JobKind, JobSpec, MachineConfig,
     PressureSample, ProfileSource, RequestId, ThreadRange,
 };
-use airspace_sched::{Controls, NeedKind, RunningJob, SchedPlan, Scheduler};
+use airspace_sched::{Controls, Lag, NeedKind, RunningJob, SchedPlan, Scheduler};
 
 const GAMING: &str =
     "[profiles.gaming]\nkeep_cpus = \"0-7,16-23\"\nmax_threads = 12\nnew_work = \"hold-heavy\"\n";
@@ -77,7 +77,14 @@ fn plan(
     controls: &Controls,
     running: &[RunningJob],
 ) -> SchedPlan {
-    sched.plan(&snapshot(busy), 0, controls, running, &all_free)
+    sched.plan(
+        &snapshot(busy),
+        0,
+        controls,
+        running,
+        Lag::default(),
+        &all_free,
+    )
 }
 
 fn granted(plan: &SchedPlan) -> Vec<(&str, u32)> {
@@ -217,7 +224,7 @@ fn gaming_starts_a_plain_one_thread_run_on_small_hosts() {
         let mut snapshot = snapshot(idle);
         snapshot.cpu_busy.retain(|&cpu, _| cpu < threads);
 
-        let plan = sched.plan(&snapshot, 0, &controls, &[], &all_free);
+        let plan = sched.plan(&snapshot, 0, &controls, &[], Lag::default(), &all_free);
         assert_eq!(granted(&plan), [("plain", 1)], "{threads} host threads");
     }
 }
@@ -347,6 +354,7 @@ fn an_aged_job_held_by_new_work_policy_claims_nothing_from_later_entries() {
         600_001,
         &controls,
         &[],
+        Lag::default(),
         &all_free,
     );
 
@@ -360,7 +368,14 @@ fn a_need_larger_than_the_profile_ceiling_can_never_fit() {
     sched.enqueue(job("j1", 13, 13), vec![], 0);
     sched.enqueue(job("j2", 1, 1), vec![], 1);
 
-    let plan = sched.plan(&snapshot(idle), 600_001, &controls, &[], &all_free);
+    let plan = sched.plan(
+        &snapshot(idle),
+        600_001,
+        &controls,
+        &[],
+        Lag::default(),
+        &all_free,
+    );
 
     assert_eq!(granted(&plan), [("j2", 1)]);
     assert_eq!(reasons(&plan), [("j1", "profile".into())]);

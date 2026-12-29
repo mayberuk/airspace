@@ -739,6 +739,7 @@ fn report_doc() -> HistoryDoc {
                 idle_waiting_ms: None,
                 idle_waiting_thread_ms: None,
                 missed_starts: None,
+                corrected: None,
             },
             HourlyUse {
                 hour: "2026-12-10T23:00:00Z".into(),
@@ -748,6 +749,7 @@ fn report_doc() -> HistoryDoc {
                 idle_waiting_ms: None,
                 idle_waiting_thread_ms: None,
                 missed_starts: None,
+                corrected: None,
             },
             HourlyUse {
                 hour: "bad date".into(),
@@ -757,6 +759,7 @@ fn report_doc() -> HistoryDoc {
                 idle_waiting_ms: None,
                 idle_waiting_thread_ms: None,
                 missed_starts: None,
+                corrected: None,
             },
         ],
         held_windows: vec![
@@ -865,7 +868,28 @@ fn report_prints_idle_waiting_hours_and_shadow_decisions() {
          \n  would have stopped 3 jobs (shadow)"
     ));
 
+    doc.hourly[1].missed_starts = Some([("cpu".into(), 17_000)].into());
+    doc.hourly[1].corrected = Some(airspace_proto::IdleWaiting {
+        idle_waiting_ms: 360_000,
+        idle_waiting_thread_ms: 1_080_000,
+        missed_starts: [("cpu".into(), 5_000)].into(),
+    });
+    let report = render_report(&doc, Level::None);
+    assert_eq!(
+        report.lines().skip(4).take(6).collect::<Vec<_>>(),
+        [
+            "idle while waiting  0.25 h · 0.76 thread-hours · data for 2 hours of 2 days",
+            "  corrected  0.10 h · 0.30 thread-hours · data for 1 of those hours",
+            "  2026-12-11T00:00:00Z  0.25 h · 0.75 thread-hours",
+            "  2026-12-10T23:00:00Z  <0.01 h · 0.01 thread-hours",
+            "    corrected  0.10 h · 0.30 thread-hours",
+            "missed starts  2026-12-10T23:00:00Z  17s (corrected 5s) · top reason cpu",
+        ]
+    );
+    doc.hourly[1].missed_starts = None;
+
     for hour in &mut doc.hourly {
+        hour.corrected = None;
         hour.idle_waiting_ms = Some(0);
         hour.idle_waiting_thread_ms = Some(0);
     }

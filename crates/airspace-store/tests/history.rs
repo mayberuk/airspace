@@ -59,6 +59,16 @@ fn the_report_groups_refusals_and_suggests_values_from_the_most_recent_runs() {
             "\"missed_starts\":{\"cpu\":100,\"memory\":600}}\n",
             "{\"ts\":\"2026-12-10T01:03:00Z\",\"threads\":8,\"busy_avg\":3,",
             "\"idle_waiting_ms\":700,\"idle_waiting_thread_ms\":1400}\n",
+            "{\"ts\":\"2026-12-10T02:02:00Z\",\"threads\":8,\"busy_avg\":3}\n",
+            "{\"ts\":\"2026-12-10T02:03:00Z\",\"threads\":8,\"busy_avg\":3,",
+            "\"idle_waiting_ms\":900,\"idle_waiting_thread_ms\":1800,",
+            "\"missed_starts\":{\"cpu\":900},",
+            "\"corrected\":{\"idle_waiting_ms\":300,\"idle_waiting_thread_ms\":500,",
+            "\"missed_starts\":{\"cpu\":300,\"memory\":40}}}\n",
+            "{\"ts\":\"2026-12-10T02:04:00Z\",\"threads\":8,\"busy_avg\":3,",
+            "\"idle_waiting_ms\":0,\"idle_waiting_thread_ms\":0,\"missed_starts\":{},",
+            "\"corrected\":{\"idle_waiting_ms\":20,\"idle_waiting_thread_ms\":30,",
+            "\"missed_starts\":{\"cpu\":20}}}\n",
         ),
     )
     .unwrap();
@@ -91,6 +101,15 @@ fn the_report_groups_refusals_and_suggests_values_from_the_most_recent_runs() {
         report.hourly[0].missed_start_totals(),
         Some((1400, Some("cpu")))
     );
+    assert_eq!(report.hourly[0].corrected, None);
+    assert_eq!(report.hourly[1].idle_waiting_thread_ms, Some(1800));
+    let corrected = report.hourly[1].corrected.as_ref().unwrap();
+    assert_eq!(
+        serde_json::to_value(corrected).unwrap(),
+        json!({"idle_waiting_ms":320,"idle_waiting_thread_ms":530,
+            "missed_starts":{"cpu":320,"memory":40}})
+    );
+    assert_eq!(corrected.missed_ms(), 360);
 }
 
 #[test]
@@ -353,6 +372,7 @@ fn seven_days_roll_up_utc_thread_use_and_hold_windows() {
                 idle_waiting_ms: None,
                 idle_waiting_thread_ms: None,
                 missed_starts: None,
+                corrected: None,
             },
             HourlyUse {
                 hour: "2026-12-10T10:00:00Z".into(),
@@ -362,6 +382,7 @@ fn seven_days_roll_up_utc_thread_use_and_hold_windows() {
                 idle_waiting_ms: None,
                 idle_waiting_thread_ms: None,
                 missed_starts: None,
+                corrected: None,
             },
             HourlyUse {
                 hour: "2026-12-10T11:00:00Z".into(),
@@ -371,6 +392,7 @@ fn seven_days_roll_up_utc_thread_use_and_hold_windows() {
                 idle_waiting_ms: None,
                 idle_waiting_thread_ms: None,
                 missed_starts: None,
+                corrected: None,
             },
         ]
     );
@@ -692,6 +714,7 @@ fn missing_active_files_do_not_hide_rotated_data() {
             idle_waiting_ms: None,
             idle_waiting_thread_ms: None,
             missed_starts: None,
+            corrected: None,
         }]
     );
     assert_eq!(

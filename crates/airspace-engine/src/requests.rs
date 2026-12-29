@@ -3595,7 +3595,12 @@ mod step_limits {
         let charged = |engine: &Engine| {
             engine
                 .scheduler
-                .available(&engine.snapshot, &engine.controls, &engine.sched_running())
+                .available(
+                    &engine.snapshot,
+                    &engine.controls,
+                    &engine.sched_running(),
+                    engine.lag(),
+                )
                 .jobs_unseen
         };
         assert!((charged(&engine) - 0.5).abs() < f64::EPSILON);

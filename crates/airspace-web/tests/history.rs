@@ -797,6 +797,10 @@ fn history_displays_the_same_missed_starts_refusals_and_suggestions_as_the_repor
     let mut value = serde_json::to_value(doc()).unwrap();
     value["memory_rule"] = json!("hold");
     value["hourly"][0]["missed_starts"] = json!({"cpu":1000,"memory":22_000});
+    value["hourly"][0]["corrected"] = json!({
+        "idle_waiting_ms":500,"idle_waiting_thread_ms":500,
+        "missed_starts":{"cpu":1000,"memory":16_000}
+    });
     value["refused_calls"] = json!([{
         "op":"limit","target":"g-1","client":"aspc","result":"limit is in force","count":5819,
         "first":"2026-12-10T12:00:00Z","last":"2026-12-10T13:00:00Z"
@@ -815,6 +819,7 @@ fn history_displays_the_same_missed_starts_refusals_and_suggestions_as_the_repor
         .join(" ");
     for expected in [
         "23s",
+        "17s",
         "memory",
         "5819",
         "limit is in force",

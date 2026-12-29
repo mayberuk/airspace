@@ -263,7 +263,7 @@ scenes = [
 
 [words.bare]
 us = "airspace"
-us_share = ", about 2%"
+us_share = ", about 2%*"
 rest = "the rest is for your tests"
 files = [
   { lang = "go", file = "refunds_test.go", tone = 0, grow = 30 },

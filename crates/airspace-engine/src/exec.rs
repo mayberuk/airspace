@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{JobClock, elapsed, millis, profile_note};
 use crate::requests::{Inputs, inputs_lost, safe_component};
-use crate::sampler::CpuUse;
+use crate::sampler::{CpuUse, EndedJob};
 use crate::{Engine, EngineError};
 pub(crate) use hooks::{HookAction, HookProcess, HookRecord};
 use relay::{Client, InputSocket, RunOf, index_path, poll_clients, pump_clients};
@@ -99,6 +99,9 @@ pub(crate) struct Job {
     // Provisioning reports an adjusted age to charge the requested CPU share.
     pub(crate) reserved_ms: u64,
     pub(crate) amounts: crate::requests::StepAmounts,
+    /// Threads that earlier jobs with the same units used. Not kept over a restart, so a job taken
+    /// over by a new daemon is charged its whole grant.
+    pub(crate) expected_use: Option<f64>,
     provisioned_from: u64,
     pub(crate) running: Option<Running>,
     /// Set by the start, and kept after the end.
@@ -126,11 +129,10 @@ pub(crate) struct Job {
 
 impl Job {
     fn start_charge(&self, full_ms: u64) -> Option<StartCharge> {
-        Some(StartCharge::new(
-            self.granted_threads?,
-            self.amounts.cpu?,
-            full_ms,
-        ))
+        let granted = self.granted_threads?;
+        let expected = self.expected_use.map(|used| used.min(f64::from(granted)));
+        let charged = self.amounts.cpu.or(expected)?;
+        Some(StartCharge::new(granted, charged, full_ms))
     }
 
     fn set_start_threads(&mut self, threads: u32, gate_limited: bool) {
@@ -168,6 +170,7 @@ impl Job {
             host_charge: None,
             reserved_ms: 0,
             amounts: crate::requests::StepAmounts::default(),
+            expected_use: None,
             provisioned_from: 0,
             running: None,
             clock: None,
@@ -304,6 +307,10 @@ impl JobCpu {
         let Some(counter) = counter else { return };
         let before = self.counter.replace(counter).unwrap_or(0);
         self.total_usec += counter.saturating_sub(before);
+    }
+
+    pub(crate) fn since_last(&self, now_ms: u64) -> Option<f64> {
+        self.seen.since_last(now_ms)
     }
 
     pub(crate) fn at(&self, now_ms: u64) -> (Option<f64>, u64) {
@@ -707,12 +714,29 @@ impl Engine {
         )
     }
 
+    fn recorded_use(&self, job: &Job) -> Option<f64> {
+        let shard = job.shard.as_ref()?;
+        let repo = &self.requests[&job.spec.request].timing.key;
+        let checkout = job.spec.repo.as_deref().unwrap_or(&job.spec.cwd);
+        self.estimates
+            .expected_use(repo, &shard.step, &shard.units)
+            .or_else(|| {
+                let repo = checkout.to_string_lossy();
+                self.estimates
+                    .expected_use(&repo, &shard.step, &shard.units)
+            })
+    }
+
     pub(crate) fn weigh_waiting(&mut self, id: &JobId) {
         let Some(job) = self.jobs.get(id) else { return };
         let recorded = self.recorded_peaks(job).iter().max().copied();
         if let Some(bytes) = recorded.max(job.spec.mem_bytes) {
             self.scheduler.set_memory(id, bytes);
         }
+        let stated = job.amounts.cpu.is_some();
+        let expected = self.recorded_use(job).filter(|_| !stated);
+        self.scheduler.set_expected_use(id, expected);
+        self.jobs.get_mut(id).unwrap().expected_use = expected;
     }
 
     pub(crate) fn stated_limits(&self, job: &Job) -> Amounts {
@@ -738,10 +762,10 @@ impl Engine {
             if job.reservation.is_none() {
                 continue;
             }
-            let (Some(granted), Some(requested)) = (job.granted_threads, job.amounts.cpu) else {
+            let (Some(granted), Some(charge)) = (job.granted_threads, job.start_charge(full_ms))
+            else {
                 continue;
             };
-            let charge = StartCharge::new(granted, requested, full_ms);
             let (used, age) = if let Some(running) = &job.running {
                 running.watch.cpu.at(self.time.ms)
             } else {
@@ -845,9 +869,9 @@ impl Engine {
                     entry.threads = threads;
                 }
             }
-            let available = self
-                .scheduler
-                .available(&self.snapshot, &self.controls, &running);
+            let available =
+                self.scheduler
+                    .available(&self.snapshot, &self.controls, &running, self.lag());
             if available.threads < f64::from(job.spec.threads.min) {
                 return Ok(Some((
                     WaitReason::Cpu,
@@ -3017,7 +3041,10 @@ impl Engine {
             client.finish();
         }
         self.release_instances(&mut job)?;
-        job.running = None;
+        if let Some(running) = job.running.take() {
+            let ended = EndedJob::new(running.watch.cpu.seen, running.leaf, running.pid);
+            self.sampler.job_ended(ended);
+        }
         job.reservation = None;
         job.used = used;
         job.finished = Some(Finished {
@@ -3323,24 +3350,35 @@ impl Engine {
         let job = &self.jobs[id];
         let repo = &self.requests[&job.spec.request].timing.key;
         let finished = job.finished.as_ref().unwrap();
-        let measured = finished.peak > 0;
-        if measured {
+        if finished.peak > 0 {
             let (class, fingerprint) = estimate_key(job, repo);
             self.estimates
                 .record_peak(&class, fingerprint, finished.peak);
             self.estimate_writer.dirty = true;
         }
         self.learn_durations(id, times);
-        if measured {
-            let waiting: Vec<_> = self
-                .scheduler
-                .queued()
-                .map(|spec| spec.id.clone())
-                .collect();
-            for waiting in waiting {
-                self.weigh_waiting(&waiting);
-            }
+        self.learn_use(id);
+        let waiting: Vec<_> = self
+            .scheduler
+            .queued()
+            .map(|spec| spec.id.clone())
+            .collect();
+        for waiting in waiting {
+            self.weigh_waiting(&waiting);
         }
+    }
+
+    fn learn_use(&mut self, id: &JobId) {
+        let job = &self.jobs[id];
+        let repo = &self.requests[&job.spec.request].timing.key;
+        let duration = job.finished.as_ref().unwrap().duration;
+        let (Some(shard), Some(used)) = (&job.shard, &job.used) else {
+            return;
+        };
+        let average = used.cpu_seconds / Duration::from_millis(duration.max(1)).as_secs_f64();
+        self.estimates
+            .record_use(repo, &shard.step, &shard.units, average, used.cpu_peak);
+        self.estimate_writer.dirty = true;
     }
 
     fn learn_durations(&mut self, id: &JobId, times: &ReportTimes) {

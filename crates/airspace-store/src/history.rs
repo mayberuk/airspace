@@ -9,7 +9,8 @@ use std::time::Instant;
 use airspace_model::{JobId, JobSpec, format_size, parse_size};
 use airspace_proto::{
     DailyWait, GateResult, HeldWindow, HistoryDoc, HistoryGates, HistoryMemory, HourlyUse,
-    MemoryMode, MemoryStop, RefusedCall, SlowUnit, SuggestedValues, UseSummary, WaitEvent,
+    IdleWaiting, MemoryMode, MemoryStop, RefusedCall, SlowUnit, SuggestedValues, UseSummary,
+    WaitEvent,
 };
 use jiff::{SignedDuration, Timestamp};
 use rustix::fs::{Mode, OFlags, open};
@@ -735,6 +736,7 @@ struct Utilisation {
     idle_waiting_ms: Option<u64>,
     idle_waiting_thread_ms: Option<u64>,
     missed_starts: Option<BTreeMap<String, u64>>,
+    corrected: Option<IdleWaiting>,
 }
 
 #[derive(Default)]
@@ -746,6 +748,7 @@ struct Hour {
     idle_waiting: Option<(u64, u64)>,
     missed_starts: BTreeMap<String, u64>,
     has_missed_starts: bool,
+    corrected: Option<IdleWaiting>,
 }
 
 impl Hour {
@@ -760,12 +763,17 @@ impl Hour {
             total.0 = total.0.saturating_add(ms);
             total.1 = total.1.saturating_add(thread_ms);
         }
+        if let Some(row) = &row.corrected {
+            let total = self.corrected.get_or_insert_default();
+            total.idle_waiting_ms = total.idle_waiting_ms.saturating_add(row.idle_waiting_ms);
+            total.idle_waiting_thread_ms = total
+                .idle_waiting_thread_ms
+                .saturating_add(row.idle_waiting_thread_ms);
+            add_reasons(&mut total.missed_starts, &row.missed_starts);
+        }
         if let Some(reasons) = &row.missed_starts {
             self.has_missed_starts = true;
-            for (reason, &ms) in reasons {
-                let total = self.missed_starts.entry(reason.clone()).or_default();
-                *total = total.saturating_add(ms);
-            }
+            add_reasons(&mut self.missed_starts, reasons);
         } else if let Some(ms) = row.idle_waiting_ms.filter(|&ms| ms > 0) {
             let total = self.missed_starts.entry("cpu".into()).or_default();
             *total = total.saturating_add(ms);
@@ -792,7 +800,15 @@ impl Hour {
             idle_waiting_ms: self.idle_waiting.map(|(ms, _)| ms),
             idle_waiting_thread_ms: self.idle_waiting.map(|(_, thread_ms)| thread_ms),
             missed_starts: self.has_missed_starts.then_some(self.missed_starts),
+            corrected: self.corrected,
         }
+    }
+}
+
+fn add_reasons(totals: &mut BTreeMap<String, u64>, reasons: &BTreeMap<String, u64>) {
+    for (reason, &ms) in reasons {
+        let total = totals.entry(reason.clone()).or_default();
+        *total = total.saturating_add(ms);
     }
 }
 

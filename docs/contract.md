@@ -663,7 +663,11 @@ reply, and with `result_truncated` when that reply would be over 1 MiB.
   needed, and no lines. An `hourly` entry also holds
   `idle_waiting_ms` and `idle_waiting_thread_ms` (see Durable logs); both are absent when no row of
   that hour recorded them, which is not the same as zero. `missed_starts` (milliseconds by wait
-  reason) is left out in the same way.
+  reason) is left out in the same way. `corrected`
+  (`{"idle_waiting_ms","idle_waiting_thread_ms","missed_starts"}`) holds the same three figures
+  counted from the threads idle since the sample before. It sums only the rows that recorded it, and is absent
+  when none did. `aspc report` prints both counts and labels the second one
+  `corrected`.
 
 ## Wait reasons
 | Reason | A job waits because |
@@ -693,9 +697,15 @@ queue wait and is not recorded.
   `{"ts":"…","event":"wait|admit|leave","id","job","kind","repo","gate","step","shard","reason","detail","position","queue_depth","busy_threads","threads","mem_available","mode","waited_ms"}`.
   `waited_ms` is set on `admit` and `leave`. Appended and flushed per line, never rewritten.
 - `utilisation.jsonl`, one object per `history_interval` (60 s):
-  `{"ts","threads","busy_avg","busy_max","mem_total","mem_available_min","psi_mem_some_avg60","running","queued","mode","enforcement","idle_waiting_ms","idle_waiting_thread_ms","missed_starts","disk_trips","disk_clears","jobs_used_avg","jobs_unseen_avg"}`.
+  `{"ts","threads","busy_avg","busy_max","mem_total","mem_available_min","psi_mem_some_avg60","running","queued","mode","enforcement","idle_waiting_ms","idle_waiting_thread_ms","missed_starts","disk_trips","disk_clears","jobs_used_avg","jobs_unseen_avg","jobs_ended_avg","corrected"}`.
   `idle_waiting_ms` is the time a thread was idle and allowed while a request waited only for a
-  thread; `idle_waiting_thread_ms` is the same in thread-time.
+  thread (reason `cpu`, or `profile` with fewer threads free than it needs); `idle_waiting_thread_ms` is the same in thread-time. `jobs_ended_avg` is the threads counted
+  as idle because the jobs that used them have ended, though the measured busy time, an average over
+  `cpu.window`, still holds that use. `idle_waiting_ms`, `idle_waiting_thread_ms` and `missed_starts`
+  take idle threads from that average. `corrected` holds the same three figures for the time since the
+  sample before: its idle threads are those of that time alone, and its reason is the one a job waited
+  for once the starts at that sample were made. Threads granted to a job that it does not use are idle
+  in both.
 - `decisions.jsonl` (memory decisions):
   `{"ts","kind":"admit|pause|resume|stop|cap","job","would":"admit|wait|pause|resume|stop","enforced":false,"mem_available","cushion","growth_sum","estimate","psi_some","psi_full","detail"}`.
   `enforced` repeats `memory.mode`; the `cap` row of a `run` with `--memory`, and a row whose `detail` begins
@@ -718,7 +728,7 @@ removes it. `for_ms` is at most 20 minutes. A file that cannot be read blocks ne
 | `ledger.<time>.<number>.jsonl` | An archive: the whole ledger as it was before a compaction. The newest 8 stay. |
 | `ledger.pending` | A compaction that has not finished. The next start removes it. |
 | `waits.jsonl`, `decisions.jsonl`, `utilisation.jsonl` | See Durable logs. |
-| `estimates.json` | Duration and memory estimates. |
+| `estimates.json` | Duration, memory and processor use estimates. |
 | `dashboard.token` | Mode 0600, only once minted. |
 | `maintenance.json` | The maintenance block. |
 | `switch.json` | A switch of versions that has not finished. |
@@ -1663,7 +1673,7 @@ starts, sets a gate limit or writes machine config.
 
 ## Known limits
 - A job that sleeps or waits is charged what it uses once its start charge has faded, but still counts towards `cpu.max_jobs`, and an idle thread hold keeps its threads: end a hold with `aspc release` when it is not in use.
-- Each start is charged its full grant for 4 s, falling to nothing at 6 s: expect short jobs that start together to queue, or shorten `[cpu] start_charge`.
+- Each start is charged its full grant for 4 s, falling to nothing at 6 s: expect short jobs that start together to queue, or shorten `[cpu] start_charge`. A shard is charged what earlier runs of its units used instead, when each unit has been measured, its step states no `request.cpu`, and a job of the step has used at least 1.5 CPUs over one `cpu.window`.
 - A gate keeps running its other shards after one fails: stop it with `aspc cancel ID`.
 - A gate's `--deadline` counts only the time one of its jobs is running, so a queued gate does not reach it: cancel a gate that should not wait. A gate that an older version accepted still counts from its submission.
 - A profile's memory limit is not applied in `enforce` mode: use `hold`, or state `--memory` or a step's `limit`.

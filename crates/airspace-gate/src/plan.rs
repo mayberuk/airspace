@@ -456,10 +456,7 @@ impl<'a> Planner<'a> {
             let duration = |unit: &str| {
                 lookup(unit).map_or(self.config.unknown_unit_duration, |value| value.time)
             };
-            let (min, max) = match step.shards {
-                Shards::Auto => (1, u32::MAX),
-                Shards::Range { min, max } => (min, max),
-            };
+            let (min, max) = shard_range(step.shards);
             let target = self
                 .decl
                 .defaults
@@ -481,6 +478,9 @@ impl<'a> Planner<'a> {
                 max - taken,
                 shuffle.is_none(),
             ));
+            if shuffle.is_none() {
+                batches.sort_by_key(|batch| std::cmp::Reverse(planned(batch)));
+            }
             let shared = batches.len() > 1 && total > 0;
             for group in batches {
                 let threads = if shared {
@@ -559,5 +559,12 @@ impl<'a> Planner<'a> {
                 .unwrap_or(u32::MAX)
                 .clamp(declared.min, declared.max),
         }
+    }
+}
+
+fn shard_range(shards: Shards) -> (u32, u32) {
+    match shards {
+        Shards::Auto => (1, u32::MAX),
+        Shards::Range { min, max } => (min, max),
     }
 }
