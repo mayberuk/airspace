@@ -51,7 +51,7 @@ from airspace's own wait log, `waits.jsonl`: from a job's `wait` row for a threa
   out, because it waits for no thread.
 - The reason is `profile` and the detail is `NAME: need N, M free`, with M below N: the job would start
   if more of the threads that the profile allows were free. Other `profile` waits are left out. They
-  are for a job wider than the profile allows, or for new work that the profile holds.
+  are for a job wider than the profile allows, or for new work that the profile holds, logged as `NAME holds new work`.
 
 **Span.** From the first sample, taken before the daemon starts, to the last row of
 `utilisation.jsonl`. Warm-up rounds are included. Waits after that row are in none of the counts.
