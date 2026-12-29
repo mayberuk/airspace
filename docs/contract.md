@@ -666,7 +666,8 @@ reply, and with `result_truncated` when that reply would be over 1 MiB.
   reason) is left out in the same way. `corrected`
   (`{"idle_waiting_ms","idle_waiting_thread_ms","missed_starts"}`) holds the same three figures
   counted from the threads idle since the sample before. It sums only the rows that recorded it, and is absent
-  when none did. `aspc report` prints both counts, the second as `(corrected …)`.
+  when none did. `aspc report` prints both counts and labels the second one
+  `corrected`.
 
 ## Wait reasons
 | Reason | A job waits because |

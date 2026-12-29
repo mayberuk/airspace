@@ -202,8 +202,11 @@ fn counted(count: u64, noun: &str) -> String {
     format!("{count} {noun}{plural}")
 }
 
+/// Milliseconds and thread-milliseconds.
+type Idle = (u64, u64);
+
 fn idle_waiting_rows(history: &HistoryDoc, level: Level) -> Vec<String> {
-    let sampled: Vec<(&str, (u64, u64), Option<(u64, u64)>)> = history
+    let sampled: Vec<(&str, Idle, Option<Idle>)> = history
         .hourly
         .iter()
         .filter_map(|hour| {
@@ -218,7 +221,7 @@ fn idle_waiting_rows(history: &HistoryDoc, level: Level) -> Vec<String> {
     if sampled.is_empty() {
         return vec![labelled(level, "idle while waiting", "no samples")];
     }
-    let sum = |total: (u64, u64), hour: (u64, u64)| {
+    let sum = |total: Idle, hour: Idle| {
         (
             total.0.saturating_add(hour.0),
             total.1.saturating_add(hour.1),
@@ -231,32 +234,32 @@ fn idle_waiting_rows(history: &HistoryDoc, level: Level) -> Vec<String> {
         "idle while waiting",
         &format!(
             "{} · data for {} of {}",
-            idle_amounts(averaged, corrected),
+            idle_amounts(averaged),
             counted(sampled.len() as u64, "hour"),
             counted(history.days.into(), "day"),
         ),
     )];
-    rows.extend(
-        sampled
-            .iter()
-            .filter(|(_, averaged, corrected)| {
-                averaged.0 > 0 || corrected.is_some_and(|corrected| corrected.0 > 0)
-            })
-            .map(|&(hour, averaged, corrected)| {
-                let amounts = idle_amounts(averaged, corrected);
-                text_row(level, &format!("  {hour}  {amounts}"))
-            }),
-    );
+    let corrected_row = |indent: &str, count| {
+        text_row(
+            level,
+            &format!("{indent}corrected  {}", idle_amounts(count)),
+        )
+    };
+    rows.extend(corrected.map(|count| corrected_row("  ", count)));
+    for (hour, averaged, corrected) in sampled {
+        if averaged.0 > 0 || corrected.is_some_and(|corrected| corrected.0 > 0) {
+            rows.push(text_row(
+                level,
+                &format!("  {hour}  {}", idle_amounts(averaged)),
+            ));
+            rows.extend(corrected.map(|count| corrected_row("    ", count)));
+        }
+    }
     rows
 }
 
-fn idle_amounts(averaged: (u64, u64), corrected: Option<(u64, u64)>) -> String {
-    let amounts = |(ms, thread_ms)| format!("{} h · {} thread-hours", hours(ms), hours(thread_ms));
-    let averaged = amounts(averaged);
-    corrected.map_or_else(
-        || averaged.clone(),
-        |count| format!("{averaged} (corrected {})", amounts(count)),
-    )
+fn idle_amounts((ms, thread_ms): Idle) -> String {
+    format!("{} h · {} thread-hours", hours(ms), hours(thread_ms))
 }
 
 /// Hours to two places, without showing a measured nonzero time as zero.

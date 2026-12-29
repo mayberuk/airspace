@@ -876,13 +876,13 @@ fn report_prints_idle_waiting_hours_and_shadow_decisions() {
     });
     let report = render_report(&doc, Level::None);
     assert_eq!(
-        report.lines().skip(4).take(4).collect::<Vec<_>>(),
+        report.lines().skip(4).take(6).collect::<Vec<_>>(),
         [
-            "idle while waiting  0.25 h · 0.76 thread-hours (corrected 0.10 h · 0.30 thread-hours) \
-             · data for 2 hours of 2 days",
+            "idle while waiting  0.25 h · 0.76 thread-hours · data for 2 hours of 2 days",
+            "  corrected  0.10 h · 0.30 thread-hours",
             "  2026-12-11T00:00:00Z  0.25 h · 0.75 thread-hours",
-            "  2026-12-10T23:00:00Z  <0.01 h · 0.01 thread-hours (corrected 0.10 h · 0.30 \
-             thread-hours)",
+            "  2026-12-10T23:00:00Z  <0.01 h · 0.01 thread-hours",
+            "    corrected  0.10 h · 0.30 thread-hours",
             "missed starts  2026-12-10T23:00:00Z  17s (corrected 5s) · top reason cpu",
         ]
     );
