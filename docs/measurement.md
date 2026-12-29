@@ -70,6 +70,8 @@ The figure that decides is taken outside airspace, from the kernel's processor c
 
 The limit was not met, and these runs show no improvement. With one run for each build they cannot show that the changes made it worse.
 
+#54 also charged a starting shard only what earlier runs of its units had used. That charge was taken out after these runs: it let the number of running jobs reach the limit of 48 jobs at once, and one run for each build showed no gain. The other changes stay.
+
 ## Daemon memory
 
 The daemon of the earlier build fc65cef and of this one each loaded the same history of 169,977 records. This one used less memory.

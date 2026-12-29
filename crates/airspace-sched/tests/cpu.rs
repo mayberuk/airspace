@@ -366,24 +366,6 @@ fn ended_jobs_give_back_at_most_what_running_jobs_leave_of_the_busy_time() {
 }
 
 #[test]
-fn a_plan_charges_each_start_what_the_job_is_known_to_use_and_never_more_than_its_grant() {
-    // 30 threads free, and each job is granted 4. The last one starts with at least 4 left.
-    for (expected, started) in [(None, 7), (Some(1.5), 18), (Some(9.0), 7)] {
-        let (mut sched, controls) = scheduler(32, "");
-        for index in 0..40 {
-            let id = format!("j{index}");
-            sched.enqueue(job(&id, &id, 4, 4), vec![], 0);
-            sched.set_expected_use(&JobId(id), expected);
-        }
-
-        let plan = plan_at(&mut sched, &spread(32, 0.0), 0, &controls, &[]);
-
-        assert_eq!(plan.candidates.len(), started, "{expected:?}");
-        assert!(plan.candidates.iter().all(|start| start.threads == 4));
-    }
-}
-
-#[test]
 fn the_thread_cap_counts_measured_use_and_the_charge_of_running_work() {
     for (used, age_ms, busy, room) in [
         (Some(5.5), 4_000, 5.5, 10),
