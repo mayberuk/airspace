@@ -96,32 +96,6 @@ impl World {
         }
     }
 
-    /// Submits gates of one shard that runs one test file and is granted 4 threads.
-    fn submit_gates(&mut self, count: usize) {
-        self.sim.declaration(
-            "version = 1\n[steps.unit]\nrun = 'test {units}'\nunits = ['*.case']\nthreads = 4\n\
-             [gates]\ndefault = ['unit']\n",
-        );
-        std::fs::write(self.sim.repo.join("a.case"), "").unwrap();
-        for _ in 0..count {
-            let gate = self.sim.gate(Guard::Off);
-            let id = self.engine.submit_gate(gate).unwrap();
-            self.events.push(self.engine.attach(id, None).unwrap());
-        }
-    }
-
-    /// Runs one such gate for 3 s with that many threads busy, and lets the busy time forget it.
-    fn learn_gate(&mut self, rate: f64) {
-        self.rate = rate;
-        self.submit_gates(1);
-        self.step();
-        assert_eq!(self.running(), 1);
-        self.run_for(3);
-        self.end(1);
-        self.run_for(3);
-        assert_eq!(self.running(), 0);
-    }
-
     fn use_profile(&mut self, name: &str) {
         let request = Request::ProfileUse {
             name: name.into(),
@@ -467,47 +441,6 @@ fn a_wait_that_free_threads_do_not_end_is_not_a_missed_start() {
 }
 
 #[test]
-fn a_shard_with_a_record_is_charged_what_it_used_before() {
-    let mut world = World::new(32, "");
-    world.learn_gate(2.0);
-
-    world.submit_gates(20);
-    world.step();
-    // 30 threads at 2 each, as long as the 4 of the next grant are free.
-    assert_eq!(world.running(), 14);
-    world.assert_figures(0.0, 28.0, "at the start");
-    for _ in 0..8 * STEPS_PER_S {
-        world.step();
-        assert_eq!(world.running(), 14);
-    }
-    world.assert_figures(28.0, 0.0, "settled");
-}
-
-#[test]
-fn a_step_that_only_ever_used_one_thread_is_charged_in_full_when_it_widens() {
-    let mut world = World::new(32, "");
-    world.learn_gate(1.0);
-    world.learn_gate(1.0);
-
-    world.rate = 4.0;
-    world.submit_gates(20);
-    world.step();
-    assert_eq!(world.running(), 7);
-    world.assert_figures(0.0, 28.0, "at the start");
-    for _ in 0..8 * STEPS_PER_S {
-        world.step();
-        assert_eq!(world.running(), 7);
-    }
-    world.assert_figures(28.0, 0.0, "settled");
-
-    // The queued ones are then charged the new average, 1.75, so two take the place of one.
-    world.end(1);
-    world.step();
-    world.step();
-    assert_eq!(world.running(), 8);
-}
-
-#[test]
 fn ended_jobs_give_back_only_what_they_used_themselves() {
     let mut world = World::new(32, "");
     world.other = 6.0;
@@ -688,21 +621,6 @@ fn an_adopted_job_counts_with_its_grant_until_its_second_reading() {
         world.step();
         world.assert_figures(2.0, unseen, "at the second reading");
     }
-}
-
-#[test]
-fn an_adopted_shard_is_charged_its_grant_although_its_use_is_recorded() {
-    let mut world = World::new(32, "");
-    world.learn_gate(2.0);
-    // Long enough for the record to be on disk.
-    world.run_for(10);
-    world.submit_gates(1);
-    world.step();
-    world.assert_figures(0.0, 2.0, "at the start");
-
-    let mut world = world.restart(0);
-    world.step();
-    world.assert_figures(0.0, 4.0, "at the first reading");
 }
 
 #[test]

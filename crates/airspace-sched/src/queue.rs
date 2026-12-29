@@ -107,8 +107,7 @@ struct Pass<'a> {
     /// Threads this plan has admitted, per request.
     own_used: BTreeMap<RequestId, u32>,
     book: ResourceBook,
-    /// Threads the jobs this plan has admitted are charged.
-    consumed: f64,
+    consumed: u32,
     /// Why only one job may start on this sample.
     one_start: Option<String>,
     thread_claim: Option<RequestId>,
@@ -151,7 +150,7 @@ pub(crate) fn plan(inputs: &Inputs<'_>) -> (SchedPlan, Proposed) {
         gate_used,
         own_used: BTreeMap::new(),
         book: inputs.book.clone(),
-        consumed: 0.0,
+        consumed: 0,
         one_start: one_start(inputs),
         thread_claim: None,
         port_claim: None,
@@ -461,8 +460,7 @@ impl Pass<'_> {
 
     fn admit(&mut self, entry: &Entry, trial: Trial, threads: u32) {
         let spec = &entry.spec;
-        let granted = f64::from(threads);
-        self.consumed += entry.expected_use.map_or(granted, |used| used.min(granted));
+        self.consumed = self.consumed.saturating_add(threads);
         let used = self.gate_used.entry(spec.request.clone()).or_default();
         *used = used.saturating_add(threads);
         let own = self.own_used.entry(spec.request.clone()).or_default();

@@ -1201,7 +1201,6 @@ impl Engine {
         job.started = Some(ts);
         job.log = Some(log);
         job.granted_threads = Some(threads);
-        job.expected_use = None;
         job.estimate_ms = record.as_ref().and_then(|record| record.estimate_ms);
         job.cap = record.as_ref().and_then(|record| record.cap);
         job.ceiling = record.as_ref().and_then(|record| record.ceiling);

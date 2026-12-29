@@ -728,7 +728,7 @@ removes it. `for_ms` is at most 20 minutes. A file that cannot be read blocks ne
 | `ledger.<time>.<number>.jsonl` | An archive: the whole ledger as it was before a compaction. The newest 8 stay. |
 | `ledger.pending` | A compaction that has not finished. The next start removes it. |
 | `waits.jsonl`, `decisions.jsonl`, `utilisation.jsonl` | See Durable logs. |
-| `estimates.json` | Duration, memory and processor use estimates. |
+| `estimates.json` | Duration and memory estimates. |
 | `dashboard.token` | Mode 0600, only once minted. |
 | `maintenance.json` | The maintenance block. |
 | `switch.json` | A switch of versions that has not finished. |
@@ -1673,7 +1673,7 @@ starts, sets a gate limit or writes machine config.
 
 ## Known limits
 - A job that sleeps or waits is charged what it uses once its start charge has faded, but still counts towards `cpu.max_jobs`, and an idle thread hold keeps its threads: end a hold with `aspc release` when it is not in use.
-- Each start is charged its full grant for 4 s, falling to nothing at 6 s: expect short jobs that start together to queue, or shorten `[cpu] start_charge`. A shard is charged what earlier runs of its units used instead, when each unit has been measured, its step states no `request.cpu`, and a job of the step has used at least 1.5 CPUs over one `cpu.window`.
+- Each start is charged its full grant for 4 s, falling to nothing at 6 s: expect short jobs that start together to queue, or shorten `[cpu] start_charge`.
 - A gate keeps running its other shards after one fails: stop it with `aspc cancel ID`.
 - A gate's `--deadline` counts only the time one of its jobs is running, so a queued gate does not reach it: cancel a gate that should not wait. A gate that an older version accepted still counts from its submission.
 - A profile's memory limit is not applied in `enforce` mode: use `hold`, or state `--memory` or a step's `limit`.
