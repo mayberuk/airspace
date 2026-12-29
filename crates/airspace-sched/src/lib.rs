@@ -13,7 +13,7 @@ use airspace_model::{
 };
 
 pub use controls::{Controls, Expired, OwnLimits, UnknownProfile};
-pub use cpu::{Available, available_threads, unseen};
+pub use cpu::{Available, Lag, available_threads, unseen};
 pub use profiles::{affinity, is_heavy, new_work_holds, priority_of, thread_ceiling};
 pub use resources::{
     Grant, Holder, Lease, PortProbe, Refusal, ResourceBook, ResourceKey, ResourceKind, ResourceUse,
@@ -155,6 +155,7 @@ impl Scheduler {
         now_ms: u64,
         controls: &Controls,
         running: &[RunningJob],
+        lag: Lag,
         probe: &dyn PortProbe,
     ) -> SchedPlan {
         let (plan, proposed) = queue::plan(&queue::Inputs {
@@ -166,6 +167,7 @@ impl Scheduler {
             now_ms,
             controls,
             running,
+            lag,
             started: self.last_start_ms == Some(now_ms),
             probe,
         });
@@ -178,8 +180,9 @@ impl Scheduler {
         snapshot: &HostSnapshot,
         controls: &Controls,
         running: &[RunningJob],
+        lag: Lag,
     ) -> Available {
-        available_threads(snapshot, &self.config.cpu, controls, running)
+        available_threads(snapshot, &self.config.cpu, controls, running, lag)
     }
 
     /// Takes a planned job off the queue and commits the leases its plan granted.

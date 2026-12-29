@@ -9,6 +9,13 @@ pub(crate) const EPSILON: f64 = 1e-6;
 /// How long a job that cannot be measured is charged its full grant.
 const UNMEASURED_CHARGE_MS: u64 = 2_000;
 
+/// Threads by which the host's busy time, an average over the last window, differs from the use now.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Lag {
+    /// Used by jobs that have ended, and still in the average.
+    pub ended: f64,
+}
+
 /// Threads airspace may use, each budget net of headroom and of what running jobs have not shown.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Available {
@@ -28,6 +35,8 @@ pub struct Available {
     pub jobs_used: f64,
     /// Threads charged for running jobs beyond their measured use.
     pub jobs_unseen: f64,
+    /// Threads that count as idle because the jobs that used them have ended.
+    pub jobs_ended: f64,
 }
 
 impl Available {
@@ -75,9 +84,11 @@ pub fn available_threads(
     cpu: &CpuConfig,
     controls: &Controls,
     running: &[RunningJob],
+    lag: Lag,
 ) -> Available {
     let keep = &controls.profile.keep_cpus;
     let (mut idle_all, mut idle_allowed, mut kept) = (0.0, 0.0, 0_u32);
+    let (mut busy_all, mut busy_allowed) = (0.0, 0.0);
     for (&cpu_id, &busy) in &snapshot.cpu_busy {
         let idle = if busy.is_finite() {
             1.0 - busy.clamp(0.0, 1.0)
@@ -85,10 +96,12 @@ pub fn available_threads(
             0.0
         };
         idle_all += idle;
+        busy_all += 1.0 - idle;
         if keep.contains(cpu_id) {
             kept += 1;
         } else {
             idle_allowed += idle;
+            busy_allowed += 1.0 - idle;
         }
     }
     let start_charge = millis(cpu.start_charge);
@@ -113,17 +126,24 @@ pub fn available_threads(
     let most = controls.profile.cpu;
     let cap = most - capped;
     let net = |idle: f64, held: f64| idle - headroom - held;
+    // Running jobs account for the rest of the busy time, so no thread of theirs is given back.
+    let ended = |busy: f64| lag.ended.min(busy - used).max(0.0);
+    let (left_all, left_allowed) = (
+        idle_all + ended(busy_all),
+        idle_allowed + ended(busy_allowed),
+    );
 
     Available {
-        threads: net(idle_allowed, held + charged).min(cap).max(0.0),
+        threads: net(left_allowed, held + charged).min(cap).max(0.0),
         free_threads: whole(net(idle_allowed, held).min(most - capped_used)),
         kept_threads: kept,
         held_threads,
-        without_profile: net(idle_all, held + charged).max(0.0),
-        without_held: net(idle_allowed, charged).min(cap).max(0.0),
-        unrestricted: net(idle_all, charged).max(0.0),
+        without_profile: net(left_all, held + charged).max(0.0),
+        without_held: net(left_allowed, charged).min(cap).max(0.0),
+        unrestricted: net(left_all, charged).max(0.0),
         jobs_used: used,
         jobs_unseen: charged,
+        jobs_ended: ended(busy_allowed),
     }
 }
 

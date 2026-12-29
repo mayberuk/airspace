@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{JobClock, elapsed, millis, profile_note};
 use crate::requests::{Inputs, inputs_lost, safe_component};
-use crate::sampler::CpuUse;
+use crate::sampler::{CpuUse, EndedJob};
 use crate::{Engine, EngineError};
 pub(crate) use hooks::{HookAction, HookProcess, HookRecord};
 use relay::{Client, InputSocket, RunOf, index_path, poll_clients, pump_clients};
@@ -845,9 +845,9 @@ impl Engine {
                     entry.threads = threads;
                 }
             }
-            let available = self
-                .scheduler
-                .available(&self.snapshot, &self.controls, &running);
+            let available =
+                self.scheduler
+                    .available(&self.snapshot, &self.controls, &running, self.lag());
             if available.threads < f64::from(job.spec.threads.min) {
                 return Ok(Some((
                     WaitReason::Cpu,
@@ -3017,7 +3017,10 @@ impl Engine {
             client.finish();
         }
         self.release_instances(&mut job)?;
-        job.running = None;
+        if let Some(running) = job.running.take() {
+            let ended = EndedJob::new(running.watch.cpu.seen, running.leaf, running.pid);
+            self.sampler.job_ended(ended);
+        }
         job.reservation = None;
         job.used = used;
         job.finished = Some(Finished {

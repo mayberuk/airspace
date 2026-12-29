@@ -7,7 +7,7 @@ use airspace_model::{
 
 use crate::cpu::{covers, unaccounted, whole};
 use crate::{
-    Available, Candidate, Controls, Entry, Grant, Holder, Lease, Need, NeedKind, PortProbe,
+    Available, Candidate, Controls, Entry, Grant, Holder, Lag, Lease, Need, NeedKind, PortProbe,
     Refusal, ResourceBook, ResourceKey, ResourceKind, RunningJob, SchedPlan, Wait, affinity,
     available_threads, millis, new_work_holds, priority_of, thread_ceiling,
 };
@@ -29,6 +29,7 @@ pub(crate) struct Inputs<'a> {
     pub(crate) now_ms: u64,
     pub(crate) controls: &'a Controls,
     pub(crate) running: &'a [RunningJob],
+    pub(crate) lag: Lag,
     /// Whether a job has already started on this sample.
     pub(crate) started: bool,
     pub(crate) probe: &'a dyn PortProbe,
@@ -124,7 +125,13 @@ pub(crate) fn plan(inputs: &Inputs<'_>) -> (SchedPlan, Proposed) {
         ..
     } = *inputs;
     let profile = &controls.profile;
-    let available = available_threads(inputs.snapshot, &config.cpu, controls, inputs.running);
+    let available = available_threads(
+        inputs.snapshot,
+        &config.cpu,
+        controls,
+        inputs.running,
+        inputs.lag,
+    );
     let mut gate_used: BTreeMap<RequestId, u32> = BTreeMap::new();
     for job in inputs.running {
         let used = gate_used.entry(job.request.clone()).or_default();

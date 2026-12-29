@@ -693,9 +693,11 @@ queue wait and is not recorded.
   `{"ts":"…","event":"wait|admit|leave","id","job","kind","repo","gate","step","shard","reason","detail","position","queue_depth","busy_threads","threads","mem_available","mode","waited_ms"}`.
   `waited_ms` is set on `admit` and `leave`. Appended and flushed per line, never rewritten.
 - `utilisation.jsonl`, one object per `history_interval` (60 s):
-  `{"ts","threads","busy_avg","busy_max","mem_total","mem_available_min","psi_mem_some_avg60","running","queued","mode","enforcement","idle_waiting_ms","idle_waiting_thread_ms","missed_starts","disk_trips","disk_clears","jobs_used_avg","jobs_unseen_avg"}`.
+  `{"ts","threads","busy_avg","busy_max","mem_total","mem_available_min","psi_mem_some_avg60","running","queued","mode","enforcement","idle_waiting_ms","idle_waiting_thread_ms","missed_starts","disk_trips","disk_clears","jobs_used_avg","jobs_unseen_avg","jobs_ended_avg"}`.
   `idle_waiting_ms` is the time a thread was idle and allowed while a request waited only for a
-  thread; `idle_waiting_thread_ms` is the same in thread-time.
+  thread; `idle_waiting_thread_ms` is the same in thread-time. `jobs_ended_avg` is the threads counted
+  as idle because the jobs that used them have ended, though the measured busy time, an average over
+  `cpu.window`, still holds that use.
 - `decisions.jsonl` (memory decisions):
   `{"ts","kind":"admit|pause|resume|stop|cap","job","would":"admit|wait|pause|resume|stop","enforced":false,"mem_available","cushion","growth_sum","estimate","psi_some","psi_full","detail"}`.
   `enforced` repeats `memory.mode`; the `cap` row of a `run` with `--memory`, and a row whose `detail` begins

@@ -197,7 +197,8 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 ### `[cpu]`
 - `headroom_threads`: old name of `keep_free.cpu`. Stated here, it is the default `keep_free.cpu` of
   every profile. `--print-config` shows the value under each profile instead.
-- `window`: averaging window for measured busy threads at admission.
+- `window`: averaging window for measured busy threads at admission. What a job used in it is taken
+  off once the job has ended and none of its processes is left.
 - `start_charge`: how long a new job is charged the threads it was granted and does not yet use. The
   charge then falls to nothing over half as long again. A job whose use cannot be read is charged
   its whole grant for 2 s.

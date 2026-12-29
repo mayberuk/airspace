@@ -6,7 +6,7 @@ use airspace_model::{
     ThreadRange, WaitReason,
 };
 use airspace_sched::{
-    Controls, Grant, Holder, Lease, Need, NeedKind, PortProbe, ResourceBook, ResourceKey,
+    Controls, Grant, Holder, Lag, Lease, Need, NeedKind, PortProbe, ResourceBook, ResourceKey,
     ResourceKind, ResourceUse, SchedPlan, Scheduler,
 };
 
@@ -76,7 +76,7 @@ fn uses(name: &str, kind: ResourceKind) -> Vec<ResourceUse> {
 }
 
 fn plan(sched: &mut Scheduler, controls: &Controls, probe: &dyn PortProbe) -> SchedPlan {
-    sched.plan(&idle_snapshot(), 0, controls, &[], probe)
+    sched.plan(&idle_snapshot(), 0, controls, &[], Lag::default(), probe)
 }
 
 fn started(plan: &SchedPlan) -> Vec<&str> {

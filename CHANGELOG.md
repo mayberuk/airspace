@@ -34,6 +34,8 @@ Changed:
 - `cpu.start_charge` defaults to 4 s, not 10 s. The charge fades to nothing at 6 s.
 - A job is counted by the CPUs it uses, not by the threads it was granted, once its start charge has
   faded.
+- The CPUs of a job that has ended are free as soon as none of its processes is left, not once
+  `cpu.window` has passed.
 
 New:
 

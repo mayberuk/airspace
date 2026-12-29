@@ -39,9 +39,12 @@ const PAGE_BYTES: usize = 768 * 1024;
 
 impl Engine {
     pub fn status(&self) -> StatusDoc {
-        let available =
-            self.scheduler
-                .available(&self.snapshot, &self.controls, &self.sched_running());
+        let available = self.scheduler.available(
+            &self.snapshot,
+            &self.controls,
+            &self.sched_running(),
+            self.lag(),
+        );
         let snapshot = &self.snapshot;
         let active = &self.controls.active;
         let running = self
@@ -238,7 +241,7 @@ impl Engine {
             || profile.new_work == airspace_model::NewWork::HoldAll;
         let cpu_free = available
             .threads
-            .min(idle_allowed - held_cpu - starting)
+            .min(idle_allowed + available.jobs_ended - held_cpu - starting)
             .min(usable_cpu - available.jobs_used - starting)
             .max(0.0);
         let memory_debits = self.memory.debits();

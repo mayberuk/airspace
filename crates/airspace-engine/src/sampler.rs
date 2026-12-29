@@ -89,15 +89,46 @@ impl CpuUse {
     }
 }
 
+/// A job whose use the host's busy time still averages in.
+pub(crate) struct EndedJob {
+    seen: CpuUse,
+    leaf: Option<String>,
+    session: u32,
+    /// None of its processes is left. Until then what they use cannot be told from what it used.
+    emptied: bool,
+}
+
+impl EndedJob {
+    pub(crate) fn new(seen: CpuUse, leaf: Option<String>, session: u32) -> Self {
+        Self {
+            seen,
+            leaf,
+            session,
+            emptied: false,
+        }
+    }
+
+    /// Processor time in microseconds since that sample. A job first read later than that has only
+    /// its use from then on counted.
+    fn used_since(&self, at_ms: u64) -> u64 {
+        let readings = &self.seen.grown.0;
+        let base = readings.iter().rev().find(|(at, _)| *at <= at_ms);
+        base.or(readings.front())
+            .map_or(0, |(_, base)| self.seen.total - base)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Sampler {
     cpu: Window<BTreeMap<u32, CpuTimes>>,
+    ended: Vec<EndedJob>,
     elapsed: u64,
     samples: u32,
     busy_sum: f64,
     busy_max: f64,
     jobs_used_sum: f64,
     jobs_unseen_sum: f64,
+    jobs_ended_sum: f64,
     mem_min: Option<u64>,
     pub(crate) disk: DiskGuard,
     pub(crate) disk_wait: Option<String>,
@@ -123,6 +154,29 @@ impl Sampler {
         }
     }
 
+    pub(crate) fn job_ended(&mut self, job: EndedJob) {
+        self.ended.push(job);
+    }
+
+    /// Threads that ended jobs used on average over the window of the host's busy time.
+    pub(crate) fn ended_use(&self, now_ms: u64) -> f64 {
+        let Some((since, _)) = self.cpu.0.front() else {
+            return 0.0;
+        };
+        let span_us = now_ms.saturating_sub(*since) * 1_000;
+        if span_us == 0 {
+            return 0.0;
+        }
+        let emptied = self.ended.iter().filter(|job| job.emptied);
+        let used_us: u64 = emptied.map(|job| job.used_since(*since)).sum();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "processor time within a window stays far below 2^52 microseconds"
+        )]
+        let threads = used_us as f64 / span_us as f64;
+        threads
+    }
+
     pub(crate) fn sample(
         &mut self,
         deps: &EngineDeps,
@@ -144,6 +198,9 @@ impl Sampler {
             })
             .collect();
         self.cpu.push(time.ms, counters);
+        if let Some((since, _)) = self.cpu.0.front() {
+            self.ended.retain(|job| job.used_since(*since) > 0);
+        }
         Ok((
             HostSnapshot {
                 sampled_at: time.wall,
@@ -159,6 +216,20 @@ impl Sampler {
 }
 
 impl Engine {
+    pub(crate) fn note_emptied_jobs(&mut self) {
+        for job in &mut self.sampler.ended {
+            job.emptied = job.emptied
+                || match (&job.leaf, &self.deps.cgroups) {
+                    (Some(leaf), Some(groups)) => groups.leaf_populated(leaf) == Some(false),
+                    (Some(_), None) => false,
+                    (None, _) => {
+                        let session = self.deps.host.session_usage(job.session);
+                        session.is_ok_and(|usage| usage.processes == 0)
+                    }
+                };
+        }
+    }
+
     fn sample_interval(&self) -> Duration {
         let memory = &self.deps.config.memory;
         if self.jobs.is_empty() && self.hooks.is_empty() && self.recovered_setups.is_empty() {
@@ -260,13 +331,17 @@ impl Engine {
     }
 
     pub(crate) fn record_utilisation(&mut self) -> Result<(), EngineError> {
-        let threads =
-            self.scheduler
-                .available(&self.snapshot, &self.controls, &self.sched_running());
+        let threads = self.scheduler.available(
+            &self.snapshot,
+            &self.controls,
+            &self.sched_running(),
+            self.lag(),
+        );
         self.record_idle_waiting(threads.free_threads);
         let sampler = &mut self.sampler;
         sampler.jobs_used_sum += threads.jobs_used;
         sampler.jobs_unseen_sum += threads.jobs_unseen;
+        sampler.jobs_ended_sum += threads.jobs_ended;
         let busy: f64 = self.snapshot.cpu_busy.values().sum();
         sampler.busy_max = sampler.busy_max.max(busy);
         sampler.busy_sum += busy;
@@ -290,6 +365,7 @@ impl Engine {
             "busy_avg": sampler.busy_sum / taken, "busy_max": sampler.busy_max,
             "jobs_used_avg": sampler.jobs_used_sum / taken,
             "jobs_unseen_avg": sampler.jobs_unseen_sum / taken,
+            "jobs_ended_avg": sampler.jobs_ended_sum / taken,
             "mem_total": self.snapshot.mem_total, "mem_available_min": sampler.mem_min,
             "psi_mem_some_avg60": self.pressure.memory.some.map(|line| line.avg60),
             "running": self.jobs.values().filter(|job| job.running.is_some()).count(),
@@ -306,6 +382,7 @@ impl Engine {
         sampler.busy_max = 0.0;
         sampler.jobs_used_sum = 0.0;
         sampler.jobs_unseen_sum = 0.0;
+        sampler.jobs_ended_sum = 0.0;
         sampler.mem_min = None;
         sampler.disk_trips = 0;
         sampler.disk_clears = 0;

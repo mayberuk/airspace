@@ -200,11 +200,22 @@ impl World {
     }
 }
 
-fn last_figures(sim: &Sim) -> (f64, f64) {
+fn last_figure(sim: &Sim, name: &str) -> f64 {
     let log = std::fs::read_to_string(sim.state.join("utilisation.jsonl")).unwrap();
     let row: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
-    let figure = |name: &str| row[name].as_f64().unwrap();
-    (figure("jobs_used_avg"), figure("jobs_unseen_avg"))
+    row[name].as_f64().unwrap()
+}
+
+fn last_figures(sim: &Sim) -> (f64, f64) {
+    (
+        last_figure(sim, "jobs_used_avg"),
+        last_figure(sim, "jobs_unseen_avg"),
+    )
+}
+
+/// Threads counted as idle at the last sample because the jobs that used them have ended.
+fn given_back(sim: &Sim) -> f64 {
+    last_figure(sim, "jobs_ended_avg")
 }
 
 fn support() -> CgroupSupport {
@@ -293,6 +304,52 @@ fn waiting_jobs_take_the_threads_of_ended_ones_within_half_a_second() {
         world.step();
         assert_eq!(world.running(), 30);
     }
+}
+
+#[test]
+fn ended_jobs_give_back_only_what_they_used_themselves() {
+    let mut world = World::new(32, "");
+    world.other = 6.0;
+    world.rate = 0.5;
+    world.run_for(2);
+    world.submit(12, 1, 1);
+    world.run_for(10);
+    world.assert_figures(6.0, 0.0, "settled");
+
+    // 32 threads less 2 kept free, 6 of other work and 1 for the two jobs still running.
+    world.rate = 1.0;
+    world.submit(40, 1, 1);
+    world.end(10);
+    world.step();
+    assert_eq!(world.running(), 25);
+    for _ in 0..5 * STEPS_PER_S {
+        world.step();
+        assert_eq!(world.running(), 25);
+    }
+}
+
+#[test]
+fn a_job_gives_nothing_back_while_processes_of_it_are_left() {
+    let mut world = World::new(32, "");
+    world.submit(30, 1, 1);
+    world.run_for(10);
+    let pid = world.sim.spawner.running()[0];
+    let leaf = world.leaf(pid);
+    world.groups().set_leaf_populated(&leaf, Some(true));
+    world.sim.finish(pid, 0);
+    world.other = 1.0;
+    world.submit(1, 1, 1);
+    for _ in 0..2 {
+        world.step();
+        assert_eq!(world.running(), 29);
+        assert!(given_back(&world.sim).abs() < 1e-6);
+    }
+
+    world.other = 0.0;
+    world.groups().set_leaf_populated(&leaf, Some(false));
+    world.step();
+    let back = given_back(&world.sim);
+    assert!((0.5..=1.0).contains(&back), "{back}");
 }
 
 #[test]
@@ -535,6 +592,7 @@ fn nothing_starts_past_the_most_jobs_at_once() {
 fn a_job_without_a_group_is_measured_by_its_session() {
     let sim = Sim::new(EVERY_SAMPLE, None);
     let mut engine = sim.open();
+    sim.host.set_snapshot(Sim::snapshot(1, 16 * GIB));
     sim.submit_run(&mut engine, 2, 2);
     sim.tick(&mut engine, STEP_MS);
     let pid = sim.spawner.running()[0];
@@ -552,6 +610,19 @@ fn a_job_without_a_group_is_measured_by_its_session() {
     let (used, unseen) = last_figures(&sim);
     assert!((used - 0.5).abs() < 1e-6, "{used}");
     assert!((unseen - 1.5).abs() < 1e-6, "{unseen}");
+
+    let session = |processes| SessionUsage {
+        processes,
+        ..SessionUsage::default()
+    };
+    sim.finish(pid, 0);
+    // The job's last 6 of the 8 quarter seconds, once its last process has gone.
+    for (processes, expected) in [(1, 0.0), (0, 0.375)] {
+        sim.host.set_session_usage(pid, session(processes));
+        sim.tick(&mut engine, STEP_MS);
+        let back = given_back(&sim);
+        assert!((back - expected).abs() < 1e-6, "{back}");
+    }
 }
 
 #[test]

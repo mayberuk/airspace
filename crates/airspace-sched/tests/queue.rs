@@ -6,7 +6,7 @@ use airspace_model::{
     ThreadRange, WaitReason,
 };
 use airspace_sched::{
-    Controls, Need, NeedKind, ResourceKind, ResourceUse, SchedPlan, Scheduler, Wait,
+    Controls, Lag, Need, NeedKind, ResourceKind, ResourceUse, SchedPlan, Scheduler, Wait,
 };
 
 const AGE_LIMIT_MS: u64 = 600_000;
@@ -66,7 +66,14 @@ fn shard(id: &str, request: &str, shard: u32, min: u32, max: u32) -> JobSpec {
 }
 
 fn plan(sched: &mut Scheduler, busy: u32, now_ms: u64, controls: &Controls) -> SchedPlan {
-    sched.plan(&snapshot(busy), now_ms, controls, &[], &all_free)
+    sched.plan(
+        &snapshot(busy),
+        now_ms,
+        controls,
+        &[],
+        Lag::default(),
+        &all_free,
+    )
 }
 
 fn started(plan: &SchedPlan) -> Vec<&str> {

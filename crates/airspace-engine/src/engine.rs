@@ -9,7 +9,7 @@ use airspace_memory::{Decision, MemVerdict, MemoryModel, Victim};
 use airspace_model::{HostFacts, HostSnapshot, JobId, MemoryMode, RequestId, WaitReason};
 use airspace_proto::{PendingProposal, WaitRecord};
 use airspace_provision::Pools;
-use airspace_sched::{Controls, RunningJob, Scheduler};
+use airspace_sched::{Controls, Lag, RunningJob, Scheduler};
 use airspace_store::ledger::{JobTime, Pace, ProfileTime, TimeSpent};
 use airspace_store::{
     AppendLog, DaemonOwner, Estimates, Ledger, LedgerRecord, StateDirLock, StoreError,
@@ -496,6 +496,7 @@ impl Engine {
         let stopped = self.starts_stopped();
         self.poll_hooks(stopped)?;
         self.collect_retired_leaves();
+        self.note_emptied_jobs();
         self.dispose_orphans()?;
         self.expire_requests()?;
         self.recheck_enforcement();
@@ -642,6 +643,12 @@ impl Engine {
         }
     }
 
+    pub(crate) fn lag(&self) -> Lag {
+        Lag {
+            ended: self.sampler.ended_use(self.time.ms),
+        }
+    }
+
     pub(crate) fn sched_running(&self) -> Vec<RunningJob> {
         self.jobs
             .values()
@@ -733,6 +740,7 @@ impl Engine {
                 self.time.ms,
                 &self.controls,
                 &running,
+                self.lag(),
                 &|port| self.deps.ports.is_free(port),
             );
             if positions.is_empty() {
