@@ -125,6 +125,14 @@ impl World {
         }
     }
 
+    /// Ends that many jobs with everything they used already read.
+    fn end(&self, count: usize) {
+        for pid in self.sim.spawner.running().into_iter().take(count) {
+            self.groups().lose_leaf(&self.leaf(pid));
+            self.sim.finish(pid, 0);
+        }
+    }
+
     fn step(&mut self) {
         let running = self.sim.spawner.running();
         let busy: f64 = running.iter().filter_map(|pid| self.rates.get(pid)).sum();
@@ -265,6 +273,26 @@ fn a_machine_fills_with_one_thread_jobs_in_seconds_and_never_past_its_free_threa
         ]
     );
     world.assert_figures(30.0, 0.0, "settled");
+}
+
+#[test]
+fn waiting_jobs_take_the_threads_of_ended_ones_within_half_a_second() {
+    let mut world = World::new(32, "");
+    world.submit(30, 1, 1);
+    world.run_for(10);
+    assert_eq!(world.running(), 30);
+
+    world.submit(10, 1, 1);
+    world.end(10);
+    world.step();
+    world.step();
+    assert_eq!(world.running(), 30, "500 ms after ten ended");
+
+    world.submit(2, 1, 1);
+    for _ in 0..10 * STEPS_PER_S {
+        world.step();
+        assert_eq!(world.running(), 30);
+    }
 }
 
 #[test]
