@@ -48,10 +48,12 @@ Test files that airspace ran again on their own, over all clones and rounds: 0.
 
 The missed share is the processor time that airspace could have used but that sat idle while work waited for a processor, out of all the processor time it could have used during that waiting, counted over all 32 threads. The limit was under 5%.
 
-| Run | Missed share |
-|---|---|
-| The benchmark rounds above | 20.1% |
-| A separate run | 18.5% |
+| Run | Old count | Corrected count |
+|---|---|---|
+| The benchmark rounds above | 20.1% | cannot be worked out: its records were deleted |
+| A separate run | 18.5% | about 14 to 18%, rebuilt from saved records |
+
+The count changed because the old one, an average over 2 seconds, shows a job that has just started as idle threads and a job that has just ended as busy ones. [How it is measured](measurement-missed-starts.md).
 
 The separate run was set up differently: it used kernel limits, `start_charge = "2s"` (the default is 4 s), single-threaded shards in half of its rounds, and left two tests out.
 
