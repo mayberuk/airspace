@@ -10,7 +10,7 @@ use airspace_engine::{Engine, EngineDeps};
 use airspace_host::fake::{FAKE_FIRST_PID, FakeClock, FakeHost};
 use airspace_host::{CgroupSupport, CgroupUsage, Clock, Controllers, SessionUsage};
 use airspace_model::{CpuList, HostFacts, HostSnapshot, MachineConfig, PressureLine};
-use airspace_proto::{Guard, Message, Request};
+use airspace_proto::{Guard, Message};
 use sim_support::{GIB, Sim};
 
 const EVERY_SAMPLE: &str = "[sampler]\nhistory_interval = '1ms'\n";
@@ -151,11 +151,15 @@ impl World {
         }
     }
 
-    /// Ends that many jobs with everything they used already read.
+    /// Ends a job with everything it used already read, since the busy time holds no more of it.
+    fn end_job(&self, pid: u32) {
+        self.groups().lose_leaf(&self.leaf(pid));
+        self.sim.finish(pid, 0);
+    }
+
     fn end(&self, count: usize) {
         for pid in self.sim.spawner.running().into_iter().take(count) {
-            self.groups().lose_leaf(&self.leaf(pid));
-            self.sim.finish(pid, 0);
+            self.end_job(pid);
         }
     }
 
@@ -803,7 +807,7 @@ fn seeded_jobs_never_overcommit_the_machine_and_never_wait_beside_a_free_thread(
             world.rate = f64::from(random(11)) / 10.0;
             for pid in world.sim.spawner.running() {
                 if random(24) == 0 {
-                    world.sim.finish(pid, 0);
+                    world.end_job(pid);
                 }
             }
             world.step();
@@ -816,188 +820,11 @@ fn seeded_jobs_never_overcommit_the_machine_and_never_wait_beside_a_free_thread(
                 "{used} used, {unseen} unseen and {room} free of {usable}"
             );
             assert!(
-                room < 1.0,
+                room < 1.0 || world.engine.queue().is_empty(),
                 "{} jobs wait beside {room} free threads",
                 world.engine.queue().len()
             );
         }
         assert!(started > 4, "only {started} jobs ran at once");
-    }
-}
-
-/// The most threads, tenths of a second, and hundredths of a thread used on average.
-type Shard = (u32, u64, u32);
-
-/// One gate's shards in each measured round of four gates, in the order they were queued.
-const MEASURED_ROUNDS: [&str; 8] = [
-    "1/12/96 1/392/29 1/5/90 1/236/53 1/208/71 1/216/62 1/247/47 1/307/56 1/88/66 1/289/66 \
-     1/113/51 1/237/40 1/231/40 1/198/61 1/249/52",
-    "2/11/162 2/214/68 2/8/130 2/55/197 2/35/178 2/141/91 2/35/184 2/58/183 2/106/89 2/51/179 \
-     2/108/83 2/60/182 2/151/81 2/172/92 2/97/138 2/66/92 2/220/88",
-    "1/75/106 1/64/97 1/89/93 1/6/87 1/62/95 1/111/95 1/127/104 1/66/91 1/62/91 1/62/91 \
-     1/26/96 1/83/98 1/7/270 1/4/53 1/4/95 1/41/93 1/6/97 1/29/95 1/36/94 1/4/65 1/38/109 \
-     1/42/93 1/4/69 1/3/91 1/17/96 1/23/96 1/5/93 1/27/95 1/24/74 1/6/95 1/30/94 1/4/68 \
-     1/14/335 1/8/82 1/18/94 1/5/48 1/4/63 1/16/92 1/4/67 1/11/92 1/9/96 1/3/73 1/3/92 \
-     1/10/93 1/6/87 1/2/88 1/3/79 1/4/93 1/13/93 1/9/92 1/5/87 1/4/93 1/6/84 1/4/89 1/4/90 \
-     1/3/85 1/3/82 1/3/64 1/3/87 1/3/83 1/3/71 1/4/84 1/360/26 1/107/88",
-    "1/106/97 1/29/98 1/37/98 1/29/97 1/7/88 4/141/107 2/51/201 2/173/88 2/76/103 2/147/89 \
-     2/50/72 2/107/96 2/55/92 2/143/94 2/36/96 2/64/92 2/120/88 2/101/85 2/43/89 2/78/103 \
-     2/117/101",
-    "1/383/30 1/128/103 1/114/94 1/90/91 1/105/96 1/81/105 1/66/95 1/74/91 1/91/85 1/88/95 \
-     1/86/123 1/84/94 1/68/90 1/117/77 1/78/89 1/64/89 1/91/74 1/56/81 1/88/82",
-    "2/59/192 2/48/181 1/50/97 1/47/96 1/18/94 1/7/97 1/7/97 1/9/97 6/377/29 2/58/166 \
-     2/71/113 2/137/105 2/19/94 2/101/98 2/55/98 2/68/96 2/113/100 2/69/81 2/30/79 2/36/178 \
-     2/57/156 2/73/181 2/60/121 2/27/175 2/21/101",
-    "1/384/30 1/131/104 1/116/95 1/110/97 1/88/92 1/83/105 1/64/94 1/76/90 1/70/92 1/93/91 \
-     1/67/95 1/68/95 1/56/91 1/66/140 1/87/89 1/66/91 1/59/94 1/79/75 1/62/109 1/71/91",
-    "7/125/116 2/101/95 2/142/89 2/114/90 2/125/85 2/39/185 2/105/74 2/64/177 2/51/169 \
-     2/63/161 2/41/172 2/118/74 2/76/88 2/42/71 2/78/105 2/137/74 2/132/76 2/121/87",
-];
-/// What the rest of the machine used on average during those rounds.
-const OTHER_THREADS: f64 = 2.3;
-const GATES: usize = 4;
-/// How far the median job's busiest 2 s was above its average, as a part of the average.
-const SWING: f64 = 0.27;
-
-/// Thread-milliseconds idle while a job waited for a thread, and all of them in that time.
-#[derive(Default)]
-struct Missed {
-    averaged: u64,
-    corrected: Option<u64>,
-    really: f64,
-    of: u64,
-}
-
-/// Processor time a job uses in each step of its life, as threads over that step.
-fn steps_of(shard: Shard, swing: f64, odd: bool) -> Vec<f64> {
-    let (_, tenths, use_pct) = shard;
-    let ms = tenths * 100;
-    let average = f64::from(use_pct) / 100.0;
-    (0..ms.div_ceil(STEP_MS))
-        .map(|step| {
-            let part = (ms - step * STEP_MS).min(STEP_MS);
-            let up = (step / 8 % 2 == 0) == odd;
-            let level = if up { 1.0 + swing } else { 1.0 - swing };
-            average * level * f64::from(u32::try_from(part).unwrap()) / 250.0
-        })
-        .collect()
-}
-
-fn shards_of(round: &str) -> Vec<Shard> {
-    round
-        .split_whitespace()
-        .map(|shard| {
-            let mut parts = shard.split('/').map(|part| part.parse::<u32>().unwrap());
-            let mut next = || parts.next().unwrap();
-            (next(), next().into(), next())
-        })
-        .collect()
-}
-
-fn replay(shards: &[Shard], config: &str, swing: f64) -> Missed {
-    let mut world = World::new(32, config);
-    world.other = OTHER_THREADS;
-    world.run_for(2);
-    let queue: Vec<Shard> = shards
-        .iter()
-        .flat_map(|shard| std::iter::repeat_n(*shard, GATES))
-        .collect();
-    for (index, (most, ..)) in queue.iter().enumerate() {
-        let mut request = world.sim.run(1, *most, false, true);
-        let Request::SubmitRun { env, .. } = &mut request else {
-            unreachable!("a run")
-        };
-        env.insert("SHARD".into(), index.to_string());
-        let id = world.engine.submit_run(request, world.sim.stdio()).unwrap();
-        world.events.push(world.engine.attach(id, None).unwrap());
-    }
-
-    let from = world.sim.rows("utilisation.jsonl").len();
-    let mut alive: BTreeMap<u32, (Vec<f64>, usize)> = BTreeMap::new();
-    let mut seen = 0;
-    let mut missed = Missed::default();
-    while seen < queue.len() || !alive.is_empty() {
-        let used: f64 = alive.values().map(|(steps, at)| steps[*at]).sum();
-        if world.waits().iter().any(|(reason, _)| reason == "cpu") {
-            missed.of += 32 * STEP_MS;
-            missed.really += (30.0 - world.other - used).max(0.0) * 250.0;
-        }
-        let sample = snapshot(&world.facts, used + world.other, 0.0);
-        world.sim.host.set_snapshot(sample);
-        alive.retain(|pid, (steps, at)| {
-            *at += 1;
-            if *at == steps.len() {
-                world.sim.finish(*pid, 0);
-            }
-            *at < steps.len()
-        });
-        world.sim.tick(&mut world.engine, STEP_MS);
-
-        let spawns = world.sim.spawner.spawns();
-        for spawn in &spawns[seen..] {
-            let index: usize = spawn.env["SHARD"].parse().unwrap();
-            let steps = steps_of(queue[index], swing, index % 2 == 0);
-            let mut total = 0.0;
-            let counters: Vec<u64> = steps
-                .iter()
-                .map(|step| {
-                    total += step;
-                    used_us(total, 1)
-                })
-                .collect();
-            world.script(spawn.pid, counters);
-            alive.insert(spawn.pid, (steps, 0));
-        }
-        seen = spawns.len();
-    }
-
-    for row in &world.sim.rows("utilisation.jsonl")[from..] {
-        missed.averaged += row["idle_waiting_thread_ms"].as_u64().unwrap();
-        let corrected = row["corrected"]["idle_waiting_thread_ms"].as_u64();
-        missed.corrected = corrected.map(|ms| ms + missed.corrected.unwrap_or(0));
-    }
-    missed
-}
-
-/// Prints what share of the machine's threads would be missed in the measured rounds. Assumes that
-/// each of the four gates has the same shards, that a shard takes as long and uses as much as it
-/// did then, that planned times are exact, and that neither memory, the disk nor processor
-/// pressure holds a start. The jobs have no record, so each is charged its whole grant.
-#[test]
-#[ignore = "prints a projection and checks nothing"]
-#[expect(clippy::cast_precision_loss, reason = "a few minutes in milliseconds")]
-fn project_the_missed_share_of_the_measured_rounds() {
-    println!("charge  order          use     averaged  corrected  real");
-    for charge in ["2s", "4s"] {
-        for longest_first in [false, true] {
-            for swing in [0.0, SWING] {
-                let config = format!("[cpu]\nstart_charge = '{charge}'\n");
-                let mut total = Missed::default();
-                for round in MEASURED_ROUNDS {
-                    let mut shards = shards_of(round);
-                    if longest_first {
-                        shards.sort_by_key(|(_, tenths, _)| std::cmp::Reverse(*tenths));
-                    }
-                    let missed = replay(&shards, &config, swing);
-                    total.averaged += missed.averaged;
-                    total.corrected = missed.corrected.map(|ms| ms + total.corrected.unwrap_or(0));
-                    total.really += missed.really;
-                    total.of += missed.of;
-                }
-                let share = |ms: f64| 100.0 * ms / total.of as f64;
-                let corrected = total.corrected.map_or(f64::NAN, |ms| share(ms as f64));
-                println!(
-                    "{charge:6}  {:13}  {:6}  {:7.2}%  {corrected:8.2}%  {:5.2}%",
-                    if longest_first {
-                        "longest first"
-                    } else {
-                        "as measured"
-                    },
-                    if swing > 0.0 { "swings" } else { "steady" },
-                    share(total.averaged as f64),
-                    share(total.really),
-                );
-            }
-        }
     }
 }
