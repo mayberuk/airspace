@@ -100,6 +100,11 @@ was 6% slower than `pytest -n auto` (a median of 57.6 s against 54.5 s; the goal
 had no load-only failures, against 6 in 32 clone runs for `pytest -n auto`. Processors also sat idle
 while work waited: the missed-start share was 20.1%, against a limit of under 5%.
 
+In [another](docs/measurement-missed-starts.md), 20.06% of the machine's thread time was idle while a
+job waited for a thread, against a limit of 5%. In a separate run it was 18.5% by that count and about
+14 to 15% by a corrected one. The count changed because the old one, an average over 2 seconds, shows
+a job that has just started as idle threads and a job that has just ended as busy ones.
+
 ## Connect your agents
 
 A Claude Code plugin sends heavy builds and tests through airspace, and an MCP server gives Codex

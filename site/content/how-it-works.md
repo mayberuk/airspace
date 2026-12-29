@@ -10,7 +10,7 @@ airspace decides at the moment a job could start, from what the machine is doing
 
 ## What airspace measures
 
-- **Idle threads.** How many hardware threads are busy, averaged over 2 seconds. A few are kept free for your desktop.
+- **Idle threads.** How many hardware threads are busy, averaged over 2 seconds. What a job used stops counting once the job has ended. A few threads are kept free for your desktop.
 - **What each job really uses.** A new job is charged the threads it was granted and does not use yet, in full for 4 seconds, falling to nothing at 6. After that only its measured use counts. A job that sleeps does not keep threads reserved.
 - **Free memory.** How much memory is still available, less the memory kept free for the desktop.
 - **Memory pressure.** The Linux measure of how long processes stall while waiting for memory, called pressure stall information.
@@ -48,6 +48,17 @@ Each job asks for a number of threads or a range:
 The scheduler grants a number from what is idle. A shard is told that number. With control group (cgroup) enforcement, the grant also sets the job's processor weight. A weight decides the share under contention. It is not a hard ceiling.
 
 The queue is ordered by taking turns between requests. airspace does not divide the machine into equal shares. A profile can put a client or a repository in a higher or lower priority class. A smaller job may start ahead of a large one that does not fit yet. That could starve the large job, so after it has waited past an age limit (10 minutes by default), it gets the first claim on the threads it needs. Until enough are free, jobs behind it wait, even narrow ones that would fit.
+
+## Idle threads while work waits
+
+Few threads should be idle while a job waits for one. The aim is less than 5% of the machine's thread time. The runs measured on 29 December 2026 did not reach it:
+
+| Run | Old count | Corrected count |
+| --- | --- | --- |
+| Benchmark | 20.06% | cannot be worked out: its records were deleted |
+| Separate run | 18.5% | about 14 to 15%, rebuilt from saved records |
+
+The count changed because the old one, an average over 2 seconds, shows a job that has just started as idle threads and a job that has just ended as busy ones. [How it is measured](https://github.com/mayberuk/airspace/blob/main/docs/measurement-missed-starts.md).
 
 ## Every wait has a recorded reason
 
