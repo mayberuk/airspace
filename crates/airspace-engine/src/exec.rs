@@ -101,7 +101,7 @@ pub(crate) struct Job {
     pub(crate) amounts: crate::requests::StepAmounts,
     /// Threads that earlier jobs with the same units used. Not kept over a restart, so a job taken
     /// over by a new daemon is charged its whole grant.
-    expected_use: Option<f64>,
+    pub(crate) expected_use: Option<f64>,
     provisioned_from: u64,
     pub(crate) running: Option<Running>,
     /// Set by the start, and kept after the end.

@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use airspace_host::{CpuTimes, Pressure};
 use airspace_memory::{DiskGuard, DiskReading, DiskState};
-use airspace_model::{HostSnapshot, WaitReason};
+use airspace_model::{CpuList, HostSnapshot, WaitReason};
 use airspace_proto::QueueEntry;
-use airspace_sched::Lag;
+use airspace_sched::{Controls, Lag};
 
 use crate::engine::{Time, millis};
 use crate::{Engine, EngineDeps, EngineError};
@@ -128,12 +128,12 @@ impl EndedJob {
         }
     }
 
-    /// Processor time in microseconds since that sample. A job first read later than that has only
-    /// its use from then on counted.
+    /// Processor time in microseconds since that sample. After failed reads it counts only from the
+    /// next one that worked, which may hold use from before the sample.
     fn used_since(&self, at_ms: u64) -> u64 {
-        let readings = &self.seen.grown.0;
-        let base = readings.iter().rev().find(|(at, _)| *at <= at_ms);
-        base.or(readings.front())
+        let mut readings = self.seen.grown.0.iter();
+        readings
+            .find(|(at, _)| *at >= at_ms)
             .map_or(0, |(_, base)| self.seen.total - base)
     }
 }
@@ -146,10 +146,10 @@ struct IdleCount {
 }
 
 impl IdleCount {
-    fn add(&mut self, reason: Option<&str>, gap_ms: u64, idle: u32) {
-        let Some(reason) = reason.filter(|_| gap_ms > 0 && idle > 0) else {
+    fn add(&mut self, reason: &str, gap_ms: u64, idle: u32) {
+        if gap_ms == 0 || idle == 0 {
             return;
-        };
+        }
         *self.ms_by_reason.entry(reason.into()).or_default() += gap_ms;
         if reason == WaitReason::Cpu.code() {
             self.thread_ms += gap_ms * u64::from(idle);
@@ -170,6 +170,8 @@ pub(crate) struct Sampler {
     cpu: Window<BTreeMap<u32, CpuTimes>>,
     busy_since_last: BTreeMap<u32, f64>,
     ended: Vec<EndedJob>,
+    /// The CPUs the profile keeps free, and since when they are these.
+    kept: Option<(CpuList, u64)>,
     elapsed: u64,
     samples: u32,
     busy_sum: f64,
@@ -185,8 +187,8 @@ pub(crate) struct Sampler {
     interval_start_ms: u64,
     due_ms: Option<u64>,
     previous_sample_ms: Option<u64>,
-    /// The wait at the previous sample that idle threads count against.
-    waited_for: Option<String>,
+    /// The wait at the previous sample that idle threads count against, and the controls then.
+    waited_for: Option<(String, Controls)>,
     idle_averaged: IdleCount,
     idle_measured: IdleCount,
 }
@@ -217,8 +219,15 @@ impl Sampler {
         if span_us == 0 {
             return 0.0;
         }
-        let emptied = self.ended.iter().filter(|job| job.emptied);
-        let used_us: u64 = emptied.map(|job| job.used_since(*since)).sum();
+        // A job keeps the CPUs it was started on, so an older one may have used CPUs now kept free.
+        let kept_since = self.kept.as_ref().map_or(0, |(_, since)| *since);
+        let used_us: u64 = self
+            .ended
+            .iter()
+            .filter(|job| job.emptied)
+            .filter(|job| job.seen.followed.is_some_and(|(at, _)| at >= kept_since))
+            .map(|job| job.used_since(*since))
+            .sum();
         #[expect(
             clippy::cast_precision_loss,
             reason = "processor time within a window stays far below 2^52 microseconds"
@@ -291,6 +300,15 @@ fn waits_for_thread(entry: &QueueEntry) -> bool {
 }
 
 impl Engine {
+    pub(crate) fn note_kept_cpus(&mut self) {
+        let keep = &self.controls.profile.keep_cpus;
+        match &self.sampler.kept {
+            Some((kept, _)) if kept == keep => {}
+            Some(_) => self.sampler.kept = Some((keep.clone(), self.time.ms)),
+            None => self.sampler.kept = Some((keep.clone(), 0)),
+        }
+    }
+
     pub(crate) fn note_emptied_jobs(&mut self) {
         for job in &mut self.sampler.ended {
             job.emptied = job.emptied
@@ -387,8 +405,8 @@ impl Engine {
         })
     }
 
-    /// Whole threads that were idle and allowed since the previous sample.
-    fn idle_since_last(&self) -> u32 {
+    /// Whole threads that were idle and allowed since the previous sample, under its controls.
+    fn idle_since_last(&self, controls: &Controls) -> u32 {
         let snapshot = HostSnapshot {
             cpu_busy: self.sampler.busy_since_last.clone(),
             ..self.snapshot.clone()
@@ -400,7 +418,7 @@ impl Engine {
             }
         }
         self.scheduler
-            .available(&snapshot, &self.controls, &running, Lag::default())
+            .available(&snapshot, controls, &running, Lag::default())
             .free_threads
     }
 
@@ -412,14 +430,17 @@ impl Engine {
             .map_or(0, |previous| {
                 self.time.ms.saturating_sub(previous).min(MAX_SAMPLE_GAP_MS)
             });
-        let idle = self.idle_since_last();
-        let wait = self.idle_wait();
-        let sampler = &mut self.sampler;
-        sampler.idle_averaged.add(wait.as_deref(), gap, averaged);
         // The time since the previous sample belongs to the wait that was on then: the starts at
         // this sample used none of it.
-        let earlier = std::mem::replace(&mut sampler.waited_for, wait);
-        sampler.idle_measured.add(earlier.as_deref(), gap, idle);
+        if let Some((wait, controls)) = self.sampler.waited_for.take() {
+            let idle = self.idle_since_last(&controls);
+            self.sampler.idle_measured.add(&wait, gap, idle);
+        }
+        let wait = self.idle_wait();
+        if let Some(wait) = &wait {
+            self.sampler.idle_averaged.add(wait, gap, averaged);
+        }
+        self.sampler.waited_for = wait.map(|wait| (wait, self.controls.clone()));
     }
 
     pub(crate) fn record_utilisation(&mut self) -> Result<(), EngineError> {
@@ -486,5 +507,25 @@ impl Engine {
         sampler.idle_averaged = IdleCount::default();
         sampler.idle_measured = IdleCount::default();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CpuUse, EndedJob};
+
+    #[test]
+    fn a_reading_after_failed_ones_gives_back_nothing_from_before_the_window() {
+        let mut seen = CpuUse::default();
+        seen.read(0, 2_000, Some(0), 0);
+        seen.read(250, 2_000, None, 0);
+        // One thread busy all the time, and read again only at 5 s.
+        for (at_ms, used_us) in [(5_000, 5_000_000), (5_250, 5_250_000)] {
+            seen.read(at_ms, 2_000, Some(used_us), 0);
+        }
+        let job = EndedJob::new(seen, None, 1);
+        for (since_ms, used_us) in [(4_750, 250_000), (5_000, 250_000), (5_250, 0), (6_000, 0)] {
+            assert_eq!(job.used_since(since_ms), used_us, "{since_ms}");
+        }
     }
 }

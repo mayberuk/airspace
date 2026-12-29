@@ -496,6 +496,7 @@ impl Engine {
         let stopped = self.starts_stopped();
         self.poll_hooks(stopped)?;
         self.collect_retired_leaves();
+        self.note_kept_cpus();
         self.note_emptied_jobs();
         self.dispose_orphans()?;
         self.expire_requests()?;

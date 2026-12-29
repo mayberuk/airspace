@@ -10,8 +10,8 @@ use airspace_engine::{Engine, EngineDeps};
 use airspace_host::fake::{FAKE_FIRST_PID, FakeClock, FakeHost};
 use airspace_host::{CgroupSupport, CgroupUsage, Clock, Controllers, SessionUsage};
 use airspace_model::{CpuList, HostFacts, HostSnapshot, MachineConfig, PressureLine};
-use airspace_proto::{Guard, Message};
-use sim_support::{GIB, Sim};
+use airspace_proto::{Guard, Message, Request, Response};
+use sim_support::{GIB, Sim, control};
 
 const EVERY_SAMPLE: &str = "[sampler]\nhistory_interval = '1ms'\n";
 const STEP_MS: u64 = 250;
@@ -120,6 +120,16 @@ impl World {
         self.end(1);
         self.run_for(3);
         assert_eq!(self.running(), 0);
+    }
+
+    fn use_profile(&mut self, name: &str) {
+        let request = Request::ProfileUse {
+            name: name.into(),
+            for_ms: None,
+            until: None,
+        };
+        let response = control(&mut self.engine, request);
+        assert!(!matches!(response, Response::Error { .. }), "{response:?}");
     }
 
     /// Starts a job as the first of this world, with the readings that its counter gives.
@@ -416,6 +426,23 @@ fn a_wait_for_threads_under_the_profile_limit_counts_as_a_missed_start() {
 }
 
 #[test]
+fn a_new_profile_does_not_change_what_was_idle_before_it() {
+    let mut world = World::new(32, "[profiles.night]\nmax_threads = 8\n");
+    world.rate = 0.0;
+    world.run_for(2);
+    world.submit(8, 4, 4);
+    world.step();
+    assert_eq!(world.running(), 7);
+
+    let from = world.sim.rows("utilisation.jsonl").len();
+    world.use_profile("night");
+    world.step();
+    assert_eq!(missed(&world.sim, from).1, 30 * STEP_MS);
+    world.step();
+    assert_eq!(missed(&world.sim, from).1, (30 + 8) * STEP_MS);
+}
+
+#[test]
 fn a_wait_that_free_threads_do_not_end_is_not_a_missed_start() {
     for (profile, threads, detail) in [
         (
@@ -495,6 +522,24 @@ fn ended_jobs_give_back_only_what_they_used_themselves() {
     for _ in 0..5 * STEPS_PER_S {
         world.step();
         assert_eq!(world.running(), 25);
+    }
+}
+
+#[test]
+fn jobs_started_before_the_kept_cpus_changed_give_nothing_back() {
+    for (profile, expected) in [("desk", 8.0), ("night", 0.0)] {
+        let mut world = World::new(32, "[profiles.night]\nkeep_cpus = '0-7'\n");
+        world.other = 16.0;
+        world.submit(8, 1, 1);
+        world.run_for(10);
+        assert_eq!(world.running(), 8);
+
+        world.use_profile(profile);
+        world.end(8);
+        world.step();
+        let back = given_back(&world.sim);
+        // The window's 8 steps hold 7 of the jobs' own.
+        assert!((back - expected * 7.0 / 8.0).abs() < 1e-6, "{back}");
     }
 }
 
@@ -639,6 +684,21 @@ fn an_adopted_job_counts_with_its_grant_until_its_second_reading() {
         world.step();
         world.assert_figures(2.0, unseen, "at the second reading");
     }
+}
+
+#[test]
+fn an_adopted_shard_is_charged_its_grant_although_its_use_is_recorded() {
+    let mut world = World::new(32, "");
+    world.learn_gate(2.0);
+    // Long enough for the record to be on disk.
+    world.run_for(10);
+    world.submit_gates(1);
+    world.step();
+    world.assert_figures(0.0, 2.0, "at the start");
+
+    let mut world = world.restart(0);
+    world.step();
+    world.assert_figures(0.0, 4.0, "at the first reading");
 }
 
 #[test]
