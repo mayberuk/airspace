@@ -6,7 +6,7 @@
 - `~/.local/bin` on your `PATH`.
 - For a source build, Git, Rust 1.88 or newer with Cargo, and a C compiler and linker (the `build-essential` package on Debian and Ubuntu, `gcc` on Fedora).
 
-There is no fixed CPU or memory minimum in airspace; the machine must have enough resources for airspace and its jobs. A single-CPU machine can run jobs. Without cgroup delegation, doctor reports the missing support; the daemon can still run jobs in advisory mode, but cannot run jobs that require enforced CPU or memory limits.
+There is no fixed CPU or memory minimum in airspace; the machine must have enough resources for airspace and its jobs. On one or two CPUs, a job starts only while the machine is otherwise idle, so steady background work can keep it waiting. Without cgroup delegation, doctor reports the missing support; the daemon can still run jobs in advisory mode, but cannot run jobs that require enforced CPU or memory limits.
 
 macOS and Windows are not supported.
 
