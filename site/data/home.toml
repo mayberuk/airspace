@@ -2,7 +2,7 @@
 
 [hero]
 title = "The test scheduler for agentic devs."
-lede = "Four sessions open, all of them waiting on tests, and half your cores doing nothing. airspace is air traffic control for your Linux machine: the next build or test starts as soon as airspace measures room for it, and some room stays free for you."
+lede = "Four sessions open, all of them waiting on tests, and half your cores doing nothing. airspace is air traffic control for your Linux machine: builds and tests start on the room airspace measures as free, and some room stays free for you."
 action = """
 @if-available(install)
 @cmd(install)
@@ -88,7 +88,7 @@ all_picture = "The same three test runs with airspace, sharing the eight cores."
 two_still = "125 squares left empty."
 all_still = "21 squares left empty."
 key = "Each square is one core for a few seconds. Both strips hold the same three test runs. This is a drawing, not a benchmark."
-ask = "Got a machine just for this? Use every core you paid for:"
+ask = "Got a machine just for this? Let airspace use every core you paid for:"
 command = "aspc profile use server"
 
 [words.project]

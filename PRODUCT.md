@@ -70,8 +70,8 @@ reason for every wait. Agents and people use the same commands.
 ## Evidence on Hand
 
 - `docs/measurement.md`: one measurement on one machine and one project. airspace was slower than
-  `pytest -n auto` (a median of 72.1 s against 55.0 s) and had no load-only failures, against 3 in
-  12 clone runs for `pytest -n auto`.
+  `pytest -n auto` (a median of 57.6 s against 54.5 s) and had no load-only failures, against 6 in
+  32 clone runs for `pytest -n auto`. Missed starts were 20.1%, against a limit of under 5%.
 - `docs/checklist.md`: each design rule mapped to the module and test that hold it.
 - Figures in design samples are illustrative.
 

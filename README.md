@@ -96,8 +96,9 @@ build's `aspc upgrade --when-safe`. Run it as printed; on a machine that runs no
 ## Measured
 
 In [one measurement](docs/measurement.md), with 4 clones of one project testing at once, airspace
-was slower than `pytest -n auto` (a median of 72.1 s against 55.0 s) and had no load-only failures,
-against 3 in 12 clone runs for `pytest -n auto`.
+was 6% slower than `pytest -n auto` (a median of 57.6 s against 54.5 s; the goal was no slower) and
+had no load-only failures, against 6 in 32 clone runs for `pytest -n auto`. Processors also sat idle
+while work waited: the missed-start share was 20.1%, against a limit of under 5%.
 
 ## Connect your agents
 

@@ -1,30 +1,42 @@
 # `pytest -n auto` against `aspc gate`
 
+Measured on 29 December 2026 with airspace at commit f685006. Two goals were not met:
+
+- **Speed.** airspace was to be no slower than `pytest -n auto`. It was 6% slower: a median of 57.6 s against 54.5 s.
+- **Missed starts.** Under 5% was the limit. It was 20.1% in the rounds below and 19.7% in a separate run. Processors did sit idle while work waited.
+
 4 agents test one project at once on one machine. The project is pytest 9.2.0 (commit ae1d0ff57b8bd4252da9ade7353523ac0ac73281), cloned 4 times, each clone with its own virtual environment.
 
 - Before: every clone runs `python -m pytest -n auto` at the same time.
-- After: every clone runs `aspc gate tests` at the same time, on the same test files in single-threaded shards.
+- After: every clone runs `aspc gate tests` at the same time, on the same test files with the `xdist` declaration (1 to 8 workers per shard).
 
-**`pytest -n auto` was faster.** The median round took 72.1 s with `aspc gate` and 55.0 s with `pytest -n auto`, 31% more time.
+The median round took 57.6 s with `aspc gate` and 54.5 s with `pytest -n auto`, 6% more time.
 
 ## Rounds
 
 | Round | First | Before | Load | Load-only failures | After | Load | Load-only failures |
 |---|---|---|---|---|---|---|---|
-| 1 | before | 62.4 s | 15.15 | 1 | 61.8 s | 98.43 | 0 |
-| 2 | after | 55.0 s | 19.07 | 0 | 72.1 s | 45.77 | 0 |
-| 3 | before | 52.6 s | 101.85 | 2 | 77.1 s | 142.68 | 0 |
-| Median | | 55.0 s | | | 72.1 s | | |
+| 1 | before | 61.4 s | 16.01 (high) | 0 | 110.5 s | 87.62 (high) | 0 |
+| 2 | after | 52.4 s | 26.69 (high) | 0 | 37.3 s | 22.61 (high) | 0 |
+| 3 | before | 53.1 s | 96.77 (high) | 0 | 35.1 s | 138.94 (high) | 0 |
+| 4 | after | 57.5 s | 43.64 (high) | 1 | 57.5 s | 92.38 (high) | 0 |
+| 5 | before | 58.9 s | 113.15 (high) | 2 | 60.0 s | 142.59 (high) | 0 |
+| 6 | after | 53.8 s | 34.17 (high) | 1 | 57.7 s | 62.30 (high) | 0 |
+| 7 | before | 55.2 s | 118.52 (high) | 1 | 60.7 s | 145.85 (high) | 0 |
+| 8 | after | 53.9 s | 41.06 (high) | 1 | 40.1 s | 59.13 (high) | 0 |
+| Median | | 54.5 s | | | 57.6 s | | |
 
-A time runs from the first start to the last end. Load is the 1-minute load average just before the run.
+A time runs from the first start to the last end. Load is the 1-minute load average just before the run. High means it exceeded a quarter of the machine's threads.
 
 ## Load-only failures
 
-A test counts here when it failed in a round and in neither run alone. Tests that failed alone and are left out: 1. Load before the two runs alone: 11.47, 14.52.
+A test counts here when it failed in a round and in neither run alone. Tests that failed alone and are left out: 1. Load before the two runs alone: 8.10, 14.44.
 
 Before, `pytest -n auto`:
 
-- `testing.test_debugging.TestPDB::test_pdb_interaction_exception`: 3 of 12 clone runs
+- `testing.test_debugging.TestPDB::test_pdb_exception_chain_navigation`: 2 of 32 clone runs
+- `testing.test_debugging.TestPDB::test_pdb_interaction_exception`: 2 of 32 clone runs
+- `testing.test_debugging.TestPDB::test_pdb_unittest_postmortem`: 2 of 32 clone runs
 
 After, `aspc gate tests`:
 
@@ -32,18 +44,36 @@ After, `aspc gate tests`:
 
 Test files that airspace ran again on their own, over all clones and rounds: 0.
 
+## Missed starts
+
+The missed share is the processor time that airspace could have used but that sat idle while work waited for a processor, out of all the processor time it could have used during that waiting. The limit was under 5%.
+
+| Run | Missed share |
+|---|---|
+| The benchmark rounds above | 20.1% |
+| A separate run | 19.7% |
+
+## Daemon memory
+
+The daemon of the earlier build fc65cef and of this one each loaded the same history of 169,977 records. This one used less memory.
+
+| Daemon memory | fc65cef | f685006 |
+|---|---|---|
+| Anonymous, once settled | 323 MiB | 133 MiB |
+| Peak resident | 382 MiB | 193 MiB |
+
 ## Machine and versions
 
 - Processor threads: 32
 - Memory: 60.5 GiB
 - Distribution: Fedora Linux 45 (Workstation Edition)
-- airspace: aspc 0.1.0 (fc65cef0) · protocol 1; daemon 0.1.0 (fc65cef0)
+- airspace: aspc 0.1.0-rc.1 (f6850065) · protocol 1; daemon 0.1.0-rc.1 (f6850065)
 - Python: 3.15.2
 - pytest: 9.2.0, with pytest-xdist 3.9.0
 
 ## Repeat it
 
-    bash bench/before-after.sh --clones 4 --rounds 3
+    bash bench/before-after.sh --clones 4 --rounds 8 --socket "$AIRSPACE_SOCKET"
 
 ## Limits
 
@@ -51,8 +81,3 @@ Test files that airspace ran again on their own, over all clones and rounds: 0.
 - The clones are new to airspace, so it has no timing history for them when the first round starts.
 - Other work on the machine slows both sides. The load columns show how busy it was.
 - airspace ran with this machine's own settings.
-- The airspace measured is the installed build fc65cef, older than the source this page sits in. Its
-  job scheduling is the same.
-- The machine was in normal use, with other small services running. No other build ran during it.
-- A short trial run ended just before this one, and each round left load behind for the next, so no
-  round started on an idle machine.
