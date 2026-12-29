@@ -234,7 +234,10 @@ fn a_run_past_its_deadline_says_so() {
     let found = finish(&mut engine, &id);
     assert_eq!(
         (found.outcome, found.cause.as_str()),
-        (Outcome::Deadline, "past its deadline")
+        (
+            Outcome::Deadline,
+            "past its deadline: ran 1 s of the 1 s allowed; waited 1 ms"
+        )
     );
 }
 

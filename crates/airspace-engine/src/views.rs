@@ -1971,7 +1971,7 @@ fn gate_finish(
     let mut finish = part(None, gate.outcome, Some(gate.exit_code), None);
     finish.cause = match gate.outcome {
         Outcome::Cancelled => cancelled_cause(cancelled_by),
-        Outcome::Deadline => DEADLINE.into(),
+        Outcome::Deadline => gate_deadline_cause(gate),
         _ if !failed.is_empty() => format!("{} of {total} shards failed", failed.len()),
         Outcome::Passed => "every shard passed".into(),
         Outcome::Failed if gate.steps.is_empty() && !gate.lint.is_empty() => {
@@ -2045,6 +2045,16 @@ fn gate_finish(
         })
         .collect();
     finish
+}
+
+fn gate_deadline_cause(gate: &GateResult) -> String {
+    gate.resource_interruptions
+        .iter()
+        .find(|note| note.kind == "deadline")
+        .map_or_else(
+            || DEADLINE.into(),
+            |note| format!("{DEADLINE}: {}", note.detail),
+        )
 }
 
 struct Ending<'a> {
