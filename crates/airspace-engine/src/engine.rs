@@ -111,6 +111,7 @@ pub struct Engine {
     pub(crate) estimates: Estimates,
     pub(crate) estimate_writer: EstimateWriter,
     pub(crate) reports: crate::exec::Reports,
+    pub(crate) deletions: crate::exec::Deletions,
     pub(crate) time: Time,
     /// Up to when the clocks of the gates and jobs count.
     pub(crate) settled: Time,
@@ -414,6 +415,7 @@ impl Engine {
             )?,
             estimate_writer: EstimateWriter::default(),
             reports: crate::exec::Reports::default(),
+            deletions: crate::exec::Deletions::default(),
             scheduler: Scheduler::new(scheduler_config(&deps.config), facts.clone()),
             pools: Pools::new(deps.config.resources.idle_teardown),
             deps,

@@ -1,3 +1,4 @@
+mod deletions;
 mod hooks;
 pub(crate) mod relay;
 
@@ -10,7 +11,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt as _, OpenOptionsExt, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use airspace_decl::{Substitution, render, shell_quote};
 use airspace_gate::{InterruptKind, Program, ShardEnv, ShardOutcome, ShardSpec};
@@ -1830,21 +1831,28 @@ impl Engine {
         }
     }
 
-    fn remove_job_tmpdir(&self, job: &Job) -> Option<LaunchRecord> {
-        let id = &job.spec.id;
+    fn launch_record(&self, job: &Job) -> Option<LaunchRecord> {
         let record = self
             .run_dir(&job.spec.request)
-            .join(format!("{id}.launch.json"));
-        let recorded = fs::read(record)
+            .join(format!("{}.launch.json", job.spec.id));
+        fs::read(record)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<LaunchRecord>(&bytes).ok());
-        if let Some(tmp) = recorded
+            .and_then(|bytes| serde_json::from_slice::<LaunchRecord>(&bytes).ok())
+    }
+
+    fn remove_job_tmpdir(&self, job: &Job) {
+        let recorded = self.launch_record(job);
+        match recorded
             .as_ref()
             .and_then(|record| record.tmpdir.as_deref())
         {
-            remove_recorded_tmpdir(tmp);
-            return recorded;
+            Some(tmp) => remove_recorded_tmpdir(tmp),
+            None => self.remove_unrecorded_tmpdir(&job.spec.id),
         }
+    }
+
+    /// The folder of a job whose launch record names none.
+    fn remove_unrecorded_tmpdir(&self, id: &JobId) {
         let tmp_root = self.job_tmp_root();
         // A root that fails the check holds no job of ours, and another user's refuses the removal.
         if is_private_dir(&tmp_root).unwrap_or(false) {
@@ -1852,7 +1860,6 @@ impl Engine {
             // Succeeds only once no other job of this daemon has a directory here.
             let _ = fs::remove_dir(tmp_root);
         }
-        recorded
     }
 
     /// Stragglers are reported, not signalled: nothing here owns them any more.
@@ -1987,6 +1994,8 @@ struct PendingReport {
     job: JobId,
     result: std::sync::mpsc::Receiver<ReportResult>,
 }
+
+pub(crate) use deletions::Deletions;
 
 #[derive(Default)]
 pub(crate) struct Reports {
@@ -2332,6 +2341,18 @@ fn is_job_tmpdir(dir: &Path, root: &Path, uid: u32) -> io::Result<bool> {
                 && random.bytes().all(|byte| JOB_TMP_ALPHABET.contains(&byte))
         });
     Ok(named && dir.parent() == Some(root) && found.is_dir() && found.uid() == uid)
+}
+
+fn log_slow_finish(id: &JobId, total: Duration, [records, cleanup, gate]: [Duration; 3]) {
+    if total > deletions::SLOW {
+        eprintln!(
+            "airspace: finishing job {id} took {} ms: record writes {} ms, process and cgroup cleanup {} ms, gate folder {} ms",
+            total.as_millis(),
+            records.as_millis(),
+            cleanup.as_millis(),
+            gate.as_millis()
+        );
+    }
 }
 
 /// The path comes from a file, so it is checked before anything under it is removed.
@@ -2978,7 +2999,9 @@ impl Engine {
         exit: Option<&ExitRecord>,
         failure: Option<(Outcome, i32, String)>,
     ) -> Result<(), EngineError> {
+        let started = Instant::now();
         self.report_left_processes(id);
+        let mut cleanup_took = started.elapsed();
         self.settle_clocks();
         let finished_at = exit.map_or(self.time.wall, |exit| exit.ended_at);
         if let Some(clock) = &mut self.jobs.get_mut(id).unwrap().clock {
@@ -2996,6 +3019,7 @@ impl Engine {
         if let Some(exit) = exit.filter(|_| leaf.is_none()) {
             peak = peak.max(exit.max_rss_kib.saturating_mul(1024));
         }
+        let records_from = Instant::now();
         let used = self.note_use(job, peak, duration);
         let (outcome, code, shard_outcome, reason) = self.classify_job(job, stop, exit, failure);
         let told = recorded_reason(job, outcome, &shard_outcome, reason.as_deref(), exit);
@@ -3028,6 +3052,8 @@ impl Engine {
         }
         let request_id = self.jobs[id].spec.request.clone();
         self.leave_wait(id)?;
+        let records_took = records_from.elapsed();
+        let cleanup_from = Instant::now();
         self.scheduler.remove(id);
         self.scheduler.on_finished(id);
         self.memory.release(id);
@@ -3037,15 +3063,7 @@ impl Engine {
         }
 
         let mut job = self.jobs.remove(id).unwrap();
-        for client in &mut self.requests.get_mut(&request_id).unwrap().clients {
-            client.finish();
-        }
-        self.release_instances(&mut job)?;
-        if let Some(running) = job.running.take() {
-            let ended = EndedJob::new(running.watch.cpu.seen, running.leaf, running.pid);
-            self.sampler.job_ended(ended);
-        }
-        job.reservation = None;
+        self.release_finished(&mut job)?;
         job.used = used;
         job.finished = Some(Finished {
             reason: told,
@@ -3056,26 +3074,70 @@ impl Engine {
             peak,
             profile_note: note.clone(),
         });
-        let launch = self.remove_job_tmpdir(&job);
+        let launch = self.delete_job_tmpdir(&job);
+        cleanup_took += cleanup_from.elapsed();
         if job.shard.is_some() {
             self.raise_prior(&mut job, &shard_outcome);
         }
         self.jobs.insert(id.clone(), job);
+        let gate_from = Instant::now();
         self.remove_gate_folder(&request_id);
+        let gate_took = gate_from.elapsed();
         if exit.is_some()
             && stop.is_none()
             && outcome != Outcome::Error
             && !matches!(shard_outcome, ShardOutcome::Interrupted { .. })
         {
-            if let Some(report) = self.job_report(id, launch) {
-                self.reports.submit(report, id.clone());
-                self.requests.get_mut(&request_id).unwrap().pending_reports += 1;
-            } else {
-                self.learn_job(id, &ReportTimes::new());
-            }
+            self.learn_or_read_report(id, &request_id, launch);
         }
         let reason = joined(reason, note.as_deref());
-        self.dispatch_finish(id, &request_id, shard_outcome, reason)
+        let dispatched = self.dispatch_finish(id, &request_id, shard_outcome, reason);
+        log_slow_finish(
+            id,
+            started.elapsed(),
+            [records_took, cleanup_took, gate_took],
+        );
+        dispatched
+    }
+
+    fn release_finished(&mut self, job: &mut Job) -> Result<(), EngineError> {
+        for client in &mut self.requests.get_mut(&job.spec.request).unwrap().clients {
+            client.finish();
+        }
+        self.release_instances(job)?;
+        if let Some(running) = job.running.take() {
+            let ended = EndedJob::new(running.watch.cpu.seen, running.leaf, running.pid);
+            self.sampler.job_ended(ended);
+        }
+        job.reservation = None;
+        Ok(())
+    }
+
+    /// Hands the recorded folder to the deletion thread; one with no record is removed here.
+    fn delete_job_tmpdir(&mut self, job: &Job) -> Option<LaunchRecord> {
+        let recorded = self.launch_record(job);
+        match recorded
+            .as_ref()
+            .and_then(|record| record.tmpdir.as_deref())
+        {
+            Some(tmp) => self.deletions.delete(tmp),
+            None => self.remove_unrecorded_tmpdir(&job.spec.id),
+        }
+        recorded
+    }
+
+    fn learn_or_read_report(
+        &mut self,
+        id: &JobId,
+        request: &airspace_model::RequestId,
+        launch: Option<LaunchRecord>,
+    ) {
+        if let Some(report) = self.job_report(id, launch) {
+            self.reports.submit(report, id.clone());
+            self.requests.get_mut(request).unwrap().pending_reports += 1;
+        } else {
+            self.learn_job(id, &ReportTimes::new());
+        }
     }
 
     /// Gives a shard killed at the limit of its estimate a higher one for its next attempt.

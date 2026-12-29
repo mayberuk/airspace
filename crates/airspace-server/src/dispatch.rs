@@ -91,7 +91,11 @@ pub(crate) fn spawn_engine(
     let thread = thread::Builder::new()
         .name("airspace-engine".into())
         .spawn(move || {
-            let _ = exits.send(engine_loop(&mut engine, &inbox, &thread_stop));
+            let stopped = engine_loop(&mut engine, &inbox, &thread_stop);
+            // Dropped before the error is sent, on which the process may exit mid-deletion.
+            drop(inbox);
+            drop(engine);
+            let _ = exits.send(stopped);
         })
         .map_err(|source| ServeError::io("start the engine thread", source))?;
     Ok(EngineHandle {

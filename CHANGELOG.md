@@ -42,6 +42,8 @@ Changed:
   still charged in full, until its first job that used 1.5 CPUs or more ends.
 - The CPUs of a job that has ended are free as soon as none of its processes is left, not once
   `cpu.window` has passed.
+- A finished job's temp folder is deleted in the background, so a large one does not delay other
+  starts and `aspc` requests.
 
 New:
 
