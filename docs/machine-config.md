@@ -201,7 +201,10 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
   off once the job has ended and none of its processes is left.
 - `start_charge`: how long a new job is charged the threads it was granted and does not yet use. The
   charge then falls to nothing over half as long again. A job whose use cannot be read is charged
-  its whole grant for 2 s.
+  its whole grant for 2 s. A shard whose units have all been measured before is charged the threads
+  they used, not the whole grant. That does not apply to a step that states `request.cpu`, or to one
+  whose jobs have never used at least 1.5 CPUs: such a step may have had little to do, as a build with
+  nothing to compile, and is charged in full.
 - `max_jobs`: most jobs running at once; `auto` is `max(4, threads * 1.5)`.
 - `crowded`: a percentage of processor pressure (the share of the last 10 s in which some task
   waited for a CPU). Above it, at most one job starts per sample. The same applies while a running

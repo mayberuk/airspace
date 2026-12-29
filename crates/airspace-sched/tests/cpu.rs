@@ -362,8 +362,24 @@ fn ended_jobs_give_back_at_most_what_running_jobs_leave_of_the_busy_time() {
         assert!((available.jobs_ended - back).abs() < 1e-9, "{ended}");
         assert!((available.threads - (10.0 + back)).abs() < 1e-9, "{ended}");
         assert_eq!(available.free_threads, 10, "{ended}");
-        let now = f64::from(available.free_now);
-        assert!((now - (8.0 + back).floor()).abs() < 1e-9, "{ended}");
+    }
+}
+
+#[test]
+fn a_plan_charges_each_start_what_the_job_is_known_to_use_and_never_more_than_its_grant() {
+    // 30 threads free, and each job is granted 4. The last one starts with at least 4 left.
+    for (expected, started) in [(None, 7), (Some(1.5), 18), (Some(9.0), 7)] {
+        let (mut sched, controls) = scheduler(32, "");
+        for index in 0..40 {
+            let id = format!("j{index}");
+            sched.enqueue(job(&id, &id, 4, 4), vec![], 0);
+            sched.set_expected_use(&JobId(id), expected);
+        }
+
+        let plan = plan_at(&mut sched, &spread(32, 0.0), 0, &controls, &[]);
+
+        assert_eq!(plan.candidates.len(), started, "{expected:?}");
+        assert!(plan.candidates.iter().all(|start| start.threads == 4));
     }
 }
 

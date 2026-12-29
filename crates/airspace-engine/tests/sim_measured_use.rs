@@ -96,6 +96,32 @@ impl World {
         }
     }
 
+    /// Submits gates of one shard that runs one test file and is granted 4 threads.
+    fn submit_gates(&mut self, count: usize) {
+        self.sim.declaration(
+            "version = 1\n[steps.unit]\nrun = 'test {units}'\nunits = ['*.case']\nthreads = 4\n\
+             [gates]\ndefault = ['unit']\n",
+        );
+        std::fs::write(self.sim.repo.join("a.case"), "").unwrap();
+        for _ in 0..count {
+            let gate = self.sim.gate(Guard::Off);
+            let id = self.engine.submit_gate(gate).unwrap();
+            self.events.push(self.engine.attach(id, None).unwrap());
+        }
+    }
+
+    /// Runs one such gate for 3 s with that many threads busy, and lets the busy time forget it.
+    fn learn_gate(&mut self, rate: f64) {
+        self.rate = rate;
+        self.submit_gates(1);
+        self.step();
+        assert_eq!(self.running(), 1);
+        self.run_for(3);
+        self.end(1);
+        self.run_for(3);
+        assert_eq!(self.running(), 0);
+    }
+
     /// Starts a job as the first of this world, with the readings that its counter gives.
     fn start_reading(&mut self, threads: u32, rate: f64, counters: impl IntoIterator<Item = u64>) {
         self.rates.insert(FAKE_FIRST_PID, rate);
@@ -365,6 +391,41 @@ fn idle_time_before_a_start_counts_and_the_start_itself_does_not() {
     assert_eq!(world.running(), 25);
     assert!(idle >= 10 * STEP_MS, "{idle}");
     assert_eq!(missed(&world.sim, from).1, idle);
+}
+
+#[test]
+fn a_shard_with_a_record_is_charged_what_it_used_before() {
+    let mut world = World::new(32, "");
+    world.learn_gate(2.0);
+
+    world.submit_gates(20);
+    world.step();
+    // 30 threads at 2 each, as long as the 4 of the next grant are free.
+    assert_eq!(world.running(), 14);
+    world.assert_figures(0.0, 28.0, "at the start");
+    for _ in 0..8 * STEPS_PER_S {
+        world.step();
+        assert_eq!(world.running(), 14);
+    }
+    world.assert_figures(28.0, 0.0, "settled");
+}
+
+#[test]
+fn a_step_that_only_ever_used_one_thread_is_charged_in_full_when_it_widens() {
+    let mut world = World::new(32, "");
+    world.learn_gate(1.0);
+    world.learn_gate(1.0);
+
+    world.rate = 4.0;
+    world.submit_gates(20);
+    world.step();
+    assert_eq!(world.running(), 7);
+    world.assert_figures(0.0, 28.0, "at the start");
+    for _ in 0..8 * STEPS_PER_S {
+        world.step();
+        assert_eq!(world.running(), 7);
+    }
+    world.assert_figures(28.0, 0.0, "settled");
 }
 
 #[test]
@@ -901,7 +962,7 @@ fn replay(shards: &[Shard], config: &str, swing: f64) -> Missed {
 /// Prints what share of the machine's threads would be missed in the measured rounds. Assumes that
 /// each of the four gates has the same shards, that a shard takes as long and uses as much as it
 /// did then, that planned times are exact, and that neither memory, the disk nor processor
-/// pressure holds a start.
+/// pressure holds a start. The jobs have no record, so each is charged its whole grant.
 #[test]
 #[ignore = "prints a projection and checks nothing"]
 #[expect(clippy::cast_precision_loss, reason = "a few minutes in milliseconds")]

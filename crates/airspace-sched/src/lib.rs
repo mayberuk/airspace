@@ -85,6 +85,7 @@ pub struct SchedPlan {
 pub(crate) struct Entry {
     pub(crate) spec: JobSpec,
     pub(crate) peak: Option<u64>,
+    pub(crate) expected_use: Option<f64>,
     pub(crate) uses: Vec<ResourceUse>,
     pub(crate) enqueued_ms: u64,
     pub(crate) seq: u64,
@@ -125,6 +126,7 @@ impl Scheduler {
         self.queue.push(Entry {
             spec,
             peak: None,
+            expected_use: None,
             uses,
             enqueued_ms: now_ms,
             seq: self.next_seq,
@@ -135,6 +137,14 @@ impl Scheduler {
     pub fn set_memory(&mut self, job: &JobId, bytes: u64) {
         if let Some(entry) = self.queue.iter_mut().find(|entry| &entry.spec.id == job) {
             entry.peak = Some(bytes);
+        }
+    }
+
+    /// The threads the job is known to use, which a plan charges for its start instead of the whole
+    /// grant.
+    pub fn set_expected_use(&mut self, job: &JobId, threads: Option<f64>) {
+        if let Some(entry) = self.queue.iter_mut().find(|entry| &entry.spec.id == job) {
+            entry.expected_use = threads;
         }
     }
 

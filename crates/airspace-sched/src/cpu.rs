@@ -40,8 +40,7 @@ pub struct Available {
 }
 
 impl Available {
-    pub(crate) fn after(self, consumed: u32) -> Self {
-        let consumed = f64::from(consumed);
+    pub(crate) fn after(self, consumed: f64) -> Self {
         Self {
             threads: (self.threads - consumed).max(0.0),
             without_profile: (self.without_profile - consumed).max(0.0),

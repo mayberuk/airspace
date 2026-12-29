@@ -36,6 +36,8 @@ Changed:
   faded.
 - The shards of a gate step start longest first. Files that are to be timed on their own still get a
   shard each, and no longer start before longer ones.
+- A gate shard whose units have all been measured before is charged what they used when it starts, not
+  its whole grant. A step that has only ever used one CPU is still charged in full.
 - The CPUs of a job that has ended are free as soon as none of its processes is left, not once
   `cpu.window` has passed.
 

@@ -22,6 +22,20 @@ struct ClassPeaks {
 
 type UnitDurations = BTreeMap<String, BTreeMap<String, BTreeMap<String, u64>>>;
 type UnitMarks = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
+type StepUses = BTreeMap<String, BTreeMap<String, StepUse>>;
+
+/// A step that has never kept clearly more than one thread busy may only have had little to do, as a
+/// build with nothing to compile, so what its units used does not tell what they will use.
+const WIDE_USE: f64 = 1.5;
+
+/// Threads that the jobs of a step kept busy.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StepUse {
+    /// The most by any job, over one measuring window.
+    widest: f64,
+    /// The average of the jobs that ran each unit.
+    units: BTreeMap<String, f64>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StoredTime {
@@ -37,6 +51,8 @@ struct Data {
     // A field of its own, because the previous release reads each time as a bare number.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     alone: UnitMarks,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cpu_use: StepUses,
 }
 
 #[derive(Debug)]
@@ -170,6 +186,54 @@ impl Estimates {
         {
             units.remove(unit);
         }
+    }
+
+    /// Records the threads that a job with these units used, on average and at most.
+    pub fn record_use(
+        &mut self,
+        repo: &str,
+        step: &str,
+        units: &[String],
+        average: f64,
+        most: f64,
+    ) {
+        // JSON has no other numbers, and a job that used nothing was never measured.
+        if units.is_empty() || !average.is_normal() || average < 0.0 || !most.is_finite() {
+            return;
+        }
+        let step = self
+            .data
+            .cpu_use
+            .entry(repo.into())
+            .or_default()
+            .entry(step.into())
+            .or_default();
+        step.widest = step.widest.max(most);
+        for unit in units {
+            step.units
+                .entry(unit.clone())
+                .and_modify(|previous| *previous = (3.0 * *previous + average) / 4.0)
+                .or_insert(average);
+        }
+    }
+
+    /// The threads a job with these units is expected to use. `None` when one of them has no record,
+    /// or when the step has not yet used clearly more than one thread.
+    pub fn expected_use(&self, repo: &str, step: &str, units: &[String]) -> Option<f64> {
+        let step = self.data.cpu_use.get(repo)?.get(step)?;
+        if units.is_empty() || step.widest < WIDE_USE {
+            return None;
+        }
+        let mut total = 0.0;
+        for unit in units {
+            total += step.units.get(unit)?;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a shard has far fewer than 2^52 units"
+        )]
+        let average = total / units.len() as f64;
+        Some(average)
     }
 
     /// The bytes [`Self::save`] writes.
