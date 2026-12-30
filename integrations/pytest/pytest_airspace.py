@@ -1,8 +1,8 @@
 """Adds pytest-xdist workers to a running session when airspace grants more threads.
 
 It rests on private parts of pytest-xdist. pytest-xdist learns of an added worker only once that
-worker has collected the same tests and waits for work, so one that fails before then cannot change
-the run.
+worker has collected the same tests and reached its test loop, so one that fails before then cannot
+change the run.
 """
 
 import os
@@ -20,8 +20,9 @@ POLL_SECONDS = 0.2
 # pytest-xdist itself waits 10 s at the end for each worker that is still starting.
 LEAVE_SECONDS = 1.0
 # `each` runs every test on every worker, so one more worker would be one more whole run.
+# With `loadgroup` the scheduler's test ids differ from the collected ones.
+DISTS = ("load", "loadscope", "loadfile", "worksteal")
 ADDED_KEY = "airspace_added"
-DISTS = ("load", "loadscope", "loadfile", "loadgroup", "worksteal")
 
 
 def pytest_configure(config):
@@ -195,6 +196,14 @@ class Grower:
             return getattr(self.session, "worker_" + name)(**values)
         if worker.state == "refused":
             return
+        try:
+            proven = self.is_proven(worker, name, values)
+        except Exception as error:
+            return self.refuse(worker, repr(error))
+        if proven:
+            self.join(worker)
+
+    def is_proven(self, worker, name, values):
         if name == "workerready":
             worker.info = values["workerinfo"]
             # Counted before it has collected: airspace takes a count that stays short for a fault.
@@ -208,11 +217,12 @@ class Grower:
             if self.ending() or worker.node.shutting_down:
                 self.refuse(worker, "an added worker stopped while starting")
             else:
-                self.join(worker)
+                return True
         elif name == "collectreport" and values["rep"].failed:
             self.refuse(worker, "an added worker could not collect the tests")
         elif name in ("errordown", "workerfinished", "internal_error"):
             self.refuse(worker, "an added worker stopped while starting")
+        return False
 
     def join(self, worker):
         worker.state = "joined"

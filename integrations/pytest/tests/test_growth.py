@@ -123,7 +123,7 @@ def assert_each_once(run, total):
     assert len(names) == total and len(set(names)) == total, run.output
 
 
-@pytest.mark.parametrize("dist", ["load", "worksteal", "loadfile", "loadscope", "loadgroup"])
+@pytest.mark.parametrize("dist", ["load", "worksteal", "loadfile", "loadscope"])
 @pytest.mark.parametrize("to", [2, 4])
 def test_grows_and_runs_every_test_once(run, dist, to):
     total = run.files(count=8, each=10)
@@ -173,6 +173,14 @@ def test_a_request_after_the_last_hand_out_adds_nothing(run):
     assert run.reports[-1] == "full 2", run.reports
 
 
+def test_with_loadgroup_it_says_it_cannot_grow(run):
+    total = run.files(each=3)
+    run.start("-n", "1", "--dist", "loadgroup", grant=(after(3), 2))
+    assert run.wait() == 0, run.output
+    assert_each_once(run, total)
+    assert run.reports == ["cannot this --dist mode cannot take more workers"]
+
+
 def test_missing_private_parts_give_cannot_grow_and_a_normal_run(run):
     total = run.files()
     with open(run.root / "conftest.py", "a") as conftest:
@@ -215,13 +223,25 @@ def test_an_added_worker_that_collects_wrongly_leaves_the_run_passing(run, dist,
 
 # A controller this slow still has work to hand out when the dead worker's events reach it.
 @pytest.mark.parametrize("args", [(), ("--max-worker-restart=0",)])
-@pytest.mark.parametrize("fault", ["dies", "fails"])
-@pytest.mark.parametrize("controller", ["idle", "busy"])
+@pytest.mark.parametrize(
+    "fault, controller",
+    [
+        ("dies", "idle"),
+        ("dies", "busy"),
+        ("fails", "idle"),
+        ("fails", "busy"),
+        ("dies in its loop", "busy"),
+    ],
+)
 def test_an_added_worker_lost_after_collecting_loses_no_test(run, args, fault, controller):
     total = run.files(count=6, each=6, seconds=0.05)
     hooks = {
         "dies": "@pytest.hookimpl(trylast=True)\n"
         "def pytest_collection_finish():\n    if added: os._exit(3)\n",
+        # Runs between the add-on's hook and pytest-xdist's.
+        "dies in its loop": "class Loop:\n"
+        "    def pytest_runtestloop(self):\n        if added: os._exit(3)\n"
+        "def pytest_configure(config):\n    config.pluginmanager.register(Loop())\n",
         "fails": "def pytest_collection_modifyitems():\n    assert not added\n",
     }
     with open(run.root / "conftest.py", "a") as conftest:

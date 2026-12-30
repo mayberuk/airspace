@@ -25,11 +25,11 @@ Outside airspace the plugin does nothing.
 ## What it does
 
 - It starts workers with pytest-xdist's own code, and hands one over to pytest-xdist only once it
-  has collected the same tests and waits for work. One that fails before then is dropped and the
+  has collected the same tests and reached its test loop. One that fails before then is dropped and the
   run goes on without it; after that it counts like any other worker. It never removes a worker that joined and never goes above the number in
   `AIRSPACE_THREADS_MAX`.
-- It works with `--dist load`, `loadscope`, `loadfile`, `loadgroup` and `worksteal`, and with
-  local workers only.
+- It works with `--dist load`, `loadscope`, `loadfile` and `worksteal`, and with local
+  workers only. With `loadgroup` the step always starts with its full number.
 - It removes `AIRSPACE_GROW_DIR` and `AIRSPACE_THREADS_MAX` from the environment, so a pytest
   started by a test does not use them.
 - When it cannot add workers it tells airspace why and the run goes on with the workers it has.
@@ -43,6 +43,7 @@ Outside airspace the plugin does nothing.
   reset anything the running tests share.
 - A run that ends while an added worker is still starting gives it 1 second to leave, then kills it.
   With pytest-cov it can leave a `.coverage.*` file behind.
+- A worker that another plugin's `pytest_runtestloop` hook stops counts as a crashed worker.
 - For a worker that never joins, `pytest_configure_node` runs but `pytest_testnodeready` and
   `pytest_testnodedown` do not.
 - `PYTEST_XDIST_WORKER_COUNT` and `workercount` keep the starting number of workers.
