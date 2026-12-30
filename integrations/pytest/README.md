@@ -25,15 +25,30 @@ Outside airspace the plugin does nothing.
 ## What it does
 
 - It starts workers with pytest-xdist's own code, and hands one over to pytest-xdist only once it
-  has collected the same tests and reached its test loop. One that fails before then is dropped and the
-  run goes on without it; after that it counts like any other worker. It never removes a worker that joined and never goes above the number in
-  `AIRSPACE_THREADS_MAX`.
-- It works with `--dist load`, `loadscope`, `loadfile` and `worksteal`, and with local
-  workers only. With `loadgroup` the step always starts with its full number.
+  has collected the same tests and reached its test loop. One that fails before then is dropped and
+  the run goes on without it; after that it counts like any other worker.
+- It never removes a worker that joined and never goes above the number in `AIRSPACE_THREADS_MAX`.
+- It adds local workers only.
 - It removes `AIRSPACE_GROW_DIR` and `AIRSPACE_THREADS_MAX` from the environment, so a pytest
   started by a test does not use them.
 - When it cannot add workers it tells airspace why and the run goes on with the workers it has.
 - When airspace stops answering for 5 seconds, it goes to the number in `AIRSPACE_THREADS_MAX`.
+
+## Where it grows
+
+| pytest-xdist mode | Grows |
+| --- | --- |
+| `--dist load` (what `-n` uses), `loadscope`, `loadfile`, `worksteal` | yes |
+| `--dist loadgroup` | no |
+| `--dist each`, `no`, or no `-n` | no |
+
+It needs pytest-xdist 3.2 or later and is tested with 3.2.0 on pytest 7.0.0 and 3.9.0 on pytest
+9.2.0. Versions between those are not tested.
+
+A step that cannot grow starts with its full number of threads. One exception: when the mode is set
+outside `airspace.toml`, such as in `pytest.ini`, and an earlier run in another mode showed that the
+step can grow, a run can still start narrow. Its first parts are then started again with the full
+number if the step is `rerunnable`, and stay narrow if not.
 
 ## Limits
 
