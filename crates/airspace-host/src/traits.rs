@@ -111,6 +111,11 @@ pub trait Spawner: Send + Sync {
     fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError>;
     /// `None` while the shim has not yet written the file.
     fn read_exit(&self, exit_file: &Path) -> Result<Option<ExitRecord>, HostError>;
+    /// A descriptor that becomes readable when the shim with this pid ends, or `None` when it cannot
+    /// be followed. Only a hint to look sooner: a pid can be reused, so it proves nothing.
+    fn end_signal(&self, _pid: u32) -> Option<OwnedFd> {
+        None
+    }
 }
 
 pub trait PortProbe: Send + Sync {

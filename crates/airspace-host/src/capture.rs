@@ -336,7 +336,11 @@ impl Sink {
 
 /// A descriptor that becomes readable when the command ends.
 fn exit_of(child: &Child) -> Option<OwnedFd> {
-    let pid = i32::try_from(child.id()).ok().and_then(Pid::from_raw)?;
+    end_of(child.id())
+}
+
+pub(crate) fn end_of(pid: u32) -> Option<OwnedFd> {
+    let pid = i32::try_from(pid).ok().and_then(Pid::from_raw)?;
     rustix::process::pidfd_open(pid, PidfdFlags::empty()).ok()
 }
 

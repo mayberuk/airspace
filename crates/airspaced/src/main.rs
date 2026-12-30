@@ -304,6 +304,10 @@ impl Spawner for HeldLaunches {
     fn read_exit(&self, exit_file: &Path) -> Result<Option<ExitRecord>, HostError> {
         self.0.read_exit(exit_file)
     }
+
+    fn end_signal(&self, pid: u32) -> Option<OwnedFd> {
+        self.0.end_signal(pid)
+    }
 }
 
 /// A `Type=notify` unit needs this whether or not it has a file store, and `FdStore` is the only

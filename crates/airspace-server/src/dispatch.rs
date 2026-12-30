@@ -2,12 +2,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, JoinHandle, Thread};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use airspace_engine::{
     CallerInfo, CallerKind, Engine, EngineError, FollowFiles, Follower, GateLint, HistorySource,
-    Stdio,
+    Stdio, Waker,
 };
 use airspace_model::RequestId;
 use airspace_proto::{
@@ -30,7 +30,7 @@ pub enum Caller {
 pub struct EngineHandle {
     commands: Sender<Command>,
     stop: Arc<AtomicBool>,
-    engine: Thread,
+    waker: Waker,
     token_file: Arc<Path>,
     history: Arc<HistorySource>,
     history_workers: Arc<Mutex<HistoryWorkers>>,
@@ -88,7 +88,8 @@ pub(crate) fn spawn_engine(
     let (commands, inbox) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
-    let thread = thread::Builder::new()
+    let waker = engine.waker();
+    thread::Builder::new()
         .name("airspace-engine".into())
         .spawn(move || {
             let stopped = engine_loop(&mut engine, &inbox, &thread_stop);
@@ -101,7 +102,7 @@ pub(crate) fn spawn_engine(
     Ok(EngineHandle {
         commands,
         stop,
-        engine: thread.thread().clone(),
+        waker,
         token_file: token_file.into(),
         history,
         history_workers: Arc::default(),
@@ -553,7 +554,7 @@ impl EngineHandle {
             .send(command)
             .map_err(|_| ServeError::EngineStopped)?;
         self.stop.store(true, Ordering::SeqCst);
-        self.engine.unpark();
+        self.waker.wake();
         Ok(())
     }
 }

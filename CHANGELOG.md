@@ -34,6 +34,7 @@ Changed:
 - `cpu.start_charge` defaults to 4 s, not 10 s. The charge fades to nothing at 6 s.
 - A job is counted by the CPUs it uses, not by the threads it was granted, once its start charge has
   faded.
+- When a job ends, airspace looks for the next start at once, not at its next sample.
 - The shards of a gate step start longest first, with those for serial files last. A file that is to
   be timed on its own still gets its own shard when the shard limit leaves room for one, and no longer
   starts before longer ones.

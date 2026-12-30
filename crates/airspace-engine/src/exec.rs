@@ -36,7 +36,7 @@ use airspace_sched::{
 use airspace_store::ledger::JobGroup;
 use airspace_store::{JobStartToken, LedgerRecord, RequestResult};
 use jiff::Timestamp;
-use rustix::event::{Timespec, poll};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::rand::{GetRandomFlags, getrandom};
 use serde::{Deserialize, Serialize};
 
@@ -223,6 +223,12 @@ fn joined(reason: Option<String>, note: Option<&str>) -> Option<String> {
     }
 }
 
+#[derive(PartialEq)]
+pub(crate) enum Woken {
+    JobEnded,
+    Otherwise,
+}
+
 pub(crate) enum ProcessState {
     Running,
     Finished(Option<ExitRecord>),
@@ -258,6 +264,8 @@ pub(crate) struct Watch {
     /// Nothing of the command can be left: its group was seen empty, or the machine restarted.
     pub(crate) emptied: bool,
     pub(crate) cpu: JobCpu,
+    /// Becomes readable when the shim ends. Dropped then, so that one end wakes the loop once.
+    end: Option<OwnedFd>,
     memory_before_kill: u64,
     rank: OomRank,
 }
@@ -270,8 +278,16 @@ enum OomRank {
 }
 
 impl Watch {
-    fn launched(seen: CpuUse, charge: Option<StartCharge>) -> Self {
+    pub(crate) fn adopted(end: Option<OwnedFd>) -> Self {
         Self {
+            end,
+            ..Self::default()
+        }
+    }
+
+    fn launched(seen: CpuUse, charge: Option<StartCharge>, end: Option<OwnedFd>) -> Self {
+        Self {
+            end,
             cpu: JobCpu {
                 seen,
                 charge,
@@ -507,6 +523,10 @@ impl Spawner for RecordedExits {
             return self.0.read_exit(&exit_path(dir, job, Some(&record)));
         }
         self.0.read_exit(exit_file)
+    }
+
+    fn end_signal(&self, pid: u32) -> Option<OwnedFd> {
+        self.0.end_signal(pid)
     }
 }
 
@@ -1667,7 +1687,11 @@ impl Engine {
             adopted: false,
             oom_kills: 0,
             limit_ooms: 0,
-            watch: Watch::launched(self.sampler.launched_now(self.time.ms), charge),
+            watch: Watch::launched(
+                self.sampler.launched_now(self.time.ms),
+                charge,
+                self.deps.spawner.end_signal(pid),
+            ),
         };
         self.jobs.get_mut(id).unwrap().clock = Some(JobClock::new(self.pace()));
         self.append(self.start_row(id, &running))
@@ -3492,8 +3516,16 @@ impl Engine {
         Ok(progress)
     }
 
-    pub(crate) fn service_relays(&mut self, remaining: Duration) -> Result<bool, EngineError> {
-        let mut fds = Vec::new();
+    /// Waits up to `remaining`, and carries input and output for attached clients meanwhile.
+    pub(crate) fn wait(&mut self, remaining: Duration) -> Result<Woken, EngineError> {
+        let mut fds = vec![PollFd::new(&self.waker, PollFlags::IN)];
+        let mut watched = Vec::new();
+        for (id, job) in &self.jobs {
+            if let Some(end) = job.running.as_ref().and_then(|run| run.watch.end.as_ref()) {
+                watched.push(id.clone());
+                fds.push(PollFd::new(end, PollFlags::IN));
+            }
+        }
         let mut busy = false;
         for job in self.jobs.values().filter(|job| job.shard.is_none()) {
             let running = job.running.as_ref();
@@ -3501,27 +3533,36 @@ impl Engine {
             let clients = &self.requests[&job.spec.request].clients;
             busy |= poll_clients(clients, takes_input, &mut fds);
         }
-        if !busy {
-            std::thread::park_timeout(remaining);
-            return Ok(false);
-        }
-        // A thread unpark cannot interrupt poll, so this also bounds how long shutdown can wait.
-        let timeout = remaining.min(OUTPUT_CHECK);
-        let timeout = Timespec {
-            tv_sec: 0,
-            tv_nsec: timeout.subsec_nanos().into(),
+        let timeout = if busy {
+            remaining.min(OUTPUT_CHECK)
+        } else {
+            remaining
         };
-        match poll(&mut fds, Some(&timeout)) {
-            Ok(count) => {
-                if !self.poll_relays()? && count > 0 {
-                    // A terminal can report writable while flow control prevents a write.
-                    std::thread::park_timeout(remaining.min(Duration::from_millis(1)));
-                }
-            }
-            Err(rustix::io::Errno::INTR) => {}
+        let timeout = Timespec::try_from(timeout).ok();
+        match poll(&mut fds, timeout.as_ref()) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => return Ok(Woken::Otherwise),
             Err(error) => return Err(io::Error::from(error).into()),
         }
-        Ok(true)
+        let ready: Vec<bool> = fds.iter().map(|fd| !fd.revents().is_empty()).collect();
+        let (waker, rest) = ready.split_at(1);
+        let (ends, clients) = rest.split_at(watched.len());
+        if waker[0] {
+            self.waker.clear();
+        }
+        for (id, _) in watched.iter().zip(ends).filter(|(_, ended)| **ended) {
+            if let Some(run) = self.jobs.get_mut(id).and_then(|job| job.running.as_mut()) {
+                run.watch.end = None;
+            }
+        }
+        if ends.contains(&true) {
+            return Ok(Woken::JobEnded);
+        }
+        if busy && !self.poll_relays()? && clients.contains(&true) {
+            // A terminal can report writable while flow control prevents a write.
+            std::thread::sleep(remaining.min(Duration::from_millis(1)));
+        }
+        Ok(Woken::Otherwise)
     }
 }
 
