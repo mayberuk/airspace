@@ -2548,6 +2548,35 @@ impl Engine {
         Ok(())
     }
 
+    /// Reads only the processor time of running jobs. The host's busy time read at the same moment
+    /// holds it, and a job's older figure would have the difference charged a second time.
+    pub(crate) fn refresh_job_cpu(&mut self) {
+        let window_ms = millis(self.deps.config.cpu.window);
+        let running = self.jobs.values().filter_map(|job| job.running.as_ref());
+        let sessions = running
+            .filter(|running| running.leaf.is_none())
+            .map(|running| running.pid)
+            .collect();
+        let sessions = self.deps.host.sessions_cpu(&sessions).unwrap_or_default();
+        for job in self.jobs.values_mut() {
+            let Some(running) = job.running.as_mut() else {
+                continue;
+            };
+            let counter = match (&running.leaf, &self.deps.cgroups) {
+                (Some(leaf), Some(groups)) => {
+                    groups.usage(leaf).ok().map(|usage| usage.cpu_usage_usec)
+                }
+                (Some(_), None) => None,
+                (None, _) => sessions.get(&running.pid).copied(),
+            };
+            if let Some(counter) = counter {
+                let seen = &mut running.watch.cpu.seen;
+                seen.refresh(self.time.ms, window_ms, counter);
+            }
+        }
+        self.refresh_start_charges();
+    }
+
     fn note_request_use(&mut self) {
         let mut together = BTreeMap::<&RequestId, (f64, u64)>::new();
         for job in self.jobs.values() {

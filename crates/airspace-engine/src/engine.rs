@@ -539,12 +539,13 @@ impl Engine {
         self.waker.clone()
     }
 
-    /// A sample for admission only, between two ticks: the processors' busy time and what the
-    /// add-ons say. Memory, pressure and disk readings stay those of the last tick.
+    /// A sample for admission only, between two ticks: the processors' busy time, what each job used
+    /// of it and what the add-ons say. Memory, pressure and disk readings stay those of the last tick.
     pub fn tick_admission(&mut self) -> Result<(), EngineError> {
         self.time = Time::read(&self.deps);
         self.settle_clocks();
         self.snapshot.cpu_busy = self.sampler.cpu_busy_now(&self.deps, self.time)?;
+        self.refresh_job_cpu();
         self.poll_growth()?;
         let stopped = self.starts_stopped();
         self.admit(stopped)

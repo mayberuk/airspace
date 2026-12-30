@@ -78,6 +78,25 @@ impl CpuUse {
         (span_us > 0).then_some(used)
     }
 
+    /// Brings the measured use up to `now_ms` without entering the reading into the window.
+    pub(crate) fn refresh(&mut self, now_ms: u64, window_ms: u64, counter: u64) {
+        let Some(grown) = self.counter.and_then(|last| counter.checked_sub(last)) else {
+            return;
+        };
+        let Some(&(since, earlier)) = self.grown.base(now_ms, window_ms) else {
+            return;
+        };
+        let span_us = now_ms.saturating_sub(since) * 1_000;
+        if self.used.is_some() && span_us > 0 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "processor time within a window stays far below 2^52 microseconds"
+            )]
+            let used = (self.total + grown - earlier) as f64 / span_us as f64;
+            self.used = Some(used);
+        }
+    }
+
     /// Threads kept busy since the previous sample, or `None` when that cannot be read. A job first
     /// followed at this sample has run for no part of that time.
     pub(crate) fn since_last(&self, now_ms: u64) -> Option<f64> {

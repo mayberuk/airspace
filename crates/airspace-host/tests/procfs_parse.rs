@@ -375,6 +375,17 @@ fn session_usage_sums_only_processes_of_that_session() {
     );
 }
 
+#[test]
+fn the_processor_time_of_several_sessions_is_read_together() {
+    let tree = Tree::new();
+    tree.proc("100/stat", &stat_line(100, "shim", 100, 100, 3, 4));
+    tree.proc("101/stat", &stat_line(101, "sh", 101, 100, 50, 25));
+    tree.proc("200/stat", &stat_line(200, "other", 200, 200, 1000, 1000));
+    tree.proc("300/stat", &stat_line(300, "shim", 300, 300, 1, 1));
+    let used = tree.host().sessions_cpu(&[9, 100, 300].into()).unwrap();
+    assert_eq!(used, [(100, 82 * 10_000), (300, 2 * 10_000)].into());
+}
+
 fn set_waited_for(line: &str, user: u64, kernel: u64) -> String {
     let fields = " 0 0 20 0 1 0 ";
     assert!(line.contains(fields));

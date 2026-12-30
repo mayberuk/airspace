@@ -350,6 +350,20 @@ fn threads_that_new_jobs_keep_busy_are_not_counted_as_idle() {
 }
 
 #[test]
+fn a_sample_between_two_ticks_charges_a_young_job_only_once() {
+    let mut world = World::new(32, "");
+    world.run_for(2);
+    world.start_reading(10, 10.0, [2_500_000, 5_000_000, 7_500_000]);
+    world.steps(2);
+    world.submit(25, 1, 1);
+    // The fake host counts every reading as one whole step.
+    world.sim.clock.advance(Duration::from_millis(STEP_MS));
+    world.engine.tick_admission().unwrap();
+    // Of 32 threads 2 are kept free and 10 belong to the job that keeps them all busy.
+    assert_eq!(world.running(), 1 + 20);
+}
+
+#[test]
 fn granted_threads_that_a_job_does_not_use_are_counted_as_idle() {
     let mut world = World::new(32, "");
     world.run_for(2);
