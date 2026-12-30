@@ -1676,6 +1676,7 @@ starts, sets a gate limit or writes machine config.
 ## Known limits
 - A job that sleeps or waits is charged what it uses once its start charge has faded, but still counts towards `cpu.max_jobs`, and an idle thread hold keeps its threads: end a hold with `aspc release` when it is not in use.
 - Each start is charged its full grant for 1 s, falling to nothing at 1.5 s: builds that start together and take longer to use all their threads can crowd the processor. Lengthen `[cpu] start_charge` for those.
+- If the daemon dies while it deletes the temp folder of a job that has ended, its next start removes that folder, but only when the job's request ended less than `queue.result_retention` (24 h) before. After a longer stop that one folder stays and takes disk space. To find it, run `find /tmp -maxdepth 1 -type d -user "$(id -un)" -name 'as-????????'` while no airspace job is running, with the daemon's `TMPDIR` in place of `/tmp` if it has one. Remove each folder it lists with `chmod -R u+rwX DIR && rm -r DIR`.
 - A gate keeps running its other shards after one fails: stop it with `aspc cancel ID`.
 - A gate's `--deadline` counts only the time one of its jobs is running, so a queued gate does not reach it: cancel a gate that should not wait. A gate that an older version accepted still counts from its submission.
 - A profile's memory limit is not applied in `enforce` mode: use `hold`, or state `--memory` or a step's `limit`.
