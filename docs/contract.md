@@ -1138,6 +1138,7 @@ dir     = "."                     # relative to the repo root
 timeout = "20m"
 shards  = "auto"                  # "auto", N, or "A..B"
 rerunnable = true                 # may be stopped and re-run under pressure
+# grow    = true                  # the tests can take on threads while they run (see Growing runs)
 
 [gates]
 unit  = ["vet", "unit"]
@@ -1180,6 +1181,9 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   `{gatedir} is only available to gate steps`.
 - Gates with no `airspace.toml`, or a gate name it does not declare: the fallback CMD runs as one
   step whose id is the gate name, with `threads = "1..<host threads>"`, no resources.
+- `grow` (default false) needs a thread range and `{threads}` in `run` or `env`, or else the error is
+  `grow needs a thread range, such as threads = "1..8"` or
+  `grow needs {threads} in run or env, so that the tests start with the granted number`.
 
 ## What a shard receives
 - Environment: the submitting caller's `HOME`, `PATH` and set `client.pass_env` variables (the
@@ -1260,6 +1264,34 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   this way does not count against `pool`. An instance is also torn down after `idle_teardown`
   (10 min) unused or when its setup output fails. A non-zero setup exit or a timeout (`setup_timeout`, 5 min) is a resource interruption for that shard. Instances left by
   a crash are torn down at daemon start.
+
+## Growing runs
+
+A step with `grow = true` can start with few threads and take on more while it runs. The tests need
+something that adds workers: for pytest, the add-on in `integrations/pytest`. A step without
+`grow`, `aspc run` and every other job are scheduled as before.
+
+- Each part of such a step gets `AIRSPACE_GROW_DIR`, a folder of its own inside its temporary
+  folder, and `AIRSPACE_THREADS_MAX`, the most threads it may reach: the number a part would get
+  without a narrow start. Both are unset when the daemon cannot make the folder.
+- The daemon writes the part's thread count and a newline to `threads` in that folder, by atomic
+  rename, when it changes and at least once a second.
+- The add-on writes one line to `addon`: `ready N` (it can grow and has N workers), `full N` (no
+  work is left for another worker) or `cannot REASON`. The daemon reads at most 256 bytes of a
+  regular file, follows no link, and takes N from 1 to 4096.
+- A step starts narrow only when an earlier run of it in this repository, with the same
+  declaration, reported `ready`. The first run is wide.
+- Threads are added up to `AIRSPACE_THREADS_MAX` and within every limit, hold and profile: first
+  to a part that has used 1.15 times its planned processor time, before waiting jobs; then, when no
+  job waits for a processor, to the part with the most planned work left. While a job of such a
+  step waits or runs, processor use is sampled every 0.1 s for admission.
+- No `ready` within 2 s of a narrow start: a step that may be re-run is stopped and started again
+  with the full number, once per part. The remaining parts of the step start wide.
+- `cannot`, or fewer workers than threads for 5 s: the remaining parts start wide. In each of
+  these cases the gate output says why, and the step starts wide until a run reports `ready` again.
+- A part that ends without ever reporting `ready` also makes its step start wide.
+- When `threads` has not changed for 5 s the add-on goes to `AIRSPACE_THREADS_MAX` by itself. A
+  daemon that comes back counts the workers it reports.
 
 ## Serial lane: airspace.serial.toml
 ```toml
