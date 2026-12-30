@@ -88,6 +88,7 @@ struct FakeHostState {
     counters: BTreeMap<u32, CpuTimes>,
     start_tokens: BTreeMap<u32, StartToken>,
     sessions: BTreeMap<u32, SessionUsage>,
+    group: Option<MemInfo>,
 }
 
 impl FakeHost {
@@ -100,6 +101,7 @@ impl FakeHost {
                 counters: BTreeMap::new(),
                 start_tokens: BTreeMap::new(),
                 sessions: BTreeMap::new(),
+                group: None,
             }),
         }
     }
@@ -112,6 +114,11 @@ impl FakeHost {
         let mut state = locked(&self.state);
         state.script.clear();
         state.current = snapshot;
+    }
+
+    /// The tightest memory limit around the jobs.
+    pub fn set_group_meminfo(&self, group: MemInfo) {
+        locked(&self.state).group = Some(group);
     }
 
     pub fn set_start_token(&self, pid: u32, token: Option<StartToken>) {
@@ -179,6 +186,10 @@ impl HostProbe for FakeHost {
             total: state.current.mem_total,
             available: state.current.mem_available,
         })
+    }
+
+    fn group_meminfo(&self, _group: Option<&str>) -> Option<MemInfo> {
+        locked(&self.state).group
     }
 
     fn pressure(&self) -> Result<Pressure, HostError> {

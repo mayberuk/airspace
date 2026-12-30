@@ -190,6 +190,25 @@ fn default_pauses_starts_under_urgent_pressure_without_stopping_the_victim() {
 }
 
 #[test]
+fn stalls_under_a_limit_that_all_jobs_share_pause_starts_with_memory_free_on_the_host() {
+    for (available, running) in [(GIB, 1), (3 * GIB, 2)] {
+        let sim = Sim::new("pressure.window='100ms'", None).with_machine_defaults();
+        sim.host.set_group_meminfo(MemInfo {
+            total: 6 * GIB,
+            available,
+        });
+        let mut engine = sim.open();
+        sim.start_beside(&mut engine);
+        for _ in 0..23 {
+            stalled_with(&sim, &mut engine, 0, 0, 12 * GIB);
+        }
+        sim.submit_run(&mut engine, 1, 1);
+        stalled_with(&sim, &mut engine, 9_000, 3_000, 12 * GIB);
+        assert_eq!(sim.spawner.running().len(), running, "{available}");
+    }
+}
+
+#[test]
 fn shadow_records_memory_wait_pause_and_stop_but_starts_and_never_signals() {
     let sim = Sim::new(&machine("shadow"), None);
     let mut engine = sim.open();
@@ -442,7 +461,17 @@ fn cgroup_pressure_kills_one_rerunnable_shard_and_requeues_it() {
 }
 
 fn stalled(sim: &Sim, engine: &mut airspace_engine::Engine, some_us: u64, full_us: u64) {
-    let mut snapshot = Sim::snapshot(0, 5 * GIB);
+    stalled_with(sim, engine, some_us, full_us, 5 * GIB);
+}
+
+fn stalled_with(
+    sim: &Sim,
+    engine: &mut airspace_engine::Engine,
+    some_us: u64,
+    full_us: u64,
+    mem_available: u64,
+) {
+    let mut snapshot = Sim::snapshot(0, mem_available);
     snapshot.psi_memory.some = Some(PressureLine {
         avg10: 0.0,
         total_us: some_us,

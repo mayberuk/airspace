@@ -66,7 +66,12 @@ impl MachineConfig {
             },
         })?;
         let headroom_stated = table.cpu.headroom_threads.is_some();
-        let cpu = table.cpu.resolve(host.threads);
+        let charge_stated = table.cpu.start_charge.is_some();
+        let mut cpu = table.cpu.resolve(host.threads);
+        // A charge that ends before the average shows a job's whole use would let too many start.
+        if !charge_stated {
+            cpu.start_charge = cpu.start_charge.max(cpu.window);
+        }
         let memory = table.memory.resolve(host.mem_total);
         let profiles = resolve_profiles(raw, host, table.profiles, &cpu, &memory, headroom_stated)?;
         let default = if let Some(default) = table.profile.default {

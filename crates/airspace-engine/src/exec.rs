@@ -1471,7 +1471,7 @@ impl Engine {
         }
     }
 
-    fn ready_holder(&self) -> Option<(&dyn Cgroups, HolderId)> {
+    pub(crate) fn ready_holder(&self) -> Option<(&dyn Cgroups, HolderId)> {
         let groups = self.deps.cgroups.as_deref()?;
         match groups.holder() {
             HolderState::Ready(id) => Some((groups, id)),

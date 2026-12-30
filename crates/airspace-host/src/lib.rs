@@ -104,6 +104,10 @@ impl HostProbe for LinuxHost {
         self.procfs.meminfo()
     }
 
+    fn group_meminfo(&self, group: Option<&str>) -> Option<MemInfo> {
+        self.procfs.group_meminfo(group)
+    }
+
     fn pressure(&self) -> Result<Pressure, HostError> {
         self.procfs.pressure()
     }

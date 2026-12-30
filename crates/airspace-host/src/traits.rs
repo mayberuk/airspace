@@ -28,6 +28,11 @@ pub trait HostProbe: Send + Sync {
     /// Cumulative per-CPU times keyed by CPU number, in kernel clock ticks.
     fn cpu_times(&self) -> Result<BTreeMap<u32, CpuTimes>, HostError>;
     fn meminfo(&self) -> Result<MemInfo, HostError>;
+    /// The tightest memory limit on `group` or a group around it, and what is available under it.
+    /// `group` is a path in the cgroup tree; without one it is this process's own.
+    fn group_meminfo(&self, _group: Option<&str>) -> Option<MemInfo> {
+        None
+    }
     /// A kernel without pressure files yields empty readings rather than an error.
     fn pressure(&self) -> Result<Pressure, HostError>;
     /// `None` when no process `pid` exists.

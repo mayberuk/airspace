@@ -508,10 +508,15 @@ impl Engine {
         self.update_admission_sample()?;
         self.memory
             .set_profile(&self.controls.active.name, self.controls.profile.memory);
+        let holder = self.ready_holder().map(|(_, id)| id.control_group);
+        let host = &self.deps.host;
         let update = self
             .memory
             .pressure_mut()
-            .update(&self.snapshot, self.time.ms);
+            .update_in(&self.snapshot, self.time.ms, || {
+                let group = host.group_meminfo(holder.as_deref())?;
+                Some((group.total, group.available))
+            });
         if let Some(decision) = update.decision {
             self.record_decision(&decision)?;
         }

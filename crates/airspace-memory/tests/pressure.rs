@@ -206,6 +206,22 @@ fn a_pause_ends_once_a_third_of_the_memory_is_available_for_the_resume_windows()
 }
 
 #[test]
+fn stalls_count_while_a_group_around_the_jobs_is_short_whatever_the_host_has() {
+    for (limit, available, state) in [
+        (16 * GIB, 5 * GIB, PressureState::Paused),
+        (16 * GIB, 6 * GIB, PressureState::Open),
+    ] {
+        let mut feed = Feed::with_mode(None);
+        let update = feed
+            .gate
+            .update_in(&snapshot(PLENTY, 200_000, 100_000), WINDOW_MS, || {
+                Some((limit, available))
+            });
+        assert_eq!(update.state, state, "{available} available");
+    }
+}
+
+#[test]
 fn a_cushion_above_a_third_of_the_memory_is_where_stalls_start_to_count() {
     let mut feed = Feed::with_mode(None);
     feed.gate.set_cushion(30 * GIB);

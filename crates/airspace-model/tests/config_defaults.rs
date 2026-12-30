@@ -429,11 +429,12 @@ fn the_most_jobs_at_once_follows_the_threads_and_is_never_zero() {
 }
 
 #[test]
-fn a_stated_window_or_start_charge_is_kept() {
+fn a_stated_window_or_start_charge_is_kept_and_the_charge_covers_the_window() {
     for (raw, window, start_charge) in [
-        ("[cpu]\nwindow = '10s'\n", 10, 1),
+        ("[cpu]\nwindow = '10s'\n", 10, 10),
         ("[cpu]\nstart_charge = '10s'\n", 1, 10),
         ("[cpu]\nwindow = '3s'\nstart_charge = '7s'\n", 3, 7),
+        ("[cpu]\nwindow = '3s'\nstart_charge = '2s'\n", 3, 2),
     ] {
         let config = MachineConfig::resolve(Some(raw), host(32, 60 << 30)).unwrap();
         assert_eq!(config.cpu.window, Duration::from_secs(window), "{raw}");

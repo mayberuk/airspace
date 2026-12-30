@@ -1188,7 +1188,8 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   `AIRSPACE_STEP`, `AIRSPACE_SHARD`, `AIRSPACE_SHARDS`, `AIRSPACE_THREADS` (threads granted at
   start), `AIRSPACE_TMPDIR` and `TMPDIR` (a fresh empty directory per attempt, removed after it
   ends, named `as-<8 random characters>` directly in the daemon's temp directory, mode 0711; on
-  btrfs a subvolume of its own, so a rename or hard link into another directory fails with `EXDEV`),
+  btrfs with Linux 6.11 or later a subvolume of its own, so a rename or hard link into another
+  directory, the gate's too, fails with `EXDEV`),
   `AIRSPACE_GATEDIR` (one folder shared by every shard of the gate, including guard re-runs, and by
   no other gate or repro; named, placed and permitted like the temp directory; made when the first
   shard starts and removed once the gate has ended and its last job has, or at the next daemon
