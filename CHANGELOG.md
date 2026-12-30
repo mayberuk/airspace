@@ -36,8 +36,8 @@ Changed:
   available, or less than `memory.desktop_cushion` when that is more. A memory limit on a control
   group around the jobs counts in the same way.
 - On btrfs with Linux 6.11 or later, the temp folder of each job and of each gate is a subvolume of
-  its own, so that jobs do not wait for each other's file system locks. A rename or hard link from
-  one into any other folder, `{gatedir}` too, fails with `EXDEV`: copy the file instead.
+  its own, so that jobs do not wait for each other's file system locks. A rename or hard link
+  between one and any other folder, `{gatedir}` too, fails with `EXDEV`: copy the file instead.
 - A job is counted by the CPUs it uses, not by the threads it was granted, once its start charge has
   faded.
 - When a job ends, airspace looks for the next start at once, not at its next sample.

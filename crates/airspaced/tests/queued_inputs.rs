@@ -160,6 +160,42 @@ fn inputs_are_stored_by_the_reply_and_removed_after_the_finish() {
 }
 
 #[test]
+fn a_waiting_run_starts_when_a_real_job_ends_not_at_the_next_sample() {
+    with_file_store(
+        "a_waiting_run_starts_when_a_real_job_ends_not_at_the_next_sample",
+        2048,
+        || {
+            let scope = Scope::new();
+            let machine = scope.path("machine.toml");
+            let config = fs::read_to_string(&machine)
+                .unwrap()
+                .replace(
+                    "[memory]\n",
+                    "[memory]\nsample_interval = '60s'\nidle_sample_interval = '60s'\n",
+                )
+                .replace("[cpu]\n", "[cpu]\nmax_jobs = 1\n");
+            fs::write(&machine, config).unwrap();
+            let daemon = TestDaemon::start(&scope);
+            let (release, done) = (scope.path("release"), scope.path("done"));
+            succeed(Command::new("mkfifo").arg(&release));
+
+            let wait = format!("read line < '{}'", release.display());
+            let _first = submit(&daemon, &scope.repo(), &["sh", "-c", &wait]);
+            let _second = submit(&daemon, &scope.repo(), &["touch", done.to_str().unwrap()]);
+            // Recorded by the look that follows the submission, which would else see the first job end.
+            let waits = daemon.state().join("waits.jsonl");
+            wait_until("the second job to wait", || {
+                fs::read_to_string(&waits).is_ok_and(|rows| rows.contains("\"wait\""))
+            });
+            fs::write(&release, "go\n").unwrap();
+
+            // `HANG` is shorter than the sample interval, so only the job's end can start this one.
+            wait_until("the second job", || done.exists());
+        },
+    );
+}
+
+#[test]
 fn a_full_store_refuses_with_exit_75_and_leaves_the_ledger_without_a_trace() {
     with_file_store(
         "a_full_store_refuses_with_exit_75_and_leaves_the_ledger_without_a_trace",
