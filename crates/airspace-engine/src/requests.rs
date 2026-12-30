@@ -1835,6 +1835,7 @@ impl Engine {
         let id = job.spec.id.clone();
         self.jobs.insert(id.clone(), job);
         self.weigh_waiting(&id);
+        self.mark_growable(&id);
         Ok(())
     }
 }

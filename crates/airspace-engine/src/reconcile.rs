@@ -18,8 +18,9 @@ use jiff::Timestamp;
 use crate::control::STARTS;
 use crate::engine::{JobClock, MAX_SAMPLE_GAP_MS, Time, elapsed, millis, profile_note};
 use crate::exec::{
-    Finished, HookAction, HookRecord, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, LaunchRecord,
-    ProcessState, Running, Stop, StopReason, TIMEOUT, Watch, exit_path, lost, recorded_stop,
+    Finished, GROW_RESTART, HookAction, HookRecord, Job, LIMIT_REASON, LOST, LOST_UNPROVEN,
+    LaunchRecord, ProcessState, Running, Stop, StopReason, TIMEOUT, Watch, exit_path, lost,
+    recorded_stop,
 };
 use crate::inputs::{LaunchInputs, refill, refused};
 use crate::requests::{
@@ -1206,6 +1207,12 @@ impl Engine {
         job.cap = record.as_ref().and_then(|record| record.cap);
         job.ceiling = record.as_ref().and_then(|record| record.ceiling);
         let advisory = record.as_ref().is_some_and(|record| record.advisory);
+        let grow = record.as_ref().and_then(|record| {
+            let tmpdir = record.tmpdir.as_ref()?;
+            Some(crate::grow::GrowJob::new(record.grow?, tmpdir, now_ms))
+        });
+        let eligible = grow.as_ref().is_some_and(|grow| grow.record.eligible);
+        job.grow = grow;
         let (leaf, group) = placed.unzip();
         job.restore_instances(record.map_or_else(Vec::new, |record| record.instances));
         job.running = Some(Running {
@@ -1231,6 +1238,7 @@ impl Engine {
             affinity: None,
         });
         self.scheduler.remove(id);
+        self.scheduler.set_growable(id, eligible);
         self.requests
             .get_mut(&request)
             .unwrap()
@@ -1270,6 +1278,7 @@ impl Engine {
             }
             let result = match (outcome, reason) {
                 (Outcome::Passed, _) => ShardOutcome::Passed,
+                (Outcome::Preempted, Some(GROW_RESTART)) => ShardOutcome::Restarted,
                 (Outcome::Preempted, _) => ShardOutcome::Stopped,
                 (Outcome::Cancelled | Outcome::Deadline, _) => {
                     let gate = self
@@ -1494,6 +1503,8 @@ struct ShardFields {
     env: airspace_gate::ShardEnv,
     #[serde(with = "PortsFields")]
     ports: airspace_gate::PortLease,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grow: Option<u64>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

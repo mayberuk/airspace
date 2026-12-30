@@ -6,7 +6,8 @@ mod profiles;
 mod queue;
 mod resources;
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use airspace_model::{
     CpuList, HostFacts, HostSnapshot, JobId, JobSpec, MachineConfig, RequestId, WaitReason,
@@ -79,6 +80,21 @@ pub struct SchedPlan {
     pub candidates: Vec<Candidate>,
     pub waits: Vec<Wait>,
     pub available: Available,
+    /// Running jobs to give more threads, each with its new total.
+    pub growth: Vec<(JobId, u32)>,
+}
+
+/// A running job that can take more threads.
+#[derive(Clone, Debug)]
+pub struct Growing {
+    pub spec: JobSpec,
+    pub threads: u32,
+    /// The number it would get without a narrow start.
+    pub most: u32,
+    /// Processor time used beyond what was planned for it, past the margin that makes it overdue.
+    pub overdue_ms: Option<u64>,
+    /// Planned processor time it has left.
+    pub left_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +115,12 @@ pub struct Scheduler {
     book: ResourceBook,
     last_start_ms: Option<u64>,
     proposed: BTreeMap<JobId, Vec<(ResourceKey, Grant)>>,
+    /// Jobs of steps that have shown they can grow; only these start narrow and lend threads.
+    growable: BTreeSet<JobId>,
+    /// The number each planned candidate would have got without a narrow start.
+    most: BTreeMap<JobId, u32>,
+    /// Threads given to running jobs that the host's busy time does not show yet.
+    fresh: f64,
 }
 
 impl Scheduler {
@@ -112,6 +134,9 @@ impl Scheduler {
             book,
             last_start_ms: None,
             proposed: BTreeMap::new(),
+            growable: BTreeSet::new(),
+            most: BTreeMap::new(),
+            fresh: 0.0,
         }
     }
 
@@ -148,6 +173,51 @@ impl Scheduler {
         self.queue.iter().map(|entry| &entry.spec)
     }
 
+    pub fn set_growable(&mut self, job: &JobId, growable: bool) {
+        if growable {
+            self.growable.insert(job.clone());
+        } else {
+            self.growable.remove(job);
+        }
+    }
+
+    pub fn is_growable(&self, job: &JobId) -> bool {
+        self.growable.contains(job)
+    }
+
+    pub fn any_growable(&self) -> bool {
+        !self.growable.is_empty()
+    }
+
+    pub fn most(&self, job: &JobId) -> Option<u32> {
+        self.most.get(job).copied()
+    }
+
+    pub fn set_fresh(&mut self, threads: f64) {
+        self.fresh = threads;
+    }
+
+    /// The running jobs with the threads of loading ones lent to others.
+    fn lent_out<'a>(&self, running: &'a [RunningJob]) -> (Cow<'a, [RunningJob]>, u32) {
+        if self.growable.is_empty() {
+            return (Cow::Borrowed(running), 0);
+        }
+        let mut lent = 0;
+        let jobs = running
+            .iter()
+            .map(|job| {
+                let mut job = job.clone();
+                if self.growable.contains(&job.job) {
+                    let lend = cpu::lend(job.threads, job.age_ms, lent);
+                    lent += lend;
+                    job.threads -= lend;
+                }
+                job
+            })
+            .collect();
+        (Cow::Owned(jobs), lent)
+    }
+
     /// `now_ms` names the sample: plans and starts with the same one share its limit on starts.
     pub fn plan(
         &mut self,
@@ -158,7 +228,25 @@ impl Scheduler {
         lag: Lag,
         probe: &dyn PortProbe,
     ) -> SchedPlan {
-        let (plan, proposed) = queue::plan(&queue::Inputs {
+        self.plan_growing(snapshot, now_ms, controls, running, lag, probe, &[])
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "`plan` and the jobs that can grow"
+    )]
+    pub fn plan_growing(
+        &mut self,
+        snapshot: &HostSnapshot,
+        now_ms: u64,
+        controls: &Controls,
+        running: &[RunningJob],
+        lag: Lag,
+        probe: &dyn PortProbe,
+        growing: &[Growing],
+    ) -> SchedPlan {
+        let (loaded, lent) = self.lent_out(running);
+        let (plan, proposed, most) = queue::plan(&queue::Inputs {
             config: &self.config,
             host: &self.host,
             queue: &self.queue,
@@ -167,11 +255,17 @@ impl Scheduler {
             now_ms,
             controls,
             running,
+            loaded: &loaded,
+            lent,
+            fresh: self.fresh,
+            growable: &self.growable,
+            growing,
             lag,
             started: self.last_start_ms == Some(now_ms),
             probe,
         });
         self.proposed = proposed;
+        self.most = most;
         plan
     }
 
@@ -182,7 +276,8 @@ impl Scheduler {
         running: &[RunningJob],
         lag: Lag,
     ) -> Available {
-        available_threads(snapshot, &self.config.cpu, controls, running, lag)
+        let (running, _) = self.lent_out(running);
+        available_threads(snapshot, &self.config.cpu, controls, &running, lag).charge(self.fresh)
     }
 
     /// Takes a planned job off the queue and commits the leases its plan granted.
@@ -202,6 +297,7 @@ impl Scheduler {
 
     pub fn on_finished(&mut self, job: &JobId) -> Vec<Lease> {
         self.proposed.remove(job);
+        self.growable.remove(job);
         self.book.release(job)
     }
 

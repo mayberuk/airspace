@@ -37,6 +37,15 @@ struct Data {
     // A field of its own, because the previous release reads each time as a bare number.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     alone: UnitMarks,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    grows: BTreeMap<String, BTreeMap<String, GrowProof>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct GrowProof {
+    declaration: u64,
+    /// The request that proved it, whose own parts stay wide.
+    request: String,
 }
 
 #[derive(Debug)]
@@ -170,6 +179,50 @@ impl Estimates {
         {
             units.remove(unit);
         }
+    }
+
+    /// Whether an earlier request showed that the step, as declared now, can grow.
+    pub fn can_grow(&self, repo: &str, step: &str, declaration: u64, request: &str) -> bool {
+        self.data
+            .grows
+            .get(repo)
+            .and_then(|steps| steps.get(step))
+            .is_some_and(|proof| proof.declaration == declaration && proof.request != request)
+    }
+
+    /// Returns whether anything changed.
+    pub fn prove_grow(&mut self, repo: &str, step: &str, declaration: u64, request: &str) -> bool {
+        let steps = self.data.grows.entry(repo.into()).or_default();
+        if steps
+            .get(step)
+            .is_some_and(|proof| proof.declaration == declaration)
+        {
+            return false;
+        }
+        let request = request.into();
+        steps.insert(
+            step.into(),
+            GrowProof {
+                declaration,
+                request,
+            },
+        );
+        true
+    }
+
+    /// Returns whether there was a proof for a declaration other than `keep`; `None` drops any.
+    pub fn forget_grow(&mut self, repo: &str, step: &str, keep: Option<u64>) -> bool {
+        let Some(steps) = self.data.grows.get_mut(repo) else {
+            return false;
+        };
+        if steps
+            .get(step)
+            .is_none_or(|proof| keep == Some(proof.declaration))
+        {
+            return false;
+        }
+        steps.remove(step);
+        true
     }
 
     /// The bytes [`Self::save`] writes.

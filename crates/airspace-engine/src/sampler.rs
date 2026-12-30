@@ -236,6 +236,35 @@ impl Sampler {
         threads
     }
 
+    /// The processors' busy time over the window, without entering it into the window.
+    pub(crate) fn cpu_busy_now(
+        &mut self,
+        deps: &EngineDeps,
+        time: Time,
+    ) -> Result<BTreeMap<u32, f64>, EngineError> {
+        let counters = deps.host.cpu_times()?;
+        Ok(self.busy_over_window(&counters, time.ms, millis(deps.config.cpu.window)))
+    }
+
+    fn busy_over_window(
+        &mut self,
+        counters: &BTreeMap<u32, CpuTimes>,
+        now_ms: u64,
+        window_ms: u64,
+    ) -> BTreeMap<u32, f64> {
+        let prior = self.cpu.base(now_ms, window_ms);
+        counters
+            .iter()
+            .map(|(&cpu, times)| {
+                let earlier = prior
+                    .and_then(|(_, prior)| prior.get(&cpu))
+                    .copied()
+                    .unwrap_or_default();
+                (cpu, times.busy_fraction_since(&earlier))
+            })
+            .collect()
+    }
+
     pub(crate) fn sample(
         &mut self,
         deps: &EngineDeps,
@@ -257,17 +286,7 @@ impl Sampler {
                 (cpu, busy)
             })
             .collect();
-        let prior = self.cpu.base(time.ms, millis(deps.config.cpu.window));
-        let cpu_busy = counters
-            .iter()
-            .map(|(&cpu, times)| {
-                let earlier = prior
-                    .and_then(|(_, prior)| prior.get(&cpu))
-                    .copied()
-                    .unwrap_or_default();
-                (cpu, times.busy_fraction_since(&earlier))
-            })
-            .collect();
+        let cpu_busy = self.busy_over_window(&counters, time.ms, millis(deps.config.cpu.window));
         self.cpu.push(time.ms, counters);
         if let Some((since, _)) = self.cpu.0.front() {
             self.ended.retain(|job| job.used_since(*since) > 0);

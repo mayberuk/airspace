@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use airspace_host::Pressure;
-use airspace_memory::{Decision, MemVerdict, MemoryModel, Victim};
+use airspace_memory::{Decision, MemVerdict, MemoryModel, PressureState, Victim};
 use airspace_model::{HostFacts, HostSnapshot, JobId, MemoryMode, RequestId, WaitReason};
 use airspace_proto::{PendingProposal, WaitRecord};
 use airspace_provision::Pools;
@@ -30,6 +30,8 @@ use crate::{EngineDeps, EngineError, Waker};
 /// The most one sample may add to a time limit's clock, so that a suspended machine or a stalled
 /// daemon cannot use the limit up. The sampler bounds its own times by the same amount.
 pub(crate) const MAX_SAMPLE_GAP_MS: u64 = 5_000;
+/// Narrow parts start on a few threads, so what they leave idle is handed out sooner.
+const GROW_SAMPLE: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub(crate) struct EstimateWriter {
@@ -111,6 +113,8 @@ pub struct Engine {
     pub(crate) utilisation_log: AppendLog,
     pub(crate) estimates: Estimates,
     pub(crate) estimate_writer: EstimateWriter,
+    /// Steps of a request whose parts could not grow; theirs stay wide.
+    pub(crate) grow_broken: BTreeSet<(RequestId, String)>,
     pub(crate) reports: crate::exec::Reports,
     pub(crate) deletions: crate::exec::Deletions,
     pub(crate) time: Time,
@@ -415,6 +419,7 @@ impl Engine {
                 deps.config.memory.history_runs,
             )?,
             estimate_writer: EstimateWriter::default(),
+            grow_broken: BTreeSet::new(),
             reports: crate::exec::Reports::default(),
             deletions: crate::exec::Deletions::default(),
             scheduler: Scheduler::new(scheduler_config(&deps.config), facts.clone()),
@@ -491,6 +496,7 @@ impl Engine {
         self.settle_clocks();
         self.expire_controls()?;
         self.poll_jobs()?;
+        self.poll_growth()?;
         self.record_clocks();
         self.poll_reports()?;
         self.estimate_writer
@@ -533,6 +539,22 @@ impl Engine {
         self.waker.clone()
     }
 
+    /// A sample for admission only, between two ticks: the processors' busy time and what the
+    /// add-ons say. Memory, pressure and disk readings stay those of the last tick.
+    pub fn tick_admission(&mut self) -> Result<(), EngineError> {
+        self.time = Time::read(&self.deps);
+        self.settle_clocks();
+        self.snapshot.cpu_busy = self.sampler.cpu_busy_now(&self.deps, self.time)?;
+        self.poll_growth()?;
+        let stopped = self.starts_stopped();
+        self.admit(stopped)
+    }
+
+    /// How long until the next admission-only sample, while a part that can grow waits or runs.
+    fn admission_interval(&self) -> Option<Duration> {
+        self.scheduler.any_growable().then_some(GROW_SAMPLE)
+    }
+
     /// Ticks at each sample and at once when a job ends.
     pub fn run_loop(&mut self, stop: &AtomicBool) -> Result<(), EngineError> {
         while !stop.load(Ordering::Acquire) {
@@ -541,8 +563,15 @@ impl Engine {
             let sampled = Instant::now();
             while !stop.load(Ordering::Acquire) {
                 let remaining = interval.saturating_sub(sampled.elapsed());
-                if remaining.is_zero() || self.wait(remaining)? == Woken::JobEnded {
+                if remaining.is_zero() {
                     break;
+                }
+                let between = self.admission_interval().filter(|&each| each < remaining);
+                if self.wait(between.unwrap_or(remaining))? == Woken::JobEnded {
+                    break;
+                }
+                if between.is_some() && sampled.elapsed() < interval {
+                    self.tick_admission()?;
                 }
             }
         }
@@ -749,15 +778,22 @@ impl Engine {
         let mut deferred = BTreeMap::new();
         let mut positions = BTreeMap::new();
         let waits = loop {
+            self.charge_growth();
             let running = self.sched_running();
             self.controls.own_limits = self.own_limits();
-            let plan = self.scheduler.plan(
+            // Nothing that holds new starts back lets a running job widen either.
+            let may_grow = held.is_none()
+                && self.sampler.disk_wait.is_none()
+                && self.memory.pressure().state() == PressureState::Open;
+            let growing = if may_grow { self.growing() } else { Vec::new() };
+            let plan = self.scheduler.plan_growing(
                 &self.snapshot,
                 self.time.ms,
                 &self.controls,
                 &running,
                 self.lag(),
                 &|port| self.deps.ports.is_free(port),
+                &growing,
             );
             if positions.is_empty() {
                 for wait in &plan.waits {
@@ -787,6 +823,9 @@ impl Engine {
                 }
             }
             if !rejected || held.is_some() || plan.waits.is_empty() {
+                for (id, threads) in plan.growth {
+                    self.give_threads(&id, threads);
+                }
                 break plan.waits;
             }
         };

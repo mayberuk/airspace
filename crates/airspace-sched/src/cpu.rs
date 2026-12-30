@@ -9,6 +9,21 @@ pub(crate) const EPSILON: f64 = 1e-6;
 /// How long a job that cannot be measured is charged its full grant.
 const UNMEASURED_CHARGE_MS: u64 = 2_000;
 
+/// Measured: a test run loads on one thread for 0.25 to 0.5 s.
+const LOADING_MS: u64 = 280;
+/// Measured with the loading time: the most threads of loading jobs that may be lent at once.
+const MOST_LENT: u32 = 5;
+
+/// Threads of a loading job that others may use, with `lent` lent already.
+pub(crate) fn lend(threads: u32, age_ms: u64, lent: u32) -> u32 {
+    if age_ms >= LOADING_MS {
+        return 0;
+    }
+    threads
+        .saturating_sub(1)
+        .min(MOST_LENT.saturating_sub(lent))
+}
+
 /// Threads by which the host's busy time, an average over the last window, differs from the use now.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Lag {
@@ -40,8 +55,20 @@ pub struct Available {
 }
 
 impl Available {
+    /// Charges threads that the host's busy time does not show yet.
+    pub(crate) fn charge(self, fresh: f64) -> Self {
+        Self {
+            jobs_unseen: self.jobs_unseen + fresh,
+            free_threads: self.free_threads,
+            ..self.take(fresh)
+        }
+    }
+
     pub(crate) fn after(self, consumed: u32) -> Self {
-        let consumed = f64::from(consumed);
+        self.take(f64::from(consumed))
+    }
+
+    fn take(self, consumed: f64) -> Self {
         Self {
             threads: (self.threads - consumed).max(0.0),
             without_profile: (self.without_profile - consumed).max(0.0),

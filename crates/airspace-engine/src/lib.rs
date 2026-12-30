@@ -7,6 +7,7 @@ mod control;
 mod enforce;
 mod engine;
 mod exec;
+mod grow;
 mod inputs;
 mod legacy;
 mod maintenance;

@@ -49,6 +49,8 @@ pub enum ShardOutcome {
     },
     /// Stopped by the engine for memory pressure.
     Stopped,
+    /// Stopped by the engine to start it again with more threads; no pressure retry is used up.
+    Restarted,
     Cancelled,
     TimedOut,
 }
@@ -359,11 +361,12 @@ impl GateRun {
             ShardOutcome::TimedOut => {
                 self.fail(index, Some(SkipReason::TimedOut), &mut followups);
             }
-            ShardOutcome::Stopped | ShardOutcome::Interrupted { .. }
+            ShardOutcome::Stopped | ShardOutcome::Restarted | ShardOutcome::Interrupted { .. }
                 if self.cancelled.is_some() =>
             {
                 self.end(index, Outcome::Cancelled, &mut followups);
             }
+            ShardOutcome::Restarted => self.requeue(index, &mut followups),
             ShardOutcome::Stopped => {
                 if self.slots[index].requeues < self.context.max_requeues {
                     self.slots[index].requeues += 1;

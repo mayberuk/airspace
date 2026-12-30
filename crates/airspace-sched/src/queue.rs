@@ -1,15 +1,16 @@
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use airspace_model::{
-    CpuList, HostFacts, HostSnapshot, JobId, MachineConfig, NewWork, Profile, RequestId, WaitReason,
+    CpuList, HostFacts, HostSnapshot, JobId, JobSpec, MachineConfig, NewWork, Priority, Profile,
+    RequestId, WaitReason,
 };
 
-use crate::cpu::{covers, unaccounted, whole};
+use crate::cpu::{covers, lend, unaccounted, whole};
 use crate::{
-    Available, Candidate, Controls, Entry, Grant, Holder, Lag, Lease, Need, NeedKind, PortProbe,
-    Refusal, ResourceBook, ResourceKey, ResourceKind, RunningJob, SchedPlan, Wait, affinity,
-    available_threads, millis, new_work_holds, priority_of, thread_ceiling,
+    Available, Candidate, Controls, Entry, Grant, Growing, Holder, Lag, Lease, Need, NeedKind,
+    PortProbe, Refusal, ResourceBook, ResourceKey, ResourceKind, RunningJob, SchedPlan, Wait,
+    affinity, available_threads, millis, new_work_holds, priority_of, thread_ceiling,
 };
 
 impl Entry {
@@ -29,6 +30,12 @@ pub(crate) struct Inputs<'a> {
     pub(crate) now_ms: u64,
     pub(crate) controls: &'a Controls,
     pub(crate) running: &'a [RunningJob],
+    /// `running` with the lent threads taken off.
+    pub(crate) loaded: &'a [RunningJob],
+    pub(crate) lent: u32,
+    pub(crate) fresh: f64,
+    pub(crate) growable: &'a BTreeSet<JobId>,
+    pub(crate) growing: &'a [Growing],
     pub(crate) lag: Lag,
     /// Whether a job has already started on this sample.
     pub(crate) started: bool,
@@ -108,6 +115,10 @@ struct Pass<'a> {
     own_used: BTreeMap<RequestId, u32>,
     book: ResourceBook,
     consumed: u32,
+    lent: u32,
+    /// Threads the waiting requests could use, by priority class.
+    wanted: BTreeMap<Priority, u32>,
+    most: BTreeMap<JobId, u32>,
     /// Why only one job may start on this sample.
     one_start: Option<String>,
     thread_claim: Option<RequestId>,
@@ -117,7 +128,7 @@ struct Pass<'a> {
     proposed: Proposed,
 }
 
-pub(crate) fn plan(inputs: &Inputs<'_>) -> (SchedPlan, Proposed) {
+pub(crate) fn plan(inputs: &Inputs<'_>) -> (SchedPlan, Proposed, BTreeMap<JobId, u32>) {
     let Inputs {
         config,
         host,
@@ -129,18 +140,28 @@ pub(crate) fn plan(inputs: &Inputs<'_>) -> (SchedPlan, Proposed) {
         inputs.snapshot,
         &config.cpu,
         controls,
-        inputs.running,
+        inputs.loaded,
         inputs.lag,
-    );
+    )
+    .charge(inputs.fresh);
     let mut gate_used: BTreeMap<RequestId, u32> = BTreeMap::new();
     for job in inputs.running {
         let used = gate_used.entry(job.request.clone()).or_default();
         *used = used.saturating_add(job.threads);
     }
+    let ceiling = thread_ceiling(profile, host.threads, config.cpu.headroom_threads);
+    let wanted = if inputs.growable.is_empty() {
+        BTreeMap::new()
+    } else {
+        wanted(inputs, &gate_used, ceiling)
+    };
     let mut pass = Pass {
         inputs,
         available,
-        ceiling: thread_ceiling(profile, host.threads, config.cpu.headroom_threads),
+        ceiling,
+        wanted,
+        lent: inputs.lent,
+        most: BTreeMap::new(),
         age_limit: millis(config.queue.backfill_age_limit),
         pinned: affinity(profile, host.threads),
         held_purposes: (!controls.holds.threads.is_empty()).then(|| {
@@ -159,13 +180,92 @@ pub(crate) fn plan(inputs: &Inputs<'_>) -> (SchedPlan, Proposed) {
             candidates: Vec::new(),
             waits: Vec::new(),
             available,
+            growth: Vec::new(),
         },
         proposed: Proposed::new(),
     };
+    // A job past its planned time goes before the jobs that wait, the rest after them.
+    let mut growing: Vec<&Growing> = inputs.growing.iter().collect();
+    growing.sort_by_key(|job| (Reverse(job.overdue_ms), Reverse(job.left_ms)));
+    let overdue = growing.partition_point(|job| job.overdue_ms.is_some());
+    for job in &growing[..overdue] {
+        pass.grow(job);
+    }
     for (index, entry) in order(inputs.queue, controls).into_iter().enumerate() {
         pass.place(entry, u32::try_from(index + 1).unwrap_or(u32::MAX));
     }
-    (pass.plan, pass.proposed)
+    if !pass.plan.waits.iter().any(waits_for_processor) {
+        for job in &growing[overdue..] {
+            pass.grow(job);
+        }
+    }
+    (pass.plan, pass.proposed, pass.most)
+}
+
+fn waits_for_processor(wait: &Wait) -> bool {
+    wait.reason == WaitReason::Cpu
+        || wait.reason == WaitReason::Profile
+            && wait.need.kind == NeedKind::Threads
+            && wait.need.free < wait.need.need
+}
+
+/// A request counts for no more than the machine or its own limit lets it use at once, and a job
+/// that free threads would not start does not count.
+fn wanted(
+    inputs: &Inputs<'_>,
+    gate_used: &BTreeMap<RequestId, u32>,
+    ceiling: u32,
+) -> BTreeMap<Priority, u32> {
+    let controls = inputs.controls;
+    let heavy = inputs.config.memory.heavy;
+    let mut book = inputs.book.clone();
+    let mut requests: BTreeMap<&RequestId, (Priority, u32)> = BTreeMap::new();
+    for entry in inputs.queue {
+        let spec = &entry.spec;
+        if entry.held_by(&controls.profile, heavy, inputs.host.threads)
+            || !leases_fit(&mut book, entry, inputs.probe)
+        {
+            continue;
+        }
+        let (_, threads) = requests
+            .entry(&spec.request)
+            .or_insert_with(|| (priority_of(&controls.profile, spec), 0));
+        *threads = threads.saturating_add(spec.threads.max);
+    }
+    let mut wanted: BTreeMap<Priority, u32> = BTreeMap::new();
+    for (request, (priority, threads)) in requests {
+        let used = gate_used.get(request).copied().unwrap_or(0);
+        let limits = [
+            controls
+                .gate_limits
+                .get(request)
+                .map(|limit| limit.saturating_sub(used)),
+            controls.own_limits.threads_left.get(request).copied(),
+        ];
+        let most = limits.into_iter().flatten().fold(ceiling, u32::min);
+        let class = wanted.entry(priority).or_default();
+        *class = class.saturating_add(threads.min(most));
+    }
+    wanted
+}
+
+/// Leases what the job uses, except ports: finding free ones probes the host.
+fn leases_fit(book: &mut ResourceBook, entry: &Entry, probe: &dyn PortProbe) -> bool {
+    let holder = Holder {
+        job: entry.spec.id.clone(),
+        request: entry.spec.request.clone(),
+    };
+    entry
+        .uses
+        .iter()
+        .filter(|used| !matches!(used.kind, ResourceKind::Ports(_)))
+        .all(|used| {
+            let key = ResourceKey {
+                repo: entry.spec.repo.clone(),
+                name: used.name.clone(),
+            };
+            book.lease(&holder, &key, used.kind, probe).is_ok()
+        })
 }
 
 /// Why this sample allows one start only: the free figure cannot be trusted for more.
@@ -238,7 +338,13 @@ impl Pass<'_> {
                     detail: None,
                 });
             } else {
-                self.admit(entry, trial, grant_cap.min(whole(budget.threads)));
+                let free = whole(budget.threads);
+                let mut threads = grant_cap.min(free);
+                if self.inputs.growable.contains(&spec.id) {
+                    self.most.insert(spec.id.clone(), threads);
+                    threads = threads.min(self.widest(spec));
+                }
+                self.admit(entry, trial, threads);
             }
             return;
         }
@@ -269,6 +375,76 @@ impl Pass<'_> {
             never_fits,
             detail: first.detail,
         });
+    }
+
+    /// The most threads to start a job with: its part of the machine when the requests waiting in
+    /// its class and above could use more than there is.
+    fn widest(&self, spec: &JobSpec) -> u32 {
+        let class = priority_of(&self.inputs.controls.profile, spec);
+        let wanted: u64 = self.wanted.range(class..).map(|(_, &n)| u64::from(n)).sum();
+        let ceiling = u64::from(self.ceiling);
+        if wanted <= ceiling {
+            return spec.threads.max;
+        }
+        let part = (u64::from(spec.threads.max.min(self.ceiling)) * ceiling).div_ceil(wanted);
+        // Parts are ordered longest first, and the longest one decides when the run ends.
+        let floor = if spec.shard == Some(1) {
+            spec.threads.max.min(5).max(spec.threads.min)
+        } else {
+            spec.threads.min
+        };
+        u32::try_from(part).unwrap_or(u32::MAX).max(floor)
+    }
+
+    fn grow(&mut self, job: &Growing) {
+        let Inputs {
+            config,
+            host,
+            controls,
+            ..
+        } = *self.inputs;
+        let spec = &job.spec;
+        if controls.holds.starts.is_some()
+            || new_work_holds(&controls.profile, spec, config.memory.heavy, host.threads)
+            || self.one_start.is_some()
+                && (self.inputs.started
+                    || !self.plan.candidates.is_empty()
+                    || !self.plan.growth.is_empty())
+        {
+            return;
+        }
+        let gate = controls.gate_limits.get(&spec.request).map(|&limit| {
+            limit.saturating_sub(self.gate_used.get(&spec.request).copied().unwrap_or(0))
+        });
+        let own = controls
+            .own_limits
+            .threads_left
+            .get(&spec.request)
+            .map(|&left| {
+                left.saturating_sub(self.own_used.get(&spec.request).copied().unwrap_or(0))
+            });
+        let add = [
+            job.most.min(self.ceiling).saturating_sub(job.threads),
+            whole(self.available.after(self.consumed).threads),
+            gate.unwrap_or(u32::MAX),
+            own.unwrap_or(u32::MAX),
+        ]
+        .into_iter()
+        .min()
+        .unwrap_or(0);
+        if add == 0 {
+            return;
+        }
+        self.consume(&spec.request, add, add);
+        self.plan.growth.push((spec.id.clone(), job.threads + add));
+    }
+
+    fn consume(&mut self, request: &RequestId, threads: u32, charged: u32) {
+        self.consumed = self.consumed.saturating_add(charged);
+        let used = self.gate_used.entry(request.clone()).or_default();
+        *used = used.saturating_add(threads);
+        let own = self.own_used.entry(request.clone()).or_default();
+        *own = own.saturating_add(threads);
     }
 
     fn profile_wait(&self, entry: &Entry, budget: Available) -> Blocked {
@@ -460,11 +636,13 @@ impl Pass<'_> {
 
     fn admit(&mut self, entry: &Entry, trial: Trial, threads: u32) {
         let spec = &entry.spec;
-        self.consumed = self.consumed.saturating_add(threads);
-        let used = self.gate_used.entry(spec.request.clone()).or_default();
-        *used = used.saturating_add(threads);
-        let own = self.own_used.entry(spec.request.clone()).or_default();
-        *own = own.saturating_add(threads);
+        let lend = if self.inputs.growable.contains(&spec.id) {
+            lend(threads, 0, self.lent)
+        } else {
+            0
+        };
+        self.lent += lend;
+        self.consume(&spec.request, threads, threads - lend);
         self.book = trial.book;
         self.proposed.insert(
             spec.id.clone(),
