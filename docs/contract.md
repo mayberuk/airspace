@@ -1273,7 +1273,7 @@ something that adds workers: for pytest, the add-on in `integrations/pytest`. A 
 
 - Each part of such a step gets `AIRSPACE_GROW_DIR`, a folder of its own inside its temporary
   folder, and `AIRSPACE_THREADS_MAX`, the most threads it may reach: the number a part would get
-  without a narrow start. Both are unset when the daemon cannot make the folder.
+  without a narrow start.
 - The daemon writes the part's thread count and a newline to `threads` in that folder, by atomic
   rename, when it changes and at least once a second.
 - The add-on writes one line to `addon`: `ready N` (it can grow and has N workers), `full N` (no

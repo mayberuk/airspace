@@ -1,13 +1,14 @@
 //! Parts that take on threads while they run, and the folder through which the daemon and the
 //! add-on inside the tests talk. Whatever the add-on writes is untrusted.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use airspace_gate::ShardKind;
-use airspace_host::GroupLimits;
+use airspace_host::{ExitRecord, GroupLimits};
 use airspace_model::JobId;
 use airspace_proto::ShardState;
 use airspace_sched::{Growing, RunningJob, unseen};
@@ -78,7 +79,7 @@ impl GrowJob {
     /// Makes the folder and writes the first count.
     pub(crate) fn create(&mut self, threads: u32, now_ms: u64) -> io::Result<()> {
         fs::DirBuilder::new().mode(0o700).create(&self.dir)?;
-        // A second step, because the umask narrows the mode given to `mkdir`.
+        // Set again because the umask narrows the mode given to `mkdir`.
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o711))?;
         write_count(&self.dir, threads)?;
         self.written = Some((threads, now_ms));
@@ -158,6 +159,49 @@ impl Engine {
     fn grow_key(&self, job: &Job) -> Option<(String, String)> {
         let repo = self.requests[&job.spec.request].timing.key.clone();
         Some((repo, job.shard.as_ref()?.step.clone()))
+    }
+
+    /// The folder and variables of a part that starts, set in `env` for one that can grow.
+    pub(crate) fn prepare_grow(
+        &self,
+        id: &JobId,
+        threads: u32,
+        tmpdir: &Path,
+        env: &mut BTreeMap<String, String>,
+    ) -> Option<GrowJob> {
+        // A nested run would else hand its tests the folder of the job around it.
+        env.remove(DIR_VAR);
+        env.remove(MOST_VAR);
+        declared(&self.jobs[id])?;
+        let eligible = self.scheduler.is_growable(id);
+        let most = self
+            .scheduler
+            .most(id)
+            .filter(|_| eligible)
+            .unwrap_or(0)
+            .max(threads);
+        let record = GrowRecord {
+            most,
+            eligible,
+            ready: false,
+        };
+        let grow = GrowJob::new(record, tmpdir, self.time.ms);
+        env.insert(DIR_VAR.into(), grow.dir().display().to_string());
+        env.insert(MOST_VAR.into(), most.to_string());
+        Some(grow)
+    }
+
+    pub(crate) fn start_grow(
+        &mut self,
+        id: &JobId,
+        mut grow: Option<GrowJob>,
+        threads: u32,
+    ) -> io::Result<()> {
+        if let Some(grow) = &mut grow {
+            grow.create(threads, self.time.ms)?;
+        }
+        self.jobs.get_mut(id).unwrap().grow = grow;
+        Ok(())
     }
 
     /// Lets a queued part start narrow if its step, declared as it is now, has shown it can grow.
@@ -320,11 +364,13 @@ impl Engine {
     }
 
     /// The last look at a part that ended by itself; one that never reported cannot grow.
-    pub(crate) fn note_grow_end(&mut self, id: &JobId) {
-        let Some(grow) = self.jobs[id].grow.as_ref() else {
+    pub(crate) fn note_grow_end(&mut self, id: &JobId, exit: Option<&ExitRecord>) {
+        let job = &self.jobs[id];
+        let stopped = job.running.as_ref().is_some_and(|run| run.stop.is_some());
+        let Some(grow) = job.grow.as_ref() else {
             return;
         };
-        if grow.record.ready {
+        if exit.is_none() || stopped || grow.record.ready {
             return;
         }
         match read_report(&grow.dir) {

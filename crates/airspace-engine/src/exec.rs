@@ -1384,31 +1384,7 @@ impl Engine {
             &request.caller_env,
             &mut env,
         )?;
-        // A nested run would else hand its tests the folder of the job around it.
-        env.remove(crate::grow::DIR_VAR);
-        env.remove(crate::grow::MOST_VAR);
-        let grow = crate::grow::declared(job).map(|_| {
-            let eligible = self.scheduler.is_growable(id);
-            let most = self
-                .scheduler
-                .most(id)
-                .filter(|_| eligible)
-                .unwrap_or(0)
-                .max(candidate.threads);
-            let record = crate::grow::GrowRecord {
-                most,
-                eligible,
-                ready: false,
-            };
-            crate::grow::GrowJob::new(record, &tmpdir, self.time.ms)
-        });
-        if let Some(grow) = &grow {
-            env.insert(
-                crate::grow::DIR_VAR.into(),
-                grow.dir().display().to_string(),
-            );
-            env.insert(crate::grow::MOST_VAR.into(), grow.record.most.to_string());
-        }
+        let grow = self.prepare_grow(id, candidate.threads, &tmpdir, &mut env);
         let dur = job
             .shard
             .as_ref()
@@ -1477,25 +1453,21 @@ impl Engine {
             leaf: None,
             group: None,
         };
-        self.record_manifest(id, &launch)?;
-        atomic_write(
-            &dir.join(format!("{id}.launch.json")),
-            &airspace_store::record_bytes(&launch.record)?,
-        )?;
+        self.write_launch(id, &dir, &launch)?;
         unrecorded.0 = None;
-        let grow = match grow {
-            Some(mut grow) => {
-                grow.create(launch.record.threads, self.time.ms)?;
-                Some(grow)
-            }
-            None => None,
-        };
-        self.jobs.get_mut(id).unwrap().grow = grow;
+        self.start_grow(id, grow, launch.record.threads)?;
         if let Some((threads, memory)) = leaf_settings {
             self.place_leaf(&mut launch, &request, id, threads, memory)?;
             self.limit_leaf(&mut launch, limits)?;
         }
         Ok(launch)
+    }
+
+    fn write_launch(&mut self, id: &JobId, dir: &Path, launch: &Launch) -> Result<(), LaunchError> {
+        self.record_manifest(id, launch)?;
+        let record = airspace_store::record_bytes(&launch.record)?;
+        atomic_write(&dir.join(format!("{id}.launch.json")), &record)?;
+        Ok(())
     }
 
     fn limit_leaf(&mut self, launch: &mut Launch, limits: GroupLimits) -> Result<(), LaunchError> {
@@ -3098,10 +3070,7 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let started = Instant::now();
         self.report_left_processes(id);
-        let stopped = self.jobs[id].running.as_ref().and_then(|run| run.stop);
-        if exit.is_some() && stopped.is_none() {
-            self.note_grow_end(id);
-        }
+        self.note_grow_end(id, exit);
         let mut cleanup_took = started.elapsed();
         self.settle_clocks();
         let finished_at = exit.map_or(self.time.wall, |exit| exit.ended_at);
