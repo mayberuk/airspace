@@ -371,7 +371,10 @@ impl StartCharge {
     fn told(&self, used: Option<f64>, age_ms: u64) -> (Option<f64>, u64) {
         match used {
             Some(used) => (Some(used), self.age(used, age_ms)),
-            None if self.charged(1, None, age_ms) > 0.0 => (Some(0.0), self.age(0.0, age_ms)),
+            // The scheduler never fades the charge of a job it cannot read, so it must not fade here.
+            None if self.charged(1, None, age_ms) > 0.0 => {
+                (Some(0.0), self.age(0.0, age_ms.min(self.full_ms)))
+            }
             None => (None, age_ms),
         }
     }

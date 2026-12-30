@@ -582,6 +582,47 @@ fn a_job_that_cannot_be_read_is_charged_for_two_seconds_then_starts_go_one_at_a_
 }
 
 #[test]
+fn a_stated_request_changes_how_much_is_charged_and_not_for_how_long() {
+    for (request, charge) in [
+        ("", 4.0),
+        ("request = { cpu = 4 }", 4.0),
+        ("request = { cpu = 2 }", 2.0),
+    ] {
+        for readable in [false, true] {
+            let mut world = World::new(32, "");
+            world.sim.declaration(&format!(
+                "version = 1\n[steps.unit]\nrun = 'unit'\nthreads = 4\n{request}\n\
+                 [gates]\ndefault = ['unit']\n"
+            ));
+            let gate = world.sim.gate(Guard::Off);
+            world.engine.submit_gate(gate).unwrap();
+            world.step();
+            if !readable {
+                let pid = world.sim.spawner.running()[0];
+                world.groups().lose_leaf(&world.leaf(pid));
+            }
+            for quarter in 1..=9 {
+                world.step();
+                // The readable job keeps one thread busy.
+                let counted = match (readable, quarter) {
+                    (true, 1..=4) | (false, 1..=8) => charge,
+                    (true, 5) => 1.0 + (charge - 1.0) / 2.0,
+                    (true, _) => 1.0,
+                    (false, _) => 0.0,
+                };
+                let (used, unseen) = world.figures();
+                // A charge below the grant is kept as an age in whole milliseconds.
+                assert!(
+                    (used + unseen - counted).abs() < 0.01,
+                    "{request:?}, readable: {readable}, quarter second {quarter}: {used} used and \
+                     {unseen} unseen, not {counted} in all"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_counter_that_goes_backwards_counts_as_no_reading_once() {
     // The reading at 10 s starts again from nothing.
     let before = (1..10 * STEPS_PER_S).map(|step| used_us(3.0, step));
