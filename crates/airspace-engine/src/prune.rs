@@ -423,6 +423,7 @@ impl Engine {
                 self.forgotten.insert(id.clone(), forgotten);
             }
             self.discard_inputs_of(&id);
+            self.grow_broken.retain(|(request, _)| *request != id);
         }
 
         let (now, submissions) = (self.time.wall, &mut self.submissions);

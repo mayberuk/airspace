@@ -196,6 +196,35 @@ def test_an_added_worker_that_cannot_start_leaves_the_run_passing(run):
     assert run.reports[-1].startswith("cannot an added worker"), run.reports
 
 
+@pytest.mark.parametrize("dist", ["load", "worksteal", "loadfile"])
+@pytest.mark.parametrize("fault", ["other tests", "collection error"])
+def test_an_added_worker_that_collects_wrongly_leaves_the_run_passing(run, dist, fault):
+    total = run.files(count=8)
+    first = "os.environ.get('PYTEST_XDIST_WORKER', 'gw0') == 'gw0'"
+    condition = f"if {first}:\n    " if fault == "other tests" else f"assert {first}\n"
+    (run.root / "test_zz.py").write_text(f"import os\n{condition}def test_z(ran): ran()\n")
+    run.start("-n", "1", "--dist", dist, grant=(after(3), 2))
+    assert run.wait() == 0, run.output
+    assert_each_once(run, total + 1)
+    assert run.reports[-1].startswith("cannot an added worker"), run.reports
+
+
+# pytest-xdist 3.2 hangs here with `loadfile`, with or without the add-on.
+@pytest.mark.parametrize("dist", ["load", "worksteal"])
+def test_another_worker_may_crash_while_an_added_one_starts(run, dist):
+    total = run.files(count=8)
+    with open(run.root / "conftest.py", "a") as conftest:
+        conftest.write("\nif os.environ.get('PYTEST_XDIST_WORKER') == 'gw2':\n    time.sleep(3)\n")
+    (run.root / "test_a_crash.py").write_text(
+        "import os\ndef test_crash(ran):\n    ran(1.5)\n    os._exit(3)\n"
+    )
+    run.threads = 2
+    run.start("-n", "2", "--dist", dist, grant=(after(1), 3))
+    assert run.wait() == 1, run.output
+    assert "INTERNALERROR" not in run.output
+    assert_each_once(run, total + 1)
+
+
 def test_without_xdist_workers_it_says_it_cannot_grow(run):
     total = run.files(each=2, seconds=0)
     run.start()

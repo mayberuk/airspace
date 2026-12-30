@@ -128,6 +128,9 @@ pub(crate) struct HookRecord {
     /// The threads granted to the shard that waits for a setup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) threads: Option<u32>,
+    /// The most that shard may grow to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) grow_most: Option<u32>,
     /// The instances that shard has by now, which others may have set up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) holds: Vec<String>,
@@ -234,6 +237,7 @@ impl Engine {
             request: job.map(|job| job.spec.request.clone()),
             slot: hook.slot(),
             threads: job.and_then(|job| job.granted_threads),
+            grow_most: job.and_then(|job| job.grow_most),
             holds: job.map_or_else(Vec::new, |job| job.instances.clone()),
             stop: None,
             requeued: false,

@@ -7,15 +7,15 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use airspace_gate::ShardKind;
+use airspace_gate::{ShardId, ShardKind};
 use airspace_host::{ExitRecord, GroupLimits};
-use airspace_model::JobId;
+use airspace_model::{JobId, RequestId};
 use airspace_proto::ShardState;
 use airspace_sched::{Growing, RunningJob, unseen};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::millis;
-use crate::exec::{Job, StopReason};
+use crate::exec::{Job, LaunchError, StopReason};
 use crate::{Engine, EngineError};
 
 pub(crate) const DIR_VAR: &str = "AIRSPACE_GROW_DIR";
@@ -174,12 +174,7 @@ impl Engine {
         env.remove(MOST_VAR);
         declared(&self.jobs[id])?;
         let eligible = self.scheduler.is_growable(id);
-        let most = self
-            .scheduler
-            .most(id)
-            .filter(|_| eligible)
-            .unwrap_or(0)
-            .max(threads);
+        let most = self.jobs[id].grow_most.unwrap_or(0).max(threads);
         let record = GrowRecord {
             most,
             eligible,
@@ -194,18 +189,44 @@ impl Engine {
     pub(crate) fn start_grow(
         &mut self,
         id: &JobId,
-        mut grow: Option<GrowJob>,
+        grow: Option<GrowJob>,
         threads: u32,
-    ) -> io::Result<()> {
-        if let Some(grow) = &mut grow {
-            grow.create(threads, self.time.ms)?;
+    ) -> Result<(), LaunchError> {
+        let Some(mut grow) = grow else {
+            return Ok(());
+        };
+        if let Err(error) = grow.create(threads, self.time.ms) {
+            let why = format!("its folder could not be made: {error}");
+            self.break_growth(id, &why);
+            // Queued again it starts wide, which needs no folder.
+            return if grow.record.eligible {
+                Err(LaunchError::NotLaunched(why))
+            } else {
+                Ok(())
+            };
         }
-        self.jobs.get_mut(id).unwrap().grow = grow;
+        self.jobs.get_mut(id).unwrap().grow = Some(grow);
         Ok(())
+    }
+
+    /// After a replay, which queues jobs that have long ended and old declarations.
+    pub(crate) fn mark_waiting_growable(&mut self) {
+        let waiting: Vec<JobId> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.reservation.is_none() && job.finished.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in waiting {
+            self.mark_growable(&id);
+        }
     }
 
     /// Lets a queued part start narrow if its step, declared as it is now, has shown it can grow.
     pub(crate) fn mark_growable(&mut self, id: &JobId) {
+        if self.replaying {
+            return;
+        }
         let job = &self.jobs[id];
         let Some((declaration, (repo, step))) = declared(job).zip(self.grow_key(job)) else {
             return;
@@ -248,6 +269,16 @@ impl Engine {
         self.shard_event(id, ShardState::Running, None, None, Some(line));
     }
 
+    /// A daemon that starts later learns from the ledger that a part of the step was started again.
+    pub(crate) fn keep_wide(&mut self, request: &RequestId, shard: ShardId) {
+        let step = self.jobs.values().find_map(|job| {
+            let spec = job.shard.as_ref().filter(|spec| spec.id == shard)?;
+            (job.spec.request == *request).then(|| spec.step.clone())
+        });
+        self.grow_broken
+            .extend(step.map(|step| (request.clone(), step)));
+    }
+
     fn prove_growth(&mut self, id: &JobId) {
         let job = &self.jobs[id];
         let Some((declaration, (repo, step))) = declared(job).zip(self.grow_key(job)) else {
@@ -264,12 +295,16 @@ impl Engine {
     }
 
     fn set_ready(&mut self, id: &JobId) {
+        let now = self.time.ms;
         let grow = self.jobs.get_mut(id).and_then(|job| job.grow.as_mut());
         let Some(grow) = grow.filter(|grow| !grow.record.ready) else {
             return;
         };
         grow.record.ready = true;
-        self.prove_growth(id);
+        // A slower one would be stopped at its next narrow start.
+        if now.saturating_sub(grow.since_ms) < READY_MS {
+            self.prove_growth(id);
+        }
         self.save_grown(id);
     }
 
@@ -558,9 +593,18 @@ mod tests {
         sim.finish(spawn.pid, 0);
         sim.tick(&mut engine, 1);
         engine.submit_gate(sim.gate(Guard::Off)).unwrap();
-        assert_eq!(
-            engine.admission_interval(),
-            Some(std::time::Duration::from_millis(100))
-        );
+        let each = Some(std::time::Duration::from_millis(100));
+        assert_eq!(engine.admission_interval(), each);
+        // Learned things are saved at most every 5 s.
+        sim.tick(&mut engine, 5_000);
+        drop(engine);
+        let mut engine = sim.open();
+        assert_eq!(engine.admission_interval(), each, "it still runs");
+        sim.finish(sim.spawner.spawns().pop().unwrap().pid, 0);
+        sim.tick(&mut engine, 1);
+        assert_eq!(engine.admission_interval(), None);
+        drop(engine);
+        let engine = sim.open();
+        assert_eq!(engine.admission_interval(), None, "all of them have ended");
     }
 }

@@ -69,6 +69,7 @@ class Grower:
             "worker_errordown",
             "worker_collectionfinish",
             "worker_collectreport",
+            "worker_workerready",
         ):
             if not hasattr(session, part):
                 return self.cannot("this pytest-xdist has no " + part)
@@ -147,12 +148,14 @@ class Grower:
         errordown = session.worker_errordown
         collectionfinish = session.worker_collectionfinish
         collectreport = session.worker_collectreport
+        ready = session.worker_workerready
 
         def new(node):
             return node in self.added and node not in self.collected
 
         def on_errordown(node, error=None):
             if new(node):
+                session._active_nodes.discard(node)
                 return self.retire(node, "an added worker stopped while starting")
             return errordown(node=node, error=error)
 
@@ -164,22 +167,28 @@ class Grower:
         def on_collectionfinish(node, ids, **more):
             if new(node) and list(ids) != list(session.sched.collection):
                 return self.retire(node, "an added worker collected other tests")
+            if new(node):
+                if session.shuttingdown:
+                    return node.shutdown()
+                session.sched.add_node(node)
             self.collected.add(node)
             return collectionfinish(node=node, ids=ids, **more)
 
+        def on_ready(node, workerinfo):
+            if not new(node) or session.shuttingdown:
+                return ready(node=node, workerinfo=workerinfo)
+            # The scheduler hands tests to every worker it knows, so it learns of this one only
+            # once the same tests were collected.
+            node.workerinfo = dict(workerinfo, id=node.gateway.id, spec=node.gateway.spec)
+            self.config.hook.pytest_testnodeready(node=node)
+
+        session.worker_workerready = on_ready
         session.worker_errordown = on_errordown
         session.worker_collectreport = on_collectreport
         session.worker_collectionfinish = on_collectionfinish
 
     def retire(self, node, why):
-        sched = self.session.sched
-        if node in sched.nodes:
-            # A worker that never collected ran nothing, so its tests all go back.
-            test = sched.remove_node(node)
-            if test:
-                sched.mark_test_pending(test)
         node.shutdown()
-        self.session._active_nodes.discard(node)
         self.cannot(why)
 
     @pytest.hookimpl(optionalhook=True)

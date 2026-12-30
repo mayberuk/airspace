@@ -105,6 +105,8 @@ pub(crate) struct Job {
     provisioned_from: u64,
     pub(crate) running: Option<Running>,
     pub(crate) grow: Option<crate::grow::GrowJob>,
+    /// The number a job that can grow would have been given without a narrow start.
+    pub(crate) grow_most: Option<u32>,
     /// Set by the start, and kept after the end.
     pub(crate) clock: Option<JobClock>,
     pub(crate) started: Option<Timestamp>,
@@ -175,6 +177,7 @@ impl Job {
             provisioned_from: 0,
             running: None,
             grow: None,
+            grow_most: None,
             clock: None,
             started: None,
             requeued_start: None,
@@ -933,11 +936,13 @@ impl Engine {
         if let Some((left, _)) = self.threads_left(job) {
             candidate.threads = candidate.threads.min(left);
         }
+        let grow_most = self.scheduler.most(&id);
         self.scheduler
             .on_started(&id, candidate.threads, self.time.ms);
         self.memory.charge(&id, &estimate, self.time.ms);
         let job = self.jobs.get_mut(&id).unwrap();
         job.granted_threads = Some(candidate.threads);
+        job.grow_most = grow_most;
         job.reservation = Some(candidate);
         job.reserved_ms = self.time.ms;
         job.provisioned_from = self.time.ms;
@@ -1318,6 +1323,7 @@ impl Engine {
         let job = self.jobs.get_mut(id).unwrap();
         job.running = None;
         job.grow = None;
+        job.grow_most = None;
         job.clock = None;
         job.reservation = None;
         job.requeued_start = job.started.take().or(job.requeued_start);
@@ -1956,8 +1962,8 @@ impl Engine {
     }
 }
 
-enum LaunchError {
-    /// The command could not enter its group and did not run; the text says why.
+pub(crate) enum LaunchError {
+    /// The command did not run and is to be queued again; the text says why.
     NotLaunched(String),
     /// The ledger did not take the start, so the held command was dropped.
     Unrecorded(EngineError),

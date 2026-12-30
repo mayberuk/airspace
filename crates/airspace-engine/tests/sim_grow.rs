@@ -1,14 +1,38 @@
 mod sim_support;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
-use airspace_engine::Engine;
+use airspace_engine::{Engine, InputError, InputStore};
 use airspace_host::fake::FakeSpawn;
-use airspace_host::{CgroupSupport, Controllers, Signal};
+use airspace_host::{CgroupSupport, Controllers, ProtectedFile, Signal};
 use airspace_model::RequestId;
 use airspace_proto::{Guard, Message, Response};
 use sim_support::{GIB, Sim};
+
+#[derive(Default)]
+struct Held(Mutex<BTreeMap<String, Arc<ProtectedFile>>>);
+
+impl InputStore for Held {
+    fn put(&self, name: &str, file: ProtectedFile) -> Result<(), InputError> {
+        self.0.lock().unwrap().insert(name.into(), Arc::new(file));
+        Ok(())
+    }
+
+    fn get(&self, name: &str) -> Option<Arc<ProtectedFile>> {
+        self.0.lock().unwrap().get(name).cloned()
+    }
+
+    fn release(&self, name: &str) {
+        assert!(self.0.lock().unwrap().remove(name).is_some(), "{name}");
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.0.lock().unwrap().keys().cloned().collect()
+    }
+}
 
 const CONFIG: &str = "[cpu]\nheadroom_threads = 0\nstart_charge = '0s'\nwindow = '1ms'\n";
 
@@ -333,4 +357,125 @@ fn an_admission_sample_grows_parts_and_leaves_memory_and_disk_alone() {
     }
     assert_eq!(count(&second), 8);
     assert_eq!(sim.rows("decisions.jsonl").len(), decisions);
+}
+
+#[test]
+fn a_step_that_is_ready_too_late_for_a_narrow_start_stays_wide() {
+    let sim = sim(true);
+    let mut engine = sim.open();
+    engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.tick(&mut engine, 1);
+    let spawn = last(&sim);
+    sim.tick(&mut engine, 3_000);
+    says(&spawn, "ready 8\n");
+    sim.tick(&mut engine, 1);
+    sim.finish(spawn.pid, 0);
+    sim.tick(&mut engine, 1);
+    assert_stays_wide(&sim, &mut engine);
+}
+
+#[test]
+fn a_part_that_waits_for_its_setup_can_still_grow() {
+    for restart in [false, true] {
+        let sim = Sim::new(CONFIG, None);
+        let declaration = steps(true, "t {threads}")
+            .replace("grow = true", "grow = true\nuses = [\"db\"]")
+            + "[resources.db]\nsetup = \"make {name}\"\npool = 2\n";
+        sim.declaration(&declaration);
+        let inputs = Arc::new(Held::default());
+        let mut engine = Engine::open_with_inputs(sim.deps(), inputs.clone()).unwrap();
+        engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+        sim.tick(&mut engine, 1);
+        sim.finish(last(&sim).pid, 0);
+        sim.tick(&mut engine, 1);
+        let spawn = last(&sim);
+        says(&spawn, "ready 8\n");
+        sim.tick(&mut engine, 1);
+        sim.finish(spawn.pid, 0);
+        sim.tick(&mut engine, 1);
+
+        let mut requests = Vec::new();
+        // A new environment gets an instance of its own, so its setup runs again.
+        for token in ["one", "two"] {
+            let mut request = sim.gate(Guard::Off);
+            let airspace_proto::Request::SubmitGate { env, .. } = &mut request else {
+                unreachable!()
+            };
+            env.insert("GATE_TOKEN".into(), token.into());
+            requests.push(engine.submit_gate(request).unwrap());
+        }
+        sim.tick(&mut engine, 1);
+        let setup = sim
+            .spawner
+            .spawns()
+            .into_iter()
+            .rev()
+            .find(|spawn| spawn.command.starts_with("make "))
+            .unwrap();
+        sim.tick(&mut engine, 250);
+        if restart {
+            drop(engine);
+            engine = Engine::open_with_inputs(sim.deps(), inputs).unwrap();
+        }
+        // After a restart a part waits for its client.
+        let _events: Vec<_> = requests
+            .into_iter()
+            .map(|request| engine.attach(request, None).unwrap())
+            .collect();
+        sim.finish(setup.pid, 0);
+        sim.tick(&mut engine, 250);
+        sim.tick(&mut engine, 250);
+        let narrow = sim
+            .spawner
+            .spawns()
+            .into_iter()
+            .rev()
+            .find(|spawn| spawn.command.starts_with("t "))
+            .unwrap();
+        assert_eq!(threads(&narrow), (5, 8), "restart: {restart}");
+    }
+}
+
+#[test]
+fn a_restarted_daemon_keeps_the_proof_and_what_could_not_grow() {
+    let sim = sim(true);
+    let inputs = Arc::new(Held::default());
+    let open = || Engine::open_with_inputs(sim.deps(), inputs.clone()).unwrap();
+    let mut engine = open();
+    sim.declaration(&steps(true, "t -x {threads}"));
+    prove(&sim, &mut engine);
+    sim.declaration(&steps(true, "t {threads}"));
+    prove(&sim, &mut engine);
+    sim.tick(&mut engine, 5_000);
+    drop(engine);
+    let mut engine = open();
+    let (request, first, second) = two_more(&sim, &mut engine);
+    assert_eq!(
+        threads(&first),
+        (5, 8),
+        "an older declaration in the ledger drops nothing"
+    );
+
+    says(&second, "ready 5\n");
+    let estimates = sim.state.join("estimates.json");
+    let proved = fs::read(&estimates).unwrap();
+    sim.tick(&mut engine, 2_000);
+    assert_eq!(sim.spawner.signals(), [(first.pid, Signal::TERM)]);
+    sim.finish(first.pid, 143);
+    drop(engine);
+    // A daemon that dies has not always saved that the proof was dropped.
+    fs::write(&estimates, proved).unwrap();
+    let mut engine = open();
+    let _events = engine.attach(request, None).unwrap();
+    sim.tick(&mut engine, 1);
+    engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.finish(second.pid, 0);
+    sim.tick(&mut engine, 1);
+    sim.tick(&mut engine, 250);
+    let again = sim
+        .spawner
+        .spawns()
+        .into_iter()
+        .find(|spawn| spawn.pid > second.pid);
+    assert_eq!(threads(&again.unwrap()), (8, 8));
 }

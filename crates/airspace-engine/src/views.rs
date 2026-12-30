@@ -26,7 +26,8 @@ use rustix::io::Errno;
 use crate::control::{STARTS_TARGET, profile_source};
 use crate::engine::{count, elapsed};
 use crate::exec::{
-    HookAction, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, TIMEOUT, read_use, request_use_path,
+    GROW_RESTART, HookAction, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, TIMEOUT, read_use,
+    request_use_path,
 };
 use crate::maintenance::UPGRADING;
 use crate::reconcile::WAIT_LOG;
@@ -1911,6 +1912,8 @@ const LOST_MARK: &str = "lost:";
 const NO_EXIT_RECORD: &str = "ended without an exit record";
 const DEADLINE: &str = "past its deadline";
 const TIME_LIMIT: &str = "stopped by airspace at its time limit";
+const STARTED_AGAIN_WIDE: &str =
+    "stopped by airspace to start again with more threads, as it could not grow";
 const STOPPED_FOR_MEMORY: &str = "stopped by airspace for memory";
 /// The status a step stopped at its timeout is recorded with.
 const TIMED_OUT: i32 = 124;
@@ -2083,6 +2086,7 @@ fn cause(end: &Ending<'_>) -> String {
     match end.outcome {
         Outcome::Cancelled => return cancelled_cause(end.cancelled_by),
         Outcome::Deadline => return DEADLINE.into(),
+        Outcome::Preempted if reason == Some(GROW_RESTART) => return STARTED_AGAIN_WIDE.into(),
         Outcome::Preempted => return STOPPED_FOR_MEMORY.into(),
         Outcome::Failed if reason == Some(TIMEOUT) => return TIME_LIMIT.into(),
         _ => {}

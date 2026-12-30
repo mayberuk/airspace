@@ -696,6 +696,7 @@ impl Engine {
             .collect();
         for job in jobs {
             self.scheduler.remove(&job);
+            self.scheduler.set_growable(&job, false);
             self.jobs.remove(&job);
         }
     }
@@ -2362,6 +2363,9 @@ impl Engine {
         shard: ShardId,
         outcome: ShardOutcome,
     ) -> Result<(), EngineError> {
+        if matches!(outcome, ShardOutcome::Restarted) {
+            self.keep_wide(id, shard);
+        }
         let gate = self.requests.get_mut(id).unwrap().gate.as_mut().unwrap();
         let followups = gate.run.on_shard_finished(shard, outcome);
         self.keep_proposals(id)?;

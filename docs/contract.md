@@ -1269,7 +1269,8 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
 
 A step with `grow = true` can start with few threads and take on more while it runs. The tests need
 something that adds workers: for pytest, the add-on in `integrations/pytest`. A step without
-`grow`, `aspc run` and every other job are scheduled as before.
+`grow` and `aspc run` are scheduled as before, except that beside a step that can grow they may
+start sooner, on up to 5 threads lent by parts that are still loading.
 
 - Each part of such a step gets `AIRSPACE_GROW_DIR`, a folder of its own inside its temporary
   folder, and `AIRSPACE_THREADS_MAX`, the most threads it may reach: the number a part would get
@@ -1280,7 +1281,8 @@ something that adds workers: for pytest, the add-on in `integrations/pytest`. A 
   work is left for another worker) or `cannot REASON`. The daemon reads at most 256 bytes of a
   regular file, follows no link, and takes N from 1 to 4096.
 - A step starts narrow only when an earlier run of it in this repository, with the same
-  declaration, reported `ready`. The first run is wide.
+  declaration, reported `ready` within 2 s of its start. The first run is wide, and a step that
+  always takes longer stays wide.
 - Threads are added up to `AIRSPACE_THREADS_MAX` and within every limit, hold and profile: first
   to a part that has used 1.15 times its planned processor time, before waiting jobs; then, when no
   job waits for a processor, to the part with the most planned work left. While a job of such a
@@ -1291,7 +1293,7 @@ something that adds workers: for pytest, the add-on in `integrations/pytest`. A 
   these cases the gate output says why, and the step starts wide until a run reports `ready` again.
 - A part that ends without ever reporting `ready` also makes its step start wide.
 - When `threads` has not changed for 5 s the add-on goes to `AIRSPACE_THREADS_MAX` by itself. A
-  daemon that comes back counts the workers it reports.
+  daemon that comes back counts the workers it reports, even above a limit or hold set since.
 
 ## Serial lane: airspace.serial.toml
 ```toml

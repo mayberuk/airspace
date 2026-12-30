@@ -235,6 +235,7 @@ impl Engine {
             self.replay_record(record, &mut replay, unreadable_runs)?;
         }
         self.replaying = false;
+        self.mark_waiting_growable();
         for (id, clock) in &replay.clocks.gates {
             if let Some(request) = self.requests.get_mut(id) {
                 request.time = clock.time;
@@ -913,10 +914,14 @@ impl Engine {
         let Provisioned { mut setups, reused } = provisioned;
         let gate_env = self.setup_env(&self.jobs[id].spec.request);
         setups.sort_by_key(|(created, ..)| *created);
-        let threads = setups.last().and_then(|(.., setup)| setup.threads);
+        let last = setups.last().map(|(.., setup)| setup);
+        let threads = last.and_then(|setup| setup.threads);
+        let grow_most = last.and_then(|setup| setup.grow_most);
         let set_up = setups.iter().map(|(_, record, _)| record.instance.clone());
         let names = reused.into_iter().chain(set_up).collect();
         self.resume_provisioning(id, threads, names);
+        self.jobs.get_mut(id).unwrap().grow_most = grow_most;
+        self.scheduler.set_growable(id, grow_most.is_some());
         let last = setups.len() - 1;
         for (index, (_, record, setup)) in setups.into_iter().enumerate() {
             if index < last && self.adopt_ready(&record, Some(id)) {
@@ -1270,6 +1275,7 @@ impl Engine {
         job.reservation = None;
         job.ready_at = None;
         self.scheduler.remove(id);
+        self.scheduler.set_growable(id, false);
         if let Some(shard) = shard {
             let gate = self.requests.get_mut(&request).unwrap().gate.as_mut();
             let gate = gate.unwrap();
