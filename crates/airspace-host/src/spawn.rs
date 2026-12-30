@@ -175,6 +175,10 @@ impl Spawner for LinuxHost {
             Err(err) => Err(HostError::io(exit_file, err)),
         }
     }
+
+    fn end_signal(&self, pid: u32) -> Option<OwnedFd> {
+        crate::capture::end_of(pid)
+    }
 }
 
 impl LinuxHost {

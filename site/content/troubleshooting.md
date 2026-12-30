@@ -53,7 +53,7 @@ For a gate, [change the step's memory request or limit](page:memory#a-size-on-a-
 | `hold` | New starts are held. | @cmd(release-starts) |
 | `held` | It would fit without threads held for a named purpose. | Wait, or release it with @cmd(release-hold). |
 | `gate_limit` | It reached its gate's thread limit, or the limit given to its run or gate. | Wait, or raise the thread limit with @cmd(limit-gate). |
-| `pressure` | The disk is stalled, or memory is under pressure. | Wait. |
+| `pressure` | The disk is stalled, or memory is short and under pressure. | Wait. |
 | `start_burst` | A large or unfamiliar job just started and is not yet measured. | Wait. |
 | `age_limit` | An older job has waited long and gets the free threads, ports or resource first. A narrower job can wait here while threads are idle. | Wait. |
 | `reconciling` | The daemon restarted and is taking stock. | Wait. |

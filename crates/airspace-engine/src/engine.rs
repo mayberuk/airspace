@@ -18,14 +18,14 @@ use airspace_store::{
 use jiff::{SignedDuration, Timestamp};
 
 use crate::enforce::Enforcement;
-use crate::exec::{HookAction, HookProcess, Job, RecordedExits, Running, StopReason};
+use crate::exec::{HookAction, HookProcess, Job, RecordedExits, Running, StopReason, Woken};
 use crate::inputs::{InputStore, Keeping};
 use crate::maintenance::UPGRADING;
 use crate::prune::{Pruning, mark_pruned};
 use crate::reconcile::{WAIT_LOG, load_waits};
 use crate::requests::{Forgotten, RequestState};
 use crate::sampler::Sampler;
-use crate::{EngineDeps, EngineError};
+use crate::{EngineDeps, EngineError, Waker};
 
 /// The most one sample may add to a time limit's clock, so that a suspended machine or a stalled
 /// daemon cannot use the limit up. The sampler bounds its own times by the same amount.
@@ -101,6 +101,7 @@ impl Drop for Engine {
 
 pub struct Engine {
     pub(crate) deps: EngineDeps,
+    pub(crate) waker: Waker,
     pub(crate) facts: HostFacts,
     pub(crate) boot_id: String,
     pub(crate) ledger: Ledger,
@@ -419,6 +420,7 @@ impl Engine {
             scheduler: Scheduler::new(scheduler_config(&deps.config), facts.clone()),
             pools: Pools::new(deps.config.resources.idle_teardown),
             deps,
+            waker: Waker::new()?,
             facts,
             boot_id,
             time,
@@ -506,10 +508,15 @@ impl Engine {
         self.update_admission_sample()?;
         self.memory
             .set_profile(&self.controls.active.name, self.controls.profile.memory);
+        let holder = self.ready_holder().map(|(_, id)| id.control_group);
+        let host = &self.deps.host;
         let update = self
             .memory
             .pressure_mut()
-            .update(&self.snapshot, self.time.ms);
+            .update_in(&self.snapshot, self.time.ms, || {
+                let group = host.group_meminfo(holder.as_deref())?;
+                Some((group.total, group.available))
+            });
         if let Some(decision) = update.decision {
             self.record_decision(&decision)?;
         }
@@ -521,6 +528,12 @@ impl Engine {
         Ok(())
     }
 
+    /// Ends the wait in [`Self::run_loop`], so that it looks at its stop flag at once.
+    pub fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
+    /// Ticks at each sample and at once when a job ends.
     pub fn run_loop(&mut self, stop: &AtomicBool) -> Result<(), EngineError> {
         while !stop.load(Ordering::Acquire) {
             self.tick()?;
@@ -528,7 +541,7 @@ impl Engine {
             let sampled = Instant::now();
             while !stop.load(Ordering::Acquire) {
                 let remaining = interval.saturating_sub(sampled.elapsed());
-                if remaining.is_zero() || !self.service_relays(remaining)? {
+                if remaining.is_zero() || self.wait(remaining)? == Woken::JobEnded {
                     break;
                 }
             }

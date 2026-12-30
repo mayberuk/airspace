@@ -65,6 +65,26 @@ impl ProcFs {
         parse_meminfo(&read(&path)?).map_err(|detail| HostError::parse(&path, detail))
     }
 
+    pub fn group_meminfo(&self, group: Option<&str>) -> Option<MemInfo> {
+        let own;
+        let group = if let Some(group) = group {
+            group
+        } else {
+            own = fs::read_to_string(self.proc_root.join("self/cgroup")).ok()?;
+            own.lines().find_map(|line| line.strip_prefix("0::"))?
+        };
+        let mount = self.sys_root.join("fs/cgroup");
+        mount
+            .join(group.trim_start_matches('/'))
+            .ancestors()
+            .take_while(|folder| folder.starts_with(&mount))
+            .filter_map(group_room)
+            .min_by(|a, b| {
+                let share = |of: &MemInfo, limit: u64| u128::from(of.available) * u128::from(limit);
+                share(a, b.total).cmp(&share(b, a.total))
+            })
+    }
+
     /// The disk readings are only advice, so one that cannot be read is absent and never costs
     /// the others.
     pub fn pressure(&self) -> Result<Pressure, HostError> {
@@ -266,6 +286,26 @@ fn parse_meminfo(text: &str) -> Result<MemInfo, String> {
     Ok(MemInfo {
         total: field("MemTotal")?,
         available: field("MemAvailable")?,
+    })
+}
+
+/// `None` for a group without a limit, whose files hold the word `max`.
+fn group_room(folder: &Path) -> Option<MemInfo> {
+    let read = |file: &str| fs::read_to_string(folder.join(file)).ok();
+    let bytes = |file| read(file)?.trim().parse::<u64>().ok();
+    let limits = [bytes("memory.max"), bytes("memory.high")];
+    let limit = limits.into_iter().flatten().min()?;
+    let stat = read("memory.stat")?;
+    let cache: u64 = stat
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(name, _)| matches!(*name, "active_file" | "inactive_file"))
+        .filter_map(|(_, bytes)| bytes.parse::<u64>().ok())
+        .sum();
+    let used = bytes("memory.current")?.saturating_sub(cache);
+    Some(MemInfo {
+        total: limit,
+        available: limit.saturating_sub(used),
     })
 }
 

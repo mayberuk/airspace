@@ -114,7 +114,7 @@ fn a_request_waiting_on_memory_pressure_is_a_missed_start() {
                 total_us,
             })
         };
-        let mut snapshot = Sim::snapshot(4, 16 * GIB);
+        let mut snapshot = Sim::snapshot(4, 5 * GIB);
         snapshot.psi_memory = PressureSample {
             some: line(total_us),
             full: line(0),

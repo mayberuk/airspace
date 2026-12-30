@@ -768,6 +768,38 @@ fn a_job_folder_is_removed_after_the_engine_restarts() {
 }
 
 #[test]
+fn a_folder_left_when_the_daemon_died_after_the_job_ended_is_removed_at_the_next_start() {
+    for steps in [1, 2] {
+        let sim = Sim::new("", None);
+        sim.declaration(match steps {
+            1 => ONE_STEP,
+            _ => {
+                "version = 1\n[steps.unit]\nrun = 'true'\n\
+                 [steps.next]\nrun = 'true'\nneeds = ['unit']\n[gates]\ndefault = ['next']\n"
+            }
+        });
+        let mut engine = sim.open();
+        let (_, pid, env) = start_shard(&sim, &mut engine);
+        sim.finish(pid, 0);
+        sim.tick(&mut engine, 1);
+        assert_eq!(sim.spawner.spawns().len(), steps);
+        drop(engine);
+        let tmpdir = PathBuf::from(&env["TMPDIR"]);
+        assert!(!tmpdir.exists(), "the first daemon removes it");
+        fs::create_dir(&tmpdir).unwrap();
+        fs::write(tmpdir.join("left-behind"), "x").unwrap();
+
+        let mut engine = sim.open();
+        assert_removed(&tmpdir);
+        if let [_, next] = sim.spawner.spawns().as_slice() {
+            assert!(Path::new(&next.env["TMPDIR"]).exists());
+            sim.finish(next.pid, 0);
+            sim.tick(&mut engine, 1);
+        }
+    }
+}
+
+#[test]
 fn a_job_whose_record_names_no_folder_has_its_old_layout_folder_removed() {
     let sim = Sim::new("", None);
     sim.declaration(ONE_STEP);

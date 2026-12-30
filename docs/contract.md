@@ -679,7 +679,7 @@ reply, and with `result_truncated` when that reply would be over 1 MiB.
 | `hold` | New starts are held. |
 | `held` | It would fit without the threads held for a named purpose. |
 | `gate_limit` | A limit of its gate or request is reached: `limit`, or `--cpus` or `--memory`. |
-| `pressure` | Memory pressure paused new starts, or the disk is stalled. |
+| `pressure` | Memory pressure paused new starts while memory was short, or the disk is stalled. |
 | `start_burst` | A large or unknown start is still unobserved. |
 | `age_limit` | An older entry past `queue.backfill_age_limit` gets first claim. |
 | `reconciling` | The daemon is reconciling after a restart. |
@@ -1187,7 +1187,9 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   same), the step's `env`, then `AIRSPACE_JOB_ID`, `AIRSPACE_GATE_ID`,
   `AIRSPACE_STEP`, `AIRSPACE_SHARD`, `AIRSPACE_SHARDS`, `AIRSPACE_THREADS` (threads granted at
   start), `AIRSPACE_TMPDIR` and `TMPDIR` (a fresh empty directory per attempt, removed after it
-  ends, named `as-<8 random characters>` directly in the daemon's temp directory, mode 0711),
+  ends, named `as-<8 random characters>` directly in the daemon's temp directory, mode 0711; on
+  btrfs with Linux 6.11 or later a subvolume of its own, so a rename or hard link into or out of
+  it, the gate's directory included, fails with `EXDEV`),
   `AIRSPACE_GATEDIR` (one folder shared by every shard of the gate, including guard re-runs, and by
   no other gate or repro; named, placed and permitted like the temp directory; made when the first
   shard starts and removed once the gate has ended and its last job has, or at the next daemon
@@ -1482,8 +1484,8 @@ the `[disk]` table, and a profile's `cpu`, `memory` and `keep_free`. `memory.mod
 too. An older version gives `airspace.toml` steps with `request`, `limit` or `report` the same
 refusal.
 
-Defaults that changed: `memory.mode` is `hold` (was `shadow`), `cpu.window` 2 s (was 10 s) and
-`cpu.start_charge` 4 s (was 10 s). New defaults: `cpu.max_jobs` one and a half times the threads,
+Defaults that changed: `memory.mode` is `hold` (was `shadow`), `cpu.window` 1 s (was 10 s) and
+`cpu.start_charge` 1 s (was 10 s). New defaults: `cpu.max_jobs` one and a half times the threads,
 `cpu.crowded` 25%, `memory.heavy` a 64th of RAM, `disk.blocked` a quarter of the threads and at
 least 4, `disk.full` 10% and `disk.heavy_gap` 10 s.
 
@@ -1673,7 +1675,8 @@ starts, sets a gate limit or writes machine config.
 
 ## Known limits
 - A job that sleeps or waits is charged what it uses once its start charge has faded, but still counts towards `cpu.max_jobs`, and an idle thread hold keeps its threads: end a hold with `aspc release` when it is not in use.
-- Each start is charged its full grant for 4 s, falling to nothing at 6 s: expect short jobs that start together to queue, or shorten `[cpu] start_charge`.
+- Each start is charged its full grant for 1 s, falling to nothing at 1.5 s: builds that start together and take longer to use all their threads can crowd the processor. The charge also runs out while a job's resources are still being set up, so jobs with a slow `setup` can begin their work together. Lengthen `[cpu] start_charge` for those.
+- If the daemon dies while it deletes the temp folders of jobs that have ended, its next start removes them, but only when the job's request ended less than `queue.result_retention` (24 h) before. After a longer stop those folders stay and take disk space. To find them, run `find /tmp -maxdepth 1 -type d -user "$(id -un)" -name 'as-????????'` while airspace has nothing running or waiting, because a waiting gate's shared folder has the same kind of name, with the daemon's `TMPDIR` in place of `/tmp` if it has one. Remove each folder it lists with `chmod -R u+rwX DIR && rm -r DIR`.
 - A gate keeps running its other shards after one fails: stop it with `aspc cancel ID`.
 - A gate's `--deadline` counts only the time one of its jobs is running, so a queued gate does not reach it: cancel a gate that should not wait. A gate that an older version accepted still counts from its submission.
 - A profile's memory limit is not applied in `enforce` mode: use `hold`, or state `--memory` or a step's `limit`.

@@ -27,8 +27,8 @@ fn no_file_resolves_every_published_default() {
     );
 
     assert_eq!(c.cpu.headroom_threads, 2);
-    assert_eq!(c.cpu.window, Duration::from_secs(2));
-    assert_eq!(c.cpu.start_charge, Duration::from_secs(4));
+    assert_eq!(c.cpu.window, Duration::from_secs(1));
+    assert_eq!(c.cpu.start_charge, Duration::from_secs(1));
     assert_eq!(c.cpu.max_jobs, 48);
     assert!((c.cpu.crowded - 0.25).abs() < f64::EPSILON);
 
@@ -282,8 +282,8 @@ fn invalid_totals_explain_the_forms() {
 
 const PUBLISHED_DEFAULTS: &str = r#"
 [cpu]
-window = "2s"
-start_charge = "4s"
+window = "1s"
+start_charge = "1s"
 max_jobs = "auto"
 crowded = "25%"
 
@@ -429,11 +429,12 @@ fn the_most_jobs_at_once_follows_the_threads_and_is_never_zero() {
 }
 
 #[test]
-fn a_stated_window_or_start_charge_is_kept() {
+fn a_stated_window_or_start_charge_is_kept_and_the_charge_covers_the_window() {
     for (raw, window, start_charge) in [
-        ("[cpu]\nwindow = '10s'\n", 10, 4),
-        ("[cpu]\nstart_charge = '10s'\n", 2, 10),
+        ("[cpu]\nwindow = '10s'\n", 10, 10),
+        ("[cpu]\nstart_charge = '10s'\n", 1, 10),
         ("[cpu]\nwindow = '3s'\nstart_charge = '7s'\n", 3, 7),
+        ("[cpu]\nwindow = '3s'\nstart_charge = '2s'\n", 3, 2),
     ] {
         let config = MachineConfig::resolve(Some(raw), host(32, 60 << 30)).unwrap();
         assert_eq!(config.cpu.window, Duration::from_secs(window), "{raw}");

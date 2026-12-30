@@ -2,6 +2,11 @@ use airspace_model::{HostSnapshot, JobId, MemoryConfig, MemoryMode, PressureConf
 
 use crate::{Decision, DecisionKind, Would, ratio};
 
+/// Stalls count only while less than one part in this many of the RAM, or of a group's limit, is
+/// available. With more, they come from one job at its own limit or a program being swapped in, and
+/// holding starts helps neither.
+const PLENTY_SHARE: u64 = 3;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PressureState {
     Open,
@@ -110,6 +115,17 @@ impl PressureGate {
     /// Stall fractions come from the PSI totals across each `pressure.window`, not the kernel's
     /// ten-second average, which lags the two-second windows the thresholds are tuned for.
     pub fn update(&mut self, host: &HostSnapshot, now_ms: u64) -> PressureUpdate {
+        self.update_in(host, now_ms, || None)
+    }
+
+    /// As [`Self::update`], for jobs that share a memory limit. `group` gives the limit and how much
+    /// of it is available, and is asked once per window.
+    pub fn update_in(
+        &mut self,
+        host: &HostSnapshot,
+        now_ms: u64,
+        group: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> PressureUpdate {
         let unchanged = PressureUpdate {
             state: self.state,
             decision: None,
@@ -138,12 +154,15 @@ impl PressureGate {
         self.some_pct = some * 100.0;
         self.full_pct = full * 100.0;
         self.mem_available = host.mem_available;
+        let short = host.mem_available < self.cushion.max(host.mem_total / PLENTY_SHARE)
+            || group().is_some_and(|(limit, available)| available < limit / PLENTY_SHARE);
         self.high_some_windows = if some >= self.config.stop_some {
             self.high_some_windows.saturating_add(1)
         } else {
             0
         };
-        self.calm_windows = if some < self.config.resume_some && full < self.config.resume_full {
+        let quiet = some < self.config.resume_some && full < self.config.resume_full;
+        self.calm_windows = if quiet || !short {
             self.calm_windows.saturating_add(1)
         } else {
             0
@@ -155,7 +174,7 @@ impl PressureGate {
             StopProgress::None => {}
         }
 
-        let stop = full >= self.config.urgent_full
+        let stop = (short && full >= self.config.urgent_full)
             || (self.high_some_windows >= self.config.stop_windows
                 && host.mem_available < self.cushion);
         let next = if stop && self.mode == MemoryMode::Hold {
@@ -164,7 +183,9 @@ impl PressureGate {
             PressureState::Stopping
         } else {
             match self.state {
-                PressureState::Open if some > self.config.pause_some => PressureState::Paused,
+                PressureState::Open if short && some > self.config.pause_some => {
+                    PressureState::Paused
+                }
                 PressureState::Open => PressureState::Open,
                 PressureState::Paused | PressureState::Stopping
                     if self.calm_windows >= self.config.resume_windows =>

@@ -23,6 +23,8 @@ MemAvailable:   41943040 kB
 Buffers:          123456 kB
 ";
 
+const GIB: u64 = 1 << 30;
+
 const PSI_MEMORY: &str = "\
 some avg10=1.25 avg60=0.50 avg300=0.10 total=123456789
 full avg10=0.75 avg60=0.25 avg300=0.05 total=98765
@@ -393,4 +395,40 @@ fn session_usage_does_not_fall_when_a_waited_for_child_leaves() {
     fs::remove_dir_all(tree.proc_root.join("101")).unwrap();
     tree.proc("100/stat", &set_waited_for(&parent, 56, 22));
     assert_eq!(cpu_usec(), 85 * 10_000);
+}
+
+fn limited_group(folder: &Path, max: &str, high: &str, current: u64, cache: u64) {
+    fs::create_dir_all(folder).unwrap();
+    let stat = format!(
+        "anon 1\ninactive_file {}\nactive_file {}\nfile 9\n",
+        cache / 3,
+        cache - cache / 3
+    );
+    for (file, text) in [
+        ("memory.max", max),
+        ("memory.high", high),
+        ("memory.current", &current.to_string()),
+        ("memory.stat", &stat),
+    ] {
+        fs::write(folder.join(file), format!("{}\n", text.trim_end())).unwrap();
+    }
+}
+
+#[test]
+fn the_tightest_limit_around_a_group_is_read_without_its_page_cache() {
+    let tree = Tree::new();
+    let mount = tree.sys_root.join("fs/cgroup");
+    let high = (12 * GIB).to_string();
+    let max = (16 * GIB).to_string();
+    limited_group(&mount.join("user"), &max, &high, 11 * GIB, 3 * GIB);
+    limited_group(&mount.join("user/jobs"), &max, "max", 2 * GIB, 0);
+    limited_group(&mount.join("user/jobs/one"), "max", "max", 2 * GIB, 0);
+    limited_group(&mount.join("other"), &GIB.to_string(), "max", GIB, 0);
+    tree.proc("self/cgroup", "0::/other\n");
+    let host = tree.host();
+
+    let around = |group| host.group_meminfo(group).map(|m| (m.total, m.available));
+    assert_eq!(around(Some("/user/jobs/one")), Some((12 * GIB, 4 * GIB)));
+    assert_eq!(around(Some("/none")), None);
+    assert_eq!(around(None), Some((GIB, 0)));
 }

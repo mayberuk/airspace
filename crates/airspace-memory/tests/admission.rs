@@ -559,7 +559,7 @@ impl Psi {
         model
             .pressure_mut()
             .update(
-                &host_with_psi(PLENTY, self.some_us, self.full_us),
+                &host_with_psi(20 * GIB, self.some_us, self.full_us),
                 self.at_ms,
             )
             .state

@@ -160,6 +160,47 @@ fn inputs_are_stored_by_the_reply_and_removed_after_the_finish() {
 }
 
 #[test]
+fn the_end_of_a_real_job_is_seen_at_once_not_at_the_next_sample() {
+    with_file_store(
+        "the_end_of_a_real_job_is_seen_at_once_not_at_the_next_sample",
+        2048,
+        || {
+            let scope = Scope::new();
+            let machine = scope.path("machine.toml");
+            let config = fs::read_to_string(&machine).unwrap().replace(
+                "[memory]\n",
+                "[memory]\nsample_interval = '60s'\nidle_sample_interval = '60s'\n",
+            );
+            fs::write(&machine, config).unwrap();
+            let daemon = TestDaemon::start(&scope);
+            let (started, release) = (scope.path("started"), scope.path("release"));
+            succeed(Command::new("mkfifo").arg(&release));
+
+            let command = format!(
+                "touch '{}'; read line < '{}'",
+                started.display(),
+                release.display()
+            );
+            let _following = submit(&daemon, &scope.repo(), &["sh", "-c", &command]);
+            // A busy machine can refuse the first try, and each command makes the daemon try again.
+            wait_until("the job to start", || {
+                succeed(&mut daemon.aspc(&["status"]));
+                started.exists()
+            });
+            // The look after the last command must be over, or it could see the end by itself.
+            thread::sleep(Duration::from_millis(300));
+            fs::write(&release, "go\n").unwrap();
+
+            // `HANG` is shorter than the sample interval, so only the job's end can wake the daemon.
+            wait_until("the end to be recorded", || {
+                let ledger = fs::read_to_string(daemon.state().join("ledger.jsonl")).unwrap();
+                ledger.contains("\"job_finished\"")
+            });
+        },
+    );
+}
+
+#[test]
 fn a_full_store_refuses_with_exit_75_and_leaves_the_ledger_without_a_trace() {
     with_file_store(
         "a_full_store_refuses_with_exit_75_and_leaves_the_ledger_without_a_trace",

@@ -15,6 +15,7 @@ mod reconcile;
 mod requests;
 mod sampler;
 mod views;
+mod waker;
 
 use std::fmt;
 use std::os::fd::OwnedFd;
@@ -37,6 +38,7 @@ pub use inputs::{
 };
 pub use maintenance::{Block, BlockState, MaintenanceMark, block_state, read_mark, write_mark};
 pub use requests::{Follower, GateLint};
+pub use waker::Waker;
 
 pub type Stdio = [OwnedFd; 3];
 

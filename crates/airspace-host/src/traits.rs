@@ -28,6 +28,16 @@ pub trait HostProbe: Send + Sync {
     /// Cumulative per-CPU times keyed by CPU number, in kernel clock ticks.
     fn cpu_times(&self) -> Result<BTreeMap<u32, CpuTimes>, HostError>;
     fn meminfo(&self) -> Result<MemInfo, HostError>;
+    /// The tightest memory limit on `group` or a group around it, and what is available under it.
+    /// `group` is a path in the cgroup tree; without one it is this process's own.
+    fn group_meminfo(&self, _group: Option<&str>) -> Option<MemInfo> {
+        None
+    }
+    /// Makes `dir` a private folder whose files share no lock with those of its neighbours. Returns
+    /// false, with nothing made, where the host cannot.
+    fn create_own_tree(&self, _dir: &Path) -> bool {
+        false
+    }
     /// A kernel without pressure files yields empty readings rather than an error.
     fn pressure(&self) -> Result<Pressure, HostError>;
     /// `None` when no process `pid` exists.
@@ -111,6 +121,11 @@ pub trait Spawner: Send + Sync {
     fn signal_session(&self, sid: u32, signal: Signal) -> Result<usize, HostError>;
     /// `None` while the shim has not yet written the file.
     fn read_exit(&self, exit_file: &Path) -> Result<Option<ExitRecord>, HostError>;
+    /// A descriptor that becomes readable when the shim with this pid ends, or `None` when it cannot
+    /// be followed. Only a hint to look sooner: a pid can be reused, so it proves nothing.
+    fn end_signal(&self, _pid: u32) -> Option<OwnedFd> {
+        None
+    }
 }
 
 pub trait PortProbe: Send + Sync {

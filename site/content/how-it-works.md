@@ -10,10 +10,10 @@ airspace decides at the moment a job could start, from what the machine is doing
 
 ## What airspace measures
 
-- **Idle threads.** How many hardware threads are busy, averaged over 2 seconds. What a job used stops counting once the job has ended and none of its processes is left. A few threads are kept free for your desktop.
-- **What each job really uses.** A new job is charged the threads it was granted and does not use yet, in full for 4 seconds, falling to nothing at 6. After that only its measured use counts. A job that sleeps does not keep threads reserved.
+- **Idle threads.** How many hardware threads are busy, averaged over 1 second. What a job used stops counting once the job has ended and none of its processes is left. A few threads are kept free for your desktop.
+- **What each job really uses.** A new job is charged the threads it was granted and does not use yet, in full for 1 second, falling to nothing at 1.5. After that only its measured use counts. A job that sleeps does not keep threads reserved.
 - **Free memory.** How much memory is still available, less the memory kept free for the desktop.
-- **Memory pressure.** The Linux measure of how long processes stall while waiting for memory, called pressure stall information.
+- **Memory pressure.** The Linux measure of how long processes stall while waiting for memory, called pressure stall information. It counts only while less than a third of the memory is available.
 - **A stalled disk.** Tasks blocked on the disk, time spent waiting for it, and late memory samples.
 
 These figures only decide when work starts. airspace never stops, pauses or kills running work to make room. A job still ends if you cancel it, if it passes a memory limit or a time limit, or under the [enforce memory mode](page:memory#switch-to-enforce) if you turn it on.

@@ -17,8 +17,8 @@ use airspace_decl::{Substitution, render, shell_quote};
 use airspace_gate::{InterruptKind, Program, ShardEnv, ShardOutcome, ShardSpec};
 use airspace_host::{
     Capture, CgroupLeaf, CgroupUsage, Cgroups, ExitRecord, GroupLimits, HeldRequest, HeldShim,
-    HolderId, HolderState, HostError, JobStdio, LeafId, LeafSettings, MemoryLimits, NOT_LAUNCHED,
-    Signal, SpawnRequest, Spawned, Spawner, StartToken,
+    HolderId, HolderState, HostError, HostProbe, JobStdio, LeafId, LeafSettings, MemoryLimits,
+    NOT_LAUNCHED, Signal, SpawnRequest, Spawned, Spawner, StartToken,
 };
 use airspace_memory::{
     CapVerdict, Decision, Estimate, Growth, Usage, cap_for, estimate, retry_allowed, retry_estimate,
@@ -36,7 +36,7 @@ use airspace_sched::{
 use airspace_store::ledger::JobGroup;
 use airspace_store::{JobStartToken, LedgerRecord, RequestResult};
 use jiff::Timestamp;
-use rustix::event::{Timespec, poll};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::rand::{GetRandomFlags, getrandom};
 use serde::{Deserialize, Serialize};
 
@@ -223,6 +223,12 @@ fn joined(reason: Option<String>, note: Option<&str>) -> Option<String> {
     }
 }
 
+#[derive(PartialEq)]
+pub(crate) enum Woken {
+    JobEnded,
+    Otherwise,
+}
+
 pub(crate) enum ProcessState {
     Running,
     Finished(Option<ExitRecord>),
@@ -258,6 +264,8 @@ pub(crate) struct Watch {
     /// Nothing of the command can be left: its group was seen empty, or the machine restarted.
     pub(crate) emptied: bool,
     pub(crate) cpu: JobCpu,
+    /// Becomes readable when the shim ends. Dropped then, so that one end wakes the loop once.
+    end: Option<OwnedFd>,
     memory_before_kill: u64,
     rank: OomRank,
 }
@@ -270,8 +278,16 @@ enum OomRank {
 }
 
 impl Watch {
-    fn launched(seen: CpuUse, charge: Option<StartCharge>) -> Self {
+    pub(crate) fn adopted(end: Option<OwnedFd>) -> Self {
         Self {
+            end,
+            ..Self::default()
+        }
+    }
+
+    fn launched(seen: CpuUse, charge: Option<StartCharge>, end: Option<OwnedFd>) -> Self {
+        Self {
+            end,
             cpu: JobCpu {
                 seen,
                 charge,
@@ -355,7 +371,10 @@ impl StartCharge {
     fn told(&self, used: Option<f64>, age_ms: u64) -> (Option<f64>, u64) {
         match used {
             Some(used) => (Some(used), self.age(used, age_ms)),
-            None if self.charged(1, None, age_ms) > 0.0 => (Some(0.0), self.age(0.0, age_ms)),
+            // The scheduler never fades the charge of a job it cannot read, so it must not fade here.
+            None if self.charged(1, None, age_ms) > 0.0 => {
+                (Some(0.0), self.age(0.0, age_ms.min(self.full_ms)))
+            }
             None => (None, age_ms),
         }
     }
@@ -507,6 +526,10 @@ impl Spawner for RecordedExits {
             return self.0.read_exit(&exit_path(dir, job, Some(&record)));
         }
         self.0.read_exit(exit_file)
+    }
+
+    fn end_signal(&self, pid: u32) -> Option<OwnedFd> {
+        self.0.end_signal(pid)
     }
 }
 
@@ -1301,9 +1324,11 @@ impl Engine {
         candidate.threads = job.granted_threads.unwrap();
         let dir = self.run_dir(&job.spec.request);
         private_dir(&dir)?;
-        let tmpdir = create_job_tmpdir(&std::env::temp_dir(), random_tmp_name)?;
+        let host = &*self.deps.host;
+        let tmpdir = new_tmpdir(host)?;
         let mut unrecorded = UnrecordedTmpdir(Some(tmpdir.clone()));
-        let gatedir = job.shard.is_some().then(|| gate_folder(&dir)).transpose()?;
+        let gate = job.shard.is_some().then(|| gate_folder(host, &dir));
+        let gatedir = gate.transpose()?;
         let log = self.log_path(job);
         let nonce = random_name(NONCE)?;
         let exit = format!("{id}.{nonce}.{EXIT}");
@@ -1451,7 +1476,7 @@ impl Engine {
         }
     }
 
-    fn ready_holder(&self) -> Option<(&dyn Cgroups, HolderId)> {
+    pub(crate) fn ready_holder(&self) -> Option<(&dyn Cgroups, HolderId)> {
         let groups = self.deps.cgroups.as_deref()?;
         match groups.holder() {
             HolderState::Ready(id) => Some((groups, id)),
@@ -1667,7 +1692,11 @@ impl Engine {
             adopted: false,
             oom_kills: 0,
             limit_ooms: 0,
-            watch: Watch::launched(self.sampler.launched_now(self.time.ms), charge),
+            watch: Watch::launched(
+                self.sampler.launched_now(self.time.ms),
+                charge,
+                self.deps.spawner.end_signal(pid),
+            ),
         };
         self.jobs.get_mut(id).unwrap().clock = Some(JobClock::new(self.pace()));
         self.append(self.start_row(id, &running))
@@ -2235,10 +2264,15 @@ fn create_log(path: &Path) -> io::Result<()> {
         .map(drop)
 }
 
+fn new_tmpdir(host: &dyn HostProbe) -> io::Result<PathBuf> {
+    create_job_tmpdir(host, &std::env::temp_dir(), random_tmp_name)
+}
+
 /// A new folder directly under `root`, never an existing one. Not under the state directory: tools
 /// under test refuse paths with a hidden component, and Unix socket paths stop at 108 bytes. Mode
 /// 0711 lets another user, such as one inside a container, pass through without listing it.
 fn create_job_tmpdir(
+    host: &dyn HostProbe,
     root: &Path,
     mut name: impl FnMut() -> io::Result<String>,
 ) -> io::Result<PathBuf> {
@@ -2254,7 +2288,12 @@ fn create_job_tmpdir(
     }
     for _ in 0..=JOB_TMP_RETRIES {
         let dir = root.join(name()?);
-        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        let created = if host.create_own_tree(&dir) {
+            Ok(())
+        } else {
+            fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        match created {
             Ok(()) => {
                 // A second step, because the umask narrows the mode given to `mkdir`.
                 if let Err(error) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o711)) {
@@ -2274,7 +2313,7 @@ fn create_job_tmpdir(
 }
 
 /// The folder every shard of the gate with run folder `run` shares, made on first use.
-fn gate_folder(run: &Path) -> io::Result<String> {
+fn gate_folder(host: &dyn HostProbe, run: &Path) -> io::Result<String> {
     let root = std::env::temp_dir();
     let record = run.join(GATE_DIR_RECORD);
     match fs::read(&record) {
@@ -2288,7 +2327,7 @@ fn gate_folder(run: &Path) -> io::Result<String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let made = create_job_tmpdir(&root, random_tmp_name)?;
+    let made = new_tmpdir(host)?;
     let mut unrecorded = UnrecordedTmpdir(Some(made.clone()));
     let dir = made
         .into_os_string()
@@ -3093,6 +3132,18 @@ impl Engine {
         Ok(())
     }
 
+    /// A daemon that died after a job ended may not have got to its folder.
+    pub(crate) fn delete_left_tmpdirs(&mut self) {
+        let ended = self.jobs.values().filter(|job| job.finished.is_some());
+        let left: Vec<PathBuf> = ended
+            .filter_map(|job| self.launch_record(job)?.tmpdir)
+            .filter(|dir| fs::symlink_metadata(dir).is_ok())
+            .collect();
+        for dir in left {
+            self.deletions.delete(&dir);
+        }
+    }
+
     /// Hands the recorded folder to the deletion thread; one with no record is removed here.
     fn delete_job_tmpdir(&mut self, job: &Job) -> Option<LaunchRecord> {
         let recorded = self.launch_record(job);
@@ -3492,8 +3543,16 @@ impl Engine {
         Ok(progress)
     }
 
-    pub(crate) fn service_relays(&mut self, remaining: Duration) -> Result<bool, EngineError> {
-        let mut fds = Vec::new();
+    /// Waits up to `remaining`, and carries input and output for attached clients meanwhile.
+    pub(crate) fn wait(&mut self, remaining: Duration) -> Result<Woken, EngineError> {
+        let mut fds = vec![PollFd::new(&self.waker, PollFlags::IN)];
+        let mut watched = Vec::new();
+        for (id, job) in &self.jobs {
+            if let Some(end) = job.running.as_ref().and_then(|run| run.watch.end.as_ref()) {
+                watched.push(id.clone());
+                fds.push(PollFd::new(end, PollFlags::IN));
+            }
+        }
         let mut busy = false;
         for job in self.jobs.values().filter(|job| job.shard.is_none()) {
             let running = job.running.as_ref();
@@ -3501,27 +3560,36 @@ impl Engine {
             let clients = &self.requests[&job.spec.request].clients;
             busy |= poll_clients(clients, takes_input, &mut fds);
         }
-        if !busy {
-            std::thread::park_timeout(remaining);
-            return Ok(false);
-        }
-        // A thread unpark cannot interrupt poll, so this also bounds how long shutdown can wait.
-        let timeout = remaining.min(OUTPUT_CHECK);
-        let timeout = Timespec {
-            tv_sec: 0,
-            tv_nsec: timeout.subsec_nanos().into(),
+        let timeout = if busy {
+            remaining.min(OUTPUT_CHECK)
+        } else {
+            remaining
         };
-        match poll(&mut fds, Some(&timeout)) {
-            Ok(count) => {
-                if !self.poll_relays()? && count > 0 {
-                    // A terminal can report writable while flow control prevents a write.
-                    std::thread::park_timeout(remaining.min(Duration::from_millis(1)));
-                }
-            }
-            Err(rustix::io::Errno::INTR) => {}
+        let timeout = Timespec::try_from(timeout).ok();
+        match poll(&mut fds, timeout.as_ref()) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => return Ok(Woken::Otherwise),
             Err(error) => return Err(io::Error::from(error).into()),
         }
-        Ok(true)
+        let ready: Vec<bool> = fds.iter().map(|fd| !fd.revents().is_empty()).collect();
+        let (waker, rest) = ready.split_at(1);
+        let (ends, clients) = rest.split_at(watched.len());
+        if waker[0] {
+            self.waker.clear();
+        }
+        for (id, _) in watched.iter().zip(ends).filter(|(_, ended)| **ended) {
+            if let Some(run) = self.jobs.get_mut(id).and_then(|job| job.running.as_mut()) {
+                run.watch.end = None;
+            }
+        }
+        if ends.contains(&true) {
+            return Ok(Woken::JobEnded);
+        }
+        if busy && !self.poll_relays()? && clients.contains(&true) {
+            // A terminal can report writable while flow control prevents a write.
+            std::thread::sleep(remaining.min(Duration::from_millis(1)));
+        }
+        Ok(Woken::Otherwise)
     }
 }
 
@@ -3693,13 +3761,14 @@ mod tests {
     #[test]
     fn a_taken_temp_folder_name_is_never_adopted_and_another_is_drawn() {
         for (collisions, made) in [(16, true), (17, false)] {
+            let host = Sim::new("", None).host;
             let root = tempfile::tempdir().unwrap();
             let taken = root.path().join("as-taken234");
             fs::create_dir(&taken).unwrap();
             fs::write(taken.join("theirs"), "kept").unwrap();
             fs::set_permissions(&taken, fs::Permissions::from_mode(0o750)).unwrap();
             let mut drawn = 0;
-            let result = create_job_tmpdir(root.path(), || {
+            let result = create_job_tmpdir(&*host, root.path(), || {
                 drawn += 1;
                 Ok(if drawn <= collisions {
                     "as-taken234"

@@ -7,6 +7,7 @@ mod fd_store;
 mod held;
 mod holder;
 mod output_log;
+mod own_tree;
 mod procfs;
 mod protected;
 mod shim;
@@ -15,7 +16,7 @@ mod traits;
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{Mutex, PoisonError};
 
@@ -100,6 +101,14 @@ impl HostProbe for LinuxHost {
 
     fn meminfo(&self) -> Result<MemInfo, HostError> {
         self.procfs.meminfo()
+    }
+
+    fn group_meminfo(&self, group: Option<&str>) -> Option<MemInfo> {
+        self.procfs.group_meminfo(group)
+    }
+
+    fn create_own_tree(&self, dir: &Path) -> bool {
+        own_tree::create_own_tree(dir)
     }
 
     fn pressure(&self) -> Result<Pressure, HostError> {

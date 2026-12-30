@@ -54,6 +54,10 @@ impl Spawner for Polled {
         let _ = self.polled.send(());
         self.spawner.read_exit(path)
     }
+
+    fn end_signal(&self, pid: u32) -> Option<OwnedFd> {
+        self.spawner.end_signal(pid)
+    }
 }
 
 fn launch(sim: &Sim, engine: &mut Engine, client: Stdio) -> RequestId {
@@ -191,6 +195,7 @@ fn run_loop_relays_new_input_and_output_before_the_next_sample() {
     let listener = UnixListener::bind(socket).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
+    let waker = engine.waker();
     let worker = thread::spawn(move || engine.run_loop(&stopping));
 
     let first_poll = polled.recv_timeout(TIMEOUT);
@@ -205,7 +210,7 @@ fn run_loop_relays_new_input_and_output_before_the_next_sample() {
         got_output = ready(&output, PollFlags::IN);
     }
     stop.store(true, Ordering::Release);
-    worker.thread().unpark();
+    waker.wake();
     worker.join().unwrap().unwrap();
 
     first_poll.expect("engine loop did not poll the running job");
@@ -222,6 +227,45 @@ fn run_loop_relays_new_input_and_output_before_the_next_sample() {
     let mut byte = [0];
     output.read_exact(&mut byte).unwrap();
     assert_eq!(&byte, b"o");
+}
+
+#[test]
+fn run_loop_starts_the_next_job_when_one_ends_not_at_the_next_sample() {
+    let sim = Sim::new(
+        "[cpu]\nmax_jobs = 1\n[memory]\nsample_interval = '60s'\nidle_sample_interval = '60s'\n",
+        None,
+    );
+    let (notify, polled) = mpsc::channel();
+    let spawner = Polled {
+        spawner: sim.spawner.clone(),
+        polled: notify,
+    };
+    let mut engine = sim.open_with_spawner(Arc::new(spawner)).unwrap();
+    launch(&sim, &mut engine, sim.stdio());
+    engine
+        .submit_run(sim.run(1, 1, false, true), sim.stdio())
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    let waker = engine.waker();
+    let worker = thread::spawn(move || engine.run_loop(&stopping));
+
+    // The job ends after the loop's first tick has looked at it.
+    let first_poll = polled.recv_timeout(TIMEOUT);
+    let running_first = sim.spawner.running();
+    sim.finish(PID, 0);
+    let deadline = Instant::now() + TIMEOUT;
+    while sim.spawner.running().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let running_then = sim.spawner.running();
+    stop.store(true, Ordering::Release);
+    waker.wake();
+    worker.join().unwrap().unwrap();
+
+    first_poll.expect("engine loop did not poll the running job");
+    assert_eq!(running_first, [PID], "only one job may run at once");
+    assert_eq!(running_then, [PID + 1]);
 }
 
 #[test]

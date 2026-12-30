@@ -15,8 +15,8 @@ from the kernel's counters decides.
 | Separate run, 8 rounds | 18.5% | about 14 to 19%, rebuilt from saved records | not measured |
 
 The shares are of all 32 threads. Both runs fail the limit by either count known. The separate run
-used control groups and a start charge of 2 s, not the default 4 s, and its figures leave out its
-warm-up rounds. Both old counts were recorded by a build that counted only waits with the reason
+used control groups and a start charge of 2 s, not the default of 4 s at that time, and its figures
+leave out its warm-up rounds. Both old counts were recorded by a build that counted only waits with the reason
 `cpu`, not those for a thread under the profile's CPU limit (see Waiting below).
 
 The count changed because the old one took free threads from an average over 2 seconds, which shows a
@@ -76,7 +76,7 @@ the sample before, multiplied by a number of whole idle threads, and are kept as
 
 | | Idle threads | Counted when |
 |---|---|---|
-| Old: `idle_waiting_thread_ms` | From the machine's busy time, averaged over the last 2 s | A job still waits for a thread after the starts at this sample |
+| Old: `idle_waiting_thread_ms` | From the machine's busy time, averaged over `cpu.window` | A job still waits for a thread after the starts at this sample |
 | Corrected: `corrected.idle_waiting_thread_ms` | From the machine's busy time since the sample before | A job waited for a thread after the starts at the sample before |
 
 Both counts add at most 5 s per sample, so that a suspended machine cannot add hours. When the daemon

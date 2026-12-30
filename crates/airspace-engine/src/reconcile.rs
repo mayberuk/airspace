@@ -263,6 +263,7 @@ impl Engine {
         for id in ids {
             self.remove_gate_folder(&id);
         }
+        self.delete_left_tmpdirs();
         self.expire_requests()?;
         self.release_history();
         Ok(())
@@ -1221,7 +1222,7 @@ impl Engine {
             adopted: true,
             oom_kills: 0,
             limit_ooms: 0,
-            watch: Watch::default(),
+            watch: Watch::adopted(self.deps.spawner.end_signal(pid)),
         });
         job.reservation = Some(Candidate {
             job: id.clone(),

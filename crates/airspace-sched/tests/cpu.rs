@@ -278,7 +278,7 @@ fn fractional_use_counts_against_a_fractional_limit() {
 #[test]
 fn a_young_job_leaves_room_only_beyond_its_whole_grant() {
     // 32 CPUs - 2 headroom - 0.5 in use by j1, less what it has not shown of its 8 threads.
-    for (age_ms, room) in [(4_000, 22), (5_000, 25), (6_000, 29)] {
+    for (age_ms, room) in [(1_000, 22), (1_250, 25), (1_500, 29)] {
         let (mut sched, controls) = scheduler(32, "[profiles.desk]\nmax_threads = 32\n");
         sched.enqueue(job("j2", "g2", 4, 32), vec![], 0);
         let j1 = running("j1", 8, Some(0.5), age_ms);
@@ -368,8 +368,8 @@ fn ended_jobs_give_back_at_most_what_running_jobs_leave_of_the_busy_time() {
 #[test]
 fn the_thread_cap_counts_measured_use_and_the_charge_of_running_work() {
     for (used, age_ms, busy, room) in [
-        (Some(5.5), 4_000, 5.5, 10),
-        (Some(5.5), 6_000, 5.5, 24),
+        (Some(5.5), 1_000, 5.5, 10),
+        (Some(5.5), 1_500, 5.5, 24),
         (Some(20.0), 60_000, 0.0, 10),
         (None, 1_000, 0.0, 10),
         (None, 9_000, 0.0, 10),

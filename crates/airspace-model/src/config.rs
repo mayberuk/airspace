@@ -66,7 +66,12 @@ impl MachineConfig {
             },
         })?;
         let headroom_stated = table.cpu.headroom_threads.is_some();
-        let cpu = table.cpu.resolve(host.threads);
+        let charge_stated = table.cpu.start_charge.is_some();
+        let mut cpu = table.cpu.resolve(host.threads);
+        // A charge that ends before the average shows a job's whole use would let too many start.
+        if !charge_stated {
+            cpu.start_charge = cpu.start_charge.max(cpu.window);
+        }
         let memory = table.memory.resolve(host.mem_total);
         let profiles = resolve_profiles(raw, host, table.profiles, &cpu, &memory, headroom_stated)?;
         let default = if let Some(default) = table.profile.default {
@@ -200,9 +205,9 @@ config_table! {
         #[serde(skip)]
         headroom_threads: u32 as Auto<u32> => auto(headroom_threads, (threads / 16).max(1).min(threads.saturating_sub(1))),
         #[serde(serialize_with = "serialize_time")]
-        window: Duration as Time => value(window, Duration::from_secs(2)),
+        window: Duration as Time => value(window, Duration::from_secs(1)),
         #[serde(serialize_with = "serialize_time")]
-        start_charge: Duration as Time => value(start_charge, Duration::from_secs(4)),
+        start_charge: Duration as Time => value(start_charge, Duration::from_secs(1)),
         max_jobs: u32 as Auto<MaxJobs> => auto(max_jobs, threads.saturating_add(threads / 2).max(4)),
         #[serde(serialize_with = "serialize_percent")]
         crowded: f64 as Percent => value(crowded, 0.25),

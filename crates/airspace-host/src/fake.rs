@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
+use rustix::pipe::PipeFlags;
 
 use airspace_model::{CpuList, HostFacts, HostSnapshot, PressureLine, PressureSample};
 
@@ -87,6 +88,7 @@ struct FakeHostState {
     counters: BTreeMap<u32, CpuTimes>,
     start_tokens: BTreeMap<u32, StartToken>,
     sessions: BTreeMap<u32, SessionUsage>,
+    group: Option<MemInfo>,
 }
 
 impl FakeHost {
@@ -99,6 +101,7 @@ impl FakeHost {
                 counters: BTreeMap::new(),
                 start_tokens: BTreeMap::new(),
                 sessions: BTreeMap::new(),
+                group: None,
             }),
         }
     }
@@ -111,6 +114,11 @@ impl FakeHost {
         let mut state = locked(&self.state);
         state.script.clear();
         state.current = snapshot;
+    }
+
+    /// The tightest memory limit around the jobs.
+    pub fn set_group_meminfo(&self, group: MemInfo) {
+        locked(&self.state).group = Some(group);
     }
 
     pub fn set_start_token(&self, pid: u32, token: Option<StartToken>) {
@@ -178,6 +186,10 @@ impl HostProbe for FakeHost {
             total: state.current.mem_total,
             available: state.current.mem_available,
         })
+    }
+
+    fn group_meminfo(&self, _group: Option<&str>) -> Option<MemInfo> {
+        locked(&self.state).group
     }
 
     fn pressure(&self) -> Result<Pressure, HostError> {
@@ -687,6 +699,8 @@ struct FakeSpawnState {
     next_pid: u32,
     spawns: Vec<FakeSpawn>,
     running: BTreeSet<u32>,
+    /// Each closes when its job ends, which wakes who holds the other side.
+    ends: BTreeMap<u32, OwnedFd>,
     held: BTreeSet<u32>,
     releases: Vec<(u32, Option<u64>)>,
     next_release: FakeRelease,
@@ -834,6 +848,7 @@ impl Default for FakeSpawner {
                 next_pid: FAKE_FIRST_PID,
                 spawns: Vec::new(),
                 running: BTreeSet::new(),
+                ends: BTreeMap::new(),
                 held: BTreeSet::new(),
                 releases: Vec::new(),
                 next_release: FakeRelease::default(),
@@ -922,6 +937,7 @@ impl FakeSpawner {
     /// Ends the shim of job `pid` without an exit record.
     pub fn lose_shim(&self, pid: u32) -> bool {
         let mut state = locked(&self.state);
+        state.ends.remove(&pid);
         state.held.remove(&pid) || state.running.remove(&pid)
     }
 
@@ -932,6 +948,7 @@ impl FakeSpawner {
             let mut record = state.store_exports(pid, record);
             let output = state.outputs.remove(&pid);
             record.output_lost |= output.is_some_and(|output| output.lost());
+            state.ends.remove(&pid);
             state.end(pid, record)
         }
     }
@@ -982,6 +999,15 @@ impl Spawner for FakeSpawner {
 
     fn read_exit(&self, exit_file: &Path) -> Result<Option<ExitRecord>, HostError> {
         Ok(locked(&self.state).exits.get(exit_file).cloned())
+    }
+
+    fn end_signal(&self, pid: u32) -> Option<OwnedFd> {
+        let (signal, held_open) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC).ok()?;
+        let mut state = locked(&self.state);
+        if state.running.contains(&pid) || state.held.contains(&pid) {
+            state.ends.insert(pid, held_open);
+        }
+        Some(signal)
     }
 }
 

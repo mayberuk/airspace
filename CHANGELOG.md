@@ -30,10 +30,17 @@ Changed:
   2 seconds apart, so a project's first gates are slower than later ones.
 - A gate's `--deadline` now counts only the time one of its jobs is running, not the time it waits.
   A gate that the old version accepted still counts from its submission.
-- `cpu.window` defaults to 2 s, not 10 s.
-- `cpu.start_charge` defaults to 4 s, not 10 s. The charge fades to nothing at 6 s.
+- `cpu.window` defaults to 1 s, not 10 s.
+- `cpu.start_charge` defaults to 1 s, not 10 s. The charge fades to nothing at 1.5 s.
+- Memory pressure pauses starts, or stops a job in `enforce`, only while less than a third of RAM is
+  available, or less than `memory.desktop_cushion` when that is more. A memory limit on a control
+  group around the jobs counts in the same way.
+- On btrfs with Linux 6.11 or later, the temp folder of each job and of each gate is a subvolume of
+  its own, so that jobs do not wait for each other's file system locks. A rename or hard link
+  between one and any other folder, `{gatedir}` too, fails with `EXDEV`: copy the file instead.
 - A job is counted by the CPUs it uses, not by the threads it was granted, once its start charge has
   faded.
+- When a job ends, airspace looks for the next start at once, not at its next sample.
 - The shards of a gate step start longest first, with those for serial files last. A file that is to
   be timed on its own still gets its own shard when the shard limit leaves room for one, and no longer
   starts before longer ones.
