@@ -37,6 +37,7 @@ pub fn render_progress(event: &Response, level: Level) -> Option<String> {
             of,
             state,
             duration_ms,
+            reason,
             ..
         } => {
             let (word, role) = shard_style(*state);
@@ -44,6 +45,9 @@ pub fn render_progress(event: &Response, level: Level) -> Option<String> {
             line.styled(word, role);
             if let Some(ms) = duration_ms {
                 line.plain(&format!(" {}", duration(*ms)));
+            }
+            if let (ShardState::Running, Some(reason)) = (state, reason) {
+                line.plain(&format!(" — {reason}"));
             }
         }
         Response::Preempted { id, reason } => {
