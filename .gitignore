@@ -3,3 +3,4 @@
 !*.md
 # agent state would make packaging/bundle.sh refuse a clean clone
 .claude/
+__pycache__/

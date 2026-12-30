@@ -1291,6 +1291,7 @@ start sooner, on up to 5 threads lent by parts that are still loading.
   with the full number, once per part. The remaining parts of the step start wide.
 - `cannot`, or fewer workers than threads for 5 s: the remaining parts start wide. In each of
   these cases the gate output says why, and the step starts wide until a run reports `ready` again.
+  A part whose setup is already running when this happens still starts narrow.
 - A part that ends without ever reporting `ready` also makes its step start wide.
 - When `threads` has not changed for 5 s the add-on goes to `AIRSPACE_THREADS_MAX` by itself. A
   daemon that comes back counts the workers it reports, even above a limit or hold set since.

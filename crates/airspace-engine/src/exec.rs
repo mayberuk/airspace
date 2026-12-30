@@ -957,7 +957,7 @@ impl Engine {
             && self.time.ms < relaunch.at
         {
             let detail = format!(
-                "it could not enter its group and is tried again: {}",
+                "it could not be started and is tried again: {}",
                 relaunch.why
             );
             return Some((WaitReason::Reconciling, detail));

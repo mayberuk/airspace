@@ -123,7 +123,7 @@ def assert_each_once(run, total):
     assert len(names) == total and len(set(names)) == total, run.output
 
 
-@pytest.mark.parametrize("dist", ["load", "worksteal", "loadfile"])
+@pytest.mark.parametrize("dist", ["load", "worksteal", "loadfile", "loadscope", "loadgroup"])
 @pytest.mark.parametrize("to", [2, 4])
 def test_grows_and_runs_every_test_once(run, dist, to):
     total = run.files(count=8, each=10)
@@ -176,12 +176,15 @@ def test_a_request_after_the_last_hand_out_adds_nothing(run):
 def test_missing_private_parts_give_cannot_grow_and_a_normal_run(run):
     total = run.files()
     with open(run.root / "conftest.py", "a") as conftest:
-        conftest.write("\nfrom xdist.dsession import DSession\ndel DSession._clone_node\n")
+        # The only starting worker is past the point where pytest-xdist needs it.
+        conftest.write(
+            "\ndef pytest_configure_node(node):\n    del type(node.nodemanager).setup_node\n"
+        )
     run.start("-n", "1", grant=(after(3), 2))
     assert run.wait() == 0, run.output
     assert_each_once(run, total)
     assert len(run.workers()) == 1
-    assert run.reports == ["cannot this pytest-xdist has no _clone_node"]
+    assert run.reports == ["cannot this pytest-xdist has no setup_node"]
 
 
 def test_an_added_worker_that_cannot_start_leaves_the_run_passing(run):
@@ -197,16 +200,60 @@ def test_an_added_worker_that_cannot_start_leaves_the_run_passing(run):
 
 
 @pytest.mark.parametrize("dist", ["load", "worksteal", "loadfile"])
+@pytest.mark.parametrize("args", [(), ("-x",)])
 @pytest.mark.parametrize("fault", ["other tests", "collection error"])
-def test_an_added_worker_that_collects_wrongly_leaves_the_run_passing(run, dist, fault):
+def test_an_added_worker_that_collects_wrongly_leaves_the_run_passing(run, dist, fault, args):
     total = run.files(count=8)
     first = "os.environ.get('PYTEST_XDIST_WORKER', 'gw0') == 'gw0'"
     condition = f"if {first}:\n    " if fault == "other tests" else f"assert {first}\n"
     (run.root / "test_zz.py").write_text(f"import os\n{condition}def test_z(ran): ran()\n")
-    run.start("-n", "1", "--dist", dist, grant=(after(3), 2))
+    run.start("-n", "1", "--dist", dist, *args, grant=(after(3), 2))
     assert run.wait() == 0, run.output
     assert_each_once(run, total + 1)
     assert run.reports[-1].startswith("cannot an added worker"), run.reports
+
+
+# A controller this slow still has work to hand out when the dead worker's events reach it.
+@pytest.mark.parametrize("args", [(), ("--max-worker-restart=0",)])
+@pytest.mark.parametrize("fault", ["dies", "fails"])
+@pytest.mark.parametrize("controller", ["idle", "busy"])
+def test_an_added_worker_lost_after_collecting_loses_no_test(run, args, fault, controller):
+    total = run.files(count=6, each=6, seconds=0.05)
+    hooks = {
+        "dies": "@pytest.hookimpl(trylast=True)\n"
+        "def pytest_collection_finish():\n    if added: os._exit(3)\n",
+        "fails": "def pytest_collection_modifyitems():\n    assert not added\n",
+    }
+    with open(run.root / "conftest.py", "a") as conftest:
+        conftest.write("\nadded = os.environ.get('PYTEST_XDIST_WORKER', 'gw0') != 'gw0'\n")
+        conftest.write(hooks[fault])
+        if controller == "busy":
+            conftest.write(
+                "def pytest_runtest_logreport():\n"
+                "    if 'PYTEST_XDIST_WORKER' not in os.environ: time.sleep(0.05)\n"
+            )
+    run.start("-n", "1", *args, grant=(after(3), 2))
+    assert run.wait() == 0, run.output
+    assert_each_once(run, total)
+    assert run.reports[-1].startswith("cannot an added worker"), run.reports
+
+
+@pytest.mark.parametrize("dist", ["load", "worksteal", "loadfile"])
+@pytest.mark.parametrize("busy", ["starting", "collecting"])
+def test_the_run_ends_without_waiting_for_an_added_worker(run, dist, busy):
+    total = run.files(count=8, each=5)
+    slow = "\nif os.environ.get('PYTEST_XDIST_WORKER', 'gw0') != 'gw0':\n    time.sleep(30)\n"
+    if busy == "starting":
+        with open(run.root / "conftest.py", "a") as conftest:
+            conftest.write(slow)
+    else:
+        (run.root / "test_zz.py").write_text("import os, time" + slow)
+    run.start("-n", "1", "--dist", dist, grant=(after(3), 2))
+    assert run.wait() == 0, run.output
+    assert time.time() - run.log.stat().st_mtime < 6
+    assert_each_once(run, total)
+    assert not any(line.startswith("cannot") for line in run.reports), run.reports
+    assert ("ready 2" in run.reports) == (busy == "collecting"), run.reports
 
 
 # pytest-xdist 3.2 hangs here with `loadfile`, with or without the add-on.
