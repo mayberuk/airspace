@@ -17,8 +17,8 @@ use airspace_decl::{Substitution, render, shell_quote};
 use airspace_gate::{InterruptKind, Program, ShardEnv, ShardOutcome, ShardSpec};
 use airspace_host::{
     Capture, CgroupLeaf, CgroupUsage, Cgroups, ExitRecord, GroupLimits, HeldRequest, HeldShim,
-    HolderId, HolderState, HostError, JobStdio, LeafId, LeafSettings, MemoryLimits, NOT_LAUNCHED,
-    Signal, SpawnRequest, Spawned, Spawner, StartToken,
+    HolderId, HolderState, HostError, HostProbe, JobStdio, LeafId, LeafSettings, MemoryLimits,
+    NOT_LAUNCHED, Signal, SpawnRequest, Spawned, Spawner, StartToken,
 };
 use airspace_memory::{
     CapVerdict, Decision, Estimate, Growth, Usage, cap_for, estimate, retry_allowed, retry_estimate,
@@ -1321,9 +1321,11 @@ impl Engine {
         candidate.threads = job.granted_threads.unwrap();
         let dir = self.run_dir(&job.spec.request);
         private_dir(&dir)?;
-        let tmpdir = create_job_tmpdir(&std::env::temp_dir(), random_tmp_name)?;
+        let host = &*self.deps.host;
+        let tmpdir = new_tmpdir(host)?;
         let mut unrecorded = UnrecordedTmpdir(Some(tmpdir.clone()));
-        let gatedir = job.shard.is_some().then(|| gate_folder(&dir)).transpose()?;
+        let gate = job.shard.is_some().then(|| gate_folder(host, &dir));
+        let gatedir = gate.transpose()?;
         let log = self.log_path(job);
         let nonce = random_name(NONCE)?;
         let exit = format!("{id}.{nonce}.{EXIT}");
@@ -2259,10 +2261,15 @@ fn create_log(path: &Path) -> io::Result<()> {
         .map(drop)
 }
 
+fn new_tmpdir(host: &dyn HostProbe) -> io::Result<PathBuf> {
+    create_job_tmpdir(host, &std::env::temp_dir(), random_tmp_name)
+}
+
 /// A new folder directly under `root`, never an existing one. Not under the state directory: tools
 /// under test refuse paths with a hidden component, and Unix socket paths stop at 108 bytes. Mode
 /// 0711 lets another user, such as one inside a container, pass through without listing it.
 fn create_job_tmpdir(
+    host: &dyn HostProbe,
     root: &Path,
     mut name: impl FnMut() -> io::Result<String>,
 ) -> io::Result<PathBuf> {
@@ -2278,7 +2285,7 @@ fn create_job_tmpdir(
     }
     for _ in 0..=JOB_TMP_RETRIES {
         let dir = root.join(name()?);
-        let created = if airspace_host::create_own_tree(&dir) {
+        let created = if host.create_own_tree(&dir) {
             Ok(())
         } else {
             fs::DirBuilder::new().mode(0o700).create(&dir)
@@ -2303,7 +2310,7 @@ fn create_job_tmpdir(
 }
 
 /// The folder every shard of the gate with run folder `run` shares, made on first use.
-fn gate_folder(run: &Path) -> io::Result<String> {
+fn gate_folder(host: &dyn HostProbe, run: &Path) -> io::Result<String> {
     let root = std::env::temp_dir();
     let record = run.join(GATE_DIR_RECORD);
     match fs::read(&record) {
@@ -2317,7 +2324,7 @@ fn gate_folder(run: &Path) -> io::Result<String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let made = create_job_tmpdir(&root, random_tmp_name)?;
+    let made = new_tmpdir(host)?;
     let mut unrecorded = UnrecordedTmpdir(Some(made.clone()));
     let dir = made
         .into_os_string()
@@ -3122,6 +3129,18 @@ impl Engine {
         Ok(())
     }
 
+    /// A daemon that died after a job ended may not have got to its folder.
+    pub(crate) fn delete_left_tmpdirs(&mut self) {
+        let ended = self.jobs.values().filter(|job| job.finished.is_some());
+        let left: Vec<PathBuf> = ended
+            .filter_map(|job| self.launch_record(job)?.tmpdir)
+            .filter(|dir| fs::symlink_metadata(dir).is_ok())
+            .collect();
+        for dir in left {
+            self.deletions.delete(&dir);
+        }
+    }
+
     /// Hands the recorded folder to the deletion thread; one with no record is removed here.
     fn delete_job_tmpdir(&mut self, job: &Job) -> Option<LaunchRecord> {
         let recorded = self.launch_record(job);
@@ -3739,13 +3758,14 @@ mod tests {
     #[test]
     fn a_taken_temp_folder_name_is_never_adopted_and_another_is_drawn() {
         for (collisions, made) in [(16, true), (17, false)] {
+            let host = Sim::new("", None).host;
             let root = tempfile::tempdir().unwrap();
             let taken = root.path().join("as-taken234");
             fs::create_dir(&taken).unwrap();
             fs::write(taken.join("theirs"), "kept").unwrap();
             fs::set_permissions(&taken, fs::Permissions::from_mode(0o750)).unwrap();
             let mut drawn = 0;
-            let result = create_job_tmpdir(root.path(), || {
+            let result = create_job_tmpdir(&*host, root.path(), || {
                 drawn += 1;
                 Ok(if drawn <= collisions {
                     "as-taken234"

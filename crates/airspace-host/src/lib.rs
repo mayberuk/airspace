@@ -16,7 +16,7 @@ mod traits;
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{Mutex, PoisonError};
 
@@ -31,7 +31,6 @@ pub use holder::{
     UnitManager, own_service,
 };
 pub use output_log::{Channel, IndexRecord, LogFollower};
-pub use own_tree::create_own_tree;
 pub use protected::{ProtectedError, ProtectedFile, Slot, Zeroing, protected_memory};
 pub use shim::{shim_main, stop_marker};
 pub use spawn::{FileLimit, prepare_helper, raise_file_limit};
@@ -106,6 +105,10 @@ impl HostProbe for LinuxHost {
 
     fn group_meminfo(&self, group: Option<&str>) -> Option<MemInfo> {
         self.procfs.group_meminfo(group)
+    }
+
+    fn create_own_tree(&self, dir: &Path) -> bool {
+        own_tree::create_own_tree(dir)
     }
 
     fn pressure(&self) -> Result<Pressure, HostError> {

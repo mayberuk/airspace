@@ -33,6 +33,11 @@ pub trait HostProbe: Send + Sync {
     fn group_meminfo(&self, _group: Option<&str>) -> Option<MemInfo> {
         None
     }
+    /// Makes `dir` a private folder whose files share no lock with those of its neighbours. Returns
+    /// false, with nothing made, where the host cannot.
+    fn create_own_tree(&self, _dir: &Path) -> bool {
+        false
+    }
     /// A kernel without pressure files yields empty readings rather than an error.
     fn pressure(&self) -> Result<Pressure, HostError>;
     /// `None` when no process `pid` exists.
