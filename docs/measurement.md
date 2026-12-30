@@ -55,7 +55,7 @@ The missed share is the processor time that airspace could have used but that sa
 
 The count changed because the old one, an average over 2 seconds, shows a job that has just started as idle threads and a job that has just ended as busy ones. [How it is measured](measurement-missed-starts.md).
 
-The separate run was set up differently: it used kernel limits, `start_charge = "2s"` (the default is 4 s), single-threaded shards in half of its rounds, and left two tests out.
+The separate run was set up differently: it used kernel limits, `start_charge = "2s"` (the default was 4 s), single-threaded shards in half of its rounds, and left two tests out.
 
 ## Missed starts after two changes
 

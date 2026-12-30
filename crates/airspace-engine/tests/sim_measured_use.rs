@@ -165,7 +165,11 @@ impl World {
     }
 
     fn run_for(&mut self, seconds: u64) {
-        for _ in 0..seconds * STEPS_PER_S {
+        self.steps(seconds * STEPS_PER_S);
+    }
+
+    fn steps(&mut self, count: u64) {
+        for _ in 0..count {
             self.step();
         }
     }
@@ -342,7 +346,7 @@ fn threads_that_new_jobs_keep_busy_are_not_counted_as_idle() {
     assert_eq!(world.engine.queue().len(), 5);
     let (averaged, corrected) = missed(&world.sim, from);
     assert_eq!(corrected, 0);
-    assert!(averaged > 20_000, "{averaged}");
+    assert!(averaged > 10_000, "{averaged}");
 }
 
 #[test]
@@ -354,10 +358,10 @@ fn granted_threads_that_a_job_does_not_use_are_counted_as_idle() {
     assert_eq!(world.running(), 7);
 
     let from = world.sim.rows("utilisation.jsonl").len();
-    world.run_for(3);
+    world.run_for(1);
     assert_eq!(world.running(), 7);
     // 3 of the 4 threads of each job, and 2 that are too few for the job that waits.
-    assert_eq!(missed(&world.sim, from).1, (7 * 3 + 2) * 3_000);
+    assert_eq!(missed(&world.sim, from).1, (7 * 3 + 2) * 1_000);
 }
 
 #[test]
@@ -394,9 +398,9 @@ fn a_wait_for_threads_under_the_profile_limit_counts_as_a_missed_start() {
     );
 
     let from = world.sim.rows("utilisation.jsonl").len();
-    world.run_for(3);
+    world.run_for(1);
     // Of the 8 threads allowed, the two jobs use one each.
-    assert_eq!(missed(&world.sim, from).1, 6 * 3_000);
+    assert_eq!(missed(&world.sim, from).1, 6 * 1_000);
 }
 
 #[test]
@@ -475,8 +479,8 @@ fn jobs_started_before_the_kept_cpus_changed_give_nothing_back() {
         world.end(8);
         world.step();
         let back = given_back(&world.sim);
-        // The window's 8 steps hold 7 of the jobs' own.
-        assert!((back - expected * 7.0 / 8.0).abs() < 1e-6, "{back}");
+        // The window's 4 steps hold 3 of the jobs' own.
+        assert!((back - expected * 3.0 / 4.0).abs() < 1e-6, "{back}");
     }
 }
 
@@ -505,28 +509,23 @@ fn a_job_gives_nothing_back_while_processes_of_it_are_left() {
 }
 
 #[test]
-fn a_job_is_charged_for_what_it_has_not_shown_until_it_is_six_seconds_old() {
+fn a_job_is_charged_for_what_it_has_not_shown_for_a_second_and_less_for_half_of_one() {
     let mut world = World::new(32, "");
     world.run_for(2);
     world.rate = 0.4;
     world.submit(1, 1, 1);
     world.step();
     world.assert_figures(0.0, 1.0, "at the start");
-    // Half of the 2 s window lies before the start, as it does in the host's busy time.
-    world.run_for(1);
-    world.assert_figures(0.2, 0.8, "at 1 s");
-    world.run_for(1);
-    world.assert_figures(0.4, 0.6, "at 2 s");
-    for _ in 2 * STEPS_PER_S + 1..4 * STEPS_PER_S {
-        world.step();
-        world.assert_figures(0.4, 0.6, "before 4 s");
-    }
+    // Half of the 1 s window lies before the start, as it does in the host's busy time.
+    world.steps(2);
+    world.assert_figures(0.2, 0.8, "at 0.5 s");
+    world.steps(2);
+    world.assert_figures(0.4, 0.6, "at 1 s");
     world.step();
-    world.run_for(1);
-    world.assert_figures(0.4, 0.3, "at 5 s");
-    for _ in 0..10 {
-        world.run_for(1);
-        world.assert_figures(0.4, 0.0, "from 6 s on");
+    world.assert_figures(0.4, 0.3, "at 1.25 s");
+    for _ in 0..10 * STEPS_PER_S {
+        world.step();
+        world.assert_figures(0.4, 0.0, "from 1.5 s on");
     }
 }
 
@@ -536,15 +535,15 @@ fn jobs_that_use_little_of_their_grant_make_room_under_the_profile_cap() {
     world.rate = 0.1;
     world.submit(30, 1, 1);
     world.step();
-    for _ in 0..4 * STEPS_PER_S {
+    for _ in 0..STEPS_PER_S {
         assert_eq!(world.running(), 8);
         world.step();
     }
-    assert_eq!(world.running(), 8, "at 4 s");
+    assert_eq!(world.running(), 8, "at 1 s");
     assert_eq!(world.waits()[0].0, "profile");
-    world.run_for(2);
+    world.steps(2);
     // The first eight use 0.8 of the 8 threads, and each new one is charged in full.
-    assert_eq!(world.running(), 15, "at 6 s");
+    assert_eq!(world.running(), 15, "at 1.5 s");
 }
 
 #[test]
@@ -598,8 +597,8 @@ fn a_counter_that_goes_backwards_counts_as_no_reading_once() {
     world.assert_figures(0.0, 8.0, "at the step back");
     world.step();
     let (used, unseen) = world.figures();
-    // At most the one step that could not be measured is missing from the window's eight.
-    assert!((2.6..=3.0).contains(&used), "{used}");
+    // At most the one step that could not be measured is missing from the window's four.
+    assert!((2.25..=3.0).contains(&used), "{used}");
     assert!(unseen.abs() < 1e-6, "{unseen}");
     world.run_for(2);
     world.assert_figures(3.0, 0.0, "a window later");
@@ -608,12 +607,12 @@ fn a_counter_that_goes_backwards_counts_as_no_reading_once() {
 #[test]
 fn an_adopted_job_counts_with_its_grant_until_its_second_reading() {
     // What is charged from then on depends on the job's own age, not on the daemon's.
-    for (seconds, unseen) in [(10, 0.0), (1, 3.0)] {
+    for (steps, unseen) in [(10 * STEPS_PER_S, 0.0), (2, 3.0)] {
         let mut world = World::new(32, "");
         world.rate = 2.0;
         world.submit(1, 5, 5);
         world.step();
-        world.run_for(seconds);
+        world.steps(steps);
 
         let mut world = world.restart(0);
         world.step();
@@ -648,12 +647,12 @@ fn setting_the_wall_clock_or_suspending_does_not_change_a_jobs_age() {
         world.rate = 0.4;
         world.submit(1, 1, 1);
         world.step();
-        world.run_for(1);
+        world.steps(2);
         world.clock.offset_ms.store(offset_ms, Ordering::SeqCst);
-        world.run_for(2);
-        world.assert_figures(0.4, 0.6, "at 3 s");
-        world.run_for(3);
-        world.assert_figures(0.4, 0.0, "at 6 s");
+        world.steps(2);
+        world.assert_figures(0.4, 0.6, "at 1 s");
+        world.steps(2);
+        world.assert_figures(0.4, 0.0, "at 1.5 s");
     }
 }
 
@@ -683,7 +682,7 @@ fn a_gap_between_samples_spreads_the_use_over_the_whole_gap() {
     world.run_for(2);
     world.start_reading(4, 1.0, first.chain(later));
     world.run_for(1);
-    world.assert_figures(0.5, 3.5, "before the gap");
+    world.assert_figures(1.0, 3.0, "before the gap");
 
     world.sim.tick(&mut world.engine, 3_600_000);
     let (used, unseen) = world.figures();
@@ -748,7 +747,7 @@ fn a_job_without_a_group_is_measured_by_its_session() {
     sim.submit_run(&mut engine, 2, 2);
     sim.tick(&mut engine, STEP_MS);
     let pid = sim.spawner.running()[0];
-    for step in 1..=2 * STEPS_PER_S {
+    for step in 1..=STEPS_PER_S {
         sim.host.set_session_usage(
             pid,
             SessionUsage {
@@ -768,8 +767,8 @@ fn a_job_without_a_group_is_measured_by_its_session() {
         ..SessionUsage::default()
     };
     sim.finish(pid, 0);
-    // The job's last 6 of the 8 quarter seconds, once its last process has gone.
-    for (processes, expected) in [(1, 0.0), (0, 0.375)] {
+    // The job's last 2 of the 4 quarter seconds, once its last process has gone.
+    for (processes, expected) in [(1, 0.0), (0, 0.25)] {
         sim.host.set_session_usage(pid, session(processes));
         sim.tick(&mut engine, STEP_MS);
         let back = given_back(&sim);
@@ -793,14 +792,13 @@ fn a_job_is_charged_anew_when_its_setup_ends_and_its_command_starts() {
     tick(&mut world);
     let setup = world.sim.spawner.spawns().remove(0);
     assert_eq!(setup.command, "make");
-    for _ in 0..4 * STEPS_PER_S {
+    for _ in 0..STEPS_PER_S {
         tick(&mut world);
         world.assert_figures(0.0, 4.0, "while its setup is young");
     }
-    for _ in 0..2 * STEPS_PER_S {
-        tick(&mut world);
-    }
-    world.assert_figures(0.0, 0.0, "once its setup is 6 s old");
+    tick(&mut world);
+    tick(&mut world);
+    world.assert_figures(0.0, 0.0, "once its setup is 1.5 s old");
 
     world.sim.finish(setup.pid, 0);
     tick(&mut world);

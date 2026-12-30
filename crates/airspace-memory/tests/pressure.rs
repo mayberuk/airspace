@@ -9,7 +9,9 @@ use airspace_model::{
 const GIB: u64 = 1 << 30;
 const WINDOW_MS: u64 = 2_000;
 const CUSHION: u64 = 4 * GIB;
-const PLENTY: u64 = 40 * GIB;
+/// Either side of a third of the 64 GiB, where stalls start to count.
+const LOW: u64 = 21 * GIB;
+const PLENTY: u64 = 22 * GIB;
 const SCARCE: u64 = 3 * GIB;
 
 #[expect(
@@ -108,13 +110,13 @@ impl Feed {
 
     fn paused() -> Self {
         let mut feed = Self::new();
-        assert_eq!(feed.state(600, 0, PLENTY), PressureState::Paused);
+        assert_eq!(feed.state(600, 0, LOW), PressureState::Paused);
         feed
     }
 
     fn stopping() -> Self {
         let mut feed = Self::new();
-        assert_eq!(feed.state(0, 200, PLENTY), PressureState::Stopping);
+        assert_eq!(feed.state(0, 200, LOW), PressureState::Stopping);
         feed
     }
 }
@@ -138,7 +140,7 @@ fn victim(
 #[test]
 fn hold_pauses_even_under_urgent_pressure_and_never_picks_a_victim() {
     let mut feed = Feed::with_mode(None);
-    let update = feed.window(0, 200, PLENTY);
+    let update = feed.window(0, 200, LOW);
     assert_eq!(update.state, PressureState::Paused);
     let decision = update.decision.unwrap();
     assert_eq!(decision.would, Would::Pause);
@@ -153,7 +155,7 @@ fn hold_pauses_even_under_urgent_pressure_and_never_picks_a_victim() {
 #[test]
 fn full_meeting_urgent_full_moves_to_stopping() {
     let mut feed = Feed::new();
-    let update = feed.window(0, 200, PLENTY);
+    let update = feed.window(0, 200, LOW);
     assert_eq!(update.state, PressureState::Stopping);
     assert_eq!(feed.gate.state(), PressureState::Stopping);
 }
@@ -161,15 +163,15 @@ fn full_meeting_urgent_full_moves_to_stopping() {
 #[test]
 fn full_below_urgent_full_with_low_some_stays_open() {
     let mut feed = Feed::new();
-    assert_eq!(feed.state(100, 199, PLENTY), PressureState::Open);
+    assert_eq!(feed.state(100, 199, LOW), PressureState::Open);
 }
 
 #[test]
 fn some_at_pause_some_stays_open_and_above_pauses() {
     let mut feed = Feed::new();
-    assert_eq!(feed.state(500, 0, PLENTY), PressureState::Open);
+    assert_eq!(feed.state(500, 0, LOW), PressureState::Open);
 
-    let update = feed.window(501, 0, PLENTY);
+    let update = feed.window(501, 0, LOW);
     assert_eq!(update.state, PressureState::Paused);
     let decision = update.decision.expect("a pause decision");
     assert_eq!(decision.kind, DecisionKind::Pause);
@@ -177,24 +179,52 @@ fn some_at_pause_some_stays_open_and_above_pauses() {
     assert_eq!(decision.ts_ms, 4_000);
     assert_eq!(decision.job, None);
     assert!(!decision.enforced);
-    assert_eq!(decision.mem_available, PLENTY);
+    assert_eq!(decision.mem_available, LOW);
     assert_eq!(decision.cushion, CUSHION);
     assert!((decision.psi_some - 5.01).abs() < 1e-9);
     assert!(decision.psi_full.abs() < 1e-9);
 }
 
 #[test]
+fn stalls_with_a_third_of_the_memory_available_stop_no_start_and_no_job() {
+    for mode in ["hold", "enforce"] {
+        let mut feed = Feed::with_mode(Some(&format!("memory.mode='{mode}'")));
+        for _ in 0..3 {
+            let update = feed.window(5_000, 5_000, PLENTY);
+            assert_eq!(update.state, PressureState::Open, "{mode}");
+            assert_eq!(update.decision, None, "{mode}");
+        }
+        assert_ne!(feed.state(5_000, 5_000, LOW), PressureState::Open, "{mode}");
+    }
+}
+
+#[test]
+fn a_pause_ends_once_a_third_of_the_memory_is_available_for_the_resume_windows() {
+    let mut feed = Feed::paused();
+    assert_eq!(feed.state(600, 300, PLENTY), PressureState::Paused);
+    assert_eq!(feed.state(600, 300, PLENTY), PressureState::Open);
+}
+
+#[test]
+fn a_cushion_above_a_third_of_the_memory_is_where_stalls_start_to_count() {
+    let mut feed = Feed::with_mode(None);
+    feed.gate.set_cushion(30 * GIB);
+    assert_eq!(feed.state(600, 0, 30 * GIB), PressureState::Open);
+    assert_eq!(feed.state(600, 0, 29 * GIB), PressureState::Paused);
+}
+
+#[test]
 fn an_unchanged_state_reports_no_decision() {
     let mut feed = Feed::paused();
-    assert_eq!(feed.window(600, 0, PLENTY).decision, None);
+    assert_eq!(feed.window(600, 0, LOW).decision, None);
 }
 
 #[test]
 fn updates_inside_a_window_do_not_evaluate_it() {
     let mut feed = Feed::new();
-    let early = feed.gate.update(&snapshot(PLENTY, 0, 1_000_000), 1_999);
+    let early = feed.gate.update(&snapshot(LOW, 0, 1_000_000), 1_999);
     assert_eq!(early.state, PressureState::Open);
-    let due = feed.gate.update(&snapshot(PLENTY, 0, 1_000_000), 2_000);
+    let due = feed.gate.update(&snapshot(LOW, 0, 1_000_000), 2_000);
     assert_eq!(due.state, PressureState::Stopping);
 }
 
@@ -225,8 +255,8 @@ fn high_some_windows_must_be_consecutive() {
 #[test]
 fn resumes_after_resume_windows_calm_windows() {
     let mut feed = Feed::paused();
-    assert_eq!(feed.state(199, 0, PLENTY), PressureState::Paused);
-    let update = feed.window(199, 0, PLENTY);
+    assert_eq!(feed.state(199, 0, LOW), PressureState::Paused);
+    let update = feed.window(199, 0, LOW);
     assert_eq!(update.state, PressureState::Open);
     let decision = update.decision.expect("a resume decision");
     assert_eq!(decision.kind, DecisionKind::Resume);
@@ -236,10 +266,10 @@ fn resumes_after_resume_windows_calm_windows() {
 #[test]
 fn full_stall_at_resume_full_resets_the_calm_count() {
     let mut feed = Feed::paused();
-    assert_eq!(feed.state(100, 99, PLENTY), PressureState::Paused);
-    assert_eq!(feed.state(100, 100, PLENTY), PressureState::Paused);
-    assert_eq!(feed.state(100, 99, PLENTY), PressureState::Paused);
-    assert_eq!(feed.state(100, 99, PLENTY), PressureState::Open);
+    assert_eq!(feed.state(100, 99, LOW), PressureState::Paused);
+    assert_eq!(feed.state(100, 100, LOW), PressureState::Paused);
+    assert_eq!(feed.state(100, 99, LOW), PressureState::Paused);
+    assert_eq!(feed.state(100, 99, LOW), PressureState::Open);
 }
 
 /// Which lines of a memory pressure reading are absent.
@@ -249,45 +279,25 @@ const ABSENT: [(bool, bool); 3] = [(true, false), (false, true), (true, true)];
 fn a_missing_reading_restarts_the_calm_count_from_a_fresh_baseline() {
     for absent in ABSENT {
         let mut feed = Feed::paused();
-        assert_eq!(feed.state(100, 0, PLENTY), PressureState::Paused);
-        assert_eq!(feed.missing(absent, PLENTY), PressureState::Paused);
-        assert_eq!(
-            feed.state(100, 0, PLENTY),
-            PressureState::Paused,
-            "baseline"
-        );
-        assert_eq!(
-            feed.state(100, 0, PLENTY),
-            PressureState::Paused,
-            "one calm"
-        );
-        assert_eq!(
-            feed.state(100, 0, PLENTY),
-            PressureState::Open,
-            "{absent:?}"
-        );
+        assert_eq!(feed.state(100, 0, LOW), PressureState::Paused);
+        assert_eq!(feed.missing(absent, LOW), PressureState::Paused);
+        assert_eq!(feed.state(100, 0, LOW), PressureState::Paused, "baseline");
+        assert_eq!(feed.state(100, 0, LOW), PressureState::Paused, "one calm");
+        assert_eq!(feed.state(100, 0, LOW), PressureState::Open, "{absent:?}");
 
         let mut feed = Feed::paused();
-        assert_eq!(feed.state(100, 0, PLENTY), PressureState::Paused);
+        assert_eq!(feed.state(100, 0, LOW), PressureState::Paused);
         assert_eq!(
-            feed.missing_at(feed.at_ms + 250, absent, PLENTY),
+            feed.missing_at(feed.at_ms + 250, absent, LOW),
             PressureState::Paused
         );
         assert_eq!(
-            feed.state(100, 0, PLENTY),
+            feed.state(100, 0, LOW),
             PressureState::Paused,
             "baseline after a gap inside a window, {absent:?}"
         );
-        assert_eq!(
-            feed.state(100, 0, PLENTY),
-            PressureState::Paused,
-            "one calm"
-        );
-        assert_eq!(
-            feed.state(100, 0, PLENTY),
-            PressureState::Open,
-            "{absent:?}"
-        );
+        assert_eq!(feed.state(100, 0, LOW), PressureState::Paused, "one calm");
+        assert_eq!(feed.state(100, 0, LOW), PressureState::Open, "{absent:?}");
     }
 }
 
@@ -307,7 +317,7 @@ fn a_missing_reading_breaks_a_run_of_high_windows() {
 fn some_at_resume_some_is_not_calm() {
     let mut feed = Feed::paused();
     for _ in 0..3 {
-        assert_eq!(feed.state(200, 0, PLENTY), PressureState::Paused);
+        assert_eq!(feed.state(200, 0, LOW), PressureState::Paused);
     }
 }
 
@@ -374,7 +384,7 @@ fn one_stop_at_a_time_until_exit_and_a_fresh_window() {
     assert_eq!(first.job, JobId("j-first".into()));
     assert_eq!(feed.gate.pick_victim(&running[1..], 0), None);
 
-    assert_eq!(feed.state(0, 500, PLENTY), PressureState::Stopping);
+    assert_eq!(feed.state(0, 500, LOW), PressureState::Stopping);
     assert_eq!(feed.gate.pick_victim(&running[1..], 0), None);
 
     feed.gate.victim_exited(&JobId("j-second".into()));
@@ -382,9 +392,9 @@ fn one_stop_at_a_time_until_exit_and_a_fresh_window() {
 
     feed.gate.victim_exited(&first.job);
     assert_eq!(feed.gate.pick_victim(&running[1..], 0), None);
-    assert_eq!(feed.state(0, 500, PLENTY), PressureState::Stopping);
+    assert_eq!(feed.state(0, 500, LOW), PressureState::Stopping);
     assert_eq!(feed.gate.pick_victim(&running[1..], 0), None);
-    assert_eq!(feed.state(0, 500, PLENTY), PressureState::Stopping);
+    assert_eq!(feed.state(0, 500, LOW), PressureState::Stopping);
 
     let second = feed
         .gate
@@ -399,13 +409,13 @@ fn a_calm_read_after_the_stop_pauses_then_resumes() {
     let running = [victim("j-a", true, true, GIB, 1)];
     let stop = feed.gate.pick_victim(&running, 0).expect("a victim");
     feed.gate.victim_exited(&stop.job);
-    assert_eq!(feed.state(0, 0, PLENTY), PressureState::Stopping);
+    assert_eq!(feed.state(0, 0, LOW), PressureState::Stopping);
 
-    let update = feed.window(100, 0, PLENTY);
+    let update = feed.window(100, 0, LOW);
     assert_eq!(update.state, PressureState::Paused);
     assert_eq!(
         update.decision.map(|decision| decision.kind),
         Some(DecisionKind::Pause)
     );
-    assert_eq!(feed.state(100, 0, PLENTY), PressureState::Open);
+    assert_eq!(feed.state(100, 0, LOW), PressureState::Open);
 }

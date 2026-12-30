@@ -2278,7 +2278,12 @@ fn create_job_tmpdir(
     }
     for _ in 0..=JOB_TMP_RETRIES {
         let dir = root.join(name()?);
-        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        let created = if airspace_host::create_own_tree(&dir) {
+            Ok(())
+        } else {
+            fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        match created {
             Ok(()) => {
                 // A second step, because the umask narrows the mode given to `mkdir`.
                 if let Err(error) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o711)) {

@@ -200,9 +200,9 @@ config_table! {
         #[serde(skip)]
         headroom_threads: u32 as Auto<u32> => auto(headroom_threads, (threads / 16).max(1).min(threads.saturating_sub(1))),
         #[serde(serialize_with = "serialize_time")]
-        window: Duration as Time => value(window, Duration::from_secs(2)),
+        window: Duration as Time => value(window, Duration::from_secs(1)),
         #[serde(serialize_with = "serialize_time")]
-        start_charge: Duration as Time => value(start_charge, Duration::from_secs(4)),
+        start_charge: Duration as Time => value(start_charge, Duration::from_secs(1)),
         max_jobs: u32 as Auto<MaxJobs> => auto(max_jobs, threads.saturating_add(threads / 2).max(4)),
         #[serde(serialize_with = "serialize_percent")]
         crowded: f64 as Percent => value(crowded, 0.25),

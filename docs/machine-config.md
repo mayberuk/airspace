@@ -41,8 +41,8 @@ airspaced --config /path/to/none.toml --state-dir "$AIRSPACE_STATE_DIR" --print-
 
 ```toml
 [cpu]
-window = "2s"
-start_charge = "4s"
+window = "1s"
+start_charge = "1s"
 max_jobs = 48
 crowded = "25%"
 
@@ -198,10 +198,13 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `headroom_threads`: old name of `keep_free.cpu`. Stated here, it is the default `keep_free.cpu` of
   every profile. `--print-config` shows the value under each profile instead.
 - `window`: averaging window for measured busy threads at admission. What a job used in it is taken
-  off once the job has ended and none of its processes is left.
+  off once the job has ended and none of its processes is left. Keep it no longer than
+  `start_charge`: a job that is no longer charged and not yet fully in the average looks like free
+  threads, and too many jobs start.
 - `start_charge`: how long a new job is charged the threads it was granted and does not yet use. The
-  charge then falls to nothing over half as long again. A job whose use cannot be read is charged
-  its whole grant for 2 s.
+  charge then falls to nothing over half as long again. A longer charge leaves more room for builds
+  that take seconds to use all their threads. A job whose use cannot be read is charged its whole
+  grant for 2 s.
 - `max_jobs`: most jobs running at once; `auto` is `max(4, threads * 1.5)`.
 - `crowded`: a percentage of processor pressure (the share of the last 10 s in which some task
   waited for a CPU). Above it, at most one job starts per sample. The same applies while a running
@@ -235,6 +238,9 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 - `unstated_ceiling`: the most memory a run without `--memory`, or a shard whose step states no memory, may use under cgroup enforcement. It defaults to 60% of RAM, and `"off"` removes it. If RAM minus the profile's `keep_free.memory` leaves a smaller positive amount, the ceiling drops to that amount. A job may also use up to 8 GiB of swap when the ceiling sets its limit, including when it ties the estimate-based cap. With the ceiling off, an estimate-based cap in enforce mode still sets swap to zero. `aspc config set memory.unstated_ceiling 24GiB` applies to jobs started afterwards. An edit by hand takes effect after a daemon restart.
 
 ### `[pressure]`
+Memory pressure counts only while less than a third of RAM, or less than `desktop_cushion` when that
+is more, is available. With more than that, it pauses no start and stops no job.
+
 - `window`: length of one pressure reading window.
 - `pause_some`: memory "some" pressure above this pauses new starts.
 - `urgent_full`: memory "full" pressure above this moves to stopping.

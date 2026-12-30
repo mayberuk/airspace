@@ -442,7 +442,7 @@ fn cgroup_pressure_kills_one_rerunnable_shard_and_requeues_it() {
 }
 
 fn stalled(sim: &Sim, engine: &mut airspace_engine::Engine, some_us: u64, full_us: u64) {
-    let mut snapshot = Sim::snapshot(0, 8 * GIB);
+    let mut snapshot = Sim::snapshot(0, 5 * GIB);
     snapshot.psi_memory.some = Some(PressureLine {
         avg10: 0.0,
         total_us: some_us,
