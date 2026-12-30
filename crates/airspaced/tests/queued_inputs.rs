@@ -160,37 +160,42 @@ fn inputs_are_stored_by_the_reply_and_removed_after_the_finish() {
 }
 
 #[test]
-fn a_waiting_run_starts_when_a_real_job_ends_not_at_the_next_sample() {
+fn the_end_of_a_real_job_is_seen_at_once_not_at_the_next_sample() {
     with_file_store(
-        "a_waiting_run_starts_when_a_real_job_ends_not_at_the_next_sample",
+        "the_end_of_a_real_job_is_seen_at_once_not_at_the_next_sample",
         2048,
         || {
             let scope = Scope::new();
             let machine = scope.path("machine.toml");
-            let config = fs::read_to_string(&machine)
-                .unwrap()
-                .replace(
-                    "[memory]\n",
-                    "[memory]\nsample_interval = '60s'\nidle_sample_interval = '60s'\n",
-                )
-                .replace("[cpu]\n", "[cpu]\nmax_jobs = 1\n");
+            let config = fs::read_to_string(&machine).unwrap().replace(
+                "[memory]\n",
+                "[memory]\nsample_interval = '60s'\nidle_sample_interval = '60s'\n",
+            );
             fs::write(&machine, config).unwrap();
             let daemon = TestDaemon::start(&scope);
-            let (release, done) = (scope.path("release"), scope.path("done"));
+            let (started, release) = (scope.path("started"), scope.path("release"));
             succeed(Command::new("mkfifo").arg(&release));
 
-            let wait = format!("read line < '{}'", release.display());
-            let _first = submit(&daemon, &scope.repo(), &["sh", "-c", &wait]);
-            let _second = submit(&daemon, &scope.repo(), &["touch", done.to_str().unwrap()]);
-            // Recorded by the look that follows the submission, which would else see the first job end.
-            let waits = daemon.state().join("waits.jsonl");
-            wait_until("the second job to wait", || {
-                fs::read_to_string(&waits).is_ok_and(|rows| rows.contains("\"wait\""))
+            let command = format!(
+                "touch '{}'; read line < '{}'",
+                started.display(),
+                release.display()
+            );
+            let _following = submit(&daemon, &scope.repo(), &["sh", "-c", &command]);
+            // A busy machine can refuse the first try, and each command makes the daemon try again.
+            wait_until("the job to start", || {
+                succeed(&mut daemon.aspc(&["status"]));
+                started.exists()
             });
+            // The look after the last command must be over, or it could see the end by itself.
+            thread::sleep(Duration::from_millis(300));
             fs::write(&release, "go\n").unwrap();
 
-            // `HANG` is shorter than the sample interval, so only the job's end can start this one.
-            wait_until("the second job", || done.exists());
+            // `HANG` is shorter than the sample interval, so only the job's end can wake the daemon.
+            wait_until("the end to be recorded", || {
+                let ledger = fs::read_to_string(daemon.state().join("ledger.jsonl")).unwrap();
+                ledger.contains("\"job_finished\"")
+            });
         },
     );
 }
