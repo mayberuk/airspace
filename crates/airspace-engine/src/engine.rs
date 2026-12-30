@@ -551,7 +551,7 @@ impl Engine {
     }
 
     /// How long until the next admission-only sample, while a part that can grow waits or runs.
-    fn admission_interval(&self) -> Option<Duration> {
+    pub(crate) fn admission_interval(&self) -> Option<Duration> {
         self.scheduler.any_growable().then_some(GROW_SAMPLE)
     }
 

@@ -709,3 +709,25 @@ fn a_report_in_a_folder_outside_the_repository_is_refused() {
         expect_error(&text, "report =", "steps.a.report");
     }
 }
+
+#[test]
+fn grow_needs_a_thread_range_and_the_threads_placeholder() {
+    let step = |extra: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("version = 1\n[steps.unit]\ngrow = true\n{extra}\n");
+        std::fs::write(dir.path().join("airspace.toml"), text).unwrap();
+        airspace_decl::load_repo(dir.path()).map_err(|error| error.to_string())
+    };
+    for range in ["", "threads = 4", "threads = \"4..4\""] {
+        let error = step(&format!("run = \"t {{threads}}\"\n{range}")).unwrap_err();
+        assert!(error.contains("grow needs a thread range"), "{error}");
+    }
+    for run in ["t", "t {{threads}}"] {
+        let error = step(&format!("run = \"{run}\"\nthreads = \"1..4\"")).unwrap_err();
+        assert!(error.contains("grow needs {threads}"), "{error}");
+    }
+    for (run, env) in [("t {threads}", ""), ("t", "env = { N = \"{threads}\" }")] {
+        let loaded = step(&format!("run = \"{run}\"\nthreads = \"1..4\"\n{env}"));
+        assert!(loaded.unwrap().unwrap().steps["unit"].grow);
+    }
+}

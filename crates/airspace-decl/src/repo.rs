@@ -623,7 +623,7 @@ impl RawStep {
             .or(default_threads);
         let mut templates = std::iter::once(&self.run).chain(self.env.values());
         let problem = if range.is_none_or(|range| range.min >= range.max) {
-            "grow needs a thread range, such as threads = \"1-8\""
+            "grow needs a thread range, such as threads = \"1..8\""
         } else if !templates.any(|text| names_threads(text.get_ref())) {
             "grow needs {threads} in run or env, so that the tests start with the granted number"
         } else {

@@ -208,9 +208,9 @@ impl Scheduler {
             .map(|job| {
                 let mut job = job.clone();
                 if self.growable.contains(&job.job) {
-                    let lend = cpu::lend(job.threads, job.age_ms, lent);
-                    lent += lend;
-                    job.threads -= lend;
+                    let share = cpu::lend(job.threads, job.age_ms, lent);
+                    lent += share;
+                    job.threads -= share;
                 }
                 job
             })

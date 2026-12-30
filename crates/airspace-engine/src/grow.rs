@@ -344,6 +344,8 @@ impl Engine {
                 let threads = job.granted_threads?;
                 if running.stop.is_some()
                     || grow.done
+                    // The add-on has to catch up first, or a short count would never stay short.
+                    || grow.short_since.is_some()
                     || !grow.record.ready
                     || threads >= grow.record.most
                     || !self.scheduler.is_growable(id)
@@ -412,7 +414,6 @@ impl Engine {
             return;
         }
         grow.added.push((total - before, now));
-        grow.short_since = None;
         job.granted_threads = Some(total);
         if let Some(reservation) = job.reservation.as_mut() {
             reservation.threads = total;
@@ -453,6 +454,8 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::requests::sim_support::Sim;
+    use airspace_proto::Guard;
 
     #[test]
     fn only_bounded_reports_with_a_real_count_are_read() {
@@ -490,5 +493,28 @@ mod tests {
         assert_eq!(read_report(dir.path()), None);
         fs::write(dir.path().join(ADDON_FILE), "ready 2\n").unwrap();
         assert_eq!(read_report(dir.path()), Some(Report::Ready(2)));
+    }
+
+    #[test]
+    fn only_a_part_that_can_grow_asks_for_samples_between_ticks() {
+        let sim = Sim::new("[cpu]\nwindow = '1ms'\n", None);
+        sim.declaration(
+            "version = 1\n[steps.unit]\nrun = 't {threads}'\nthreads = '1..8'\ngrow = true\n\
+             [gates]\ndefault = ['unit']\n",
+        );
+        let mut engine = sim.open();
+        engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+        sim.tick(&mut engine, 1);
+        assert_eq!(engine.admission_interval(), None, "no proof yet");
+        let spawn = sim.spawner.spawns().pop().unwrap();
+        fs::write(Path::new(&spawn.env[DIR_VAR]).join(ADDON_FILE), "ready 7\n").unwrap();
+        sim.tick(&mut engine, 1);
+        sim.finish(spawn.pid, 0);
+        sim.tick(&mut engine, 1);
+        engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+        assert_eq!(
+            engine.admission_interval(),
+            Some(std::time::Duration::from_millis(100))
+        );
     }
 }

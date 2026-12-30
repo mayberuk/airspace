@@ -341,7 +341,9 @@ impl Pass<'_> {
                 let free = whole(budget.threads);
                 let mut threads = grant_cap.min(free);
                 if self.inputs.growable.contains(&spec.id) {
-                    self.most.insert(spec.id.clone(), threads);
+                    // Today's number is the part's cap, not what happens to be free right now.
+                    self.most
+                        .insert(spec.id.clone(), grant_cap.min(self.ceiling));
                     threads = threads.min(self.widest(spec));
                 }
                 self.admit(entry, trial, threads);
