@@ -50,6 +50,7 @@ fn start_server(socket: &Path, state_dir: PathBuf, host_name: &str) -> Result<Ru
         psi_cpu: PressureSample::default(),
     };
     let engine = Engine::open(EngineDeps {
+        temp_root: state_dir.parent().unwrap().to_path_buf(),
         state_dir,
         config_path,
         config,

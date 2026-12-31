@@ -159,6 +159,7 @@ impl Fixture {
 
     fn engine(&self) -> Engine {
         Engine::open(EngineDeps {
+            temp_root: self.state.parent().unwrap().to_path_buf(),
             state_dir: self.state.clone(),
             config_path: self.config.clone(),
             config: self.machine(),

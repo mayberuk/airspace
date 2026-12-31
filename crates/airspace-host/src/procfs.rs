@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -132,10 +132,10 @@ impl ProcFs {
     }
 
     /// Processes vanish while the tree is walked, so one that cannot be read is skipped.
-    pub fn session_members(&self, sid: u32) -> Result<Vec<(u32, PidStat)>, HostError> {
+    fn processes(&self) -> Result<Vec<(u32, PidStat)>, HostError> {
         let entries =
             fs::read_dir(&self.proc_root).map_err(|err| HostError::io(&self.proc_root, err))?;
-        let mut members = Vec::new();
+        let mut processes = Vec::new();
         for entry in entries.flatten() {
             let Some(pid) = entry
                 .file_name()
@@ -144,13 +144,32 @@ impl ProcFs {
             else {
                 continue;
             };
-            if let Ok(Some(stat)) = self.pid_stat(pid)
-                && stat.session == sid
-            {
-                members.push((pid, stat));
+            if let Ok(Some(stat)) = self.pid_stat(pid) {
+                processes.push((pid, stat));
             }
         }
+        Ok(processes)
+    }
+
+    pub fn session_members(&self, sid: u32) -> Result<Vec<(u32, PidStat)>, HostError> {
+        let mut members = self.processes()?;
+        members.retain(|(_, stat)| stat.session == sid);
         Ok(members)
+    }
+
+    /// Walks the tree once for all of them: with a walk for each, 30 jobs take longer than the
+    /// time between two samples.
+    pub fn sessions_cpu(&self, sids: &BTreeSet<u32>) -> Result<BTreeMap<u32, u64>, HostError> {
+        let mut used = BTreeMap::new();
+        if sids.is_empty() {
+            return Ok(used);
+        }
+        for (_, stat) in self.processes()? {
+            if sids.contains(&stat.session) {
+                *used.entry(stat.session).or_default() += stat.cpu_ticks * USEC_PER_TICK;
+            }
+        }
+        Ok(used)
     }
 
     pub fn session_usage(&self, sid: u32) -> Result<SessionUsage, HostError> {

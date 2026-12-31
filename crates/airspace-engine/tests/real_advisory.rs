@@ -59,6 +59,7 @@ fn real_advisory_runs_two_steps_and_preserves_both_logs() {
     let mut engine = Engine::open(EngineDeps {
         state_dir: sim.state.clone(),
         config_path: sim.config.clone(),
+        temp_root: sim.temp.clone(),
         config,
         clock: Arc::new(SystemClock::new()),
         host: host.clone(),

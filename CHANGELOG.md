@@ -11,6 +11,8 @@ The first release will hold:
 - `aspc`, the command-line client, with a local fallback for some commands when no daemon runs
 - profiles that set how many CPUs and how much memory airspace may use
 - CPU and memory requests and limits for gate steps, and limits for a run or a gate
+- steps with `grow = true`, whose parts start with few threads and take on more while they run, with
+  a pytest add-on that adds pytest-xdist workers
 - test times read from a report, to share test files between shards
 - install, upgrade and roll back as two systemd user units
 - a web dashboard protected by a token

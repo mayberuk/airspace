@@ -168,6 +168,7 @@ pub fn plan_repro(
         dir,
         env: ShardEnv::Recorded(manifest.env.clone()),
         ports: PortLease::Exact(manifest.port_blocks.clone()),
+        grow: None,
     };
     Ok(GatePlan {
         gate: gate.to_owned(),

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -115,6 +116,8 @@ pub struct ShardSpec {
     pub dir: PathBuf,
     pub env: ShardEnv,
     pub ports: PortLease,
+    /// The fingerprint of the step's declaration, for a step that declares `grow`.
+    pub grow: Option<u64>,
 }
 
 impl ShardSpec {
@@ -384,6 +387,7 @@ fn fallback_plan(
         dir: PathBuf::from("."),
         env: ShardEnv::Declared(BTreeMap::new()),
         ports: PortLease::Any,
+        grow: None,
     };
     GatePlan {
         gate: gate.to_owned(),
@@ -526,6 +530,7 @@ impl<'a> Planner<'a> {
                     dir: step.dir.clone(),
                     env: ShardEnv::Declared(step.env.clone()),
                     ports: PortLease::Any,
+                    grow: step.grow.then(|| fingerprint(step, declared)),
                 }
             })
             .collect();
@@ -560,6 +565,17 @@ impl<'a> Planner<'a> {
                 .clamp(declared.min, declared.max),
         }
     }
+}
+
+/// Changes with anything that changes what a part runs or may use; a unit pattern's line does not.
+fn fingerprint(step: &StepDecl, threads: ThreadRange) -> u64 {
+    let mut step = step.clone();
+    for unit in &mut step.units {
+        unit.line = 0;
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    format!("{step:?}{threads:?}").hash(&mut hasher);
+    hasher.finish()
 }
 
 fn shard_range(shards: Shards) -> (u32, u32) {

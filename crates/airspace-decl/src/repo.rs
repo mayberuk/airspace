@@ -70,6 +70,8 @@ pub struct StepDecl {
     pub timeout: Option<Duration>,
     pub shards: Shards,
     pub rerunnable: bool,
+    /// Parts may be given more threads while they run, through the pytest add-on.
+    pub grow: bool,
 }
 
 /// One `units` entry as written: a glob, or a Go package pattern prefixed `go:`.
@@ -245,6 +247,7 @@ struct RawStep {
     shards: Option<Shards>,
     #[serde(default)]
     rerunnable: bool,
+    grow: Option<Spanned<bool>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -340,6 +343,12 @@ impl RawRepo {
         }
 
         find_cycle(source, &self.steps)?;
+
+        let default_threads = self.defaults.threads.as_ref().map(|threads| threads.0);
+        for (id, step) in &self.steps {
+            step.get_ref()
+                .validate_grow(source, &format!("steps.{id}"), default_threads)?;
+        }
 
         let steps = self
             .steps
@@ -598,6 +607,31 @@ impl RawStep {
         Ok(())
     }
 
+    fn validate_grow(
+        &self,
+        source: &Source<'_>,
+        key: &str,
+        default_threads: Option<ThreadRange>,
+    ) -> Result<(), DeclError> {
+        let Some(grow) = self.grow.as_ref().filter(|grow| *grow.get_ref()) else {
+            return Ok(());
+        };
+        let range = self
+            .threads
+            .as_ref()
+            .map(|threads| threads.0)
+            .or(default_threads);
+        let mut templates = std::iter::once(&self.run).chain(self.env.values());
+        let problem = if range.is_none_or(|range| range.min >= range.max) {
+            "grow needs a thread range, such as threads = \"1..8\""
+        } else if !templates.any(|text| names_threads(text.get_ref())) {
+            "grow needs {threads} in run or env, so that the tests start with the granted number"
+        } else {
+            return Ok(());
+        };
+        Err(source.error(Some(grow.span()), format!("{key}.grow"), problem))
+    }
+
     fn request(&self) -> Amounts {
         let stated = self.request.stated();
         let named_mem = self.mem.as_ref().map(|mem| mem.get_ref().0);
@@ -680,8 +714,17 @@ impl RawStep {
             timeout: self.timeout.map(|time| time.0),
             shards: self.shards.unwrap_or_default(),
             rerunnable: self.rerunnable,
+            grow: self.grow.is_some_and(Spanned::into_inner),
         }
     }
+}
+
+/// Whether the template has the `{threads}` placeholder, not the escaped `{{threads}}`.
+fn names_threads(template: &str) -> bool {
+    template.match_indices("{threads}").any(|(at, _)| {
+        let before = &template[..at];
+        (before.len() - before.trim_end_matches('{').len()).is_multiple_of(2)
+    })
 }
 
 fn find_cycle(

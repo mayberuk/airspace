@@ -219,6 +219,7 @@ pub fn backend(ctx: &Ctx) -> Result<Backend, Failure> {
         let deps = EngineDeps {
             state_dir: paths.state_dir.clone(),
             config_path: paths.config.clone(),
+            temp_root: std::env::temp_dir(),
             config: config.clone(),
             clock: Arc::new(airspace_host::SystemClock::new()),
             host: host.clone(),

@@ -183,6 +183,7 @@ fn run(flags: Flags, passed: Vec<(String, OwnedFd)>) -> Result<(), Failure> {
     let deps = EngineDeps {
         state_dir,
         config_path,
+        temp_root: std::env::temp_dir(),
         config,
         clock: Arc::new(SystemClock::new()),
         host: host.clone(),

@@ -560,11 +560,6 @@ fn startup_scrubs_legacy_plans_and_manifests_and_quarantines_hook_logs() {
     }
 }
 
-fn hidden(path: &Path) -> bool {
-    path.components()
-        .any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
-}
-
 const ONE_STEP: &str = "version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n";
 
 fn job_folders(root: &Path) -> Vec<PathBuf> {
@@ -634,8 +629,7 @@ fn a_shard_gets_a_short_passable_unlistable_temp_folder_whatever_the_job_and_sta
     assert!(env["AIRSPACE_JOB_ID"].len() > 90);
     let tmpdir = PathBuf::from(&env["TMPDIR"]);
     assert_eq!(env["AIRSPACE_TMPDIR"], env["TMPDIR"]);
-    assert!(!hidden(&tmpdir), "{}", tmpdir.display());
-    assert_eq!(tmpdir.parent(), Some(std::env::temp_dir().as_path()));
+    assert_eq!(tmpdir.parent(), Some(sim.temp.as_path()));
     let name = tmpdir.file_name().unwrap().to_str().unwrap();
     assert_eq!(name.len(), 11, "{name}");
     let drawn = name.strip_prefix("as-").expect(name);
@@ -717,7 +711,7 @@ fn a_step_env_tmpdir_gives_way_to_the_job_folder() {
     let mut engine = sim.open();
     let (_, pid, env) = start_shard(&sim, &mut engine);
     let tmpdir = PathBuf::from(&env["TMPDIR"]);
-    assert_eq!(tmpdir.parent(), Some(std::env::temp_dir().as_path()));
+    assert_eq!(tmpdir.parent(), Some(sim.temp.as_path()));
     assert_eq!(env["AIRSPACE_TMPDIR"], env["TMPDIR"]);
     sim.finish(pid, 0);
     sim.tick(&mut engine, 1);
@@ -821,7 +815,7 @@ fn a_job_whose_record_names_no_folder_has_its_old_layout_folder_removed() {
             (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
         });
     let uid = fs::metadata(sim.dir.path()).unwrap().uid();
-    let old_root = std::env::temp_dir().join(format!("airspace-{uid}-{hash:08x}"));
+    let old_root = sim.temp.join(format!("airspace-{uid}-{hash:08x}"));
     let old = old_root.join(&env["AIRSPACE_JOB_ID"]);
     for dir in [&old_root, &old] {
         fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
@@ -836,8 +830,8 @@ fn a_job_whose_record_names_no_folder_has_its_old_layout_folder_removed() {
 
 const CASE: &str = "AIRSPACE_TEST_CASE";
 
-/// Runs `test` again in its own process with `root` as its temp root. The engine reads TMPDIR,
-/// which a threaded test process cannot change.
+/// Runs `test` again in its own process, whose TMPDIR is `root`: a threaded test process cannot
+/// change its own.
 fn under_temp_root(test: &str, case: &str, root: &Path) -> String {
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
@@ -876,7 +870,8 @@ fn a_job_is_not_started_in_a_temp_root_others_can_write_without_the_sticky_bit()
 
 fn start_in_the_temp_root(refused: bool) {
     let root = std::env::temp_dir();
-    let sim = Sim::new("", None);
+    let mut sim = Sim::new("", None);
+    sim.temp.clone_from(&root);
     sim.declaration(ONE_STEP);
     let mut engine = sim.open();
     let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
@@ -942,7 +937,8 @@ fn finish_with_a_forged_record(kind: &str, path: &str) {
         _ => forged.clone(),
     };
     fs::write(&kept, "x").unwrap();
-    let sim = Sim::new("", None);
+    let mut sim = Sim::new("", None);
+    sim.temp.clone_from(&root);
     sim.declaration(ONE_STEP);
     let mut engine = sim.open();
     let (id, pid, env) = start_shard(&sim, &mut engine);
@@ -986,11 +982,29 @@ fn a_launch_that_fails_before_its_record_is_written_leaves_no_temp_folder() {
         fs::create_dir_all(record).unwrap();
         sim.tick(&mut engine, 1);
         assert_eq!(sim.spawner.spawns().len(), 0);
-        assert_eq!(job_folders(&std::env::temp_dir()), Vec::<PathBuf>::new());
+        assert_eq!(job_folders(&sim.temp), Vec::<PathBuf>::new());
         return;
     }
     let root = tempfile::tempdir().unwrap();
     under_temp_root(NAME, "blocked record", root.path());
+}
+
+#[test]
+fn an_engine_dropped_with_an_open_job_leaves_nothing_in_the_real_temp_folder() {
+    const NAME: &str = "an_engine_dropped_with_an_open_job_leaves_nothing_in_the_real_temp_folder";
+    if std::env::var_os(CASE).is_some() {
+        let sim = Sim::new("", None);
+        sim.declaration(ONE_STEP);
+        let mut engine = sim.open();
+        let (_, _, env) = start_shard(&sim, &mut engine);
+        drop(engine);
+        assert!(Path::new(&env["TMPDIR"]).exists(), "the job is still open");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    under_temp_root(NAME, "open job", root.path());
+    let left: Vec<_> = fs::read_dir(root.path()).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 const CALLER_HOME: &str = "/nonexistent/caller-home-318";

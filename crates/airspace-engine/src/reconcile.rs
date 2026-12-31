@@ -18,8 +18,9 @@ use jiff::Timestamp;
 use crate::control::STARTS;
 use crate::engine::{JobClock, MAX_SAMPLE_GAP_MS, Time, elapsed, millis, profile_note};
 use crate::exec::{
-    Finished, HookAction, HookRecord, Job, LIMIT_REASON, LOST, LOST_UNPROVEN, LaunchRecord,
-    ProcessState, Running, Stop, StopReason, TIMEOUT, Watch, exit_path, lost, recorded_stop,
+    Finished, GROW_RESTART, HookAction, HookRecord, Job, LIMIT_REASON, LOST, LOST_UNPROVEN,
+    LaunchRecord, ProcessState, Running, Stop, StopReason, TIMEOUT, Watch, exit_path, lost,
+    recorded_stop,
 };
 use crate::inputs::{LaunchInputs, refill, refused};
 use crate::requests::{
@@ -234,6 +235,7 @@ impl Engine {
             self.replay_record(record, &mut replay, unreadable_runs)?;
         }
         self.replaying = false;
+        self.mark_waiting_growable();
         for (id, clock) in &replay.clocks.gates {
             if let Some(request) = self.requests.get_mut(id) {
                 request.time = clock.time;
@@ -912,10 +914,14 @@ impl Engine {
         let Provisioned { mut setups, reused } = provisioned;
         let gate_env = self.setup_env(&self.jobs[id].spec.request);
         setups.sort_by_key(|(created, ..)| *created);
-        let threads = setups.last().and_then(|(.., setup)| setup.threads);
+        let last = setups.last().map(|(.., setup)| setup);
+        let threads = last.and_then(|setup| setup.threads);
+        let grow_most = last.and_then(|setup| setup.grow_most);
         let set_up = setups.iter().map(|(_, record, _)| record.instance.clone());
         let names = reused.into_iter().chain(set_up).collect();
         self.resume_provisioning(id, threads, names);
+        self.jobs.get_mut(id).unwrap().grow_most = grow_most;
+        self.scheduler.set_growable(id, grow_most.is_some());
         let last = setups.len() - 1;
         for (index, (_, record, setup)) in setups.into_iter().enumerate() {
             if index < last && self.adopt_ready(&record, Some(id)) {
@@ -1206,6 +1212,12 @@ impl Engine {
         job.cap = record.as_ref().and_then(|record| record.cap);
         job.ceiling = record.as_ref().and_then(|record| record.ceiling);
         let advisory = record.as_ref().is_some_and(|record| record.advisory);
+        let grow = record.as_ref().and_then(|record| {
+            let tmpdir = record.tmpdir.as_ref()?;
+            Some(crate::grow::GrowJob::new(record.grow?, tmpdir, now_ms))
+        });
+        let eligible = grow.as_ref().is_some_and(|grow| grow.record.eligible);
+        job.grow = grow;
         let (leaf, group) = placed.unzip();
         job.restore_instances(record.map_or_else(Vec::new, |record| record.instances));
         job.running = Some(Running {
@@ -1231,6 +1243,7 @@ impl Engine {
             affinity: None,
         });
         self.scheduler.remove(id);
+        self.scheduler.set_growable(id, eligible);
         self.requests
             .get_mut(&request)
             .unwrap()
@@ -1262,6 +1275,7 @@ impl Engine {
         job.reservation = None;
         job.ready_at = None;
         self.scheduler.remove(id);
+        self.scheduler.set_growable(id, false);
         if let Some(shard) = shard {
             let gate = self.requests.get_mut(&request).unwrap().gate.as_mut();
             let gate = gate.unwrap();
@@ -1270,6 +1284,7 @@ impl Engine {
             }
             let result = match (outcome, reason) {
                 (Outcome::Passed, _) => ShardOutcome::Passed,
+                (Outcome::Preempted, Some(GROW_RESTART)) => ShardOutcome::Restarted,
                 (Outcome::Preempted, _) => ShardOutcome::Stopped,
                 (Outcome::Cancelled | Outcome::Deadline, _) => {
                     let gate = self
@@ -1494,6 +1509,8 @@ struct ShardFields {
     env: airspace_gate::ShardEnv,
     #[serde(with = "PortsFields")]
     ports: airspace_gate::PortLease,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grow: Option<u64>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

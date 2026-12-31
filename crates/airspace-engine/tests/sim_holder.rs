@@ -486,7 +486,7 @@ fn relaunched(sim: &Sim, engine: &mut Engine, starts: u32) {
         assert_eq!(queue[0].reason, "reconciling");
         assert_eq!(
             queue[0].detail,
-            "it could not enter its group and is tried again: its group refused the command"
+            "it could not be started and is tried again: its group refused the command"
         );
         sim.tick(engine, pause - 1);
         assert_eq!(sim.spawner.spawns().len(), start as usize);

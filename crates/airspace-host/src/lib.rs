@@ -14,7 +14,7 @@ mod shim;
 mod spawn;
 mod traits;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -131,5 +131,9 @@ impl HostProbe for LinuxHost {
 
     fn session_usage(&self, sid: u32) -> Result<SessionUsage, HostError> {
         self.procfs.session_usage(sid)
+    }
+
+    fn sessions_cpu(&self, sids: &BTreeSet<u32>) -> Result<BTreeMap<u32, u64>, HostError> {
+        self.procfs.sessions_cpu(sids)
     }
 }

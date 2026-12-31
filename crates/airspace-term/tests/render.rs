@@ -1082,3 +1082,15 @@ fn a_hold_on_all_starts_reads_as_paused_without_a_thread_count() {
     assert!(!report.contains("thr "), "{report}");
     assert!(report.contains("6 days recorded (7 needed)"), "{report}");
 }
+
+#[test]
+fn a_running_part_says_why_the_rest_start_wide() {
+    let mut event = shard_event(2, ShardState::Running, None);
+    if let Response::Shard { reason, .. } = &mut event {
+        *reason = Some("cannot grow: no worker joined".into());
+    }
+    assert_eq!(
+        render_progress(&event, Level::None).as_deref(),
+        Some("aspc: gate g-91c0 unit 2/9 running — cannot grow: no worker joined")
+    );
+}

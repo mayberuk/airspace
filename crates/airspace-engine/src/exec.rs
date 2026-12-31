@@ -60,6 +60,8 @@ pub(crate) const LOST: &str = "lost";
 pub(crate) const LOST_UNPROVEN: &str = "lost_unproven";
 /// The finish reason of a step stopped at its time limit.
 pub(crate) const TIMEOUT: &str = "timeout";
+/// The requeue reason of a part started again wide.
+pub(crate) const GROW_RESTART: &str = "grow_restart";
 /// The pause after a launch that did not happen, doubled each time up to the second one.
 const RELAUNCH_MS: u64 = 100;
 const RELAUNCH_MAX_MS: u64 = 30_000;
@@ -102,6 +104,9 @@ pub(crate) struct Job {
     pub(crate) amounts: crate::requests::StepAmounts,
     provisioned_from: u64,
     pub(crate) running: Option<Running>,
+    pub(crate) grow: Option<crate::grow::GrowJob>,
+    /// The number a job that can grow would have been given without a narrow start.
+    pub(crate) grow_most: Option<u32>,
     /// Set by the start, and kept after the end.
     pub(crate) clock: Option<JobClock>,
     pub(crate) started: Option<Timestamp>,
@@ -171,6 +176,8 @@ impl Job {
             amounts: crate::requests::StepAmounts::default(),
             provisioned_from: 0,
             running: None,
+            grow: None,
+            grow_most: None,
             clock: None,
             started: None,
             requeued_start: None,
@@ -327,6 +334,11 @@ impl JobCpu {
         self.seen.since_last(now_ms)
     }
 
+    /// Processor time the job has used so far.
+    pub(crate) fn total_ms(&self) -> u64 {
+        self.total_usec / 1_000
+    }
+
     pub(crate) fn at(&self, now_ms: u64) -> (Option<f64>, u64) {
         let (used, age_ms) = self.seen.at(now_ms);
         self.charge
@@ -430,6 +442,8 @@ pub(crate) enum StopReason {
     Deadline,
     Timeout,
     NotAttached,
+    /// A narrow start that could not grow, so it starts again wide.
+    Grow,
 }
 
 #[derive(Clone, Copy)]
@@ -483,6 +497,8 @@ pub(crate) struct LaunchRecord {
     /// The name of this launch's exit record. Absent in records of jobs that have only one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) exit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) grow: Option<crate::grow::GrowRecord>,
 }
 
 /// The exit record of the launch that `<job>.launch.json` in `dir` describes.
@@ -715,7 +731,34 @@ fn leaf_limits(job: &Job, stated: Amounts) -> GroupLimits {
     }
 }
 
+/// The limits of a part's group after it was given more threads.
+pub(crate) fn grown_limits(job: &Job, stated: Amounts) -> GroupLimits {
+    let limits = leaf_limits(job, stated);
+    let threads = job
+        .granted_threads
+        .map(|threads| weight(f64::from(threads)));
+    GroupLimits {
+        weight: limits.weight.or(threads),
+        ..limits
+    }
+}
+
 impl Engine {
+    pub(crate) fn update_launch(
+        &self,
+        id: &JobId,
+        threads: u32,
+        grow: crate::grow::GrowRecord,
+    ) -> Result<(), EngineError> {
+        let dir = self.run_dir(&self.jobs[id].spec.request);
+        let path = dir.join(format!("{id}.launch.json"));
+        let mut record: LaunchRecord = serde_json::from_slice(&fs::read(&path)?)?;
+        record.threads = threads;
+        record.grow = Some(grow);
+        atomic_write(&path, &airspace_store::record_bytes(&record)?)?;
+        Ok(())
+    }
+
     fn recorded_peaks(&self, job: &Job) -> &[u64] {
         let (mut class, _) = estimate_key(job, &self.requests[&job.spec.request].timing.key);
         let mut peaks = self.estimates.peaks(&class);
@@ -760,7 +803,7 @@ impl Engine {
         Some((most.saturating_sub(granted), granted))
     }
 
-    fn refresh_start_charges(&mut self) {
+    pub(crate) fn refresh_start_charges(&mut self) {
         let full_ms = millis(self.deps.config.cpu.start_charge);
         for job in self.jobs.values_mut() {
             if job.reservation.is_none() {
@@ -893,11 +936,13 @@ impl Engine {
         if let Some((left, _)) = self.threads_left(job) {
             candidate.threads = candidate.threads.min(left);
         }
+        let grow_most = self.scheduler.most(&id);
         self.scheduler
             .on_started(&id, candidate.threads, self.time.ms);
         self.memory.charge(&id, &estimate, self.time.ms);
         let job = self.jobs.get_mut(&id).unwrap();
         job.granted_threads = Some(candidate.threads);
+        job.grow_most = grow_most;
         job.reservation = Some(candidate);
         job.reserved_ms = self.time.ms;
         job.provisioned_from = self.time.ms;
@@ -912,7 +957,7 @@ impl Engine {
             && self.time.ms < relaunch.at
         {
             let detail = format!(
-                "it could not enter its group and is tried again: {}",
+                "it could not be started and is tried again: {}",
                 relaunch.why
             );
             return Some((WaitReason::Reconciling, detail));
@@ -1277,6 +1322,8 @@ impl Engine {
         self.scheduler.on_finished(id);
         let job = self.jobs.get_mut(id).unwrap();
         job.running = None;
+        job.grow = None;
+        job.grow_most = None;
         job.clock = None;
         job.reservation = None;
         job.requeued_start = job.started.take().or(job.requeued_start);
@@ -1293,6 +1340,7 @@ impl Engine {
             .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
         let request = job.spec.request.clone();
         self.weigh_waiting(id);
+        self.mark_growable(id);
         let started = self
             .jobs
             .values()
@@ -1324,10 +1372,9 @@ impl Engine {
         candidate.threads = job.granted_threads.unwrap();
         let dir = self.run_dir(&job.spec.request);
         private_dir(&dir)?;
-        let host = &*self.deps.host;
-        let tmpdir = new_tmpdir(host)?;
+        let tmpdir = new_tmpdir(&self.deps)?;
         let mut unrecorded = UnrecordedTmpdir(Some(tmpdir.clone()));
-        let gate = job.shard.is_some().then(|| gate_folder(host, &dir));
+        let gate = job.shard.is_some().then(|| gate_folder(&self.deps, &dir));
         let gatedir = gate.transpose()?;
         let log = self.log_path(job);
         let nonce = random_name(NONCE)?;
@@ -1342,6 +1389,7 @@ impl Engine {
             &request.caller_env,
             &mut env,
         )?;
+        let grow = self.prepare_grow(id, candidate.threads, &tmpdir, &mut env);
         let dur = job
             .shard
             .as_ref()
@@ -1390,6 +1438,7 @@ impl Engine {
             tmpdir: Some(tmpdir),
             nonce: Some(nonce),
             exit: Some(exit.clone()),
+            grow: grow.as_ref().map(|grow| grow.record),
         };
         let log_cap = job.shard.as_ref().and(self.deps.config.logs.max_bytes);
         let spawn = SpawnRequest {
@@ -1409,17 +1458,21 @@ impl Engine {
             leaf: None,
             group: None,
         };
-        self.record_manifest(id, &launch)?;
-        atomic_write(
-            &dir.join(format!("{id}.launch.json")),
-            &airspace_store::record_bytes(&launch.record)?,
-        )?;
+        self.write_launch(id, &dir, &launch)?;
         unrecorded.0 = None;
+        self.start_grow(id, grow, launch.record.threads)?;
         if let Some((threads, memory)) = leaf_settings {
             self.place_leaf(&mut launch, &request, id, threads, memory)?;
             self.limit_leaf(&mut launch, limits)?;
         }
         Ok(launch)
+    }
+
+    fn write_launch(&mut self, id: &JobId, dir: &Path, launch: &Launch) -> Result<(), LaunchError> {
+        self.record_manifest(id, launch)?;
+        let record = airspace_store::record_bytes(&launch.record)?;
+        atomic_write(&dir.join(format!("{id}.launch.json")), &record)?;
+        Ok(())
     }
 
     fn limit_leaf(&mut self, launch: &mut Launch, limits: GroupLimits) -> Result<(), LaunchError> {
@@ -1803,7 +1856,9 @@ impl Engine {
     fn job_tmp_root(&self) -> PathBuf {
         let daemon = fnv1a(self.deps.state_dir.as_os_str().as_bytes());
         let uid = airspace_host::user_id();
-        std::env::temp_dir().join(format!("airspace-{uid}-{daemon:08x}"))
+        self.deps
+            .temp_root
+            .join(format!("airspace-{uid}-{daemon:08x}"))
     }
 
     /// Removes the folder a gate's shards shared, once the gate has ended and none of its jobs
@@ -1825,7 +1880,7 @@ impl Engine {
             return;
         };
         if let Ok(dir) = serde_json::from_slice::<PathBuf>(&bytes) {
-            remove_recorded_tmpdir(&dir);
+            remove_recorded_tmpdir(&dir, &self.deps.temp_root);
             let found = fs::symlink_metadata(&dir);
             // The record is what lets a later start try again.
             if !matches!(found, Err(error) if error.kind() == io::ErrorKind::NotFound) {
@@ -1855,7 +1910,7 @@ impl Engine {
             .as_ref()
             .and_then(|record| record.tmpdir.as_deref())
         {
-            Some(tmp) => remove_recorded_tmpdir(tmp),
+            Some(tmp) => remove_recorded_tmpdir(tmp, &self.deps.temp_root),
             None => self.remove_unrecorded_tmpdir(&job.spec.id),
         }
     }
@@ -1908,8 +1963,8 @@ impl Engine {
     }
 }
 
-enum LaunchError {
-    /// The command could not enter its group and did not run; the text says why.
+pub(crate) enum LaunchError {
+    /// The command did not run and is to be queued again; the text says why.
     NotLaunched(String),
     /// The ledger did not take the start, so the held command was dropped.
     Unrecorded(EngineError),
@@ -2264,8 +2319,8 @@ fn create_log(path: &Path) -> io::Result<()> {
         .map(drop)
 }
 
-fn new_tmpdir(host: &dyn HostProbe) -> io::Result<PathBuf> {
-    create_job_tmpdir(host, &std::env::temp_dir(), random_tmp_name)
+fn new_tmpdir(deps: &crate::EngineDeps) -> io::Result<PathBuf> {
+    create_job_tmpdir(&*deps.host, &deps.temp_root, random_tmp_name)
 }
 
 /// A new folder directly under `root`, never an existing one. Not under the state directory: tools
@@ -2313,13 +2368,12 @@ fn create_job_tmpdir(
 }
 
 /// The folder every shard of the gate with run folder `run` shares, made on first use.
-fn gate_folder(host: &dyn HostProbe, run: &Path) -> io::Result<String> {
-    let root = std::env::temp_dir();
+fn gate_folder(deps: &crate::EngineDeps, run: &Path) -> io::Result<String> {
     let record = run.join(GATE_DIR_RECORD);
     match fs::read(&record) {
         Ok(bytes) => {
             let dir: String = serde_json::from_slice(&bytes)?;
-            let ours = is_job_tmpdir(Path::new(&dir), &root, airspace_host::user_id());
+            let ours = is_job_tmpdir(Path::new(&dir), &deps.temp_root, airspace_host::user_id());
             if matches!(ours, Ok(true)) {
                 return Ok(dir);
             }
@@ -2327,7 +2381,7 @@ fn gate_folder(host: &dyn HostProbe, run: &Path) -> io::Result<String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let made = new_tmpdir(host)?;
+    let made = new_tmpdir(deps)?;
     let mut unrecorded = UnrecordedTmpdir(Some(made.clone()));
     let dir = made
         .into_os_string()
@@ -2375,8 +2429,8 @@ fn log_slow_finish(id: &JobId, total: Duration, [records, cleanup, gate]: [Durat
 }
 
 /// The path comes from a file, so it is checked before anything under it is removed.
-fn remove_recorded_tmpdir(dir: &Path) {
-    match is_job_tmpdir(dir, &std::env::temp_dir(), airspace_host::user_id()) {
+fn remove_recorded_tmpdir(dir: &Path, root: &Path) {
+    match is_job_tmpdir(dir, root, airspace_host::user_id()) {
         Ok(true) => remove_or_warn(dir),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         _ => eprintln!(
@@ -2492,6 +2546,35 @@ impl Engine {
         self.refresh_start_charges();
         self.note_request_use();
         Ok(())
+    }
+
+    /// Reads only the processor time of running jobs. The host's busy time read at the same moment
+    /// holds it, and a job's older figure would have the difference charged a second time.
+    pub(crate) fn refresh_job_cpu(&mut self) {
+        let window_ms = millis(self.deps.config.cpu.window);
+        let running = self.jobs.values().filter_map(|job| job.running.as_ref());
+        let sessions = running
+            .filter(|running| running.leaf.is_none())
+            .map(|running| running.pid)
+            .collect();
+        let sessions = self.deps.host.sessions_cpu(&sessions).unwrap_or_default();
+        for job in self.jobs.values_mut() {
+            let Some(running) = job.running.as_mut() else {
+                continue;
+            };
+            let counter = match (&running.leaf, &self.deps.cgroups) {
+                (Some(leaf), Some(groups)) => {
+                    groups.usage(leaf).ok().map(|usage| usage.cpu_usage_usec)
+                }
+                (Some(_), None) => None,
+                (None, _) => sessions.get(&running.pid).copied(),
+            };
+            if let Some(counter) = counter {
+                let seen = &mut running.watch.cpu.seen;
+                seen.refresh(self.time.ms, window_ms, counter);
+            }
+        }
+        self.refresh_start_charges();
     }
 
     fn note_request_use(&mut self) {
@@ -2940,15 +3023,17 @@ impl Engine {
         }
         // Written first, or a later daemon takes a stopped command for one that ended by itself; a
         // failed write must not leave it running. Other reasons are in `cancel.json` by now.
-        if matches!(reason, StopReason::Pressure | StopReason::Timeout)
-            && let Err(error) = airspace_store::record_bytes(&reason)
-                .map_err(EngineError::from)
-                .and_then(|bytes| {
-                    Ok(atomic_write(
-                        &running.exit.with_extension(STOP_REASON),
-                        &bytes,
-                    )?)
-                })
+        if matches!(
+            reason,
+            StopReason::Pressure | StopReason::Timeout | StopReason::Grow
+        ) && let Err(error) = airspace_store::record_bytes(&reason)
+            .map_err(EngineError::from)
+            .and_then(|bytes| {
+                Ok(atomic_write(
+                    &running.exit.with_extension(STOP_REASON),
+                    &bytes,
+                )?)
+            })
         {
             eprintln!("airspace: warning: a restart will not know why a job was stopped: {error}");
         }
@@ -3020,6 +3105,7 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let started = Instant::now();
         self.report_left_processes(id);
+        self.note_grow_end(id, exit);
         let mut cleanup_took = started.elapsed();
         self.settle_clocks();
         let finished_at = exit.map_or(self.time.wall, |exit| exit.ended_at);
@@ -3271,12 +3357,17 @@ impl Engine {
                 .is_some_and(|run| !run.watch.emptied && !run.stop.is_some_and(|stop| stop.killed));
         let stop = stop.or(self.requests[&job.spec.request].cancellation);
         if let Some(reason) = stop.filter(|reason| {
-            !unproven || !matches!(reason, StopReason::Pressure | StopReason::Timeout)
+            !unproven
+                || !matches!(
+                    reason,
+                    StopReason::Pressure | StopReason::Timeout | StopReason::Grow
+                )
         }) {
             let (outcome, code) = stop_outcome(reason);
             let shard = match reason {
                 StopReason::Pressure => ShardOutcome::Stopped,
                 StopReason::Timeout => ShardOutcome::TimedOut,
+                StopReason::Grow => ShardOutcome::Restarted,
                 _ => ShardOutcome::Cancelled,
             };
             return (outcome, code, shard, Some(stop_detail(reason).into()));
@@ -3606,6 +3697,7 @@ pub(crate) fn lost(kind: InterruptKind) -> ShardOutcome {
 fn requeue_reason<'a>(outcome: &ShardOutcome, reason: Option<&'a str>) -> Option<&'a str> {
     match outcome {
         ShardOutcome::Stopped => Some(reason.unwrap_or_default()),
+        ShardOutcome::Restarted => Some(GROW_RESTART),
         // Programs from before the finish reason told the two apart know only this word.
         ShardOutcome::Interrupted {
             kind: InterruptKind::Lost | InterruptKind::LostUnproven,
@@ -3664,7 +3756,7 @@ fn lost_mark(outcome: &ShardOutcome) -> Option<&'static str> {
 
 fn stop_outcome(reason: StopReason) -> (Outcome, i32) {
     match reason {
-        StopReason::Pressure => (Outcome::Preempted, 76),
+        StopReason::Pressure | StopReason::Grow => (Outcome::Preempted, 76),
         StopReason::Deadline => (Outcome::Deadline, 124),
         StopReason::Timeout => (Outcome::Failed, 124),
         StopReason::Cancelled | StopReason::NotAttached => (Outcome::Cancelled, 130),
@@ -3678,6 +3770,7 @@ fn stop_detail(reason: StopReason) -> &'static str {
         StopReason::Deadline => "deadline",
         StopReason::Timeout => TIMEOUT,
         StopReason::NotAttached => "not_attached",
+        StopReason::Grow => GROW_RESTART,
     }
 }
 

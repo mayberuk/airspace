@@ -44,6 +44,12 @@ pub trait HostProbe: Send + Sync {
     fn start_token(&self, pid: u32) -> Result<Option<StartToken>, HostError>;
     fn boot_id(&self) -> Result<String, HostError>;
     fn session_usage(&self, sid: u32) -> Result<SessionUsage, HostError>;
+    /// Processor time in microseconds of each of these sessions. One without processes may be
+    /// missing.
+    fn sessions_cpu(&self, sids: &BTreeSet<u32>) -> Result<BTreeMap<u32, u64>, HostError> {
+        let usage = |&sid| Ok((sid, self.session_usage(sid)?.cpu_usec));
+        sids.iter().map(usage).collect()
+    }
 }
 
 /// Every operation is confined to the verified holder's own `jobs/` group. A leaf is named by

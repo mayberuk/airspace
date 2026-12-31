@@ -7,6 +7,7 @@ mod control;
 mod enforce;
 mod engine;
 mod exec;
+mod grow;
 mod inputs;
 mod legacy;
 mod maintenance;
@@ -45,6 +46,8 @@ pub type Stdio = [OwnedFd; 3];
 pub struct EngineDeps {
     pub state_dir: PathBuf,
     pub config_path: PathBuf,
+    /// Where the temp folders of jobs and gates are made.
+    pub temp_root: PathBuf,
     pub config: MachineConfig,
     pub clock: Arc<dyn Clock>,
     pub host: Arc<dyn HostProbe>,

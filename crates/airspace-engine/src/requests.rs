@@ -696,6 +696,7 @@ impl Engine {
             .collect();
         for job in jobs {
             self.scheduler.remove(&job);
+            self.scheduler.set_growable(&job, false);
             self.jobs.remove(&job);
         }
     }
@@ -1835,6 +1836,7 @@ impl Engine {
         let id = job.spec.id.clone();
         self.jobs.insert(id.clone(), job);
         self.weigh_waiting(&id);
+        self.mark_growable(&id);
         Ok(())
     }
 }
@@ -2361,6 +2363,9 @@ impl Engine {
         shard: ShardId,
         outcome: ShardOutcome,
     ) -> Result<(), EngineError> {
+        if matches!(outcome, ShardOutcome::Restarted) {
+            self.keep_wide(id, shard);
+        }
         let gate = self.requests.get_mut(id).unwrap().gate.as_mut().unwrap();
         let followups = gate.run.on_shard_finished(shard, outcome);
         self.keep_proposals(id)?;
@@ -3214,8 +3219,8 @@ mod step_limits {
     fn a_command_whose_limit_was_not_taken_is_not_started_until_it_is() {
         const HOOKED: &str = "version = 1\n[resources.db]\nsetup = 'make {name}'\n[steps.unit]\n\
                           run = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n";
-        let its = "it could not enter its group and is tried again: its limits could not be set: ";
-        let shared = "it could not enter its group and is tried again: the limits of its request \
+        let its = "it could not be started and is tried again: its limits could not be set: ";
+        let shared = "it could not be started and is tried again: the limits of its request \
                   could not be set: ";
         let step = "version = 1\n[steps.unit]\nrun = 'unit'\nlimit = { memory = '1GiB' }\n\
                 [gates]\ndefault = ['unit']\n";

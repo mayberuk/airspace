@@ -64,6 +64,7 @@ pub struct Sim {
     pub repo: PathBuf,
     pub state: PathBuf,
     pub config: PathBuf,
+    pub temp: PathBuf,
     pub clock: Arc<FakeClock>,
     pub host: Arc<FakeHost>,
     pub groups: Option<Arc<FakeCgroups>>,
@@ -79,13 +80,16 @@ impl Sim {
         let repo = dir.path().join("repo");
         let state = dir.path().join("state");
         let config_path = dir.path().join("machine.toml");
+        let temp = dir.path().join("tmp");
         fs::create_dir(&repo).unwrap();
+        fs::create_dir(&temp).unwrap();
         fs::write(&config_path, config).unwrap();
         Self {
             dir,
             repo,
             state,
             config: config_path,
+            temp,
             clock: Arc::new(FakeClock::new(
                 std::time::SystemTime::try_from(EPOCH.parse::<Timestamp>().unwrap()).unwrap(),
             )),
@@ -165,6 +169,7 @@ impl Sim {
         EngineDeps {
             state_dir: self.state.clone(),
             config_path: self.config.clone(),
+            temp_root: self.temp.clone(),
             config,
             clock: self.clock.clone(),
             host: self.host.clone(),

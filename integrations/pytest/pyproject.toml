@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pytest-airspace"
+version = "0.1.0"
+description = "Lets an airspace job add pytest-xdist workers while it runs"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "AGPL-3.0-only"
+dependencies = ["pytest>=7.0", "pytest-xdist>=3.2"]
+
+[project.entry-points.pytest11]
+airspace = "pytest_airspace"
+
+[tool.hatch.build.targets.wheel]
+include = ["pytest_airspace.py"]
