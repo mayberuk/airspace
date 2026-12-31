@@ -35,7 +35,7 @@ fn shards_of_one_gate_share_its_folder_and_every_other_submission_gets_its_own()
     let build = sim.spawner.spawns().pop().unwrap();
     let shared = folder(&build);
     assert_eq!(build.command, format!("build {}", shared.display()));
-    assert_eq!(shared.parent(), Some(std::env::temp_dir().as_path()));
+    assert_eq!(shared.parent(), Some(sim.temp.as_path()));
     assert_ne!(shared, Path::new(&build.env["TMPDIR"]));
     let mode = fs::metadata(&shared).unwrap().permissions().mode();
     assert_eq!(mode & 0o7777, 0o711);

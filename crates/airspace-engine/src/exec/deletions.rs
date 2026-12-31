@@ -24,13 +24,11 @@ struct Worker {
     done: Receiver<()>,
 }
 
-impl Default for Deletions {
-    fn default() -> Self {
-        Self::new(super::remove_recorded_tmpdir)
-    }
-}
-
 impl Deletions {
+    pub(crate) fn under(root: PathBuf) -> Self {
+        Self::new(move |dir| super::remove_recorded_tmpdir(dir, &root))
+    }
+
     fn new(remove: impl Fn(&Path) + Send + Sync + 'static) -> Self {
         Self {
             remove: Arc::new(remove),
@@ -161,9 +159,10 @@ mod tests {
         let gate = Mutex::new(gate);
         let removed = Arc::new(AtomicBool::new(false));
         let seen = removed.clone();
+        let root = sim.temp.clone();
         engine.deletions = Deletions::new(move |dir| {
             let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
-            super::super::remove_recorded_tmpdir(dir);
+            super::super::remove_recorded_tmpdir(dir, &root);
             seen.store(true, Ordering::SeqCst);
         });
         let (pid, tmpdir) = start_gate(&sim, &mut engine);
@@ -210,9 +209,10 @@ mod tests {
         let sim = Sim::new("", None);
         sim.declaration(ONE_STEP);
         let mut engine = sim.open();
-        engine.deletions = Deletions::new(|dir| {
+        let root = sim.temp.clone();
+        engine.deletions = Deletions::new(move |dir| {
             std::thread::sleep(Duration::from_millis(100));
-            super::super::remove_recorded_tmpdir(dir);
+            super::super::remove_recorded_tmpdir(dir, &root);
         });
         let (pid, tmpdir) = start_gate(&sim, &mut engine);
         sim.finish(pid, 0);

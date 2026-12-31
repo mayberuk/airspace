@@ -421,7 +421,7 @@ impl Engine {
             estimate_writer: EstimateWriter::default(),
             grow_broken: BTreeSet::new(),
             reports: crate::exec::Reports::default(),
-            deletions: crate::exec::Deletions::default(),
+            deletions: crate::exec::Deletions::under(deps.temp_root.clone()),
             scheduler: Scheduler::new(scheduler_config(&deps.config), facts.clone()),
             pools: Pools::new(deps.config.resources.idle_teardown),
             deps,

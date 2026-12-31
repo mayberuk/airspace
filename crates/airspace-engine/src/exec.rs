@@ -1372,10 +1372,9 @@ impl Engine {
         candidate.threads = job.granted_threads.unwrap();
         let dir = self.run_dir(&job.spec.request);
         private_dir(&dir)?;
-        let host = &*self.deps.host;
-        let tmpdir = new_tmpdir(host)?;
+        let tmpdir = new_tmpdir(&self.deps)?;
         let mut unrecorded = UnrecordedTmpdir(Some(tmpdir.clone()));
-        let gate = job.shard.is_some().then(|| gate_folder(host, &dir));
+        let gate = job.shard.is_some().then(|| gate_folder(&self.deps, &dir));
         let gatedir = gate.transpose()?;
         let log = self.log_path(job);
         let nonce = random_name(NONCE)?;
@@ -1857,7 +1856,9 @@ impl Engine {
     fn job_tmp_root(&self) -> PathBuf {
         let daemon = fnv1a(self.deps.state_dir.as_os_str().as_bytes());
         let uid = airspace_host::user_id();
-        std::env::temp_dir().join(format!("airspace-{uid}-{daemon:08x}"))
+        self.deps
+            .temp_root
+            .join(format!("airspace-{uid}-{daemon:08x}"))
     }
 
     /// Removes the folder a gate's shards shared, once the gate has ended and none of its jobs
@@ -1879,7 +1880,7 @@ impl Engine {
             return;
         };
         if let Ok(dir) = serde_json::from_slice::<PathBuf>(&bytes) {
-            remove_recorded_tmpdir(&dir);
+            remove_recorded_tmpdir(&dir, &self.deps.temp_root);
             let found = fs::symlink_metadata(&dir);
             // The record is what lets a later start try again.
             if !matches!(found, Err(error) if error.kind() == io::ErrorKind::NotFound) {
@@ -1909,7 +1910,7 @@ impl Engine {
             .as_ref()
             .and_then(|record| record.tmpdir.as_deref())
         {
-            Some(tmp) => remove_recorded_tmpdir(tmp),
+            Some(tmp) => remove_recorded_tmpdir(tmp, &self.deps.temp_root),
             None => self.remove_unrecorded_tmpdir(&job.spec.id),
         }
     }
@@ -2318,8 +2319,8 @@ fn create_log(path: &Path) -> io::Result<()> {
         .map(drop)
 }
 
-fn new_tmpdir(host: &dyn HostProbe) -> io::Result<PathBuf> {
-    create_job_tmpdir(host, &std::env::temp_dir(), random_tmp_name)
+fn new_tmpdir(deps: &crate::EngineDeps) -> io::Result<PathBuf> {
+    create_job_tmpdir(&*deps.host, &deps.temp_root, random_tmp_name)
 }
 
 /// A new folder directly under `root`, never an existing one. Not under the state directory: tools
@@ -2367,13 +2368,12 @@ fn create_job_tmpdir(
 }
 
 /// The folder every shard of the gate with run folder `run` shares, made on first use.
-fn gate_folder(host: &dyn HostProbe, run: &Path) -> io::Result<String> {
-    let root = std::env::temp_dir();
+fn gate_folder(deps: &crate::EngineDeps, run: &Path) -> io::Result<String> {
     let record = run.join(GATE_DIR_RECORD);
     match fs::read(&record) {
         Ok(bytes) => {
             let dir: String = serde_json::from_slice(&bytes)?;
-            let ours = is_job_tmpdir(Path::new(&dir), &root, airspace_host::user_id());
+            let ours = is_job_tmpdir(Path::new(&dir), &deps.temp_root, airspace_host::user_id());
             if matches!(ours, Ok(true)) {
                 return Ok(dir);
             }
@@ -2381,7 +2381,7 @@ fn gate_folder(host: &dyn HostProbe, run: &Path) -> io::Result<String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let made = new_tmpdir(host)?;
+    let made = new_tmpdir(deps)?;
     let mut unrecorded = UnrecordedTmpdir(Some(made.clone()));
     let dir = made
         .into_os_string()
@@ -2429,8 +2429,8 @@ fn log_slow_finish(id: &JobId, total: Duration, [records, cleanup, gate]: [Durat
 }
 
 /// The path comes from a file, so it is checked before anything under it is removed.
-fn remove_recorded_tmpdir(dir: &Path) {
-    match is_job_tmpdir(dir, &std::env::temp_dir(), airspace_host::user_id()) {
+fn remove_recorded_tmpdir(dir: &Path, root: &Path) {
+    match is_job_tmpdir(dir, root, airspace_host::user_id()) {
         Ok(true) => remove_or_warn(dir),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         _ => eprintln!(

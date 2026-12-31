@@ -283,6 +283,7 @@ impl ProfileDaemon {
         );
         let engine = Engine::open(EngineDeps {
             config,
+            temp_root: state.parent().unwrap().to_path_buf(),
             state_dir: state,
             config_path: config_path.clone(),
             clock,

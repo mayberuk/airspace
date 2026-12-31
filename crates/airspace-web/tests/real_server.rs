@@ -92,6 +92,7 @@ impl Daemon {
         let server = ServerConfig::new(dir.path().join("run/aspc.sock"), &machine, &state);
         let dashboard = machine.dashboard.clone();
         let engine = Engine::open(EngineDeps {
+            temp_root: state.parent().unwrap().to_path_buf(),
             state_dir: state,
             config_path: config.clone(),
             config: machine,

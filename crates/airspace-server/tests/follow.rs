@@ -143,6 +143,7 @@ fn serve(state: &Path, socket: &Path, config_path: &Path) {
     ));
     let server = ServerConfig::new(socket.to_path_buf(), &config, state);
     let engine = Engine::open(EngineDeps {
+        temp_root: state.parent().unwrap().to_path_buf(),
         state_dir: state.to_path_buf(),
         config_path: config_path.to_path_buf(),
         config,
