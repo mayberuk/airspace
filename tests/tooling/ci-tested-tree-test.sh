@@ -78,8 +78,11 @@ run() {
   jq -n --argjson id "$id" --arg head "$pr_head" --arg conclusion "$verdict" \
     '{id: $id, event: "pull_request", head_sha: $head, path: ".github/workflows/ci.yml",
       conclusion: (if $conclusion == "running" then null else $conclusion end)}' >"$api/run-$id.json"
-  printf '%s\n' "$@" | jq -Rn '{jobs: ([inputs | {name: ., conclusion: "success"}]
-    + [{name: "contribution", conclusion: "skipped"}])}' >"$api/jobs-$id.json"
+  # GitHub lists a job that did not run as skipped, not as absent.
+  printf '%s\n' "$@" | jq -Rn --arg all "$all_jobs contribution" '[inputs] as $ran
+    | {jobs: [$all | split(" ")[] | . as $name
+      | {name: $name, conclusion: (if $ran | index($name) then "success" else "skipped" end)}]}' \
+    >"$api/jobs-$id.json"
 }
 
 # record ID : the artifact that run ID uploads for the commit now checked out.
@@ -87,7 +90,8 @@ record() {
   mkdir -p "$tmp/runner"
   name=$(cd "$repo" && sh "$root/.github/scripts/tested-tree.sh" record "$tmp/runner")
   jq --arg name "${name#name=}" --arg head "$pr_head" --argjson id "$1" \
-    '.artifacts += [{name: $name, expired: false, workflow_run: {id: $id, head_sha: $head}}]' \
+    '.artifacts += [{name: $name, expired: false, workflow_run:
+      {id: $id, head_sha: $head, repository_id: 1, head_repository_id: 1}}]' \
     "$api/artifacts.json" >"$api/next.json"
   mv "$api/next.json" "$api/artifacts.json"
 }
@@ -189,7 +193,8 @@ for edit in '.event = "workflow_dispatch"' '.path = ".github/workflows/other.yml
   check "a record whose run has $edit" "$everything"
 done
 
-for edit in '.expired = true' '.workflow_run.head_sha = "another"'; do
+for edit in '.expired = true' '.workflow_run.head_sha = "another"' \
+  '.workflow_run.head_repository_id = 2'; do
   setup
   jq ".artifacts[] |= ($edit)" "$api/artifacts.json" >"$api/next.json"
   mv "$api/next.json" "$api/artifacts.json"

@@ -27,9 +27,11 @@ passed() {
     and .merge_commit_sha == \"$SHA\" and .base.ref == \"$DEFAULT_BRANCH\") | .head.sha") ||
     none 'the pull request lookup failed'
   [ -n "$head" ] || none 'no merged pull request made this commit'
+  # A fork's run is no proof: an earlier commit there could have filled the cache its last one built from.
   # The newest run decides: an older pass does not answer a later failure on the same tree.
   run=$(gh api "repos/$REPO/actions/artifacts?name=$artifact&per_page=100" --jq "[.artifacts[]
-    | select(.expired == false and .workflow_run.head_sha == \"$head\") | .workflow_run.id]
+    | select(.expired == false and .workflow_run.head_sha == \"$head\"
+      and .workflow_run.head_repository_id == .workflow_run.repository_id) | .workflow_run.id]
     | max // empty") || none 'the record lookup failed'
   [ -n "$run" ] || none 'the pull request did not test this tree'
   ok=$(gh api "repos/$REPO/actions/runs/$run" --jq "select(.event == \"pull_request\"
