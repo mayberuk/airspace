@@ -155,6 +155,12 @@ for job in changes secrets contribution; do
 done
 require_line changes 'HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}'
 require_line changes 'REPO: ${{ github.repository }}'
+require_line changes 'REF_NAME: ${{ github.ref_name }}'
+require_line changes 'SHA: ${{ github.sha }}'
+require_line changes 'BEFORE: ${{ github.event.before }}'
+require_line changes 'run: sh .github/scripts/tested-tree.sh record "$RUNNER_TEMP" >> "$GITHUB_OUTPUT"'
+# main skips a job by the tree the changes job recorded, so every job must test that checkout.
+! grep -Eq '^ +ref:' "$ci" || fail 'ci.yml must not check out another ref'
 require_line contribution 'BASE_SHA: ${{ github.event.pull_request.base.sha }}'
 require_line contribution 'HEAD_SHA: ${{ github.event.pull_request.head.sha }}'
 require_line contribution 'run: sh .github/scripts/contribution.sh "$RUNNER_TEMP/body" "$BASE_SHA" "$HEAD_SHA"'
@@ -335,6 +341,12 @@ broken 'shallow secret scan' '/^  secrets:$/,/just secrets/{/fetch-depth/d;}' \
 
 broken 'fork check blinded' 's/HEAD_REPO: .*/HEAD_REPO: ${{ github.repository }}/' \
   'FAIL job changes lacks the line: HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}'
+
+broken 'one job tests another commit' '/^  test:$/,/persist-credentials/s/^          persist-credentials: false$/&\n          ref: main/' \
+  'FAIL ci.yml must not check out another ref'
+
+broken 'cache check blinded' 's/BEFORE: .*/BEFORE: ${{ github.sha }}/' \
+  'FAIL job changes lacks the line: BEFORE: ${{ github.event.before }}'
 
 broken 'commit range reversed' 's/"\$BASE_SHA" "\$HEAD_SHA"$/"$HEAD_SHA" "$BASE_SHA"/' \
   'FAIL job contribution lacks the line: run: sh .github/scripts/contribution.sh "$RUNNER_TEMP/body" "$BASE_SHA" "$HEAD_SHA"'

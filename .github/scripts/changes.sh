@@ -108,6 +108,26 @@ if [ ! -d "$root/site" ]; then
   site=false
 fi
 
+# True when every job of the group is among those that passed.
+covered() {
+  members=$(printf '%s\n' "$table" | awk -v group="$1" '$2 == group { print $1 }')
+  [ -n "$members" ] || return 1
+  for job in $members; do
+    printf '%s\n' "$passed" | grep -qxF -- "$job" || return 1
+  done
+}
+
+if [ "${EVENT_NAME-}" = push ] && [ "${REF_NAME-}" = "${DEFAULT_BRANCH-}" ]; then
+  scripts=$(dirname "$0")
+  passed=$(sh "$scripts/tested-tree.sh" passed) || passed=''
+  table=$(sh "$scripts/ci-ok.sh" --jobs) || table=''
+  ! covered rust || rust=false
+  ! covered packaging || packaging=false
+  ! covered docs || docs=false
+  ! covered plugin || plugin=false
+  ! covered site || site=false
+fi
+
 contribution=false
 # A deleted fork leaves HEAD_REPO empty, which also differs from REPO.
 if [ "${EVENT_NAME-}" = pull_request ] && [ "${HEAD_REPO-}" != "${REPO-}" ]; then
