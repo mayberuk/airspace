@@ -644,6 +644,17 @@ fn leftovers_name_every_process_under_jobs_without_its_arguments() {
     };
     let mut children = [sleep(), sleep()];
     let [shim, nested] = [children[0].id(), children[1].id()];
+    // `spawn` can return before the kernel gives the new process its program's name.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    for pid in [shim, nested] {
+        while fs::read_to_string(format!("/proc/{pid}/comm")).unwrap() != "sleep\n" {
+            assert!(
+                Instant::now() < deadline,
+                "process {pid} was not named sleep within 20 s"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
     layout.leaf("shims", &[("cgroup.procs", &format!("{shim}\n"))]);
     layout.leaf(
         "req-r/j/made-by-the-job",
