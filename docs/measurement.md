@@ -72,6 +72,21 @@ The limit was not met, and these runs show no improvement. With one run for each
 
 #54 also charged a starting shard only what earlier runs of its units had used. That charge was taken out after these runs: it let the number of running jobs reach the limit of 48 jobs at once, and one run for each build showed no gain. The other changes stay.
 
+## Missed starts with a step that can grow
+
+A step with `grow = true` starts its parts with few threads and lets them take on more while they run; for pytest that needs the add-on in [`integrations/pytest`](../integrations/pytest/README.md). On 31 December 2026 the build before this change, with the step declared as before, and the build with it, with `grow = true` and the add-on, ran in turn on the same 4 clones. The figure is the outside measurement.
+
+| Set | First | Missed, 3a648f6 without the add-on | Missed, f7a7fbd with it | Round, without | Round, with |
+|---|---|---|---|---|---|
+| 1 | without | 5.75% | 4.32% | 29.8 s | 29.3 s |
+| 2 | with | 6.10% | 4.00% | 30.5 s | 30.1 s |
+| 3 | without | 5.55% | 3.65% | 30.3 s | 29.8 s |
+| All | | 5.80% | 3.99% | | |
+
+- These are three sets of one round each. Other programs used 1.5 to 2.1 of the 32 threads.
+- pytest's own debugger tests, `testing/test_debugging.py::TestPDB`, were left out on both sides, so the figures do not compare with those above. They fail at random under load, and airspace then runs the file again on the threads free at that moment: about 12 s with 5 threads, about 40 s with 1.
+- With those tests in, two sets on 30 December gave 5.72% and 5.93% without the add-on, 4.03% and 4.43% with it. The rounds took 50.3 s and 35.1 s without it, 73.2 s and 47.0 s with it. Such repeats, 1 without the add-on and 3 with it, made up most of the difference.
+
 ## Daemon memory
 
 The daemon of the earlier build fc65cef and of this one each loaded the same history of 169,977 records. This one used less memory.
