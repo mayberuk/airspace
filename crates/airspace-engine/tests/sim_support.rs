@@ -76,7 +76,16 @@ pub struct Sim {
 
 impl Sim {
     pub fn new(config: &str, groups: Option<CgroupSupport>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::new_in(tempfile::tempdir().unwrap(), config, groups)
+    }
+
+    /// Keeps the files in memory. The ledger syncs every record, so on a disk a long simulation
+    /// takes as long as the other programs' writes let it.
+    pub fn in_memory(config: &str, groups: Option<CgroupSupport>) -> Self {
+        Self::new_in(tempfile::tempdir_in("/dev/shm").unwrap(), config, groups)
+    }
+
+    fn new_in(dir: tempfile::TempDir, config: &str, groups: Option<CgroupSupport>) -> Self {
         let repo = dir.path().join("repo");
         let state = dir.path().join("state");
         let config_path = dir.path().join("machine.toml");

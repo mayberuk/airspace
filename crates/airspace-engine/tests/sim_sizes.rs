@@ -280,7 +280,7 @@ fn mixed_load(machine: &Machine, history: History) {
         "{} threads, {} GiB, {}, pressure files: {}, history: {history:?}",
         machine.threads, machine.gib, machine.profile, machine.pressure_files
     );
-    let mut sim = Sim::new(
+    let mut sim = Sim::in_memory(
         &format!("[profile]\ndefault = '{}'", machine.profile),
         Some(DELEGATED),
     );
@@ -434,7 +434,7 @@ fn ramp(machine: &Machine) {
         "{} threads, {}, pressure files: {}",
         machine.threads, machine.profile, machine.pressure_files
     );
-    let mut sim = Sim::new(
+    let mut sim = Sim::in_memory(
         &format!("[profile]\ndefault = '{}'", machine.profile),
         Some(DELEGATED),
     );
