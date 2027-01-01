@@ -15,4 +15,4 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: mayberuk/house-rules@7b2beb2074ff286aaea869459765efea4ff05f66 # v1
+      - uses: mayberuk/house-rules@7b2beb2074ff286aaea869459765efea4ff05f66
