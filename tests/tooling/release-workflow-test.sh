@@ -147,21 +147,25 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
     steps:
   build:
     needs: check
     strategy:
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     steps:
   smoke:
     needs: [check, build]
     strategy:
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
     steps:
   assets:
     needs: [check, smoke]
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
   clean-machine:
     needs: [check, assets]
@@ -174,6 +178,7 @@ jobs:
     needs: [check, assets]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
     steps:
 KEYS
