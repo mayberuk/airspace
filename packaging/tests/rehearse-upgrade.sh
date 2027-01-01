@@ -132,7 +132,7 @@ release() {
   [ ! -p "$shm/$1.fifo" ] || echo 1<>"$shm/$1.fifo"
 }
 upgrade_held() {
-  jobs -pr | grep -qx "$upgrade_pid"
+  jobs -pr | grep -x "$upgrade_pid" >/dev/null
 }
 # An upgrade that has begun its switch only notes a signal and goes on using the manager.
 end_upgrade() {
